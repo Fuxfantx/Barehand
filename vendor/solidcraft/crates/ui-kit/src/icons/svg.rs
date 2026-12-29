@@ -68,11 +68,14 @@ pub mod audit {
     pub(super) fn record(name: &str, resolved: super::Resolved) {
         if ACTIVE.get() {
             REQUESTS.with(|requests| {
-                requests.borrow_mut().entry(name.to_owned()).or_insert_with(|| Requested {
-                    name: name.to_owned(),
-                    master: resolved.master.to_owned(),
-                    placeholder: resolved.placeholder,
-                });
+                requests
+                    .borrow_mut()
+                    .entry(name.to_owned())
+                    .or_insert_with(|| Requested {
+                        name: name.to_owned(),
+                        master: resolved.master.to_owned(),
+                        placeholder: resolved.placeholder,
+                    });
             });
         }
     }
@@ -88,7 +91,11 @@ pub struct Doc {
 
 impl std::fmt::Debug for Doc {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Doc").field("items", &self.items).field("masks", &self.masks).field("clips", &self.clips).finish_non_exhaustive()
+        f.debug_struct("Doc")
+            .field("items", &self.items)
+            .field("masks", &self.masks)
+            .field("clips", &self.clips)
+            .finish_non_exhaustive()
     }
 }
 
@@ -155,7 +162,11 @@ pub struct IconExtension {
 
 impl IconExtension {
     /// No masters of the host's own.
-    pub const NONE: IconExtension = IconExtension { masters: &[], aliases: &[], icon_accents: &[] };
+    pub const NONE: IconExtension = IconExtension {
+        masters: &[],
+        aliases: &[],
+        icon_accents: &[],
+    };
 }
 
 /// A host's icons: its [`IconData`], any [`IconExtension`] over it, and the masters parsed from
@@ -200,7 +211,13 @@ impl IconSet {
     /// The set over `data` with a host's own masters, aliases and default accents, which take
     /// precedence for a name both have. `data` is not copied: it is the same static tables.
     pub const fn extended(data: IconData, extension: IconExtension) -> Self {
-        Self { data, extension, table: OnceLock::new(), resolved: OnceLock::new(), added: OnceLock::new() }
+        Self {
+            data,
+            extension,
+            table: OnceLock::new(),
+            resolved: OnceLock::new(),
+            added: OnceLock::new(),
+        }
     }
 
     /// The set's data (without its extension).
@@ -237,8 +254,14 @@ impl IconSet {
 
     /// Parse one master in this set's colour roles.
     pub fn parse(&'static self, src: &str) -> Result<Doc, String> {
-        let solidcraft_icon_svg::Doc { items, masks, clips } = solidcraft_icon_svg::parse(src, self.data.role_names, self.data.role_source_hex)?;
-        Ok(Doc { set: self, items, masks, clips })
+        let solidcraft_icon_svg::Doc { items, masks, clips } =
+            solidcraft_icon_svg::parse(src, self.data.role_names, self.data.role_source_hex)?;
+        Ok(Doc {
+            set: self,
+            items,
+            masks,
+            clips,
+        })
     }
 
     /// Add a master while the app runs, named `name`, from SVG source in this set's subset and
@@ -284,13 +307,19 @@ impl IconSet {
 
     /// The index of the accent `name`, or `None` for the empty name (the base ramp) or an unknown one.
     pub fn accent_index(&self, name: &str) -> Option<usize> {
-        if name.is_empty() { None } else { self.data.accent_names.iter().position(|a| *a == name) }
+        if name.is_empty() {
+            None
+        } else {
+            self.data.accent_names.iter().position(|a| *a == name)
+        }
     }
 
     /// A semantic default belongs to the requested id, never to the caller's current workspace.
     fn default_accent(&self, name: &str) -> Option<usize> {
         let find = |accents: &'static [(&'static str, &'static str)]| accents.iter().find(|(id, _)| *id == name);
-        find(self.extension.icon_accents).or_else(|| find(self.data.icon_accents)).and_then(|(_, accent)| self.accent_index(accent))
+        find(self.extension.icon_accents)
+            .or_else(|| find(self.data.icon_accents))
+            .and_then(|(_, accent)| self.accent_index(accent))
     }
 
     /// The master and accent for an icon id: an alias (with its accent), a master of that name,
@@ -311,22 +340,44 @@ impl IconSet {
 
     fn resolve_master(&'static self, name: &str) -> Resolved {
         if let Some((master, _)) = self.added(name) {
-            return Resolved { master, accent: None, placeholder: false };
+            return Resolved {
+                master,
+                accent: None,
+                placeholder: false,
+            };
         }
         let big = &self.table().big;
-        let placeholder = Resolved { master: PLACEHOLDER, accent: None, placeholder: true };
-        let find = |aliases: &'static [(&'static str, &'static str, &'static str)]| aliases.iter().find(|(a, _, _)| *a == name);
+        let placeholder = Resolved {
+            master: PLACEHOLDER,
+            accent: None,
+            placeholder: true,
+        };
+        let find = |aliases: &'static [(&'static str, &'static str, &'static str)]| {
+            aliases.iter().find(|(a, _, _)| *a == name)
+        };
         // The extension's names first: its alias, then its master, then the data's alias.
-        let extends = self.extension.masters.iter().any(|(id, fam, _)| *id == name && *fam != "small");
+        let extends = self
+            .extension
+            .masters
+            .iter()
+            .any(|(id, fam, _)| *id == name && *fam != "small");
         let alias = find(self.extension.aliases).or_else(|| if extends { None } else { find(self.data.aliases) });
         if let Some((_, master, accent)) = alias {
             return match big.get_key_value(master) {
-                Some((k, _)) => Resolved { master: k, accent: self.accent_index(accent).or_else(|| self.default_accent(name)), placeholder: false },
+                Some((k, _)) => Resolved {
+                    master: k,
+                    accent: self.accent_index(accent).or_else(|| self.default_accent(name)),
+                    placeholder: false,
+                },
                 None => placeholder,
             };
         }
         match big.get_key_value(name) {
-            Some((k, _)) if name != PLACEHOLDER => Resolved { master: k, accent: self.default_accent(name), placeholder: false },
+            Some((k, _)) if name != PLACEHOLDER => Resolved {
+                master: k,
+                accent: self.default_accent(name),
+                placeholder: false,
+            },
             _ => placeholder,
         }
     }
@@ -364,18 +415,33 @@ impl IconSet {
             solidcraft_theme::ColorVision::Protan | solidcraft_theme::ColorVision::Deutan => "red-green",
             solidcraft_theme::ColorVision::Tritan => "blue-yellow",
         };
-        if let Some((_, _, _, l, d)) = self.data.accent_variants.iter().find(|(v, a, r, _, _)| *v == vision && Some(*a) == look.accent && *r == role)
+        if let Some((_, _, _, l, d)) = self
+            .data
+            .accent_variants
+            .iter()
+            .find(|(v, a, r, _, _)| *v == vision && Some(*a) == look.accent && *r == role)
         {
             return if look.dark { *d } else { *l };
         }
         if let Some(rgb) = look.palette.and_then(|p| p.rgb(self, role, look.accent)) {
             return rgb;
         }
-        let base = || self.data.palette.get(theme).and_then(|p| p.get(role)).copied().unwrap_or([255, 0, 255]);
+        let base = || {
+            self.data
+                .palette
+                .get(theme)
+                .and_then(|p| p.get(role))
+                .copied()
+                .unwrap_or([255, 0, 255])
+        };
         if self.data.role_names.get(role) == Some(&"guide") {
             return base();
         }
-        if let Some((_, l, d)) = look.accent.and_then(|a| self.data.accents.get(a)).and_then(|items| items.iter().find(|(r, _, _)| *r == role)) {
+        if let Some((_, l, d)) = look
+            .accent
+            .and_then(|a| self.data.accents.get(a))
+            .and_then(|items| items.iter().find(|(r, _, _)| *r == role))
+        {
             return if look.dark { *d } else { *l };
         }
         base()
@@ -386,7 +452,10 @@ impl IconSet {
         if name == "gap" {
             return egui::Color32::TRANSPARENT;
         }
-        let [r, g, b] = self.role(name).map(|role| self.role_rgb(look, role)).unwrap_or([255, 0, 255]);
+        let [r, g, b] = self
+            .role(name)
+            .map(|role| self.role_rgb(look, role))
+            .unwrap_or([255, 0, 255]);
         egui::Color32::from_rgb(r, g, b)
     }
 
@@ -438,7 +507,10 @@ pub fn theme_palette_state() -> Option<(bool, Palette)> {
 
 /// The applied theme file's icon palette for a dark or light drawing, or `None` when the theme is not for that base.
 pub fn theme_palette(dark: bool) -> Option<Palette> {
-    THEME_PALETTE.get().filter(|(base, _)| *base == dark).map(|(_, palette)| palette)
+    THEME_PALETTE
+        .get()
+        .filter(|(base, _)| *base == dark)
+        .map(|(_, palette)| palette)
 }
 
 impl Palette {
@@ -451,7 +523,11 @@ impl Palette {
             _ => None,
         };
         if let Some(face) = face {
-            let ramp = self.accents.get(accent.map_or(0, |a| a.saturating_add(1))).copied().flatten();
+            let ramp = self
+                .accents
+                .get(accent.map_or(0, |a| a.saturating_add(1)))
+                .copied()
+                .flatten();
             if let Some(rgb) = ramp.and_then(|r| r.get(face).copied()) {
                 return Some(rgb);
             }
@@ -476,7 +552,12 @@ pub struct Look {
 
 impl Look {
     pub fn themed(dark: bool, accent: Option<usize>, vision: solidcraft_theme::ColorVision) -> Self {
-        Self { dark, accent, vision, palette: theme_palette(dark) }
+        Self {
+            dark,
+            accent,
+            vision,
+            palette: theme_palette(dark),
+        }
     }
 }
 
@@ -525,7 +606,15 @@ fn shape_paint(paint: Paint, look: PaintLook, alpha: f32) -> Option<sk::Paint<'s
     }
 }
 
-fn draw_node(pm: &mut sk::Pixmap, n: &Node, look: PaintLook, tf: sk::Transform, doc: &Doc, clip: Option<&sk::Mask>, opacity: f32) {
+fn draw_node(
+    pm: &mut sk::Pixmap,
+    n: &Node,
+    look: PaintLook,
+    tf: sk::Transform,
+    doc: &Doc,
+    clip: Option<&sk::Mask>,
+    opacity: f32,
+) {
     let own;
     let mask = if let Some(m) = n.mask {
         own = doc.masks.get(m).and_then(|nodes| {
@@ -554,18 +643,34 @@ fn draw_node(pm: &mut sk::Pixmap, n: &Node, look: PaintLook, tf: sk::Transform, 
             width: n.width,
             line_cap: sk::LineCap::Round,
             line_join: sk::LineJoin::Round,
-            dash: if n.dash.is_empty() { None } else { sk::StrokeDash::new(n.dash.clone(), 0.0) },
+            dash: if n.dash.is_empty() {
+                None
+            } else {
+                sk::StrokeDash::new(n.dash.clone(), 0.0)
+            },
             ..sk::Stroke::default()
         };
         pm.stroke_path(&n.path, &paint, &stroke, tf, mask);
     }
 }
 
-fn draw_items(pm: &mut sk::Pixmap, items: &[Item], look: PaintLook, tf: sk::Transform, doc: &Doc, clip: Option<&sk::Mask>, opacity: f32) {
+fn draw_items(
+    pm: &mut sk::Pixmap,
+    items: &[Item],
+    look: PaintLook,
+    tf: sk::Transform,
+    doc: &Doc,
+    clip: Option<&sk::Mask>,
+    opacity: f32,
+) {
     for item in items {
         match item {
             Item::Node(n) => draw_node(pm, n, look, tf, doc, clip, opacity),
-            Item::Group { clip: c, opacity: o, items } => {
+            Item::Group {
+                clip: c,
+                opacity: o,
+                items,
+            } => {
                 let mask = c.and_then(|c| doc.clips.get(c)).and_then(|nodes| {
                     let mut m = sk::Mask::new(pm.width(), pm.height())?;
                     for n in nodes {
@@ -581,18 +686,42 @@ fn draw_items(pm: &mut sk::Pixmap, items: &[Item], look: PaintLook, tf: sk::Tran
 
 /// Rasterise `doc` into a square `px` × `px` premultiplied RGBA image.
 pub fn render(doc: &Doc, look: Look, px: u32) -> Option<sk::Pixmap> {
-    render_with_look(doc, PaintLook { set: doc.set, look, tint_passive: false }, px)
+    render_with_look(
+        doc,
+        PaintLook {
+            set: doc.set,
+            look,
+            tint_passive: false,
+        },
+        px,
+    )
 }
 
 /// Tint passive faces through the active ramp while retaining shading and all geometry.
 pub fn render_tinted(doc: &Doc, look: Look, px: u32) -> Option<sk::Pixmap> {
-    render_with_look(doc, PaintLook { set: doc.set, look, tint_passive: true }, px)
+    render_with_look(
+        doc,
+        PaintLook {
+            set: doc.set,
+            look,
+            tint_passive: true,
+        },
+        px,
+    )
 }
 
 fn render_with_look(doc: &Doc, look: PaintLook, px: u32) -> Option<sk::Pixmap> {
     let mut pm = sk::Pixmap::new(px, px)?;
     let s = px as f32 / 64.0;
-    draw_items(&mut pm, &doc.items, look, sk::Transform::from_scale(s, s), doc, None, 1.0);
+    draw_items(
+        &mut pm,
+        &doc.items,
+        look,
+        sk::Transform::from_scale(s, s),
+        doc,
+        None,
+        1.0,
+    );
     Some(pm)
 }
 

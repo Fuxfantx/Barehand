@@ -4430,7 +4430,9 @@ mod tests {
 
             // Showing the link reads its target string, never the edited file behind it.
             let preview = describe(&root, "linkdir", false, true).unwrap();
-            assert_eq!(preview.text.as_ref(), format!("+{}", real.display()));
+            // Windows can store a junction target with a namespace prefix absent from `real`.
+            let target = std::fs::read_link(&link).unwrap();
+            assert_eq!(preview.text.as_ref(), format!("+{}", target.display()));
 
             // Discarding another path below that link is refused before Git sees it.
             let mut state = GitState::default();

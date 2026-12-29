@@ -54,7 +54,11 @@ struct Entry<'a> {
 fn entries(items: &[Item]) -> Vec<Entry<'_>> {
     fn push<'a>(out: &mut Vec<Entry<'a>>, item: &'a Item, heading: &mut Option<String>, after_separator: &mut bool) {
         let after_separator = std::mem::take(after_separator) && heading.is_none();
-        out.push(Entry { item, heading: heading.take(), after_separator });
+        out.push(Entry {
+            item,
+            heading: heading.take(),
+            after_separator,
+        });
     }
     let mut out = Vec::new();
     let mut heading = None;
@@ -69,7 +73,11 @@ fn entries(items: &[Item]) -> Vec<Entry<'_>> {
         } else if !item.children.is_empty() {
             let mut family = Some(item.label.clone());
             after_separator = false;
-            for child in item.children.iter().filter(|child| !child.is_sep() && !child.is_heading() && child.children.is_empty()) {
+            for child in item
+                .children
+                .iter()
+                .filter(|child| !child.is_sep() && !child.is_heading() && child.children.is_empty())
+            {
                 push(&mut out, child, &mut family, &mut after_separator);
             }
             heading = None;
@@ -110,7 +118,11 @@ fn heading_job_within(heading: &str, width: f32) -> egui::text::LayoutJob {
     job
 }
 
-pub(crate) fn grid_layout<'a>(grouped: &[(Option<&'a str>, bool)], heading_size: impl Fn(&str, f32) -> Vec2, room: f32) -> GridLayout<'a> {
+pub(crate) fn grid_layout<'a>(
+    grouped: &[(Option<&'a str>, bool)],
+    heading_size: impl Fn(&str, f32) -> Vec2,
+    room: f32,
+) -> GridLayout<'a> {
     let mut groups: Vec<(Option<&'a str>, Vec<usize>)> = Vec::new();
     for (i, (heading, after_separator)) in grouped.iter().enumerate() {
         if heading.is_some() || groups.is_empty() || *after_separator {
@@ -121,7 +133,8 @@ pub(crate) fn grid_layout<'a>(grouped: &[(Option<&'a str>, bool)], heading_size:
         }
     }
     // The columns a heading needs to be read whole: at least two icons' width.
-    let heading_columns = |heading: &str| ((heading_size(heading, f32::INFINITY).x / GRID_CELL).ceil() as usize).max(GROUP_COLUMNS);
+    let heading_columns =
+        |heading: &str| ((heading_size(heading, f32::INFINITY).x / GRID_CELL).ceil() as usize).max(GROUP_COLUMNS);
     // Commands under no heading take only as many columns as they fill.
     let group_columns = |heading: Option<&str>, n: usize| n.div_ceil(GRID_ROWS).max(heading.map_or(1, heading_columns));
     let headed = groups.iter().filter(|(h, _)| h.is_some()).count();
@@ -146,7 +159,10 @@ pub(crate) fn grid_layout<'a>(grouped: &[(Option<&'a str>, bool)], heading_size:
             for (k, i) in items.iter().enumerate() {
                 let (row, column) = (k / columns, k % columns);
                 if let Some(slot) = cells.get_mut(*i) {
-                    *slot = (cell(x + column as f32 * GRID_CELL, GRID_HEADING + row as f32 * GRID_CELL), (row, first_column + column));
+                    *slot = (
+                        cell(x + column as f32 * GRID_CELL, GRID_HEADING + row as f32 * GRID_CELL),
+                        (row, first_column + column),
+                    );
                 }
             }
             rows = rows.max(items.len().div_ceil(columns));
@@ -156,8 +172,17 @@ pub(crate) fn grid_layout<'a>(grouped: &[(Option<&'a str>, bool)], heading_size:
     } else {
         let n = grouped.len();
         let fit = ((room / GRID_CELL).floor() as usize).max(1);
-        let widest_heading = groups.iter().filter_map(|(h, _)| h.map(heading_columns)).max().unwrap_or(1);
-        let columns = n.div_ceil(GRID_ROWS).max(n.min(GRID_COLUMNS)).max(widest_heading).min(fit).max(1);
+        let widest_heading = groups
+            .iter()
+            .filter_map(|(h, _)| h.map(heading_columns))
+            .max()
+            .unwrap_or(1);
+        let columns = n
+            .div_ceil(GRID_ROWS)
+            .max(n.min(GRID_COLUMNS))
+            .max(widest_heading)
+            .min(fit)
+            .max(1);
         let (mut y, mut first_row) = (0.0, 0);
         for (g, (heading, items)) in groups.iter().enumerate() {
             // A separator sets the commands after it apart: a new row under a rule.
@@ -174,7 +199,10 @@ pub(crate) fn grid_layout<'a>(grouped: &[(Option<&'a str>, bool)], heading_size:
             for (k, i) in items.iter().enumerate() {
                 let (row, column) = (k / columns, k % columns);
                 if let Some(slot) = cells.get_mut(*i) {
-                    *slot = (cell(column as f32 * GRID_CELL, y + row as f32 * GRID_CELL), (first_row + row, column));
+                    *slot = (
+                        cell(column as f32 * GRID_CELL, y + row as f32 * GRID_CELL),
+                        (first_row + row, column),
+                    );
                 }
             }
             let rows = items.len().div_ceil(columns);
@@ -183,7 +211,13 @@ pub(crate) fn grid_layout<'a>(grouped: &[(Option<&'a str>, bool)], heading_size:
         }
         vec2(columns as f32 * GRID_CELL, y)
     };
-    GridLayout { cells, headings, separators, rules, size }
+    GridLayout {
+        cells,
+        headings,
+        separators,
+        rules,
+        size,
+    }
 }
 
 /// An arrow key in a grid.
@@ -213,7 +247,11 @@ pub(crate) fn grid_step(cells: &[(usize, usize)], enabled: &[usize], at: Option<
         _ => {}
     }
     let Some(at) = at.filter(|at| *at < n) else {
-        return Some(if matches!(key, GridKey::Right | GridKey::Down) { 0 } else { n - 1 });
+        return Some(if matches!(key, GridKey::Right | GridKey::Down) {
+            0
+        } else {
+            n - 1
+        });
     };
     let cell = |k: usize| enabled.get(k).and_then(|i| cells.get(*i)).copied();
     match key {
@@ -225,9 +263,17 @@ pub(crate) fn grid_step(cells: &[(usize, usize)], enabled: &[usize], at: Option<
             let (row, column) = cell(at)?;
             let rows: Vec<usize> = (0..n).filter_map(|k| cell(k).map(|c| c.0)).collect();
             let target = if key == GridKey::Down {
-                rows.iter().copied().filter(|r| *r > row).min().or_else(|| rows.iter().copied().min())
+                rows.iter()
+                    .copied()
+                    .filter(|r| *r > row)
+                    .min()
+                    .or_else(|| rows.iter().copied().min())
             } else {
-                rows.iter().copied().filter(|r| *r < row).max().or_else(|| rows.iter().copied().max())
+                rows.iter()
+                    .copied()
+                    .filter(|r| *r < row)
+                    .max()
+                    .or_else(|| rows.iter().copied().max())
             }?;
             (0..n)
                 .filter_map(|k| cell(k).filter(|c| c.0 == target).map(|c| (k, c.1.abs_diff(column))))
@@ -275,7 +321,14 @@ impl Menu {
     /// The menu `items` as a grid of large icons under `anchor`, in place of [`Menu::popup`]'s
     /// rows: the same items, the same output. A right-click opens an item's `context` items; its
     /// corner pin (`pin`) picks the matching context action once the pointer has rested on it.
-    pub fn grid_popup(ctx: &Context, id: Id, anchor: MenuAnchor, items: &[Item], just_opened: bool, pin: &GridPin) -> MenuOutput {
+    pub fn grid_popup(
+        ctx: &Context,
+        id: Id,
+        anchor: MenuAnchor,
+        items: &[Item],
+        just_opened: bool,
+        pin: &GridPin,
+    ) -> MenuOutput {
         Self::grid_render(ctx, id, anchor, items, just_opened, pin, true)
     }
 
@@ -284,7 +337,15 @@ impl Menu {
         Self::grid_render(ctx, id, anchor, items, false, pin, false)
     }
 
-    fn grid_render(ctx: &Context, id: Id, anchor: MenuAnchor, items: &[Item], just_opened: bool, pin: &GridPin, interactive: bool) -> MenuOutput {
+    fn grid_render(
+        ctx: &Context,
+        id: Id,
+        anchor: MenuAnchor,
+        items: &[Item],
+        just_opened: bool,
+        pin: &GridPin,
+        interactive: bool,
+    ) -> MenuOutput {
         let t = Tokens::get();
         let screen = ctx.content_rect();
         let entries = entries(items);
@@ -297,16 +358,26 @@ impl Menu {
         // Groups stand side by side when the window is wide enough: the grid then moves left of
         // its opener as far as it needs ([`place`]).
         let room = (screen.width() - margin.x - 24.0).max(GRID_CELL);
-        let grouped: Vec<(Option<&str>, bool)> = entries.iter().map(|e| (e.heading.as_deref(), e.after_separator)).collect();
+        let grouped: Vec<(Option<&str>, bool)> = entries
+            .iter()
+            .map(|e| (e.heading.as_deref(), e.after_separator))
+            .collect();
         let heading_inset = 2.0 * Tokens::get().space_8;
         let heading_size = |heading: &str, width: f32| {
             let galley = ctx.fonts_mut(|fonts| fonts.layout_job(heading_job_within(heading, width - heading_inset)));
-            galley.size() + vec2(heading_inset, GRID_HEADING - galley.rows.first().map_or(0.0, |row| row.height()))
+            galley.size()
+                + vec2(
+                    heading_inset,
+                    GRID_HEADING - galley.rows.first().map_or(0.0, |row| row.height()),
+                )
         };
         let layout = grid_layout(&grouped, heading_size, room);
         let width = layout.size.x.max(200.0);
         // Like the rows, the grid scrolls when it would run past the window's bottom (#874).
-        let height = layout.size.y.min((screen.height() - margin.y - 16.0).max(GRID_CELL * 2.0));
+        let height = layout
+            .size
+            .y
+            .min((screen.height() - margin.y - 16.0).max(GRID_CELL * 2.0));
         let position = place(at, vec2(0.0, 0.0), vec2(width, height) + margin, screen);
         let area_id = id.with("grid_popup");
         let pointer = ctx.pointer_latest_pos();
@@ -318,7 +389,11 @@ impl Menu {
             .kind(egui::UiKind::Menu)
             .fixed_pos(position)
             .constrain(true)
-            .order(if interactive { egui::Order::Foreground } else { egui::Order::Middle })
+            .order(if interactive {
+                egui::Order::Foreground
+            } else {
+                egui::Order::Middle
+            })
             .interactable(interactive)
             .show(ctx, |ui| {
                 ui.set_width(width + margin.x);
@@ -326,8 +401,14 @@ impl Menu {
                     ui.set_width(width);
                     // A narrow grid sits in the middle of the menu's least width.
                     let inset = ((width - layout.size.x) / 2.0).max(0.0);
-                    let focus_ids: Vec<Option<Id>> =
-                        entries.iter().map(|e| e.item.enabled.then(|| e.item.widget_id.unwrap_or_else(|| area_id.with(&e.item.id)))).collect();
+                    let focus_ids: Vec<Option<Id>> = entries
+                        .iter()
+                        .map(|e| {
+                            e.item
+                                .enabled
+                                .then(|| e.item.widget_id.unwrap_or_else(|| area_id.with(&e.item.id)))
+                        })
+                        .collect();
                     if interactive {
                         grid_keys(ui, &focus_ids, &layout);
                     }
@@ -338,8 +419,12 @@ impl Menu {
                         // than even the window allows wraps onto more lines from its group's left, so
                         // the whole of it can be read.
                         for (at, size, heading) in &layout.headings {
-                            let clip = ui.clip_rect().intersect(Rect::from_min_size(origin + at.to_vec2(), *size));
-                            let galley = ui.painter().layout_job(heading_job_within(heading, size.x - heading_inset));
+                            let clip = ui
+                                .clip_rect()
+                                .intersect(Rect::from_min_size(origin + at.to_vec2(), *size));
+                            let galley = ui
+                                .painter()
+                                .layout_job(heading_job_within(heading, size.x - heading_inset));
                             let y = origin.y + at.y + (size.y - galley.size().y) / 2.0;
                             let x = if galley.size().x + heading_inset > size.x {
                                 origin.x + at.x + heading_inset / 2.0
@@ -351,12 +436,18 @@ impl Menu {
                         // A rule where a separator sets stacked commands apart, as in the rows.
                         for y in &layout.rules {
                             let y = origin.y + y;
-                            ui.painter().line_segment([pos2(origin.x, y), pos2(origin.x + layout.size.x, y)], Self::separator_stroke(&t));
+                            ui.painter().line_segment(
+                                [pos2(origin.x, y), pos2(origin.x + layout.size.x, y)],
+                                Self::separator_stroke(&t),
+                            );
                         }
                         // A line between groups side by side, as between the ribbon's groups.
                         for x in &layout.separators {
                             let x = origin.x + x;
-                            ui.painter().line_segment([pos2(x, origin.y + 4.0), pos2(x, origin.y + layout.size.y - 4.0)], Self::separator_stroke(&t));
+                            ui.painter().line_segment(
+                                [pos2(x, origin.y + 4.0), pos2(x, origin.y + layout.size.y - 4.0)],
+                                Self::separator_stroke(&t),
+                            );
                         }
                         for ((entry, (rect, _)), focus) in entries.iter().zip(&layout.cells).zip(&focus_ids) {
                             let rect = rect.translate(origin.to_vec2());
@@ -391,13 +482,29 @@ impl Menu {
         }
         let outside = !just_opened && !dragging && ctx.input(|input| input.pointer.any_pressed()) && !output.inside;
         let escape = ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
-        let unfocused = !just_opened && ctx.input(|input| input.events.iter().any(|event| matches!(event, egui::Event::WindowFocused(false))));
+        let unfocused = !just_opened
+            && ctx.input(|input| {
+                input
+                    .events
+                    .iter()
+                    .any(|event| matches!(event, egui::Event::WindowFocused(false)))
+            });
         if escape {
             output.picked = None;
         }
-        output.close = outside || escape || unfocused || (!keep_open && output.picked.as_ref().is_some_and(|item| !item.keep_open));
+        output.close = outside
+            || escape
+            || unfocused
+            || (!keep_open && output.picked.as_ref().is_some_and(|item| !item.keep_open));
         output.open = !output.close;
-        record_presentation(ctx, id, output.open, Some(rect), Some(area.response.layer_id), output.active_row);
+        record_presentation(
+            ctx,
+            id,
+            output.open,
+            Some(rect),
+            Some(area.response.layer_id),
+            output.active_row,
+        );
         if output.close {
             ctx.request_repaint();
         }
@@ -421,15 +528,33 @@ fn grid_keys(ui: &egui::Ui, focus_ids: &[Option<Id>], layout: &GridLayout) {
         .map(|(_, key)| key)
     });
     let Some(key) = key else { return };
-    let enabled: Vec<usize> = focus_ids.iter().enumerate().filter(|(_, id)| id.is_some()).map(|(i, _)| i).collect();
+    let enabled: Vec<usize> = focus_ids
+        .iter()
+        .enumerate()
+        .filter(|(_, id)| id.is_some())
+        .map(|(i, _)| i)
+        .collect();
     let cells: Vec<(usize, usize)> = layout.cells.iter().map(|(_, at)| *at).collect();
     let focused = ui.ctx().memory(|m| m.focused());
-    let at = enabled.iter().position(|i| focus_ids.get(*i).copied().flatten() == focused && focused.is_some());
-    if let Some(id) = grid_step(&cells, &enabled, at, key).and_then(|k| enabled.get(k)).and_then(|i| focus_ids.get(*i).copied().flatten()) {
+    let at = enabled
+        .iter()
+        .position(|i| focus_ids.get(*i).copied().flatten() == focused && focused.is_some());
+    if let Some(id) = grid_step(&cells, &enabled, at, key)
+        .and_then(|k| enabled.get(k))
+        .and_then(|i| focus_ids.get(*i).copied().flatten())
+    {
         ui.ctx().memory_mut(|m| {
             m.request_focus(id);
             m.move_focus(egui::FocusDirection::None);
-            m.set_focus_lock_filter(id, egui::EventFilter { horizontal_arrows: true, vertical_arrows: true, escape: true, ..Default::default() });
+            m.set_focus_lock_filter(
+                id,
+                egui::EventFilter {
+                    horizontal_arrows: true,
+                    vertical_arrows: true,
+                    escape: true,
+                    ..Default::default()
+                },
+            );
         });
     }
 }
@@ -438,7 +563,16 @@ fn grid_keys(ui: &egui::Ui, focus_ids: &[Option<Id>], layout: &GridLayout) {
 /// is pinned, and once the pointer has rested on it, takes a click. Adds what happened to `out`;
 /// returns true when the pin was clicked (the menu stays open).
 #[allow(clippy::too_many_arguments)]
-fn grid_cell(ui: &mut egui::Ui, item: &Item, rect: Rect, id: Id, pin: &GridPin, interactive: bool, dragging: bool, out: &mut MenuOutput) -> bool {
+fn grid_cell(
+    ui: &mut egui::Ui,
+    item: &Item,
+    rect: Rect,
+    id: Id,
+    pin: &GridPin,
+    interactive: bool,
+    dragging: bool,
+    out: &mut MenuOutput,
+) -> bool {
     let t = Tokens::get();
     let ctx = ui.ctx().clone();
     let sense = match (item.draggable, item.enabled) {
@@ -460,7 +594,12 @@ fn grid_cell(ui: &mut egui::Ui, item: &Item, rect: Rect, id: Id, pin: &GridPin, 
     let pr = Rect::from_min_size(pos2(rect.right() - PIN_BOX, rect.top()), vec2(PIN_BOX, PIN_BOX));
     let armed = interactive
         && pin_action.is_some()
-        && pin_armed(&ctx, Id::unique("sc_grid_pin_hover"), &item.id, ui.rect_contains_pointer(rect) && !dragging);
+        && pin_armed(
+            &ctx,
+            Id::unique("sc_grid_pin_hover"),
+            &item.id,
+            ui.rect_contains_pointer(rect) && !dragging,
+        );
     let pin_response = armed.then(|| ui.interact(pr, id.with("grid_pin"), Sense::click()));
     let pin_hovered = pin_response.as_ref().is_some_and(egui::Response::hovered);
     let hot = item.enabled && ((response.hovered() || pin_hovered) && !dragging || response.has_focus());
@@ -473,14 +612,23 @@ fn grid_cell(ui: &mut egui::Ui, item: &Item, rect: Rect, id: Id, pin: &GridPin, 
         painter.rect_filled(cell, t.control_radius, t.accent_soft);
     }
     if response.has_focus() || item.selected || item.checked == Some(true) {
-        painter.rect_stroke(cell, t.control_radius, Stroke::new(1.0, t.accent), egui::StrokeKind::Inside);
+        painter.rect_stroke(
+            cell,
+            t.control_radius,
+            Stroke::new(1.0, t.accent),
+            egui::StrokeKind::Inside,
+        );
     }
     if item.selected && !ui.clip_rect().contains_rect(rect) {
         ui.scroll_to_rect(rect, None);
     }
     let icon = item.icon.as_icon();
     if !icon.is_blank() {
-        icon.paint(&painter, Rect::from_center_size(rect.center(), vec2(GRID_ICON, GRID_ICON)), if item.enabled { 1.0 } else { 0.4 });
+        icon.paint(
+            &painter,
+            Rect::from_center_size(rect.center(), vec2(GRID_ICON, GRID_ICON)),
+            if item.enabled { 1.0 } else { 0.4 },
+        );
     }
     // A pinned entry always shows its pin, clear of the icon's own artwork; any other shows one
     // to pin it once it can be clicked.
@@ -488,7 +636,12 @@ fn grid_cell(ui: &mut egui::Ui, item: &Item, rect: Rect, id: Id, pin: &GridPin, 
         if pin_hovered {
             painter.rect_filled(pr, 3.0, t.border.gamma_multiply(0.6));
         }
-        crate::icons::glyphs::pin_icon(&painter, pr.shrink(PIN_INSET), pinned, if pinned { t.accent } else { t.text_dim });
+        crate::icons::glyphs::pin_icon(
+            &painter,
+            pr.shrink(PIN_INSET),
+            pinned,
+            if pinned { t.accent } else { t.text_dim },
+        );
     }
     if ui.clip_rect().contains(rect.center()) {
         for handle in std::iter::once(format!("menu:{}", item.id)).chain(item.aliases.iter().cloned()) {
@@ -505,7 +658,11 @@ fn grid_cell(ui: &mut egui::Ui, item: &Item, rect: Rect, id: Id, pin: &GridPin, 
     let tip = item.tip.clone().filter(|tip| !tip.starts_with(&name));
     let response = response.backing_on_hover_ui(|ui| {
         ui.set_max_width(300.0);
-        let key = if shortcut.is_empty() { String::new() } else { format!("  ({shortcut})") };
+        let key = if shortcut.is_empty() {
+            String::new()
+        } else {
+            format!("  ({shortcut})")
+        };
         ui.label(egui::RichText::new(format!("{name}{key}")).strong());
         if let Some(tip) = &tip {
             ui.add_space(TIP_GAP);
@@ -528,7 +685,10 @@ fn grid_cell(ui: &mut egui::Ui, item: &Item, rect: Rect, id: Id, pin: &GridPin, 
     }
     if let (Some(pin_response), Some(action)) = (pin_response, pin_action) {
         solidcraft_ui_registry::publish_handle(&format!("{}{}", pin.handle, item.id), pr.center());
-        if pin_response.backing_on_hover_text(solidcraft_ui_text::tr_label(&action.label)).clicked() {
+        if pin_response
+            .backing_on_hover_text(solidcraft_ui_text::tr_label(&action.label))
+            .clicked()
+        {
             out.picked = Some(action.clone());
             return true;
         }
@@ -555,7 +715,10 @@ mod tests {
     fn heading_size(heading: &str, width: f32) -> Vec2 {
         let per_line = (((width - 16.0) / 8.0).floor() as usize).max(1);
         let lines = heading.len().div_ceil(per_line).max(1);
-        vec2(heading_width(heading).min(width), lines as f32 * LINE + GRID_HEADING - LINE)
+        vec2(
+            heading_width(heading).min(width),
+            lines as f32 * LINE + GRID_HEADING - LINE,
+        )
     }
 
     fn layout(grouped: &[(Option<&'static str>, bool)], room: f32) -> GridLayout<'static> {
@@ -572,8 +735,17 @@ mod tests {
     fn grid_rows_break_at_headings_and_groups_stand_side_by_side() {
         let plain = vec![(None, false); 7];
         let at = |l: &GridLayout| l.cells.iter().map(|(_, at)| *at).collect::<Vec<_>>();
-        assert_eq!(at(&layout(&plain, 1000.0)), [(0, 0), (0, 1), (0, 2), (0, 3), (0, 4), (1, 0), (1, 1)]);
-        let grouped = [(Some("Edges"), false), (None, false), (None, false), (Some("Faces"), false), (None, false)];
+        assert_eq!(
+            at(&layout(&plain, 1000.0)),
+            [(0, 0), (0, 1), (0, 2), (0, 3), (0, 4), (1, 0), (1, 1)]
+        );
+        let grouped = [
+            (Some("Edges"), false),
+            (None, false),
+            (None, false),
+            (Some("Faces"), false),
+            (None, false),
+        ];
         let side = layout(&grouped, 1000.0);
         assert_eq!(side.headings.len(), 2);
         assert_eq!(side.separators.len(), 1, "a line between the groups");
@@ -581,9 +753,18 @@ mod tests {
         let narrow = layout(&grouped, 100.0);
         assert!(narrow.separators.is_empty(), "too narrow: the groups stack");
         assert!(narrow.headings.iter().all(|(at, _, _)| at.x == 0.0));
-        let loose = [(Some("Edges"), false), (None, false), (Some("Faces"), false), (None, true)];
+        let loose = [
+            (Some("Edges"), false),
+            (None, false),
+            (Some("Faces"), false),
+            (None, true),
+        ];
         let apart = layout(&loose, 1000.0);
-        assert_eq!(apart.separators.len(), 2, "a loose command stands apart after the groups");
+        assert_eq!(
+            apart.separators.len(),
+            2,
+            "a loose command stands apart after the groups"
+        );
     }
 
     /// A separator between plain commands sets them apart (#25184 review): a new row under a rule
@@ -593,17 +774,37 @@ mod tests {
         let plain = [(None, false), (None, false), (None, true), (None, false)];
         let stacked = layout(&plain, 1000.0);
         let at = |l: &GridLayout| l.cells.iter().map(|(_, at)| *at).collect::<Vec<_>>();
-        assert_eq!(at(&stacked), [(0, 0), (0, 1), (1, 0), (1, 1)], "a new row after the separator");
+        assert_eq!(
+            at(&stacked),
+            [(0, 0), (0, 1), (1, 0), (1, 1)],
+            "a new row after the separator"
+        );
         assert_eq!(stacked.rules.len(), 1);
         let rule = stacked.rules.first().copied().unwrap_or_default();
         let above = stacked.cells.get(1).map_or(0.0, |(r, _)| r.bottom());
         let below = stacked.cells.get(2).map_or(0.0, |(r, _)| r.top());
-        assert!(above < rule && rule < below, "the rule sits between the rows: {above} {rule} {below}");
+        assert!(
+            above < rule && rule < below,
+            "the rule sits between the rows: {above} {rule} {below}"
+        );
         let together = layout(&[(None, false); 4], 1000.0);
-        assert!(together.rules.is_empty() && rows(&together) == 1, "no separator, no break");
-        let groups = [(Some("Edges"), false), (None, false), (Some("Faces"), false), (None, false), (None, true)];
+        assert!(
+            together.rules.is_empty() && rows(&together) == 1,
+            "no separator, no break"
+        );
+        let groups = [
+            (Some("Edges"), false),
+            (None, false),
+            (Some("Faces"), false),
+            (None, false),
+            (None, true),
+        ];
         let side = layout(&groups, 1000.0);
-        assert_eq!(side.separators.len(), 2, "side by side: a line before the command set apart");
+        assert_eq!(
+            side.separators.len(),
+            2,
+            "side by side: a line before the command set apart"
+        );
         let stacked_groups = layout(&groups, 100.0);
         assert_eq!(stacked_groups.rules.len(), 1, "stacked: a rule before it");
     }
@@ -615,22 +816,49 @@ mod tests {
         let long = "Konstruktionslinie";
         let grouped = [(Some(long), false), (None, false), (Some("Arc"), false), (None, false)];
         let side = layout(&grouped, 1000.0);
-        let size = |l: &GridLayout, h: &str| l.headings.iter().find(|(_, _, t)| *t == h).map_or(Vec2::ZERO, |(_, s, _)| *s);
+        let size = |l: &GridLayout, h: &str| {
+            l.headings
+                .iter()
+                .find(|(_, _, t)| *t == h)
+                .map_or(Vec2::ZERO, |(_, s, _)| *s)
+        };
         let width = |l: &GridLayout, h: &str| size(l, h).x;
-        assert!(width(&side, long) >= heading_width(long), "{} < {}", width(&side, long), heading_width(long));
-        assert_eq!(width(&side, "Arc"), GROUP_COLUMNS as f32 * GRID_CELL, "a short heading keeps two icons' width");
+        assert!(
+            width(&side, long) >= heading_width(long),
+            "{} < {}",
+            width(&side, long),
+            heading_width(long)
+        );
+        assert_eq!(
+            width(&side, "Arc"),
+            GROUP_COLUMNS as f32 * GRID_CELL,
+            "a short heading keeps two icons' width"
+        );
         let stacked = layout(&grouped, 4.0 * GRID_CELL);
         assert!(stacked.separators.is_empty());
         assert!(width(&stacked, long) >= heading_width(long) && stacked.size.x <= 4.0 * GRID_CELL);
-        assert_eq!(size(&stacked, long).y, GRID_HEADING, "a heading that fits keeps one line");
+        assert_eq!(
+            size(&stacked, long).y,
+            GRID_HEADING,
+            "a heading that fits keeps one line"
+        );
         let narrow = layout(&grouped, 2.0 * GRID_CELL);
         assert_eq!(narrow.size.x, 2.0 * GRID_CELL, "never wider than the window");
         // Too wide even for the window: the heading wraps, and its row grows to show every line.
         let wrapped = size(&narrow, long);
         assert!(wrapped.y > GRID_HEADING, "{wrapped:?}");
-        let (at, _, _) = narrow.headings.iter().find(|(_, _, t)| *t == long).copied().unwrap_or((Pos2::ZERO, Vec2::ZERO, ""));
+        let (at, _, _) =
+            narrow
+                .headings
+                .iter()
+                .find(|(_, _, t)| *t == long)
+                .copied()
+                .unwrap_or((Pos2::ZERO, Vec2::ZERO, ""));
         let first_icon = narrow.cells.first().map_or(0.0, |(rect, _)| rect.top());
-        assert!(first_icon >= at.y + wrapped.y, "the icons start below the wrapped heading");
+        assert!(
+            first_icon >= at.y + wrapped.y,
+            "the icons start below the wrapped heading"
+        );
     }
 
     /// A big menu grows to the right rather than past three rows, unless the window is too narrow.
@@ -651,7 +879,11 @@ mod tests {
         assert_eq!(step(None, GridKey::Right), Some(0));
         assert_eq!(step(None, GridKey::Up), Some(4));
         assert_eq!(step(Some(0), GridKey::Right), Some(2), "the disabled icon is skipped");
-        assert_eq!(step(Some(1), GridKey::Down), Some(4), "the nearest icon in the row below");
+        assert_eq!(
+            step(Some(1), GridKey::Down),
+            Some(4),
+            "the nearest icon in the row below"
+        );
         assert_eq!(step(Some(3), GridKey::Right), Some(0), "wraps");
         assert_eq!(step(Some(2), GridKey::First), Some(0), "Home: the first");
         assert_eq!(step(None, GridKey::Last), Some(4), "End: the last");
@@ -670,8 +902,10 @@ mod tests {
             Item::sep(),
             action("x"),
         ];
-        let got: Vec<(&str, Option<String>, bool)> =
-            entries(&items).iter().map(|e| (e.item.id.as_str(), e.heading.clone(), e.after_separator)).collect();
+        let got: Vec<(&str, Option<String>, bool)> = entries(&items)
+            .iter()
+            .map(|e| (e.item.id.as_str(), e.heading.clone(), e.after_separator))
+            .collect();
         assert_eq!(
             got,
             [

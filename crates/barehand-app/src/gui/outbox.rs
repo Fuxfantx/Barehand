@@ -15,6 +15,7 @@ use egui::{Color32, Context, CursorIcon, FontId, Id, Pos2, Rect, Sense, Ui, UiBu
 
 use super::attachments::{AttachmentImages, PendingAudio, PendingFile};
 use crate::gui::i18n::t;
+use crate::gui::selectable;
 
 const SUMMARY_HEIGHT: f32 = 22.0;
 const BODY_GAP: f32 = 2.0;
@@ -86,7 +87,8 @@ pub enum OutboxAction {
     SendNow(u64),
 }
 
-/// Height of the outbox content at `width`, before the caller applies its viewport cap.
+/// Settled height, before the viewport cap. Never feed an animated measurement
+/// into the dock's own easing: it would retarget every frame and lag the body.
 pub fn height(
     ctx: &Context,
     width: f32,
@@ -111,8 +113,8 @@ struct SummaryLayout {
 }
 
 fn action_widths(ctx: &Context, language: Language) -> [f32; 2] {
-    [t(language, "take back", "取回"), t(language, "send now", "立即发送")].map(|label| {
-        line(ctx, label, FontId::new(12.5, fonts::regular()), Color32::WHITE)
+    [t(language, "Take back", "取回"), t(language, "Send now", "立即发送")].map(|label| {
+        line(ctx, label, fonts::font_named(12.5, fonts::READING), Color32::WHITE)
             .size()
             .x
             + 12.0
@@ -120,7 +122,7 @@ fn action_widths(ctx: &Context, language: Language) -> [f32; 2] {
 }
 
 fn summary_layout(row: Rect, message: &WaitingMessage, widths: [f32; 2]) -> SummaryLayout {
-    // A queued row offers both "take back" and "send now"; a steering row offers neither.
+    // A queued row offers both "Take back" and "Send now"; a steering row offers neither.
     let queued = message.mode == WaitingMode::Queue;
     let actions_width = if queued { widths[0] + widths[1] + 6.0 } else { 0.0 };
     let stacked = queued && row.width() < BODY_LEFT + 80.0 + 6.0 + actions_width;
@@ -154,29 +156,35 @@ fn summary_layout(row: Rect, message: &WaitingMessage, widths: [f32; 2]) -> Summ
     }
 }
 
-fn row_height(ctx: &Context, width: f32, message: &WaitingMessage, expanded: bool, widths: [f32; 2]) -> f32 {
-    row_layout(ctx, width, message, expanded, widths).0
-}
-
-/// The eased row height and the fraction of the body it shows (0 = collapsed, 1 = fully open).
-/// The body's height eases on the row clock, so the chevron, the row, the list and the dock all
-/// move together instead of the row jumping open under its own icon. `height` (the dock
-/// measurement) and `draw` both go through this one layout, so the two never disagree, and the
-/// body and the preview crossfade in step with the same fraction.
-fn row_layout(ctx: &Context, width: f32, message: &WaitingMessage, expanded: bool, widths: [f32; 2]) -> (f32, f32) {
-    let header = summary_layout(
+fn header_height(width: f32, message: &WaitingMessage, widths: [f32; 2]) -> f32 {
+    summary_layout(
         Rect::from_min_size(Pos2::ZERO, Vec2::new(width, SUMMARY_HEIGHT)),
         message,
         widths,
     )
-    .height;
+    .height
+}
+
+fn row_height(ctx: &Context, width: f32, message: &WaitingMessage, expanded: bool, widths: [f32; 2]) -> f32 {
+    header_height(width, message, widths)
+        + if expanded {
+            body_height(ctx, width, message) + BODY_GAP * 2.0
+        } else {
+            0.0
+        }
+}
+
+/// The eased row height and the fraction of the body it shows (0 = collapsed, 1 = fully open).
+/// The body and dock ease on the same clock, with a matching preview crossfade.
+fn row_layout(ctx: &Context, width: f32, message: &WaitingMessage, expanded: bool, widths: [f32; 2]) -> (f32, f32) {
+    let header = header_height(width, message, widths);
     let full_height = || BODY_GAP + body_height(ctx, width, message) + BODY_GAP;
     let target = if expanded { full_height() } else { 0.0 };
     let opened = motion::scalar_with(
         ctx,
         Id::unique(("outbox-body", message.id)),
         target,
-        motion::SLIDE_SECONDS,
+        motion::CALM_SECONDS,
     );
     if opened <= 0.0 {
         return (header, 0.0);
@@ -193,7 +201,7 @@ fn body_height(ctx: &Context, width: f32, message: &WaitingMessage) -> f32 {
         height += layout_text(
             ctx,
             &message.text,
-            FontId::new(BODY_SIZE, fonts::regular()),
+            fonts::font_named(BODY_SIZE, fonts::READING),
             Color32::WHITE,
             inner,
             Some(LINE_HEIGHT),
@@ -274,6 +282,26 @@ pub(super) struct QueueView<'a> {
     pub images_dir: &'a Path,
 }
 
+/// Keep the log covered even while the empty dock retracts after the last acknowledgement.
+pub(super) fn backdrop(ui: &Ui, rect: Rect, gap: f32, palette: Palette) {
+    let mut mask = rect.expand2(Vec2::new(0.0, gap));
+    ui.interact(mask, Id::unique("outbox-mask"), Sense::click_and_drag());
+    // Paint behind the composer's top corners, without extending the hit shield
+    // into the editor. Both surfaces share the same edges and panel radius.
+    let radius = barehand_ui::theme::PANEL_RADIUS;
+    mask.max.y += f32::from(radius);
+    ui.painter().add(
+        egui::Shadow {
+            offset: [0, 0],
+            blur: 16,
+            spread: 1,
+            color: palette.bg,
+        }
+        .as_shape(mask, radius),
+    );
+    ui.painter().rect_filled(mask, radius, palette.bg);
+}
+
 /// Paint the waiting list and return the one action a click requested this frame.
 pub fn draw(
     ui: &mut Ui,
@@ -322,15 +350,18 @@ pub fn draw(
                         let expanded = expanded.contains(&message.id);
                         let (height, opened) = row_layout(ctx, width, message, expanded, widths);
                         let (row, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
-                        if !ui.is_rect_visible(row) {
+                        if !ui.is_rect_visible(row) && !ui.selection_rect().intersects(row) {
                             continue;
                         }
                         let painter = ui.painter().with_clip_rect(row.intersect(ui.clip_rect()));
                         let layout = summary_layout(row, message, widths);
                         let summary_id = Id::unique(("outbox-toggle", session_id, message.id));
                         let summary = ui.interact(layout.summary, summary_id, Sense::click());
-                        let tint =
-                            motion::row_hover(ctx, summary_id.with("tint"), summary.hovered() || summary.has_focus());
+                        let tint = motion::row_hover(
+                            ctx,
+                            summary_id.with("tint"),
+                            summary.contains_pointer() || summary.has_focus(),
+                        );
                         widgets::paint_button(ui, layout.summary, &summary, widgets::ButtonKind::Quiet, palette);
                         widgets::disclosure(
                             ui,
@@ -357,27 +388,44 @@ pub fn draw(
                         // never happens in one frame at the expand/collapse click. The body is
                         // clipped to the eased height, so it is revealed from the top rather than
                         // painted at full height while the row is still growing.
+                        let preview_left = row.left() + BODY_LEFT;
+                        let title = widgets::truncated_line(
+                            ctx,
+                            t(language, "Steer", "插话"),
+                            fonts::font_named(12.5, fonts::READING_HEADING),
+                            palette.violet,
+                            (layout.summary.right() - preview_left).max(0.0),
+                        );
+                        let advance = title.size().x + 8.0;
+                        widgets::paint_galley_text_band_centered(
+                            &painter.with_clip_rect(layout.summary),
+                            preview_left,
+                            layout.summary.center().y,
+                            title,
+                        );
+                        let preview_left = preview_left + advance;
                         let preview_alpha = 1.0 - opened;
-                        if preview_alpha > 0.0 {
+                        if preview_alpha > 0.0 && preview_left + 4.0 < layout.summary.right() {
                             let text = widgets::truncated_line(
                                 ctx,
                                 &preview(message, language),
-                                FontId::new(PREVIEW_SIZE, fonts::regular()),
-                                Color32::WHITE,
-                                (layout.summary.width() - BODY_LEFT - 4.0).max(0.0),
-                            );
-                            let position = widgets::text_band_centered_top(
-                                &text,
-                                row.left() + BODY_LEFT,
-                                layout.summary.center().y,
-                            );
-                            let mut preview_painter = painter.with_clip_rect(layout.summary.intersect(ui.clip_rect()));
-                            preview_painter.set_opacity(preview_alpha);
-                            preview_painter.galley_with_override_text_color(
-                                position,
-                                text,
+                                fonts::font_named(PREVIEW_SIZE, fonts::READING),
                                 palette.muted.lerp_to_gamma(palette.ink, tint),
+                                layout.summary.right() - preview_left - 4.0,
                             );
+                            let position =
+                                widgets::text_band_centered_top(&text, preview_left, layout.summary.center().y);
+                            // Let the label own drags, forwarding only a plain click to disclosure.
+                            let response = ui
+                                .push_id(summary_id.with("preview"), |ui| {
+                                    ui.shrink_clip_rect(layout.summary);
+                                    ui.multiply_opacity(preview_alpha);
+                                    selectable::galley_at(ui, position, text)
+                                })
+                                .inner;
+                            if response.clicked() {
+                                action = OutboxAction::Toggle(message.id);
+                            }
                         }
                         if opened > 0.0 {
                             let body_top = row.top() + layout.height + BODY_GAP;
@@ -392,13 +440,18 @@ pub fn draw(
                                 let galley = layout_text(
                                     ctx,
                                     &message.text,
-                                    FontId::new(BODY_SIZE, fonts::regular()),
+                                    fonts::font_named(BODY_SIZE, fonts::READING),
                                     palette.ink,
                                     inner_width,
                                     Some(LINE_HEIGHT),
                                 );
                                 y += galley.size().y;
-                                body_painter.galley(Pos2::new(inner_left, body_top), galley, Color32::PLACEHOLDER);
+                                let position = Pos2::new(inner_left, body_top);
+                                ui.push_id(summary_id.with("body"), |ui| {
+                                    ui.shrink_clip_rect(body_clip);
+                                    ui.multiply_opacity(opened);
+                                    selectable::galley_at(ui, position, galley);
+                                });
                             }
                             let images_count = image_count(message);
                             if images_count > 0 {
@@ -478,7 +531,7 @@ pub fn draw(
                                         let name = widgets::truncated_line(
                                             ctx,
                                             name,
-                                            FontId::new(12.5, fonts::regular()),
+                                            fonts::font_named(12.5, fonts::READING),
                                             palette.soft,
                                             (inner_width - 36.0).max(0.0),
                                         );
@@ -497,14 +550,14 @@ pub fn draw(
                             (
                                 layout.take,
                                 "take",
-                                t(language, "take back", "取回"),
+                                t(language, "Take back", "取回"),
                                 t(language, "Edit this message", "编辑此消息"),
                                 OutboxAction::TakeBack(message.id),
                             ),
                             (
                                 layout.send,
                                 "send",
-                                t(language, "send now", "立即发送"),
+                                t(language, "Send now", "立即发送"),
                                 t(language, "Insert before the next model call", "在下一次模型调用前插入"),
                                 OutboxAction::SendNow(message.id),
                             ),
@@ -522,7 +575,7 @@ pub fn draw(
                             let text = widgets::truncated_line(
                                 ctx,
                                 label,
-                                FontId::new(12.5, fonts::regular()),
+                                fonts::font_named(12.5, fonts::READING),
                                 Color32::WHITE,
                                 (target.width() - 12.0).max(0.0),
                             );
@@ -652,50 +705,153 @@ mod tests {
         fonts::install(&ctx);
         motion::set_enabled(&ctx, false);
         for language in [Language::English, Language::Chinese] {
-            for width in [120.0, 240.0, 420.0] {
-                let messages = vec![WaitingMessage {
-                    id: 7,
-                    text: "long draft ".repeat(30),
-                    mode: WaitingMode::Queue,
-                    attachments: vec![],
-                }];
-                for expanded in [HashSet::new(), HashSet::from([7])] {
-                    let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-                        let measured = height(&ctx, width, &messages, &expanded, language);
-                        assert_eq!(
-                            measured,
-                            row_height(
-                                &ctx,
-                                (width - SCROLL_GUTTER).max(0.0),
-                                &messages[0],
-                                expanded.contains(&7),
-                                action_widths(&ctx, language)
-                            )
-                        );
-                        let rect = Rect::from_min_size(Pos2::new(12.0, 12.0), Vec2::new(width, measured));
-                        assert_eq!(
-                            draw(
-                                ui,
-                                rect,
-                                QueueView {
-                                    session_id: "fixture",
-                                    messages: &messages,
-                                    expanded: &expanded,
-                                    images_dir: Path::new(".")
-                                },
-                                &mut IconCache::new(),
-                                Palette::dark(),
-                                language,
-                                &mut AttachmentImages::default()
-                            ),
-                            OutboxAction::None
-                        );
-                    });
-                    output.textures_delta.clear();
+            for mode in [WaitingMode::Storing, WaitingMode::Queue, WaitingMode::Steer] {
+                for width in [120.0, 240.0, 420.0] {
+                    let messages = vec![WaitingMessage {
+                        id: 7,
+                        text: "地面 draft ".repeat(12),
+                        mode,
+                        attachments: vec![],
+                    }];
+                    for expanded in [HashSet::new(), HashSet::from([7])] {
+                        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                            let measured = height(&ctx, width, &messages, &expanded, language);
+                            assert_eq!(
+                                measured,
+                                row_height(
+                                    &ctx,
+                                    (width - SCROLL_GUTTER).max(0.0),
+                                    &messages[0],
+                                    expanded.contains(&7),
+                                    action_widths(&ctx, language)
+                                )
+                            );
+                            let rect = Rect::from_min_size(Pos2::new(12.0, 12.0), Vec2::new(width, measured));
+                            assert_eq!(
+                                draw(
+                                    ui,
+                                    rect,
+                                    QueueView {
+                                        session_id: "fixture",
+                                        messages: &messages,
+                                        expanded: &expanded,
+                                        images_dir: Path::new(".")
+                                    },
+                                    &mut IconCache::new(),
+                                    Palette::dark(),
+                                    language,
+                                    &mut AttachmentImages::default()
+                                ),
+                                OutboxAction::None
+                            );
+                        });
+                        let title = t(language, "Steer", "插话");
+                        assert!(output.shapes.iter().any(|s| matches!(&s.shape,
+                        egui::Shape::Text(label) if label.galley.text() == title)));
+                        if mode != WaitingMode::Storing && width >= 240.0 {
+                            assert!(output.shapes.iter().any(|s| matches!(&s.shape,
+                            egui::Shape::Text(label) if label.galley.text().starts_with('地') &&
+                            label.galley.job.sections[0].format.font_id.family == fonts::named(fonts::READING))));
+                        }
+                        output.textures_delta.clear();
+                    }
                 }
             }
         }
         assert_eq!(image_rows_height(3, 20.0), 72.0);
+    }
+
+    #[test]
+    fn dragging_waiting_text_copies_without_toggling_the_row() {
+        use egui::{Event, Modifiers, PointerButton};
+        for opened in [false, true] {
+            let ctx = Context::default();
+            fonts::install(&ctx);
+            motion::set_enabled(&ctx, false);
+            let messages = [WaitingMessage {
+                id: 7,
+                text: "before select after".into(),
+                mode: WaitingMode::Steer,
+                attachments: vec![],
+            }];
+            let expanded = if opened { HashSet::from([7]) } else { HashSet::new() };
+            ctx.run_ui(Default::default(), |_| {}).textures_delta.clear();
+            let size = Vec2::new(360.0, height(&ctx, 360.0, &messages, &expanded, Language::English));
+            let rect = Rect::from_min_size(Pos2::new(12.0, 40.0), size);
+            let frame = |events| {
+                let mut out = ctx.run_ui(
+                    egui::RawInput {
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        backdrop(ui, rect, 8.0, Palette::dark());
+                        let view = QueueView {
+                            session_id: "a",
+                            messages: &messages,
+                            expanded: &expanded,
+                            images_dir: Path::new("."),
+                        };
+                        assert_eq!(
+                            draw(
+                                ui,
+                                rect,
+                                view,
+                                &mut IconCache::new(),
+                                Palette::dark(),
+                                Language::English,
+                                &mut AttachmentImages::default()
+                            ),
+                            OutboxAction::None
+                        );
+                    },
+                );
+                out.textures_delta.clear();
+                out
+            };
+            let output = frame(vec![]);
+            assert!(
+                output.shapes.iter().any(|shape| matches!(&shape.shape,
+                    egui::Shape::Rect(panel) if panel.fill == Palette::dark().bg
+                        && panel.corner_radius.nw == barehand_ui::theme::PANEL_RADIUS
+                        && panel.rect.x_range() == rect.x_range()
+                        && panel.rect.bottom() >= rect.bottom() + 8.0 + f32::from(panel.corner_radius.sw)
+                )),
+                "the queue must cover the composer's rounded top corners"
+            );
+            let text = output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(label) if label.galley.text() == messages[0].text => Some(label),
+                    _ => None,
+                })
+                .unwrap();
+            let pos = |i| {
+                text.pos
+                    + text
+                        .galley
+                        .pos_from_cursor(egui::text::CCursor::new(i))
+                        .center()
+                        .to_vec2()
+            };
+            let button = |pos, pressed| Event::PointerButton {
+                pos,
+                pressed,
+                button: PointerButton::Primary,
+                modifiers: Modifiers::NONE,
+            };
+            frame(vec![Event::PointerMoved(pos(7)), button(pos(7), true)]);
+            frame(vec![Event::PointerMoved(pos(13))]);
+            frame(vec![button(pos(13), false)]);
+            let copied = frame(vec![Event::Copy]).platform_output.commands;
+            assert!(
+                copied
+                    .iter()
+                    .any(|cmd| matches!(cmd, egui::OutputCommand::CopyText(s) if s == "select")),
+                "opened={opened}: {copied:?}"
+            );
+        }
     }
 
     #[test]

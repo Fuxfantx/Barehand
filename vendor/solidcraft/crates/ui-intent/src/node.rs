@@ -93,29 +93,79 @@ impl Node {
             | NodeKind::Attention { .. }
             | NodeKind::Deferred { .. } => &[],
         };
-        children.iter().chain(rows.iter().rev().flat_map(|row| row.badges.iter().chain(&row.actions)))
+        children
+            .iter()
+            .chain(rows.iter().rev().flat_map(|row| row.badges.iter().chain(&row.actions)))
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum NodeKind {
-    Group { purpose: GroupPurpose, label: Option<Text>, children: Vec<Node> },
-    FocusScope { children: Vec<Node> },
-    Modal { title: Text, children: Vec<Node> },
-    Text { role: TextRole, text: Text },
-    Readout { label: Text, value: Text },
+    Group {
+        purpose: GroupPurpose,
+        label: Option<Text>,
+        children: Vec<Node>,
+    },
+    FocusScope {
+        children: Vec<Node>,
+    },
+    Modal {
+        title: Text,
+        children: Vec<Node>,
+    },
+    Text {
+        role: TextRole,
+        text: Text,
+    },
+    Readout {
+        label: Text,
+        value: Text,
+    },
     Action(Action),
-    ActionSet { purpose: ActionSetPurpose, label: Option<Text>, children: Vec<Node>, reorder: Option<MoveRules> },
-    Menu { label: Text, icon: Option<IconRef>, children: Vec<Node> },
+    ActionSet {
+        purpose: ActionSetPurpose,
+        label: Option<Text>,
+        children: Vec<Node>,
+        reorder: Option<MoveRules>,
+    },
+    Menu {
+        label: Text,
+        icon: Option<IconRef>,
+        children: Vec<Node>,
+    },
     Separator,
     Value(ValueNode),
     Collection(Collection),
-    Feed { entries: Vec<Node> },
-    Notice { severity: Severity, text: Text, actions: Vec<Node>, lifetime: Lifetime },
-    StatusItem { label: Text, value: Text, severity: Severity },
-    Progress { label: Text, fraction: Option<f32> },
-    Attention { target: NodeId, kind: AttentionKind },
-    Deferred { key: String, placeholder: Option<Text> },
-    Canvas { kind: CanvasKind, data: serde_json::Value, fallback: Box<Node> },
+    Feed {
+        entries: Vec<Node>,
+    },
+    Notice {
+        severity: Severity,
+        text: Text,
+        actions: Vec<Node>,
+        lifetime: Lifetime,
+    },
+    StatusItem {
+        label: Text,
+        value: Text,
+        severity: Severity,
+    },
+    Progress {
+        label: Text,
+        fraction: Option<f32>,
+    },
+    Attention {
+        target: NodeId,
+        kind: AttentionKind,
+    },
+    Deferred {
+        key: String,
+        placeholder: Option<Text>,
+    },
+    Canvas {
+        kind: CanvasKind,
+        data: serde_json::Value,
+        fallback: Box<Node>,
+    },
 }

@@ -8,14 +8,21 @@ pub(super) fn box_at(ui: &Ui, center: egui::Pos2) -> Rect {
     let t = Tokens::get();
     let ppp = ui.ctx().pixels_per_point();
     let min = center - vec2(t.space_14, t.space_14) / 2.0;
-    Rect::from_min_size(pos2((min.x * ppp).round() / ppp, (min.y * ppp).round() / ppp), vec2(t.space_14, t.space_14))
+    Rect::from_min_size(
+        pos2((min.x * ppp).round() / ppp, (min.y * ppp).round() / ppp),
+        vec2(t.space_14, t.space_14),
+    )
 }
 
 /// One path for every tick, including menu rows. Mixed state uses a horizontal bar.
 pub(super) fn paint_check_glyph(painter: &egui::Painter, square: Rect, mixed: bool, ink: egui::Color32) {
     let t = Tokens::get();
     let mark = square.shrink(t.space_3);
-    let points = if mixed { vec![mark.left_center(), mark.right_center()] } else { vec![mark.left_center(), mark.center_bottom(), mark.right_top()] };
+    let points = if mixed {
+        vec![mark.left_center(), mark.right_center()]
+    } else {
+        vec![mark.left_center(), mark.center_bottom(), mark.right_top()]
+    };
     painter.add(egui::Shape::line(points, egui::Stroke::new(t.space_2, ink)));
 }
 
@@ -23,7 +30,11 @@ pub(super) fn paint_check_glyph(painter: &egui::Painter, square: Rect, mixed: bo
 pub(super) fn paint_box(ui: &Ui, square: Rect, response: &Response, on: bool, mixed: bool) {
     let t = Tokens::get();
     let selected = on || mixed;
-    let border = if selected || response.hovered() || response.has_focus() { t.form_primary } else { t.control_border };
+    let border = if selected || response.hovered() || response.has_focus() {
+        t.form_primary
+    } else {
+        t.control_border
+    };
     let fill = if t.borders.bevel.is_some() {
         t.input_fill()
     } else if selected {
@@ -37,17 +48,35 @@ pub(super) fn paint_box(ui: &Ui, square: Rect, response: &Response, on: bool, mi
         square,
         t.radius_sm,
         fill,
-        if selected || response.hovered() || response.has_focus() { egui::Stroke::new(1.0, border) } else { t.control_border_stroke(border) },
+        if selected || response.hovered() || response.has_focus() {
+            egui::Stroke::new(1.0, border)
+        } else {
+            t.control_border_stroke(border)
+        },
         egui::StrokeKind::Inside,
     );
     if let Some(bevel) = t.borders.bevel {
         bevel.paint(ui.painter(), square, t.radius_sm, true, response.enabled());
     }
     if selected {
-        paint_check_glyph(ui.painter(), square, mixed, if t.borders.bevel.is_some() { t.form_ink } else { t.on_accent });
+        paint_check_glyph(
+            ui.painter(),
+            square,
+            mixed,
+            if t.borders.bevel.is_some() {
+                t.form_ink
+            } else {
+                t.on_accent
+            },
+        );
     }
     if response.has_focus() {
-        ui.painter().rect_stroke(square.expand(t.space_2), t.radius_sm, egui::Stroke::new(1.0, t.form_primary), egui::StrokeKind::Outside);
+        ui.painter().rect_stroke(
+            square.expand(t.space_2),
+            t.radius_sm,
+            egui::Stroke::new(1.0, t.form_primary),
+            egui::StrokeKind::Outside,
+        );
     }
 }
 
@@ -80,13 +109,25 @@ fn check_row(ui: &mut Ui, label: &str, icon: &str, value: &mut bool, mixed: bool
     let icon_width = if icon.is_empty() { 0.0 } else { t.space_6 + t.space_16 };
     let wrap = ui.style().wrap_mode == Some(egui::TextWrapMode::Wrap);
     let galley = if wrap {
-        ui.painter().layout(label.to_owned(), font.clone(), t.form_ink, (ui.available_width() - t.space_14 - icon_width - gap).max(0.0))
+        ui.painter().layout(
+            label.to_owned(),
+            font.clone(),
+            t.form_ink,
+            (ui.available_width() - t.space_14 - icon_width - gap).max(0.0),
+        )
     } else {
         ui.painter().layout_no_wrap(label.to_owned(), font.clone(), t.form_ink)
     };
-    let width =
-        (t.space_14 + icon_width + gap + galley.size().x).max(ui.spacing().interact_size.y).min(super::metrics::dimension(ui.available_width()));
-    let height = ui.spacing().interact_size.y.max(t.space_14).max(galley.size().y).max(if icon.is_empty() { 0.0 } else { t.space_16 });
+    let width = (t.space_14 + icon_width + gap + galley.size().x)
+        .max(ui.spacing().interact_size.y)
+        .min(super::metrics::dimension(ui.available_width()));
+    let height = ui
+        .spacing()
+        .interact_size
+        .y
+        .max(t.space_14)
+        .max(galley.size().y)
+        .max(if icon.is_empty() { 0.0 } else { t.space_16 });
     let (rect, mut response) = ui.allocate_exact_size(vec2(width, height), egui::Sense::click());
     super::settings_search::remember(ui, label, rect);
     super::settings_search::follow(ui, label, rect);
@@ -97,21 +138,41 @@ fn check_row(ui: &mut Ui, label: &str, icon: &str, value: &mut bool, mixed: bool
     let square = box_at(ui, pos2(rect.left() + t.space_14 / 2.0, rect.center().y));
     paint_box(ui, square, &response, *value, mixed && !response.changed());
     if !icon.is_empty() {
-        let at = Rect::from_center_size(pos2(square.right() + t.space_6 + t.space_16 / 2.0, rect.center().y), vec2(t.space_16, t.space_16));
-        super::icons::paint_icon(&ui.painter().with_clip_rect(ui.clip_rect().intersect(rect)), at, icon, 1.0);
+        let at = Rect::from_center_size(
+            pos2(square.right() + t.space_6 + t.space_16 / 2.0, rect.center().y),
+            vec2(t.space_16, t.space_16),
+        );
+        super::icons::paint_icon(
+            &ui.painter().with_clip_rect(ui.clip_rect().intersect(rect)),
+            at,
+            icon,
+            1.0,
+        );
     }
     // The box is snapped to a device pixel, which can leave the text less room than its width by a
     // fraction of one: a pixel of slack keeps an exactly-sized label from eliding ("Fl…").
-    let text_rect = Rect::from_min_max(pos2((square.right() + icon_width + gap).min(rect.right()), rect.top()), rect.max + vec2(1.0, 0.0));
+    let text_rect = Rect::from_min_max(
+        pos2((square.right() + icon_width + gap).min(rect.right()), rect.top()),
+        rect.max + vec2(1.0, 0.0),
+    );
     if wrap {
         let ppp = ui.ctx().pixels_per_point().max(0.5);
-        let at = pos2((text_rect.left() * ppp).round() / ppp, ((text_rect.center().y - galley.size().y / 2.0) * ppp).round() / ppp);
-        ui.painter().with_clip_rect(ui.clip_rect().intersect(text_rect)).galley(at, galley, t.form_ink);
+        let at = pos2(
+            (text_rect.left() * ppp).round() / ppp,
+            ((text_rect.center().y - galley.size().y / 2.0) * ppp).round() / ppp,
+        );
+        ui.painter()
+            .with_clip_rect(ui.clip_rect().intersect(text_rect))
+            .galley(at, galley, t.form_ink);
     } else {
         super::text::paint_text(ui, text_rect, label, font, t.form_ink, false);
     }
     response.widget_info(|| {
-        let accessible = if label.is_empty() { solidcraft_ui_text::tr_label(super::row_label(ui)) } else { label };
+        let accessible = if label.is_empty() {
+            solidcraft_ui_text::tr_label(super::row_label(ui))
+        } else {
+            label
+        };
         let mut info = egui::WidgetInfo::selected(egui::Role::CheckBox, ui.is_enabled(), *value, accessible);
         if mixed && !response.changed() {
             info.selected = None;
@@ -150,8 +211,16 @@ pub fn switch_at(ui: &mut Ui, rect: Rect, label: &str, value: &mut bool) -> Resp
     };
     ui.painter().rect_filled(rect, rect.height() / 2.0, fill);
     let knob = rect.height() / 2.0 - t.space_2;
-    let x = if on { rect.right() - t.space_2 - knob } else { rect.left() + t.space_2 + knob };
-    ui.painter().circle_filled(pos2(x, rect.center().y), knob, if on { t.on_accent } else { t.form_ink });
+    let x = if on {
+        rect.right() - t.space_2 - knob
+    } else {
+        rect.left() + t.space_2 + knob
+    };
+    ui.painter().circle_filled(
+        pos2(x, rect.center().y),
+        knob,
+        if on { t.on_accent } else { t.form_ink },
+    );
     if response.has_focus() {
         ui.painter().rect_stroke(
             rect.expand(t.space_2),

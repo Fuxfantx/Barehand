@@ -129,7 +129,9 @@ impl GridColumn {
 
     /// The table column for this grid column, also used by a shared table of grid sections.
     pub fn layout(&self, manual: Option<f32>) -> Column<'_> {
-        let mut column = Column::new(&self.label, self.weight).min_content_width(self.min_content_width).manual_width(manual);
+        let mut column = Column::new(&self.label, self.weight)
+            .min_content_width(self.min_content_width)
+            .manual_width(manual);
         if self.flex {
             column = column.flex();
         }
@@ -343,7 +345,12 @@ struct State {
 /// The keys that stay with a grid holding the keyboard, rather than moving egui's focus. Esc too:
 /// egui drops the focus on Esc otherwise, before the grid reads its keys, and a range could not
 /// collapse.
-const KEYS_STAY: egui::EventFilter = egui::EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: true };
+const KEYS_STAY: egui::EventFilter = egui::EventFilter {
+    tab: true,
+    horizontal_arrows: true,
+    vertical_arrows: true,
+    escape: true,
+};
 
 /// Give the grid's focus target the keyboard when the grid asked for it (a click on a cell, a
 /// keyboard commit), unless the pointer is pressed or released this frame. The filter goes with
@@ -422,7 +429,14 @@ impl<'a> Grid<'a> {
     /// A grid whose state and handles go by `id` (as [`table_custom`]'s: its rows publish
     /// `dialog:table:{id}:{row key}`, and each cell `grid:{id}:{row key}:{column key}`).
     pub fn new(id: &'a str) -> Self {
-        Grid { id, state: None, empty: "", resize: None, filter: None, density: TableDensity::Regular }
+        Grid {
+            id,
+            state: None,
+            empty: "",
+            resize: None,
+            filter: None,
+            density: TableDensity::Regular,
+        }
     }
 
     /// Use denser rows ([`crate::compact_table_row_height`]) for long lists, dropping the extra
@@ -477,7 +491,12 @@ impl<'a> Grid<'a> {
 
     /// Draw the grid, with `footer` drawing extra rows (a draft row) inside the table after the
     /// last row and before the add-row control.
-    pub fn show_with<S: GridSource>(self, ui: &mut Ui, source: &mut S, footer: impl FnOnce(&mut Ui, &mut Table<'_>, &mut S)) -> GridOutput {
+    pub fn show_with<S: GridSource>(
+        self,
+        ui: &mut Ui,
+        source: &mut S,
+        footer: impl FnOnce(&mut Ui, &mut Table<'_>, &mut S),
+    ) -> GridOutput {
         self.show_impl(ui, source, None, footer)
     }
 
@@ -524,14 +543,24 @@ impl<'a> Grid<'a> {
         // first one its own arrow or Tab navigation can take the keyboard away: take it back.
         state.focus |= state.held && state.keyed && state.edit.is_none() && !ctx.memory(|m| m.has_focus(focus));
         take_focus(&ctx, &mut state, focus);
-        let editing_focused = state.edit.as_ref().is_some_and(|e| ctx.memory(|m| m.has_focus(editor_id(sid, &e.at.key, e.at.col))));
+        let editing_focused = state
+            .edit
+            .as_ref()
+            .is_some_and(|e| ctx.memory(|m| m.has_focus(editor_id(sid, &e.at.key, e.at.col))));
         let focused = ctx.memory(|m| m.has_focus(focus));
         // The grid's keys are its own: egui must not also move its focus on an arrow or Tab
         // (its key filter only holds from a widget's second frame with the keyboard).
         if (focused || editing_focused)
             && ctx.input(|i| {
                 i.raw.events.iter().any(|e| {
-                    matches!(e, Event::Key { key: Key::ArrowUp | Key::ArrowDown | Key::ArrowLeft | Key::ArrowRight | Key::Tab, pressed: true, .. })
+                    matches!(
+                        e,
+                        Event::Key {
+                            key: Key::ArrowUp | Key::ArrowDown | Key::ArrowLeft | Key::ArrowRight | Key::Tab,
+                            pressed: true,
+                            ..
+                        }
+                    )
                 })
             })
         {
@@ -543,13 +572,27 @@ impl<'a> Grid<'a> {
         if !source.cell_ranges() {
             state.anchor = state.cursor.clone();
         }
-        let manual: Vec<Option<f32>> = self.resize.and_then(|key| ctx.data_mut(|m| m.get_persisted(key))).unwrap_or_default();
-        let mut layout: Vec<Column<'_>> = columns.iter().enumerate().map(|(i, c)| c.layout(manual.get(i).copied().flatten())).collect();
+        let manual: Vec<Option<f32>> = self
+            .resize
+            .and_then(|key| ctx.data_mut(|m| m.get_persisted(key)))
+            .unwrap_or_default();
+        let mut layout: Vec<Column<'_>> = columns
+            .iter()
+            .enumerate()
+            .map(|(i, c)| c.layout(manual.get(i).copied().flatten()))
+            .collect();
         if adds_column {
-            layout.push(Column::new("", 0.0).icon_only().min_content_width(Tokens::get().form_close_size));
+            layout.push(
+                Column::new("", 0.0)
+                    .icon_only()
+                    .min_content_width(Tokens::get().form_close_size),
+            );
             extra = layout.len() - 1;
         }
-        let range = source.cell_ranges().then(|| range(&state, &shown, columns.len())).flatten();
+        let range = source
+            .cell_ranges()
+            .then(|| range(&state, &shown, columns.len()))
+            .flatten();
         let shows_focus = focused || editing_focused || state.focus;
         let mut clicks: Vec<Click> = Vec::new();
         let mut cells: Vec<(usize, usize, egui::Rect)> = Vec::new();
@@ -570,7 +613,11 @@ impl<'a> Grid<'a> {
             }
             // The focus target that holds the keyboard while no cell is edited. Arrows and Tab stay
             // with it rather than egui's focus order.
-            let target = ui.interact(egui::Rect::from_min_size(ui.cursor().min, vec2(1.0, 1.0)), focus, egui::Sense::focusable_noninteractive());
+            let target = ui.interact(
+                egui::Rect::from_min_size(ui.cursor().min, vec2(1.0, 1.0)),
+                focus,
+                egui::Sense::focusable_noninteractive(),
+            );
             if target.has_focus() {
                 ui.memory_mut(|m| m.set_focus_lock_filter(focus, KEYS_STAY));
             }
@@ -586,7 +633,13 @@ impl<'a> Grid<'a> {
             // Rows built off screen: the one being edited (its box keeps the keyboard and commits on
             // leaving) and the cursor's when it must scroll into view.
             let mut built: Vec<usize> = (first..last).collect();
-            for spot in [state.edit.as_ref().map(|e| &e.at), state.reveal.then_some(state.cursor.as_ref()).flatten()].into_iter().flatten() {
+            for spot in [
+                state.edit.as_ref().map(|e| &e.at),
+                state.reveal.then_some(state.cursor.as_ref()).flatten(),
+            ]
+            .into_iter()
+            .flatten()
+            {
                 if spot.row < rows && !built.contains(&spot.row) {
                     built.push(spot.row);
                 }
@@ -608,11 +661,33 @@ impl<'a> Grid<'a> {
                         table_row.cell_with_info(egui::UiStackInfo::default().with_tag(GRID_CELL), |ui| {
                             let rect = ui.max_rect();
                             if embedded {
-                                solidcraft_ui_registry::publish_rect(&format!("dialog:table:{id}:{key}:cell:{}", column.label), rect);
+                                solidcraft_ui_registry::publish_rect(
+                                    &format!("dialog:table:{id}:{key}:cell:{}", column.label),
+                                    rect,
+                                );
                             }
                             cells.push((row, col, rect));
-                            let cell = Cell { id, sid, row, source_row, col, key: &key, column, rect };
-                            draw_cell(ui, &cell, &mut state, source, &shown, range, shows_focus, &mut clicks, &mut out);
+                            let cell = Cell {
+                                id,
+                                sid,
+                                row,
+                                source_row,
+                                col,
+                                key: &key,
+                                column,
+                                rect,
+                            };
+                            draw_cell(
+                                ui,
+                                &cell,
+                                &mut state,
+                                source,
+                                &shown,
+                                range,
+                                shows_focus,
+                                &mut clicks,
+                                &mut out,
+                            );
                             if state.reveal && state.cursor.as_ref().is_some_and(|c| c.row == row && c.col == col) {
                                 reveal = Some(rect);
                             }
@@ -666,7 +741,14 @@ impl<'a> Grid<'a> {
         state.held = ctx.memory(|m| m.has_focus(focus));
         state.keyed = ctx.input(|i| {
             i.raw.events.iter().any(|e| {
-                matches!(e, Event::Key { key: Key::ArrowUp | Key::ArrowDown | Key::ArrowLeft | Key::ArrowRight | Key::Tab, pressed: true, .. })
+                matches!(
+                    e,
+                    Event::Key {
+                        key: Key::ArrowUp | Key::ArrowDown | Key::ArrowLeft | Key::ArrowRight | Key::Tab,
+                        pressed: true,
+                        ..
+                    }
+                )
             })
         });
         if let Some(edit) = &state.edit {
@@ -685,7 +767,14 @@ impl<'a> Grid<'a> {
             if by_key {
                 state.cursor = Some(at.clone());
                 state.anchor = Some(at.clone());
-                state.edit = Some(Editing { at, text, caret: Some(Caret::End), unfocused: 0, had_focus: false, message: Some(message.to_owned()) });
+                state.edit = Some(Editing {
+                    at,
+                    text,
+                    caret: Some(Caret::End),
+                    unfocused: 0,
+                    had_focus: false,
+                    message: Some(message.to_owned()),
+                });
             } else {
                 state.refused.push((at.key, at.col, message.to_owned()));
             }
@@ -706,7 +795,11 @@ impl<'a> Grid<'a> {
     /// Put the cursor of grid `id` on a cell (and the range on it alone), as a click does.
     pub fn select(ctx: &egui::Context, id: egui::Id, row_key: &str, row: usize, col: usize) {
         let mut state = load(ctx, id);
-        let spot = Spot { key: row_key.to_owned(), row, col };
+        let spot = Spot {
+            key: row_key.to_owned(),
+            row,
+            col,
+        };
         state.cursor = Some(spot.clone());
         state.anchor = Some(spot);
         state.edit = None;
@@ -717,10 +810,21 @@ impl<'a> Grid<'a> {
     /// Open an existing text cell from an explicit action such as Rename.
     pub fn edit(ctx: &egui::Context, id: egui::Id, row_key: &str, row: usize, col: usize, text: String) {
         let mut state = load(ctx, id);
-        let at = Spot { key: row_key.to_owned(), row, col };
+        let at = Spot {
+            key: row_key.to_owned(),
+            row,
+            col,
+        };
         state.cursor = Some(at.clone());
         state.anchor = Some(at.clone());
-        state.edit = Some(Editing { at, text, caret: Some(Caret::All), unfocused: 0, had_focus: false, message: None });
+        state.edit = Some(Editing {
+            at,
+            text,
+            caret: Some(Caret::All),
+            unfocused: 0,
+            had_focus: false,
+            message: None,
+        });
         state.reveal = true;
         store(ctx, id, state);
     }
@@ -730,7 +834,12 @@ impl<'a> Grid<'a> {
     pub fn selection(ctx: &egui::Context, id: egui::Id) -> Option<(usize, usize, usize, usize)> {
         let state = load(ctx, id);
         let (cursor, anchor) = (state.cursor?, state.anchor?);
-        Some((cursor.row.min(anchor.row), cursor.row.max(anchor.row), cursor.col.min(anchor.col), cursor.col.max(anchor.col)))
+        Some((
+            cursor.row.min(anchor.row),
+            cursor.row.max(anchor.row),
+            cursor.col.min(anchor.col),
+            cursor.col.max(anchor.col),
+        ))
     }
 }
 
@@ -782,7 +891,10 @@ fn range(state: &State, shown: &Shown, cols: usize) -> Option<Range> {
     if shown.len() == 0 || cols == 0 {
         return None;
     }
-    Some(Range { rows: (cursor.row.min(anchor.row), cursor.row.max(anchor.row)), cols: (cursor.col.min(anchor.col), cursor.col.max(anchor.col)) })
+    Some(Range {
+        rows: (cursor.row.min(anchor.row), cursor.row.max(anchor.row)),
+        cols: (cursor.col.min(anchor.col), cursor.col.max(anchor.col)),
+    })
 }
 
 /// One cell being drawn.
@@ -806,7 +918,10 @@ enum Click {
 }
 
 fn kind_of<S: GridSource>(source: &S, columns: &[GridColumn], row: usize, col: usize) -> CellKind {
-    source.kind(row, col).or_else(|| columns.get(col).map(|c| c.kind.clone())).unwrap_or(CellKind::ReadOnly)
+    source
+        .kind(row, col)
+        .or_else(|| columns.get(col).map(|c| c.kind.clone()))
+        .unwrap_or(CellKind::ReadOnly)
 }
 
 fn checked(text: &str) -> bool {
@@ -826,12 +941,15 @@ fn draw_cell<S: GridSource>(
 ) {
     let t = Tokens::get();
     let (row, col, rect) = (cell.row, cell.col, cell.rect);
-    let kind = source.kind(cell.source_row, col).unwrap_or_else(|| cell.column.kind.clone());
+    let kind = source
+        .kind(cell.source_row, col)
+        .unwrap_or_else(|| cell.column.kind.clone());
     let editing = state.edit.as_ref().is_some_and(|e| e.at.row == row && e.at.col == col);
     let in_range = range.is_some_and(|r| r.contains(row, col) && !r.single());
     let is_cursor = state.cursor.as_ref().is_some_and(|c| c.row == row && c.col == col);
     if in_range && shows_focus {
-        ui.painter().rect_filled(rect, 0.0, t.selected_bg.blend(t.form_primary.gamma_multiply(0.15)));
+        ui.painter()
+            .rect_filled(rect, 0.0, t.selected_bg.blend(t.form_primary.gamma_multiply(0.15)));
     }
     let name = cell_name(cell);
     let handle = format!("grid:{}:{}:{}", cell.id, cell.key, cell.column.key);
@@ -841,9 +959,17 @@ fn draw_cell<S: GridSource>(
     }
     let text = source.text(cell.source_row, col).into_owned();
     let message = source.message(cell.source_row, col).map(|(m, e)| (m.into_owned(), e));
-    let refused = state.refused.iter().find(|(k, c, _)| k == cell.key && *c == col).map(|(_, _, m)| m.clone());
+    let refused = state
+        .refused
+        .iter()
+        .find(|(k, c, _)| k == cell.key && *c == col)
+        .map(|(_, _, m)| m.clone());
     let mut control = rect;
-    let mut response = ui.interact(rect, cell.sid.with(("cell", cell.key, col)), egui::Sense::click_and_drag());
+    let mut response = ui.interact(
+        rect,
+        cell.sid.with(("cell", cell.key, col)),
+        egui::Sense::click_and_drag(),
+    );
     let error = message.as_ref().is_some_and(|(_, e)| *e) || refused.is_some();
     // What the cell shows: the source's own drawing, a control, or its text.
     let drawn = match &kind {
@@ -863,7 +989,14 @@ fn draw_cell<S: GridSource>(
             let mut value = checked(&text);
             let shown = crate::checkbox(ui, "", &mut value);
             if shown.changed() {
-                single(cell, state, source, if value { "true" } else { "false" }, Gesture::Commit, out);
+                single(
+                    cell,
+                    state,
+                    source,
+                    if value { "true" } else { "false" },
+                    Gesture::Commit,
+                    out,
+                );
             }
             Some(shown)
         }
@@ -886,7 +1019,12 @@ fn draw_cell<S: GridSource>(
         let font = cell_font();
         let text_rect = rect.shrink2(vec2(inset, 0.0));
         if matches!(kind, CellKind::Number { .. }) {
-            let width = ui.painter().layout_no_wrap(text.clone(), font.clone(), ink).size().x.min(text_rect.width());
+            let width = ui
+                .painter()
+                .layout_no_wrap(text.clone(), font.clone(), ink)
+                .size()
+                .x
+                .min(text_rect.width());
             let right = egui::Rect::from_min_max(egui::pos2(text_rect.right() - width, text_rect.top()), text_rect.max);
             super::text::paint_text(ui, right, &text, font, ink, false);
         } else {
@@ -900,11 +1038,21 @@ fn draw_cell<S: GridSource>(
         response = response.backing_on_hover_text(message.clone());
     }
     if error {
-        ui.painter().rect_stroke(rect.shrink(0.5), t.control_radius, egui::Stroke::new(1.0, t.form_error), egui::StrokeKind::Inside);
+        ui.painter().rect_stroke(
+            rect.shrink(0.5),
+            t.control_radius,
+            egui::Stroke::new(1.0, t.form_error),
+            egui::StrokeKind::Inside,
+        );
     }
     if is_cursor && shows_focus && !error && !drawn.as_ref().is_some_and(|r| r.has_focus()) {
         let focus_rect = drawn.as_ref().map_or(control, |r| r.rect);
-        ui.painter().rect_stroke(focus_rect, t.control_radius, egui::Stroke::new(1.5, t.form_primary), egui::StrokeKind::Inside);
+        ui.painter().rect_stroke(
+            focus_rect,
+            t.control_radius,
+            egui::Stroke::new(1.5, t.form_primary),
+            egui::StrokeKind::Inside,
+        );
     }
     let enabled = ui.is_enabled();
     response.widget_info(|| {
@@ -917,22 +1065,36 @@ fn draw_cell<S: GridSource>(
     // The press's own modifiers: a click and its Shift arrive in the same frame.
     let shift = ui.input(|i| {
         i.events.iter().find_map(|e| match e {
-            Event::PointerButton { pressed: true, modifiers, .. } => Some(modifiers.shift),
+            Event::PointerButton {
+                pressed: true,
+                modifiers,
+                ..
+            } => Some(modifiers.shift),
             _ => None,
         })
     });
     // A press and its release can come in one frame: the click counts as the press too.
-    let pressed_here =
-        (response.is_pointer_button_down_on() || response.clicked() || response.drag_started()) && ui.input(|i| i.pointer.primary_pressed());
+    let pressed_here = (response.is_pointer_button_down_on() || response.clicked() || response.drag_started())
+        && ui.input(|i| i.pointer.primary_pressed());
     if pressed_here {
-        clicks.push(Click::Press { row, col, shift: shift.unwrap_or(false) });
+        clicks.push(Click::Press {
+            row,
+            col,
+            shift: shift.unwrap_or(false),
+        });
     }
     let shift = shift.unwrap_or_else(|| ui.input(|i| i.modifiers.shift));
     if !shift && kind.types() {
         if response.double_clicked() {
-            clicks.push(Click::Edit { row, col, caret: Caret::All });
+            clicks.push(Click::Edit {
+                row,
+                col,
+                caret: Caret::All,
+            });
         } else if response.clicked() && cell.column.edit_on_click {
-            let caret = response.interact_pointer_pos().map_or(Caret::End, |pos| Caret::At(caret_at(ui, &text, rect, pos)));
+            let caret = response
+                .interact_pointer_pos()
+                .map_or(Caret::End, |pos| Caret::At(caret_at(ui, &text, rect, pos)));
             clicks.push(Click::Edit { row, col, caret });
         }
     }
@@ -941,7 +1103,11 @@ fn draw_cell<S: GridSource>(
 
 /// A cell's accessible name: "{column}, {row key}" (the column's key when it has no heading).
 fn cell_name(cell: &Cell<'_>) -> String {
-    let column = if cell.column.label.is_empty() { cell.column.key.as_str() } else { solidcraft_ui_text::tr_label(&cell.column.label) };
+    let column = if cell.column.label.is_empty() {
+        cell.column.key.as_str()
+    } else {
+        solidcraft_ui_text::tr_label(&cell.column.label)
+    };
     format!("{column}, {}", cell.key)
 }
 
@@ -955,19 +1121,37 @@ fn caret_at(ui: &Ui, text: &str, rect: egui::Rect, pos: egui::Pos2) -> usize {
     let t = Tokens::get();
     let inset = super::table::cell_inset(ui);
     let galley = ui.painter().layout_no_wrap(text.to_owned(), cell_font(), t.form_ink);
-    galley.cursor_from_pos(vec2(pos.x - rect.left() - inset, galley.size().y / 2.0)).index.0
+    galley
+        .cursor_from_pos(vec2(pos.x - rect.left() - inset, galley.size().y / 2.0))
+        .index
+        .0
 }
 
 /// Hand back one cell's value as a gesture of its own (a dropdown pick, a check), unless the
 /// source refuses it.
-fn single<S: GridSource>(cell: &Cell<'_>, state: &mut State, source: &mut S, text: &str, gesture: Gesture, out: &mut GridOutput) {
-    let spot = Spot { key: cell.key.to_owned(), row: cell.row, col: cell.col };
+fn single<S: GridSource>(
+    cell: &Cell<'_>,
+    state: &mut State,
+    source: &mut S,
+    text: &str,
+    gesture: Gesture,
+    out: &mut GridOutput,
+) {
+    let spot = Spot {
+        key: cell.key.to_owned(),
+        row: cell.row,
+        col: cell.col,
+    };
     state.cursor = Some(spot.clone());
     state.anchor = Some(spot.clone());
     match source.set_cell(cell.source_row, cell.col, text) {
         Ok(()) => {
             state.last = Some((spot, text.to_owned(), false));
-            out.edits = vec![Edit::Set { row: RowRef::Existing(cell.key.to_owned()), col: cell.col, text: text.to_owned() }];
+            out.edits = vec![Edit::Set {
+                row: RowRef::Existing(cell.key.to_owned()),
+                col: cell.col,
+                text: text.to_owned(),
+            }];
             out.gesture = Some(gesture);
         }
         Err(message) => {
@@ -978,7 +1162,14 @@ fn single<S: GridSource>(cell: &Cell<'_>, state: &mut State, source: &mut S, tex
 }
 
 /// The cell being edited: its box, and the keys and focus changes that end the edit.
-fn edit_cell<S: GridSource>(ui: &mut Ui, cell: &Cell<'_>, state: &mut State, source: &mut S, shown: &Shown, out: &mut GridOutput) {
+fn edit_cell<S: GridSource>(
+    ui: &mut Ui,
+    cell: &Cell<'_>,
+    state: &mut State,
+    source: &mut S,
+    shown: &Shown,
+    out: &mut GridOutput,
+) {
     let id = editor_id(cell.sid, cell.key, cell.col);
     let Some(edit) = state.edit.as_mut() else { return };
     if let Some(caret) = edit.caret.take() {
@@ -990,7 +1181,10 @@ fn edit_cell<S: GridSource>(ui: &mut Ui, cell: &Cell<'_>, state: &mut State, sou
             Caret::At(at) => (at.min(chars), at.min(chars)),
         };
         let mut text_state = egui::text_edit::TextEditState::load(ui.ctx(), id).unwrap_or_default();
-        text_state.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(from), egui::text::CCursor::new(to))));
+        text_state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+            egui::text::CCursor::new(from),
+            egui::text::CCursor::new(to),
+        )));
         text_state.store(ui.ctx(), id);
     }
     let mut text = std::mem::take(&mut edit.text);
@@ -998,7 +1192,11 @@ fn edit_cell<S: GridSource>(ui: &mut Ui, cell: &Cell<'_>, state: &mut State, sou
     if edit.message.is_some() {
         info = info.with_tag(super::fields::CELL_INVALID);
     }
-    let editor = ui.scope_builder(egui::UiBuilder::new().ui_stack_info(info), |ui| source.editor(ui, cell.source_row, cell.col, id, &mut text)).inner;
+    let editor = ui
+        .scope_builder(egui::UiBuilder::new().ui_stack_info(info), |ui| {
+            source.editor(ui, cell.source_row, cell.col, id, &mut text)
+        })
+        .inner;
     crate::keep_tab_in_cell(ui, &editor.response);
     let Some(edit) = state.edit.as_mut() else { return };
     edit.text = text;
@@ -1014,13 +1212,30 @@ fn edit_cell<S: GridSource>(ui: &mut Ui, cell: &Cell<'_>, state: &mut State, sou
         let _ = editor.response.clone().backing_on_hover_text(message.clone());
     }
     let name = cell_name(cell);
-    solidcraft_ui_registry::publish_target(&format!("grid:{}:{}:{}", cell.id, cell.key, cell.column.key), editor.response.rect);
-    editor.response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, true, &name));
+    solidcraft_ui_registry::publish_target(
+        &format!("grid:{}:{}:{}", cell.id, cell.key, cell.column.key),
+        editor.response.rect,
+    );
+    editor
+        .response
+        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, true, &name));
     source.drawn(ui, cell.source_row, cell.col, &editor.response, true);
     if editor.taken {
         return;
     }
-    let escape = focused && ui.input(|i| i.events.iter().any(|e| matches!(e, Event::Key { key: Key::Escape, pressed: true, .. })));
+    let escape = focused
+        && ui.input(|i| {
+            i.events.iter().any(|e| {
+                matches!(
+                    e,
+                    Event::Key {
+                        key: Key::Escape,
+                        pressed: true,
+                        ..
+                    }
+                )
+            })
+        });
     if escape {
         ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape));
         out.cancelled = Some((cell.key.to_owned(), cell.col));
@@ -1052,7 +1267,14 @@ fn edit_cell<S: GridSource>(ui: &mut Ui, cell: &Cell<'_>, state: &mut State, sou
 /// End the open edit: hand back its edit (or, with `all`, one for every writable selected cell),
 /// then move as `key` says. A refusal by a key keeps the edit open with its reason; a refusal on
 /// leaving the cell ends it and shows the reason on the cell.
-fn commit<S: GridSource>(state: &mut State, source: &mut S, shown: &Shown, key: Option<crate::CellKey>, all: bool, out: &mut GridOutput) {
+fn commit<S: GridSource>(
+    state: &mut State,
+    source: &mut S,
+    shown: &Shown,
+    key: Option<crate::CellKey>,
+    all: bool,
+    out: &mut GridOutput,
+) {
     let Some(edit) = state.edit.clone() else { return };
     let Some(source_row) = shown.source(edit.at.row) else {
         state.edit = None;
@@ -1078,7 +1300,11 @@ fn commit<S: GridSource>(state: &mut State, source: &mut S, shown: &Shown, key: 
             Ok(()) => {
                 state.refused.retain(|(k, c, _)| !(*k == row_key && *c == col));
                 state.last = Some((edit.at.clone(), edit.text.clone(), by_key));
-                out.edits = vec![Edit::Set { row: RowRef::Existing(row_key), col, text: edit.text.clone() }];
+                out.edits = vec![Edit::Set {
+                    row: RowRef::Existing(row_key),
+                    col,
+                    text: edit.text.clone(),
+                }];
                 out.gesture = Some(Gesture::Commit);
                 out.by_key = by_key;
                 state.edit = None;
@@ -1139,14 +1365,18 @@ fn pointer<S: GridSource>(
     }
     // A press on another cell leaves the open edit: it commits first, as leaving the box does.
     if clicks.iter().any(|c| match *c {
-        Click::Press { row, col, .. } | Click::Edit { row, col, .. } => state.edit.as_ref().is_some_and(|e| e.at.row != row || e.at.col != col),
+        Click::Press { row, col, .. } | Click::Edit { row, col, .. } => {
+            state.edit.as_ref().is_some_and(|e| e.at.row != row || e.at.col != col)
+        }
     }) {
         commit(state, source, shown, None, false, out);
     }
     for click in clicks {
         match click {
             Click::Press { row, col, shift } => {
-                let Some(key) = shown.source(row).map(|r| source.row_key(r).into_owned()) else { continue };
+                let Some(key) = shown.source(row).map(|r| source.row_key(r).into_owned()) else {
+                    continue;
+                };
                 let spot = Spot { key, row, col };
                 if !(shift && state.cursor.is_some()) {
                     state.anchor = Some(spot.clone());
@@ -1165,7 +1395,14 @@ fn pointer<S: GridSource>(
                 let spot = Spot { key, row, col };
                 state.cursor = Some(spot.clone());
                 state.anchor = Some(spot.clone());
-                state.edit = Some(Editing { at: spot, text, caret: Some(caret), unfocused: 0, had_focus: false, message: None });
+                state.edit = Some(Editing {
+                    at: spot,
+                    text,
+                    caret: Some(caret),
+                    unfocused: 0,
+                    had_focus: false,
+                    message: None,
+                });
                 state.focus = false;
                 state.dragging = false;
             }
@@ -1180,7 +1417,11 @@ fn pointer<S: GridSource>(
             && state.cursor.as_ref().is_some_and(|c| c.row != *row || c.col != *col)
             && let Some(key) = shown.source(*row).map(|r| source.row_key(r).into_owned())
         {
-            state.cursor = Some(Spot { key, row: *row, col: *col });
+            state.cursor = Some(Spot {
+                key,
+                row: *row,
+                col: *col,
+            });
         }
     }
 }
@@ -1211,9 +1452,16 @@ fn write<S: GridSource>(
         Ok(()) => {
             state.refused.retain(|(k, c, _)| !(*k == key && *c == col));
             edits.push(if clear {
-                Edit::Clear { row: RowRef::Existing(key), col }
+                Edit::Clear {
+                    row: RowRef::Existing(key),
+                    col,
+                }
             } else {
-                Edit::Set { row: RowRef::Existing(key), col, text: text.to_owned() }
+                Edit::Set {
+                    row: RowRef::Existing(key),
+                    col,
+                    text: text.to_owned(),
+                }
             });
         }
         Err(message) => {
@@ -1225,7 +1473,16 @@ fn write<S: GridSource>(
 
 /// Move the cursor by `dr` rows and `dc` columns; with `wrap`, a column step past a row's end
 /// goes on to the next row. `extend` keeps the anchor, growing the range.
-fn step<S: GridSource>(state: &mut State, source: &S, shown: &Shown, cols: usize, dr: isize, dc: isize, wrap: bool, extend: bool) {
+fn step<S: GridSource>(
+    state: &mut State,
+    source: &S,
+    shown: &Shown,
+    cols: usize,
+    dr: isize,
+    dc: isize,
+    wrap: bool,
+    extend: bool,
+) {
     let rows = shown.len();
     if rows == 0 || cols == 0 {
         return;
@@ -1243,7 +1500,10 @@ fn step<S: GridSource>(state: &mut State, source: &S, shown: &Shown, cols: usize
     }
     let row = row.clamp(0, rows as isize - 1) as usize;
     let col = col.clamp(0, cols as isize - 1) as usize;
-    let key = shown.source(row).map(|r| source.row_key(r).into_owned()).unwrap_or_default();
+    let key = shown
+        .source(row)
+        .map(|r| source.row_key(r).into_owned())
+        .unwrap_or_default();
     let spot = Spot { key, row, col };
     if !extend || state.anchor.is_none() {
         state.anchor = Some(spot.clone());
@@ -1269,7 +1529,14 @@ fn pressed(ui: &Ui, key: Key, shift: bool, command: bool, raw: bool, repeat: boo
 }
 
 /// Keys while the grid has the keyboard and no cell is edited.
-fn navigate<S: GridSource>(ui: &Ui, state: &mut State, source: &mut S, shown: &Shown, columns: &[GridColumn], out: &mut GridOutput) {
+fn navigate<S: GridSource>(
+    ui: &Ui,
+    state: &mut State,
+    source: &mut S,
+    shown: &Shown,
+    columns: &[GridColumn],
+    out: &mut GridOutput,
+) {
     let cols = columns.len();
     let rows = shown.len();
     if rows == 0 || cols == 0 {
@@ -1279,7 +1546,12 @@ fn navigate<S: GridSource>(ui: &Ui, state: &mut State, source: &mut S, shown: &S
         step(state, source, shown, cols, 0, 0, false, false);
     }
     for shift in [false, true] {
-        for (key, dr, dc) in [(Key::ArrowDown, 1, 0), (Key::ArrowUp, -1, 0), (Key::ArrowRight, 0, 1), (Key::ArrowLeft, 0, -1)] {
+        for (key, dr, dc) in [
+            (Key::ArrowDown, 1, 0),
+            (Key::ArrowUp, -1, 0),
+            (Key::ArrowRight, 0, 1),
+            (Key::ArrowLeft, 0, -1),
+        ] {
             if pressed(ui, key, shift, false, false, true) {
                 step(state, source, shown, cols, dr, dc, false, shift);
             }
@@ -1299,18 +1571,35 @@ fn navigate<S: GridSource>(ui: &Ui, state: &mut State, source: &mut S, shown: &S
             }
         }
     }
-    for (key, shift, dr, dc, wrap) in
-        [(Key::Tab, false, 0, 1, true), (Key::Tab, true, 0, -1, true), (Key::Enter, false, 1, 0, false), (Key::Enter, true, -1, 0, false)]
-    {
+    for (key, shift, dr, dc, wrap) in [
+        (Key::Tab, false, 0, 1, true),
+        (Key::Tab, true, 0, -1, true),
+        (Key::Enter, false, 1, 0, false),
+        (Key::Enter, true, -1, 0, false),
+    ] {
         if pressed(ui, key, shift, false, true, false) {
             step(state, source, shown, cols, dr, dc, wrap, false);
         }
     }
     if pressed(ui, Key::A, false, true, false, false) {
-        let last = shown.source(rows - 1).map(|r| source.row_key(r).into_owned()).unwrap_or_default();
-        let first = shown.source(0).map(|r| source.row_key(r).into_owned()).unwrap_or_default();
-        state.anchor = Some(Spot { key: first, row: 0, col: 0 });
-        state.cursor = Some(Spot { key: last, row: rows - 1, col: cols - 1 });
+        let last = shown
+            .source(rows - 1)
+            .map(|r| source.row_key(r).into_owned())
+            .unwrap_or_default();
+        let first = shown
+            .source(0)
+            .map(|r| source.row_key(r).into_owned())
+            .unwrap_or_default();
+        state.anchor = Some(Spot {
+            key: first,
+            row: 0,
+            col: 0,
+        });
+        state.cursor = Some(Spot {
+            key: last,
+            row: rows - 1,
+            col: cols - 1,
+        });
     }
     let Some(range) = range(state, shown, cols) else { return };
     let cursor = state.cursor.clone().unwrap_or_default();
@@ -1334,7 +1623,14 @@ fn navigate<S: GridSource>(ui: &Ui, state: &mut State, source: &mut S, shown: &S
     if copy || cut {
         let block: Vec<Vec<String>> = (range.rows.0..=range.rows.1)
             .map(|row| {
-                (range.cols.0..=range.cols.1).map(|col| shown.source(row).map(|r| source.text(r, col).into_owned()).unwrap_or_default()).collect()
+                (range.cols.0..=range.cols.1)
+                    .map(|col| {
+                        shown
+                            .source(row)
+                            .map(|r| source.text(r, col).into_owned())
+                            .unwrap_or_default()
+                    })
+                    .collect()
             })
             .collect();
         ui.ctx().copy_text(write_tsv(&block));
@@ -1345,7 +1641,10 @@ fn navigate<S: GridSource>(ui: &Ui, state: &mut State, source: &mut S, shown: &S
         paste_block(state, source, shown, columns, range, &text, out);
         return;
     }
-    if cut || pressed(ui, Key::Delete, false, false, false, false) || pressed(ui, Key::Backspace, false, false, false, false) {
+    if cut
+        || pressed(ui, Key::Delete, false, false, false, false)
+        || pressed(ui, Key::Backspace, false, false, false, false)
+    {
         state.refused.clear();
         let mut edits = Vec::new();
         for row in range.rows.0..=range.rows.1 {
@@ -1366,7 +1665,9 @@ fn navigate<S: GridSource>(ui: &Ui, state: &mut State, source: &mut S, shown: &S
         } else {
             (Some(range.rows.0), range.rows.0 + 1..=range.rows.1)
         };
-        let Some(from) = from.and_then(|row| shown.source(row)) else { return };
+        let Some(from) = from.and_then(|row| shown.source(row)) else {
+            return;
+        };
         state.refused.clear();
         let mut edits = Vec::new();
         for col in range.cols.0..=range.cols.1 {
@@ -1383,9 +1684,15 @@ fn navigate<S: GridSource>(ui: &Ui, state: &mut State, source: &mut S, shown: &S
     }
     if matches!(cursor_kind, CellKind::Check) && pressed(ui, Key::Space, false, false, false, false) {
         if let Some(row) = cursor_row {
-            let next = if checked(&source.text(row, cursor.col)) { "false" } else { "true" };
+            let next = if checked(&source.text(row, cursor.col)) {
+                "false"
+            } else {
+                "true"
+            };
             let mut edits = Vec::new();
-            write(state, source, shown, columns, cursor.row, cursor.col, next, false, &mut edits, out);
+            write(
+                state, source, shown, columns, cursor.row, cursor.col, next, false, &mut edits, out,
+            );
             if !edits.is_empty() {
                 out.edits = edits;
                 out.gesture = Some(Gesture::Commit);
@@ -1398,10 +1705,19 @@ fn navigate<S: GridSource>(ui: &Ui, state: &mut State, source: &mut S, shown: &S
     }
     // The range stays: Ctrl+Enter writes the edit to all of it.
     let start = |state: &mut State, text: String, caret: Caret| {
-        state.edit = Some(Editing { at: cursor.clone(), text, caret: Some(caret), unfocused: 0, had_focus: false, message: None });
+        state.edit = Some(Editing {
+            at: cursor.clone(),
+            text,
+            caret: Some(caret),
+            unfocused: 0,
+            had_focus: false,
+            message: None,
+        });
     };
     if pressed(ui, Key::F2, false, false, false, false) {
-        let text = cursor_row.map(|r| source.text(r, cursor.col).into_owned()).unwrap_or_default();
+        let text = cursor_row
+            .map(|r| source.text(r, cursor.col).into_owned())
+            .unwrap_or_default();
         start(state, text, Caret::All);
         return;
     }
@@ -1409,7 +1725,9 @@ fn navigate<S: GridSource>(ui: &Ui, state: &mut State, source: &mut S, shown: &S
     // opens an empty editor and goes on into it.
     let typed = ui.input(|i| {
         i.events.iter().find_map(|e| match e {
-            Event::Text(text) if !text.is_empty() && !text.chars().any(char::is_control) && !i.modifiers.command => Some(text.clone()),
+            Event::Text(text) if !text.is_empty() && !text.chars().any(char::is_control) && !i.modifiers.command => {
+                Some(text.clone())
+            }
             _ => None,
         })
     });
@@ -1418,7 +1736,11 @@ fn navigate<S: GridSource>(ui: &Ui, state: &mut State, source: &mut S, shown: &S
         start(state, text, Caret::End);
         return;
     }
-    if ui.input(|i| i.events.iter().any(|e| matches!(e, Event::Ime(egui::ImeEvent::Preedit { text, .. }) if !text.is_empty()))) {
+    if ui.input(|i| {
+        i.events
+            .iter()
+            .any(|e| matches!(e, Event::Ime(egui::ImeEvent::Preedit { text, .. }) if !text.is_empty()))
+    }) {
         start(state, String::new(), Caret::End);
     }
 }
@@ -1459,13 +1781,19 @@ fn paste_block<S: GridSource>(
                 if row < rows {
                     write(state, source, shown, columns, row, col, value, false, &mut edits, out);
                 } else if grows && columns.get(col).is_some_and(|c| c.kind.writable()) {
-                    edits.push(Edit::Set { row: RowRef::New(row - rows), col, text: value.clone() });
+                    edits.push(Edit::Set {
+                        row: RowRef::New(row - rows),
+                        col,
+                        text: value.clone(),
+                    });
                 }
             }
             if row >= rows && !grows {
                 let fitted = rows.saturating_sub(range.rows.0);
-                out.notice =
-                    Some(solidcraft_ui_text::format("ui.grid_paste_cut_off", &[("rows", &fitted.to_string()), ("total", &block.len().to_string())]));
+                out.notice = Some(solidcraft_ui_text::format(
+                    "ui.grid_paste_cut_off",
+                    &[("rows", &fitted.to_string()), ("total", &block.len().to_string())],
+                ));
                 break;
             }
         }
@@ -1474,10 +1802,18 @@ fn paste_block<S: GridSource>(
         let width = block.iter().map(Vec::len).max().unwrap_or(1).max(1);
         let last_col = (range.cols.0 + width - 1).min(columns.len().saturating_sub(1));
         if let Some(key) = shown.source(last_row).map(|r| source.row_key(r).into_owned()) {
-            state.cursor = Some(Spot { key, row: last_row, col: last_col });
+            state.cursor = Some(Spot {
+                key,
+                row: last_row,
+                col: last_col,
+            });
         }
         if let Some(key) = shown.source(range.rows.0).map(|r| source.row_key(r).into_owned()) {
-            state.anchor = Some(Spot { key, row: range.rows.0, col: range.cols.0 });
+            state.anchor = Some(Spot {
+                key,
+                row: range.rows.0,
+                col: range.cols.0,
+            });
         }
     }
     if !edits.is_empty() {

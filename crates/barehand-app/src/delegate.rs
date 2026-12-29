@@ -44,6 +44,8 @@ pub const EXIT_INTERRUPTED: i32 = 130;
 pub struct DelegateArgs {
     /// Transcript path as typed.
     pub transcript: String,
+    /// Activity attribution; never the runtime/cache identity.
+    pub parent_id: Option<String>,
     /// Explicit model, when given.
     pub model: Option<String>,
     /// Explicit effort, when given.
@@ -166,6 +168,7 @@ pub fn run(args: &DelegateArgs, config: &Config, paths: &Paths, console: &mut Co
     let initial = DelegateProgress {
         transcript: transcript_path.to_string_lossy().into_owned(),
         session_id: managed_session_id(paths, &transcript_path),
+        parent_id: args.parent_id.clone(),
         model: choice.reference.to_string(),
         ..DelegateProgress::default()
     };
@@ -493,6 +496,20 @@ fn resolve_choice(
     explicit: Option<&str>,
     language: Language,
 ) -> Result<ModelChoice, (i32, String)> {
+    // Do not filter the catalogue before resolving: unknown provider ids are legal.
+    let allowed = |choice: ModelChoice| {
+        if choice.model.delegate_allowed {
+            Ok(choice)
+        } else {
+            Err((
+                EXIT_CONFIG,
+                match language {
+                    Language::English => format!("delegation is disabled for `{}` in Settings", choice.reference),
+                    Language::Chinese => format!("设置中已禁止委派使用 `{}`", choice.reference),
+                },
+            ))
+        }
+    };
     if let Some(explicit) = explicit {
         let Some(reference) = ModelRef::parse(explicit) else {
             return Err((
@@ -508,7 +525,8 @@ fn resolve_choice(
             ));
         };
         return resolve_model(connections, &reference)
-            .map_err(|error| (exit_for_model_error(&error), model_error_text(&error, language)));
+            .map_err(|error| (exit_for_model_error(&error), model_error_text(&error, language)))
+            .and_then(allowed);
     }
     if let Some(configured) = config.default_model.as_deref() {
         let Some(reference) = ModelRef::parse(configured) else {
@@ -524,16 +542,18 @@ fn resolve_choice(
                 },
             ));
         };
-        return resolve_model(connections, &reference).map_err(|error| {
-            (
-                EXIT_CONFIG,
-                format!(
-                    "{} {}",
-                    t(language, "config.json default_model:", "config.json default_model：",),
-                    model_error_text(&error, language)
-                ),
-            )
-        });
+        return resolve_model(connections, &reference)
+            .map_err(|error| {
+                (
+                    EXIT_CONFIG,
+                    format!(
+                        "{} {}",
+                        t(language, "config.json default_model:", "config.json default_model：",),
+                        model_error_text(&error, language)
+                    ),
+                )
+            })
+            .and_then(allowed);
     }
     first_available_model(connections).ok_or_else(|| {
         (
@@ -545,7 +565,7 @@ fn resolve_choice(
             )
             .into(),
         )
-    })
+    }).and_then(allowed)
 }
 
 fn model_error_text(error: &ModelResolveError, language: Language) -> String {
@@ -660,6 +680,7 @@ mod tests {
         update_progress_event(
             &mut progress,
             &AgentEvent::ToolOutput {
+                replace_from: None,
                 id: "call".into(),
                 text: "SECRET output".into(),
             },
@@ -668,6 +689,7 @@ mod tests {
         update_progress_event(
             &mut progress,
             &AgentEvent::Retrying {
+                started_at: std::time::Instant::now(),
                 retry: 4,
                 delay_ms: 5000,
                 message: "SECRET error".into(),
@@ -702,6 +724,25 @@ mod tests {
             managed_session_id(&paths, &paths.sessions_dir().join("managed").join("other.json")),
             None
         );
+    }
+
+    #[test]
+    fn disabled_models_cannot_be_selected_explicitly_or_by_default() {
+        let mut cfg = Config::default();
+        let mut connection = barehand_core::models::ConnectionConfig::default();
+        let mut model: barehand_core::models::ModelEntry = serde_json::from_str(r#"{"id":"mine"}"#).unwrap();
+        assert!(model.delegate_allowed);
+        model.delegate_allowed = false;
+        connection.models.push(model);
+        cfg.connections.insert("ollama".into(), connection);
+        cfg.default_model = Some("ollama/mine".into());
+        let connections = resolve_connections(&cfg);
+        for explicit in [Some("ollama/mine"), None] {
+            let (code, reason) = resolve_choice(&cfg, &connections, explicit, Language::English).unwrap_err();
+            assert_eq!(code, EXIT_CONFIG);
+            assert!(reason.contains("delegation is disabled"));
+        }
+        assert!(resolve_model(&connections, &cfg.default_model().unwrap()).is_ok());
     }
 
     #[test]
@@ -762,6 +803,7 @@ mod tests {
         let paths = Paths::rooted(dir.join("root"));
         let config = Config::default();
         let args = DelegateArgs {
+            parent_id: None,
             transcript: dir.join("missing.json").to_string_lossy().into_owned(),
             model: None,
             effort: None,

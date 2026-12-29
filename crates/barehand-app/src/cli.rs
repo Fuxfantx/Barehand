@@ -23,6 +23,8 @@ pub enum CliAction {
     Delegate {
         /// Transcript path exactly as typed; it is resolved later.
         transcript: String,
+        /// Parent session used for activity attribution only.
+        parent_id: Option<String>,
         /// Explicit model, when given.
         model: Option<String>,
         /// Explicit effort, when given.
@@ -72,6 +74,7 @@ pub fn parse_with(args: &[String], language: Language) -> CliAction {
         return parse_acp(args, language);
     }
     let mut transcript: Option<String> = None;
+    let mut parent_id = None;
     let mut model: Option<String> = None;
     let mut effort: Option<String> = None;
     let mut index = 0usize;
@@ -82,6 +85,7 @@ pub fn parse_with(args: &[String], language: Language) -> CliAction {
             None => (arg.as_str(), None),
         };
         let (slot, label_en, label_zh) = match flag {
+            "-i" | "--id" => (&mut parent_id, "session ID", "会话 ID"),
             "-d" | "--delegate" => (&mut transcript, "transcript", "transcript"),
             "-m" | "--model" => (&mut model, "model", "模型"),
             "-e" | "--effort" => (&mut effort, "effort", "effort"),
@@ -156,9 +160,20 @@ pub fn parse_with(args: &[String], language: Language) -> CliAction {
         }
         index += 1;
     }
+    if parent_id
+        .as_deref()
+        .is_some_and(|id| !barehand_core::paths::is_safe_component(id))
+    {
+        return usage(
+            language,
+            || "--id needs a session ID, not a path".into(),
+            || "--id 需要会话 ID，而非路径".into(),
+        );
+    }
     match transcript {
         Some(transcript) => CliAction::Delegate {
             transcript,
+            parent_id,
             model,
             effort,
         },
@@ -284,7 +299,7 @@ pub fn help_text(connections: &[ResolvedConnection], config_path: &Path, languag
     out.push_str("Barehand\n\n");
     out.push_str(t(language, "Usage:\n", "用法：\n"));
     out.push_str("  barehand\n");
-    out.push_str("  barehand -d <TRANSCRIPT> [-m <CONNECTION>/<MODEL>] [-e <LEVEL>]\n");
+    out.push_str("  barehand -d <TRANSCRIPT> [-i <ID>] [-m <CONNECTION>/<MODEL>] [-e <LEVEL>]\n");
     out.push_str("  barehand -a [-m <CONNECTION>/<MODEL>] [-e <LEVEL>]\n");
     out.push_str("  barehand -u <SERVER> [TOOL] [JSON] [-t <SECONDS>]\n");
     out.push_str("  barehand -h\n\n");
@@ -293,6 +308,14 @@ pub fn help_text(connections: &[ResolvedConnection], config_path: &Path, languag
         (
             "-d, --delegate <TRANSCRIPT>",
             t(language, "one headless turn", "运行一次无界面回合"),
+        ),
+        (
+            "-i, --id <ID>",
+            t(
+                language,
+                "delegate: parent session ID for Activity",
+                "委派：活动面板中归属的会话 ID",
+            ),
         ),
         (
             "-a, --acp",
@@ -447,14 +470,18 @@ fn append_models(out: &mut String, connections: &[ResolvedConnection], language:
         .filter(|connection| connection.connected)
         .flat_map(|connection| {
             let provider = plain_text(&connection.id).into_owned();
-            connection.models.iter().map(move |model| {
-                let id = plain_text(&model.id).into_owned();
-                (
-                    format!("{provider}/{id}"),
-                    model.context_window,
-                    model.efforts.as_slice(),
-                )
-            })
+            connection
+                .models
+                .iter()
+                .filter(|model| model.delegate_allowed)
+                .map(move |model| {
+                    let id = plain_text(&model.id).into_owned();
+                    (
+                        format!("{provider}/{id}"),
+                        model.context_window,
+                        model.efforts.as_slice(),
+                    )
+                })
         })
         .collect();
     if rows.is_empty() {
@@ -679,6 +706,7 @@ mod tests {
         assert_eq!(
             parse(&strings(&["-d", "t.json", "-m", "openai/gpt-6.1-sol", "-e", "high"])),
             CliAction::Delegate {
+                parent_id: None,
                 transcript: "t.json".into(),
                 model: Some("openai/gpt-6.1-sol".into()),
                 effort: Some("high".into()),
@@ -691,6 +719,7 @@ mod tests {
                 "--effort=high"
             ])),
             CliAction::Delegate {
+                parent_id: None,
                 transcript: "t.json".into(),
                 model: Some("openai/gpt-6.1-sol".into()),
                 effort: Some("high".into()),
@@ -699,10 +728,38 @@ mod tests {
     }
 
     #[test]
+    fn delegate_parent_id_is_optional_and_not_a_path() {
+        let args = parse(&strings(&["-i", "s_123", "-d", "task.json"]));
+        assert_eq!(args, parse(&strings(&["-d=task.json", "--id=s_123"])));
+        assert!(matches!(args, CliAction::Delegate {parent_id: Some(id), ..} if id == "s_123"));
+        for bad in [
+            &["-a", "--id=s_1"][..],
+            &["-d=x", "-i"],
+            &["-d=x", "-i=../x"],
+            &["-d=x", "-i=a", "--id=b"],
+        ] {
+            assert!(matches!(parse(&strings(bad)), CliAction::UsageError(_)));
+        }
+    }
+
+    #[test]
+    fn delegate_policy_applies_to_both_help_languages() {
+        let mut blocked = model("blocked", Some(200_000), &[]);
+        blocked.delegate_allowed = false;
+        let connections = [connection("ollama", vec![blocked, model("ok", None, &[])])];
+        for lang in [Language::English, Language::Chinese] {
+            let text = help_text(&connections, Path::new("config.json"), lang);
+            assert!(!text.contains("blocked"));
+            assert!(text.contains("ollama/ok"));
+        }
+    }
+
+    #[test]
     fn a_transcript_without_model_or_effort_is_valid() {
         assert_eq!(
             parse(&strings(&["-d", "t.json"])),
             CliAction::Delegate {
+                parent_id: None,
                 transcript: "t.json".into(),
                 model: None,
                 effort: None,
@@ -767,6 +824,7 @@ mod tests {
         assert_eq!(
             parse(&strings(&["-d=-odd.json"])),
             CliAction::Delegate {
+                parent_id: None,
                 transcript: "-odd.json".into(),
                 model: None,
                 effort: None,

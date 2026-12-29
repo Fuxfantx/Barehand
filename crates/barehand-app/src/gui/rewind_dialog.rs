@@ -733,7 +733,7 @@ pub(crate) fn draw(app: &mut App, ctx: &Context, screen: Rect) {
         app.rewind_dialog = None;
     } else if outcome.confirm && (!state.restore_files || state.plan.is_some()) {
         let plan = if state.restore_files { state.plan } else { None };
-        app.start_rewind(ctx, state.session_id, state.message, plan, false);
+        app.start_rewind(ctx, state.session_id, state.message, plan);
     } else {
         if state.restore_files
             && state.plan.is_none()

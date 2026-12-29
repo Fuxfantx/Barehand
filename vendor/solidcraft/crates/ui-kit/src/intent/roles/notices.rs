@@ -3,11 +3,19 @@ use super::super::text::resolve;
 use crate::{Container, Surface, toast};
 use egui::{Context, Rect, Ui};
 use solidcraft_theme::Tokens;
-use solidcraft_ui_intent::{Act, Action, Described, Emphasis, Intent, IntentSink, Lifetime, Node, NodeId, NodeKind, Phase, Severity};
+use solidcraft_ui_intent::{
+    Act, Action, Described, Emphasis, Intent, IntentSink, Lifetime, Node, NodeId, NodeKind, Phase, Severity,
+};
 use std::time::Duration;
 
 pub fn source(id: &NodeId) -> &str {
-    id.as_str().split('/').nth(1).unwrap_or_default().split(':').next().unwrap_or_default()
+    id.as_str()
+        .split('/')
+        .nth(1)
+        .unwrap_or_default()
+        .split(':')
+        .next()
+        .unwrap_or_default()
 }
 
 fn leaf(id: &NodeId) -> &str {
@@ -15,13 +23,22 @@ fn leaf(id: &NodeId) -> &str {
 }
 
 fn post(sink: &IntentSink, module: &Described, id: &NodeId) {
-    if let Err(error) = sink.post(Intent { node: id.clone(), instance: module.instance.clone(), act: Act::Activate, phase: Phase::Commit }) {
+    if let Err(error) = sink.post(Intent {
+        node: id.clone(),
+        instance: module.instance.clone(),
+        act: Act::Activate,
+        phase: Phase::Commit,
+    }) {
         log::warn!("Notice input for {id}: {error}");
     }
 }
 
 fn action(n: &Node) -> Option<&Action> {
-    if let NodeKind::Action(a) = &n.kind { Some(a) } else { None }
+    if let NodeKind::Action(a) = &n.kind {
+        Some(a)
+    } else {
+        None
+    }
 }
 
 pub const STATUS_MS: u64 = 6000;
@@ -70,21 +87,48 @@ pub fn stack<'a>(
     only: Option<&str>,
     remaining: impl Fn(&str) -> Option<f32>,
 ) -> (Vec<Painted<'a>>, bool) {
-    let NodeKind::Feed { entries } = &module.root.kind else { return (Vec::new(), false) };
+    let NodeKind::Feed { entries } = &module.root.kind else {
+        return (Vec::new(), false);
+    };
     let mut shown = Vec::new();
     let mut activated = false;
-    for name in ["safe_graphics", "stand_up", "usage_stats", "space_mouse_offer", "pen_offer", "wheel_hint", "placement", "status", "computing"] {
+    for name in [
+        "safe_graphics",
+        "stand_up",
+        "usage_stats",
+        "space_mouse_offer",
+        "pen_offer",
+        "wheel_hint",
+        "placement",
+        "status",
+        "computing",
+    ] {
         if only.is_some_and(|one| one != name) {
             continue;
         }
-        let Some(node) = entries.iter().find(|node| source(&node.id) == name) else { continue };
-        let NodeKind::Notice { actions, text, severity, lifetime } = &node.kind else { continue };
-        let close = actions.iter().find(|a| leaf(&a.id) == "dismiss" && !matches!(name, "placement" | "computing"));
+        let Some(node) = entries.iter().find(|node| source(&node.id) == name) else {
+            continue;
+        };
+        let NodeKind::Notice {
+            actions,
+            text,
+            severity,
+            lifetime,
+        } = &node.kind
+        else {
+            continue;
+        };
+        let close = actions
+            .iter()
+            .find(|a| leaf(&a.id) == "dismiss" && !matches!(name, "placement" | "computing"));
         let card = actions.iter().find(|a| leaf(&a.id) == "messages");
         let card_hint = card.and_then(action).map(|a| resolve(&a.label));
         let close_handle = close.map(|_| format!("toast:{name}:close"));
-        let buttons: Vec<_> =
-            actions.iter().filter(|n| !matches!(leaf(&n.id), "dismiss" | "messages")).filter_map(|n| Some((n, action(n)?))).collect();
+        let buttons: Vec<_> = actions
+            .iter()
+            .filter(|n| !matches!(leaf(&n.id), "dismiss" | "messages"))
+            .filter_map(|n| Some((n, action(n)?)))
+            .collect();
         let labels: Vec<_> = buttons
             .iter()
             .map(|(n, a)| {
@@ -99,19 +143,33 @@ pub fn stack<'a>(
             })
             .collect();
         let labels: Vec<_> = labels.iter().map(|(s, k)| (s.as_str(), *k)).collect();
-        let tips: Vec<_> = buttons.iter().map(|(_, a)| a.help.as_ref().map(resolve).unwrap_or_default()).collect();
+        let tips: Vec<_> = buttons
+            .iter()
+            .map(|(_, a)| a.help.as_ref().map(resolve).unwrap_or_default())
+            .collect();
         let tips: Vec<_> = tips.iter().map(String::as_str).collect();
         let countdown = match lifetime {
             Lifetime::Timed { ms } => remaining(name).map(|left| (left, *ms as f64 / 1000.0)),
             Lifetime::Persistent => None,
         };
-        let lead = if name == "computing" { toast::Lead::Spinner } else { toast::Lead::Dot(*severity == Severity::Error) };
-        let extras = toast::Extras { close: close_handle.as_deref(), card_hint: card_hint.as_deref(), countdown, tips: &tips };
+        let lead = if name == "computing" {
+            toast::Lead::Spinner
+        } else {
+            toast::Lead::Dot(*severity == Severity::Error)
+        };
+        let extras = toast::Extras {
+            close: close_handle.as_deref(),
+            card_hint: card_hint.as_deref(),
+            countdown,
+            tips: &tips,
+        };
         let painted = toast::show(ui, free, place, resolve(text), lead, &labels, extras);
         match name {
             "computing" => ui.ctx().request_repaint_after(Duration::from_millis(100)),
             "stand_up" => ui.ctx().request_repaint_after(Duration::from_millis(500)),
-            "space_mouse_offer" | "pen_offer" | "wheel_hint" if painted.is_some() => ui.ctx().request_repaint_after(Duration::from_millis(500)),
+            "space_mouse_offer" | "pen_offer" | "wheel_hint" if painted.is_some() => {
+                ui.ctx().request_repaint_after(Duration::from_millis(500))
+            }
             _ => {}
         }
         let Some(toast) = painted else { continue };
@@ -133,9 +191,15 @@ pub fn stack<'a>(
 }
 
 pub fn returned(ctx: &Context, module: &Described, sink: &IntentSink, seconds_left: f64) -> bool {
-    let NodeKind::Feed { entries } = &module.root.kind else { return false };
-    let Some(node) = entries.iter().find(|n| source(&n.id) == "returned") else { return false };
-    let NodeKind::Notice { text, actions, .. } = &node.kind else { return false };
+    let NodeKind::Feed { entries } = &module.root.kind else {
+        return false;
+    };
+    let Some(node) = entries.iter().find(|n| source(&n.id) == "returned") else {
+        return false;
+    };
+    let NodeKind::Notice { text, actions, .. } = &node.kind else {
+        return false;
+    };
     let Some(button) = actions.first() else { return false };
     let Some(undo) = action(button) else { return false };
     let edge = Container::new(ctx, Surface::ViewportStatus)
@@ -173,7 +237,9 @@ pub fn sketch_finished(
     fit: impl FnOnce(egui::Vec2) -> Rect,
     lifetime: &mut toast::NoticeLifetime,
 ) -> Option<(toast::InlineNoticeShown, bool)> {
-    let NodeKind::Notice { text, actions, .. } = &node.kind else { return None };
+    let NodeKind::Notice { text, actions, .. } = &node.kind else {
+        return None;
+    };
     let edit = actions.iter().find(|a| leaf(&a.id) == "edit").and_then(action)?;
     let (text, label) = (resolve(text), resolve(&edit.label));
     let free = fit(crate::measure_inline_notice(ui, &text, &label, width));
@@ -182,13 +248,17 @@ pub fn sketch_finished(
     if expired {
         ui.ctx().request_repaint();
     } else if !shown.held {
-        ui.ctx().request_repaint_after(Duration::from_secs_f64(lifetime.remaining().clamp(0.01, STATUS_MS as f64 / 1000.0)));
+        ui.ctx().request_repaint_after(Duration::from_secs_f64(
+            lifetime.remaining().clamp(0.01, STATUS_MS as f64 / 1000.0),
+        ));
     }
     Some((shown, expired))
 }
 
 pub fn loading_parts(ctx: &Context, view: Rect, node: &Node) {
-    let NodeKind::Notice { text, .. } = &node.kind else { return };
+    let NodeKind::Notice { text, .. } = &node.kind else {
+        return;
+    };
     let t = Tokens::get();
     let at = egui::pos2(view.left() + 12.0, view.bottom() - 12.0);
     Container::new(ctx, Surface::Toast)

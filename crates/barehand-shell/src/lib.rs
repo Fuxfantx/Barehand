@@ -74,6 +74,17 @@ pub struct ShellResult {
     pub output_bytes: u64,
 }
 
+/// A shared terminal replaces its previous screen on each update. Only `history` may be
+/// appended to a file; the last update commits the remaining screen to history as well.
+pub struct SharedOutput<'a> {
+    /// Clear previously committed history (ED 3 or a terminal reset).
+    pub reset: bool,
+    /// Newly committed, decoded output.
+    pub history: &'a str,
+    /// Current, still editable screen.
+    pub screen: &'a str,
+}
+
 /// A shell that already exists as the person's interactive terminal.
 ///
 /// The shell tool uses this instead of [`execute`] when the workbench
@@ -91,7 +102,7 @@ pub trait SharedShell: Send + Sync {
         &self,
         command: &str,
         cancel: &barehand_core::CancelToken,
-        on_chunk: &mut dyn FnMut(&[u8]),
+        on_chunk: &mut dyn FnMut(SharedOutput<'_>),
     ) -> Result<ShellResult, ShellError>;
 }
 

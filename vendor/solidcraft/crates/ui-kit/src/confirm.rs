@@ -121,7 +121,11 @@ impl<'a> Confirm<'a> {
             // #9841: a typed letter answers the button whose translated label starts with it.
             // Read here so the keystroke is consumed even when Escape or a click wins the frame.
             // The host's preference gates the accelerator; off, the keystroke is left alone.
-            let accel = if ui.is_enabled() && dialog_mnemonics() { first_letter_action(ui.ctx(), &self.accelerators(valid)) } else { Action::None };
+            let accel = if ui.is_enabled() && dialog_mnemonics() {
+                first_letter_action(ui.ctx(), &self.accelerators(valid))
+            } else {
+                Action::None
+            };
             let mut closed = false;
             egui::Frame::NONE
                 .inner_margin(egui::Margin {
@@ -149,15 +153,28 @@ impl<'a> Confirm<'a> {
                         solidcraft_ui_registry::publish_rect("confirm:disc", disc);
                         ui.vertical(|ui| {
                             ui.set_width(ui.available_width().max(0.0));
-                            let (heading, _) = ui.allocate_exact_size(vec2(ui.available_width().max(0.0), t.form_close_size), egui::Sense::hover());
+                            let (heading, _) = ui.allocate_exact_size(
+                                vec2(ui.available_width().max(0.0), t.form_close_size),
+                                egui::Sense::hover(),
+                            );
                             let close = egui::Rect::from_min_size(
                                 egui::pos2((heading.right() - t.form_close_size).max(heading.left()), heading.top()),
                                 vec2(t.form_close_size, t.form_close_size),
                             );
-                            let title = egui::Rect::from_min_max(heading.min, egui::pos2(close.left(), heading.bottom()));
-                            paint_text(ui, title, self.title, crate::type_face::semibold(t.font_subtitle), t.form_ink, false);
+                            let title =
+                                egui::Rect::from_min_max(heading.min, egui::pos2(close.left(), heading.bottom()));
+                            paint_text(
+                                ui,
+                                title,
+                                self.title,
+                                crate::type_face::semibold(t.font_subtitle),
+                                t.form_ink,
+                                false,
+                            );
                             ui.interact(title, ui.scope_id().with("title"), egui::Sense::hover())
-                                .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), self.title));
+                                .widget_info(|| {
+                                    egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), self.title)
+                                });
                             let response = super::icon_button_at(ui, close, "close", "ui.close");
                             closed = response.clicked();
                             solidcraft_ui_registry::publish_target("dialog:close", response.rect);

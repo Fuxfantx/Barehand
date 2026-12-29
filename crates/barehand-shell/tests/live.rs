@@ -136,7 +136,9 @@ fn cancellation_is_not_starved_by_continuous_output_and_a_slow_consumer() {
         // Start measuring congestion only after the child actually writes. Process startup
         // under x64 emulation can exceed a fixed launch-relative timer.
         let active = output_started.recv_timeout(Duration::from_secs(10)).is_ok();
-        if active { std::thread::sleep(Duration::from_millis(150)); }
+        if active {
+            std::thread::sleep(Duration::from_millis(150));
+        }
         stopper.cancel();
         active
     });
@@ -165,7 +167,10 @@ fn cancellation_is_not_starved_by_continuous_output_and_a_slow_consumer() {
     assert!(result.cancelled && result.killed);
     assert!(bytes > 0, "must exercise output congestion");
     assert_eq!(bytes, result.output_bytes);
-    assert!(first_output.unwrap().elapsed() < Duration::from_secs(3), "cancellation starved by output");
+    assert!(
+        first_output.unwrap().elapsed() < Duration::from_secs(3),
+        "cancellation starved by output"
+    );
     assert!(started.elapsed() < Duration::from_secs(13), "{:?}", started.elapsed());
 }
 
@@ -194,7 +199,8 @@ fn a_background_descendant_holding_output_does_not_block_return() {
         if done.is_none() && bytes.windows(11).any(|part| part == b"parent-done") {
             done = Some(Instant::now());
         }
-    }).unwrap();
+    })
+    .unwrap();
     assert_eq!(result.exit_code, Some(0));
     let drain = done.expect("the parent did not write its completion marker").elapsed();
     assert!(drain < Duration::from_secs(2), "pipe held for {drain:?}");
@@ -281,11 +287,15 @@ fn cancellation_terminates_a_started_descendant() {
         output.extend_from_slice(chunk);
         // A chunk may end in the middle of the PID. Do not open an unrelated
         // process or stop before the line is complete.
-        for line in String::from_utf8_lossy(&output).split_inclusive('\n').filter(|line| line.ends_with('\n')) {
+        for line in String::from_utf8_lossy(&output)
+            .split_inclusive('\n')
+            .filter(|line| line.ends_with('\n'))
+        {
             if let Some(pid) = line.strip_prefix("child:").and_then(|id| id.trim().parse::<u32>().ok()) {
                 if child_handle.is_none() {
                     // SAFETY: only synchronizing with the test's child process, never modifying it.
-                    child_handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) }.ok()
+                    child_handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) }
+                        .ok()
                         .map(|handle| (handle, Instant::now()));
                 }
                 cancel.cancel();
@@ -303,5 +313,8 @@ fn cancellation_terminates_a_started_descendant() {
         state
     };
     assert_eq!(stopped, WAIT_OBJECT_0, "descendant must be terminated with the job");
-    assert!(cancelled_at.elapsed() < Duration::from_secs(2), "the descendant outlived cancellation");
+    assert!(
+        cancelled_at.elapsed() < Duration::from_secs(2),
+        "the descendant outlived cancellation"
+    );
 }

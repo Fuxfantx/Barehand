@@ -91,13 +91,16 @@ impl ProviderError {
         self.retryable
     }
 
-    /// Only a pre-stream validation failure specific to the instructions layout permits
-    /// resending with top-level instructions. Generic 400s may concern the history itself.
+    /// A gateway may reject the layout over HTTP or inside a successful stream.
+    /// The caller must also check that the request has not produced output.
     pub fn rejects_developer_prefix(&self) -> bool {
-        if self.kind != ProviderErrorKind::InvalidRequest || !matches!(self.status, Some(400 | 422)) {
-            return false;
-        }
-        let detail = self.message.to_ascii_lowercase().replace(['\'', '"', '`'], "");
+        self.kind == ProviderErrorKind::InvalidRequest
+            && matches!(self.status, None | Some(400 | 422))
+            && Self::layout_rejection(&self.message.to_ascii_lowercase())
+    }
+
+    fn layout_rejection(lower: &str) -> bool {
+        let detail = lower.replace(['\'', '"', '`'], "");
         [
             "instructions are required",
             "instructions is required",
@@ -110,9 +113,12 @@ impl ProviderError {
             "required field: instructions",
             "missing instructions",
             "missing required instructions",
+            "instructions field is required",
+            "instructions: field required",
             "unsupported role: developer",
             "invalid role: developer",
             "role does not support developer",
+            "does not support developer messages",
             "does not support developer role",
             "developer role not supported",
             "developer role is not supported",
@@ -121,6 +127,14 @@ impl ProviderError {
         ]
         .iter()
         .any(|s| detail.contains(s))
+            || ((detail.contains("input[0].role") || detail.contains("input.0.role"))
+                && [
+                    "invalid value: developer",
+                    "unsupported value: developer",
+                    "unknown variant developer",
+                ]
+                .iter()
+                .any(|s| detail.contains(s)))
     }
 
     /// Convert a transport error.
@@ -289,7 +303,9 @@ pub(crate) fn from_stream_error(
         ProviderErrorKind::Refusal
     } else if combined.contains("not_found") || combined.contains("not found") {
         ProviderErrorKind::NotFound
-    } else if combined.contains("invalid_request")
+    } else if (style == ApiStyle::Responses && ProviderError::layout_rejection(&combined))
+        || combined.contains("invalid_parameter")
+        || combined.contains("invalid_request")
         || combined.contains("invalid request")
         || combined.contains("bad_request")
         || combined.contains("invalid_prompt")
@@ -311,7 +327,6 @@ pub(crate) fn from_stream_error(
     if !code.trim().is_empty() && !text.to_ascii_lowercase().contains(&code.to_ascii_lowercase()) {
         text = format!("{code}: {text}");
     }
-    let _ = style;
     ProviderError {
         kind,
         message: sanitize(&text, 2000),
@@ -392,13 +407,7 @@ pub(crate) fn image_input_error(combined_lowercase: &str) -> bool {
 
 fn extract_error(body: &[u8]) -> (String, String) {
     if let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) {
-        let (code, mut message) = error_fields_from_value(&value);
-        if code == "missing_required_parameter"
-            && value.pointer("/error/param").and_then(|v| v.as_str()) == Some("instructions")
-            && !message.contains("instructions")
-        {
-            message = format!("Missing required parameter: instructions. {message}");
-        }
+        let (code, message) = error_fields_from_value(&value);
         if !message.trim().is_empty() || !code.trim().is_empty() {
             return (code, message);
         }
@@ -449,6 +458,13 @@ fn error_fields_from_value(value: &serde_json::Value) -> (String, String) {
                 }
             }
         }
+    }
+    let param = value.pointer("/error/param").or_else(|| value.get("param"));
+    if code == "missing_required_parameter"
+        && param.and_then(|v| v.as_str()) == Some("instructions")
+        && !message.to_ascii_lowercase().contains("instructions")
+    {
+        message = format!("Missing required parameter: instructions. {message}");
     }
     (sanitize(&code, 200), sanitize(&message, 2000))
 }
@@ -512,9 +528,14 @@ mod tests {
         for status in [401, 403, 429, 500] {
             assert!(!from_http_status(status, None, b"instructions required").rejects_developer_prefix());
         }
-        assert!(
-            !ProviderError::new(ProviderErrorKind::InvalidRequest, "instructions required").rejects_developer_prefix()
+        let error = from_stream_error(
+            ApiStyle::Responses,
+            Some("error"),
+            &serde_json::json!({
+                "code": "missing_required_parameter", "param": "instructions"
+            }),
         );
+        assert!(error.rejects_developer_prefix());
     }
 
     #[test]

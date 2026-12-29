@@ -131,11 +131,18 @@ impl CustomLimits {
             return hue;
         }
         // Outside: whichever end is nearer along the circle.
-        if offset - width < 360.0 - offset { to.rem_euclid(360.0) } else { from.rem_euclid(360.0) }
+        if offset - width < 360.0 - offset {
+            to.rem_euclid(360.0)
+        } else {
+            from.rem_euclid(360.0)
+        }
     }
 
     pub fn clamp(&self, value: HueVividness) -> HueVividness {
-        HueVividness { hue: self.clamp_hue(value.hue), vividness: value.vividness.clamp(self.vividness.0, self.vividness.1) }
+        HueVividness {
+            hue: self.clamp_hue(value.hue),
+            vividness: value.vividness.clamp(self.vividness.0, self.vividness.1),
+        }
     }
 }
 
@@ -150,7 +157,14 @@ const FAMILIES: [(&str, Reach); 6] = [
 
 fn default_swatches() -> Vec<AccentSwatch> {
     let hue = |hue, vividness| AccentSwatch::Hue { hue, vividness };
-    vec![AccentSwatch::Plain("own".into()), hue(0.0, 0.0), hue(250.0, 55.0), hue(190.0, 55.0), hue(145.0, 55.0), hue(300.0, 55.0)]
+    vec![
+        AccentSwatch::Plain("own".into()),
+        hue(0.0, 0.0),
+        hue(250.0, 55.0),
+        hue(190.0, 55.0),
+        hue(145.0, 55.0),
+        hue(300.0, 55.0),
+    ]
 }
 
 fn pair(v: [f32; 2]) -> (f32, f32) {
@@ -175,12 +189,25 @@ impl AccentSpec {
         let custom = self.custom_setting()?;
         let hue = custom.hue.map_or((0.0, 360.0), pair);
         let vividness = custom.vividness.map_or((0.0, 100.0), pair);
-        let lightness = custom.lightness.map_or(if dark { (0.66, 0.84) } else { (0.42, 0.60) }, pair);
-        let mut limits = CustomLimits { hue, vividness, lightness, default: HueVividness { hue: 0.0, vividness: 0.0 } };
+        let lightness = custom
+            .lightness
+            .map_or(if dark { (0.66, 0.84) } else { (0.42, 0.60) }, pair);
+        let mut limits = CustomLimits {
+            hue,
+            vividness,
+            lightness,
+            default: HueVividness {
+                hue: 0.0,
+                vividness: 0.0,
+            },
+        };
         let middle = {
             let width = (hue.1 - hue.0).rem_euclid(360.0);
             let width = if width == 0.0 && hue.1 != hue.0 { 360.0 } else { width };
-            HueVividness { hue: (hue.0 + width / 2.0).rem_euclid(360.0), vividness: (vividness.0 + vividness.1) / 2.0 }
+            HueVividness {
+                hue: (hue.0 + width / 2.0).rem_euclid(360.0),
+                vividness: (vividness.0 + vividness.1) / 2.0,
+            }
         };
         limits.default = limits.clamp(custom.default.unwrap_or(middle));
         Some(limits)
@@ -189,7 +216,10 @@ impl AccentSpec {
     pub fn reach(&self) -> Reach {
         match &self.reach {
             None => Reach::ALL,
-            Some(names) => names.iter().filter_map(|n| FAMILIES.iter().find(|(f, _)| f == n)).fold(Reach::NONE, |all, (_, r)| all.with(*r)),
+            Some(names) => names
+                .iter()
+                .filter_map(|n| FAMILIES.iter().find(|(f, _)| f == n))
+                .fold(Reach::NONE, |all, (_, r)| all.with(*r)),
         }
     }
 
@@ -218,7 +248,11 @@ impl AccentSpec {
         let count = self.swatch_list().len();
         match &self.default {
             Some(AccentDefault::Named(name)) if name == "custom" => {
-                self.custom_limits(dark).map_or(OptionValue::Num(0.0), |l| OptionValue::Accent { hue: l.default.hue, vividness: l.default.vividness })
+                self.custom_limits(dark)
+                    .map_or(OptionValue::Num(0.0), |l| OptionValue::Accent {
+                        hue: l.default.hue,
+                        vividness: l.default.vividness,
+                    })
             }
             Some(AccentDefault::Swatch(i)) if (*i as usize) < count => OptionValue::Num(*i as f32),
             _ => OptionValue::Num(0.0),
@@ -231,15 +265,28 @@ impl AccentSpec {
     pub fn normalize(&self, value: &OptionValue, dark: bool) -> (OptionValue, bool) {
         let count = self.swatch_list().len();
         match value {
-            OptionValue::Num(n) if n.is_finite() && n.fract() == 0.0 && *n >= 0.0 && (*n as usize) < count => (value.clone(), false),
-            OptionValue::Accent { hue, vividness } if hue.is_finite() && vividness.is_finite() => match self.custom_limits(dark) {
-                Some(limits) => {
-                    let clamped = limits.clamp(HueVividness { hue: *hue, vividness: *vividness });
-                    let same = clamped.hue == hue.rem_euclid(360.0) && clamped.vividness == *vividness;
-                    (OptionValue::Accent { hue: clamped.hue, vividness: clamped.vividness }, !same)
+            OptionValue::Num(n) if n.is_finite() && n.fract() == 0.0 && *n >= 0.0 && (*n as usize) < count => {
+                (value.clone(), false)
+            }
+            OptionValue::Accent { hue, vividness } if hue.is_finite() && vividness.is_finite() => {
+                match self.custom_limits(dark) {
+                    Some(limits) => {
+                        let clamped = limits.clamp(HueVividness {
+                            hue: *hue,
+                            vividness: *vividness,
+                        });
+                        let same = clamped.hue == hue.rem_euclid(360.0) && clamped.vividness == *vividness;
+                        (
+                            OptionValue::Accent {
+                                hue: clamped.hue,
+                                vividness: clamped.vividness,
+                            },
+                            !same,
+                        )
+                    }
+                    None => (self.default_value(dark), true),
                 }
-                None => (self.default_value(dark), true),
-            },
+            }
             _ => (self.default_value(dark), true),
         }
     }
@@ -255,15 +302,27 @@ impl AccentSpec {
             match swatch {
                 AccentSwatch::Plain(c) if c == "own" => {}
                 AccentSwatch::Plain(c) => {
-                    parse_color(c).filter(|c| c.a() == 255).ok_or_else(|| at("must be \"own\" or an opaque #rrggbb"))?;
+                    parse_color(c)
+                        .filter(|c| c.a() == 255)
+                        .ok_or_else(|| at("must be \"own\" or an opaque #rrggbb"))?;
                 }
                 AccentSwatch::Hue { hue, vividness } => {
-                    if !(hue.is_finite() && (0.0..=360.0).contains(hue) && vividness.is_finite() && (0.0..=100.0).contains(vividness)) {
+                    if !(hue.is_finite()
+                        && (0.0..=360.0).contains(hue)
+                        && vividness.is_finite()
+                        && (0.0..=100.0).contains(vividness))
+                    {
                         return Err(at("needs a hue in 0..360 and a vividness in 0..100"));
                     }
                 }
-                AccentSwatch::Full { colour, colors, icon_palette } => {
-                    parse_color(colour).filter(|c| c.a() == 255).ok_or_else(|| at("`colour` must be an opaque #rrggbb"))?;
+                AccentSwatch::Full {
+                    colour,
+                    colors,
+                    icon_palette,
+                } => {
+                    parse_color(colour)
+                        .filter(|c| c.a() == 255)
+                        .ok_or_else(|| at("`colour` must be an opaque #rrggbb"))?;
                     let known = keys();
                     if colors.len() > 64 || icon_palette.len() > 32 {
                         return Err(at("has too many overlay entries"));
@@ -276,9 +335,11 @@ impl AccentSpec {
                     for (key, value) in colors {
                         let mut probe = Tokens::dark();
                         let len = slot(&mut probe, key).map_or(0, |s| s.len());
-                        crate::theme_files::colors_for_key(key, value, len).map_err(|e| at(&format!("`colors.{key}`: {e}")))?;
+                        crate::theme_files::colors_for_key(key, value, len)
+                            .map_err(|e| at(&format!("`colors.{key}`: {e}")))?;
                     }
-                    crate::theme_files::parse_icon_palette(icon_palette).map_err(|e| at(&format!("`icon_palette`: {e}")))?;
+                    crate::theme_files::parse_icon_palette(icon_palette)
+                        .map_err(|e| at(&format!("`icon_palette`: {e}")))?;
                 }
             }
         }
@@ -312,7 +373,10 @@ impl AccentSpec {
                 return Err("`custom.lightness` needs low below high".into());
             }
             if let Some(d) = custom.default
-                && !(d.hue.is_finite() && d.vividness.is_finite() && (0.0..=360.0).contains(&d.hue) && (0.0..=100.0).contains(&d.vividness))
+                && !(d.hue.is_finite()
+                    && d.vividness.is_finite()
+                    && (0.0..=360.0).contains(&d.hue)
+                    && (0.0..=100.0).contains(&d.vividness))
             {
                 return Err("`custom.default` needs a hue in 0..360 and a vividness in 0..100".into());
             }
@@ -329,7 +393,11 @@ impl AccentSpec {
             if recipe.edge_lift.is_some_and(|s| !(0.0..=0.2).contains(&s)) {
                 return Err("`recipe.edge_lift` must be in 0..0.2".into());
             }
-            if recipe.on_accent.as_deref().is_some_and(|s| !matches!(s, "auto" | "dark" | "light")) {
+            if recipe
+                .on_accent
+                .as_deref()
+                .is_some_and(|s| !matches!(s, "auto" | "dark" | "light"))
+            {
                 return Err("`recipe.on_accent` must be auto, dark or light".into());
             }
         }
@@ -337,7 +405,11 @@ impl AccentSpec {
             return Err("`pin` names at most 16 tokens of the accent family".into());
         }
         if let Some(floors) = &self.floors
-            && floors.text.into_iter().chain(floors.mark).any(|f| !(1.0..=21.0).contains(&f))
+            && floors
+                .text
+                .into_iter()
+                .chain(floors.mark)
+                .any(|f| !(1.0..=21.0).contains(&f))
         {
             return Err("`floors` must be contrast ratios in 1..21".into());
         }
@@ -406,7 +478,8 @@ pub fn colour_of(spec: &AccentSpec, value: &OptionValue, base: &Tokens, dark: bo
             AccentSwatch::Hue { hue, vividness } => Some(solidcraft_theme::solve_accent(
                 *hue,
                 *vividness,
-                spec.custom_limits(dark).map_or(if dark { (0.66, 0.84) } else { (0.42, 0.60) }, |l| l.lightness),
+                spec.custom_limits(dark)
+                    .map_or(if dark { (0.66, 0.84) } else { (0.42, 0.60) }, |l| l.lightness),
                 base.panel,
                 floor_mark,
             )),
@@ -414,7 +487,13 @@ pub fn colour_of(spec: &AccentSpec, value: &OptionValue, base: &Tokens, dark: bo
         },
         OptionValue::Accent { hue, vividness } => {
             let limits = spec.custom_limits(dark)?;
-            Some(solidcraft_theme::solve_accent(hue, vividness, limits.lightness, base.panel, floor_mark))
+            Some(solidcraft_theme::solve_accent(
+                hue,
+                vividness,
+                limits.lightness,
+                base.panel,
+                floor_mark,
+            ))
         }
         _ => None,
     }
@@ -424,13 +503,24 @@ pub fn colour_of(spec: &AccentSpec, value: &OptionValue, base: &Tokens, dark: bo
 /// its reach, then a swatch's own overlays, then pinned tokens put back. The theme's own accent
 /// (and anything unreadable) is `base` unchanged.
 pub fn choose(spec: &AccentSpec, value: &OptionValue, base: &Tokens, dark: bool) -> Chosen {
-    let own = Chosen { tokens: *base, color: None, reach: spec.reach(), icon_palette: BTreeMap::new() };
-    let Some(color) = colour_of(spec, value, base, dark) else { return own };
+    let own = Chosen {
+        tokens: *base,
+        color: None,
+        reach: spec.reach(),
+        icon_palette: BTreeMap::new(),
+    };
+    let Some(color) = colour_of(spec, value, base, dark) else {
+        return own;
+    };
     let recipe = spec.recipe();
     let mut tokens = base.with_accent_recipe(color, dark, &recipe);
     let mut icon_palette = BTreeMap::new();
     if let (OptionValue::Num(n), swatches) = (spec.normalize(value, dark).0, spec.swatch_list())
-        && let Some(AccentSwatch::Full { colors, icon_palette: icons, .. }) = swatches.get(n as usize)
+        && let Some(AccentSwatch::Full {
+            colors,
+            icon_palette: icons,
+            ..
+        }) = swatches.get(n as usize)
     {
         for (key, value) in colors {
             if let Some(slot) = slot(&mut tokens, key)
@@ -449,5 +539,10 @@ pub fn choose(spec: &AccentSpec, value: &OptionValue, base: &Tokens, dark: bool)
             to.copy_from_slice(&from);
         }
     }
-    Chosen { tokens, color: Some(color), reach: spec.reach(), icon_palette }
+    Chosen {
+        tokens,
+        color: Some(color),
+        reach: spec.reach(),
+        icon_palette,
+    }
 }

@@ -17,6 +17,8 @@ mod error;
 mod responses;
 mod usage;
 
+use std::time::Instant;
+
 use barehand_core::cancel::CancelToken;
 use barehand_core::models::{ApiStyle, InputType};
 use barehand_core::transcript;
@@ -136,6 +138,10 @@ pub trait StreamSink {
     fn on_reasoning_summary(&mut self, _delta: &str, _phases: usize) {}
     /// The provider identified a tool call. Arguments may still be streaming.
     fn on_tool_call(&mut self, _id: &str, _name: &str) {}
+    /// Output not suitable for display or execution yet (partial tool arguments or refusal).
+    fn on_partial_output(&mut self) {}
+    /// Provisional usage only; this is neither answer content nor final accounting.
+    fn on_output_tokens(&mut self, _tokens: u64) {}
 }
 
 /// Token counts for one model call.
@@ -274,6 +280,7 @@ impl PreparedCompletion {
             sink,
             cancel,
             emitted: false,
+            progress: None,
         };
         let result = complete_http(transport, self.style, &self.http, cancel, &mut tracking);
         // JSON fallback emits after the transport returns. A callback may cancel there too;
@@ -298,30 +305,40 @@ struct OutputTrackingSink<'a> {
     sink: &'a mut dyn StreamSink,
     cancel: &'a CancelToken,
     emitted: bool,
+    progress: Option<Instant>,
+}
+
+impl OutputTrackingSink<'_> {
+    fn mark_output(&mut self) {
+        self.emitted = true;
+        if self.progress.is_some() {
+            self.progress = Some(Instant::now());
+        }
+    }
 }
 
 impl StreamSink for OutputTrackingSink<'_> {
     fn on_text(&mut self, delta: &str) {
-        if self.cancel.is_cancelled() {
+        if delta.is_empty() || self.cancel.is_cancelled() {
             return;
         }
-        self.emitted |= !delta.is_empty();
+        self.mark_output();
         self.sink.on_text(delta);
     }
 
     fn on_reasoning(&mut self, delta: &str) {
-        if self.cancel.is_cancelled() {
+        if delta.is_empty() || self.cancel.is_cancelled() {
             return;
         }
-        self.emitted |= !delta.is_empty();
+        self.mark_output();
         self.sink.on_reasoning(delta);
     }
 
     fn on_reasoning_summary(&mut self, delta: &str, phases: usize) {
-        if self.cancel.is_cancelled() {
+        if delta.is_empty() || self.cancel.is_cancelled() {
             return;
         }
-        self.emitted |= !delta.is_empty();
+        self.mark_output();
         self.sink.on_reasoning_summary(delta, phases);
     }
 
@@ -329,8 +346,21 @@ impl StreamSink for OutputTrackingSink<'_> {
         if self.cancel.is_cancelled() {
             return;
         }
-        self.emitted = true;
+        self.mark_output();
         self.sink.on_tool_call(id, name);
+    }
+
+    fn on_partial_output(&mut self) {
+        if !self.cancel.is_cancelled() {
+            self.mark_output();
+            self.sink.on_partial_output();
+        }
+    }
+
+    fn on_output_tokens(&mut self, tokens: u64) {
+        if !self.cancel.is_cancelled() {
+            self.sink.on_output_tokens(tokens);
+        }
     }
 }
 
@@ -339,7 +369,7 @@ fn complete_http(
     style: ApiStyle,
     request: &HttpRequest,
     cancel: &CancelToken,
-    sink: &mut dyn StreamSink,
+    sink: &mut OutputTrackingSink<'_>,
 ) -> Result<Completion, ProviderError> {
     let mut state = CallState {
         style,
@@ -372,6 +402,18 @@ fn complete_http(
         && let Err(error) = send_result
         && !(error.kind == HttpErrorKind::Sink && state.stream.as_ref().is_some_and(StreamState::is_done))
     {
+        // A successful SSE head followed by silence is a stalled stream even when
+        // WinHTTP has not received a single body byte yet.
+        if error.kind == HttpErrorKind::Timeout && state.idle_since().is_some() {
+            return Err(ProviderError::new(
+                ProviderErrorKind::Truncated,
+                "the Responses stream stopped making progress",
+            )
+            .retryable());
+        }
+        if error.kind == HttpErrorKind::Network && matches!(state.stream, Some(StreamState::Responses(_))) {
+            return Err(ProviderError::new(ProviderErrorKind::Truncated, error.to_string()).retryable());
+        }
         return Err(ProviderError::from_http(error));
     }
     state.finish_success().map_err(|mut error| {
@@ -863,9 +905,9 @@ fn build_anthropic_body(request: &CompletionRequest) -> Value {
     Value::Object(body)
 }
 
-struct CallState<'a> {
+struct CallState<'a, 'sink> {
     style: ApiStyle,
-    sink: &'a mut dyn StreamSink,
+    sink: &'a mut OutputTrackingSink<'sink>,
     cancel: &'a CancelToken,
     status: Option<u16>,
     retry_after: Option<std::time::Duration>,
@@ -917,7 +959,7 @@ impl StreamState {
     }
 }
 
-impl CallState<'_> {
+impl CallState<'_, '_> {
     fn finish_success(&mut self) -> Result<Completion, ProviderError> {
         if let Some(error) = self.error.take() {
             return Err(error);
@@ -926,6 +968,9 @@ impl CallState<'_> {
             // Only a blank line dispatches an SSE event. EOF never turns an
             // unfinished event into a terminal marker or a tool call.
             return stream.finish();
+        }
+        if self.style == ApiStyle::Responses && self.status == Some(200) && self.raw.trim_ascii().is_empty() {
+            return Err(ProviderError::new(ProviderErrorKind::Truncated, "the Responses body was empty").retryable());
         }
         if self.raw.is_empty() {
             return Err(ProviderError::new(
@@ -938,12 +983,21 @@ impl CallState<'_> {
     }
 }
 
-impl ResponseSink for CallState<'_> {
+impl ResponseSink for CallState<'_, '_> {
+    fn idle_since(&self) -> Option<Instant> {
+        self.sink.progress
+    }
+
     fn on_head(&mut self, status: u16, headers: &[(String, String)]) -> Result<(), HttpError> {
         require_full_response(status)?;
         self.status = Some(status);
         self.retry_after = error::retry_after(headers);
         if (200..300).contains(&status) {
+            // Start at headers, including for gateways that omit the SSE content type.
+            // Only decoded model output renews this; comments and in_progress do not.
+            if self.style == ApiStyle::Responses {
+                self.sink.progress = Some(Instant::now());
+            }
             let is_sse = headers
                 .iter()
                 .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
@@ -1032,7 +1086,7 @@ impl ResponseSink for CallState<'_> {
     }
 }
 
-impl CallState<'_> {
+impl CallState<'_, '_> {
     fn decode(&mut self, data: &[u8]) {
         // Deliver in order instead of collecting an entire packet first: a later framing
         // error must neither hide earlier output nor override a protocol completion marker.
@@ -2012,10 +2066,16 @@ mod tests {
     #[test]
     fn headerless_bom_and_fragmented_whitespace_are_processed_once() {
         let mut sink = RecordingSink::default();
+        let cancel = CancelToken::new();
         let mut state = CallState {
             style: ApiStyle::Chat,
-            sink: &mut sink,
-            cancel: &CancelToken::new(),
+            sink: &mut OutputTrackingSink {
+                sink: &mut sink,
+                cancel: &cancel,
+                emitted: false,
+                progress: None,
+            },
+            cancel: &cancel,
             status: Some(200),
             retry_after: None,
             sniffed: 0,
@@ -2328,34 +2388,83 @@ mod tests {
 mod congestion_loopback {
     use super::*;
     use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
     use std::time::Duration;
+
+    fn receive_request(listener: &TcpListener) -> TcpStream {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        stream.set_write_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut head = Vec::new();
+        let mut byte = [0];
+        while !head.ends_with(b"\r\n\r\n") {
+            stream.read_exact(&mut byte).unwrap();
+            head.push(byte[0]);
+            assert!(head.len() < 65536);
+        }
+        let head = String::from_utf8(head).unwrap();
+        let length: usize = head
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse().unwrap())
+            })
+            .unwrap();
+        stream.read_exact(&mut vec![0; length]).unwrap();
+        stream
+    }
+
+    #[test]
+    fn responses_heartbeats_cannot_extend_the_winhttp_idle_window() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let mut stream = receive_request(&listener);
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n")
+                .unwrap();
+            for _ in 0..30 {
+                if stream
+                    .write_all(b": ping\n\ndata: {\"type\":\"response.in_progress\"}\n\n")
+                    .is_err()
+                {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            // Without the protocol deadline this would be accepted as a success.
+            let _ = stream.write_all(b"data: {\"type\":\"response.completed\",\"response\":{\"output\":[]}}\n\n");
+        });
+        let mut request = CompletionRequest::new(ApiStyle::Responses, url, "test", vec![]);
+        request.timeouts.idle_ms = 1000;
+        let error = complete(
+            &barehand_http::WinHttpTransport::default(),
+            &request,
+            &CancelToken::new(),
+            &mut Collect(String::new()),
+        )
+        .unwrap_err();
+        server.join().unwrap();
+        assert_eq!(error.kind, ProviderErrorKind::Truncated);
+        assert!(error.retryable && error.message.contains("progress"));
+    }
+
+    struct Collect(String);
+    impl StreamSink for Collect {
+        fn on_text(&mut self, text: &str) {
+            self.0.push_str(text);
+        }
+    }
 
     #[test]
     fn busy_stream_closes_early_and_next_request_recovers() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/v1", listener.local_addr().unwrap());
         let server = std::thread::spawn(move || {
             for busy in [true, false] {
-                let (mut stream, _) = listener.accept().unwrap();
-                stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-                stream.set_write_timeout(Some(Duration::from_secs(3))).unwrap();
-                let mut head = Vec::new();
+                let mut stream = receive_request(&listener);
                 let mut byte = [0];
-                while !head.ends_with(b"\r\n\r\n") {
-                    stream.read_exact(&mut byte).unwrap();
-                    head.push(byte[0]);
-                    assert!(head.len() < 65536);
-                }
-                let head = String::from_utf8(head).unwrap();
-                let length: usize = head
-                    .lines()
-                    .find_map(|line| {
-                        let (name, value) = line.split_once(':')?;
-                        name.eq_ignore_ascii_case("content-length")
-                            .then(|| value.trim().parse().unwrap())
-                    })
-                    .unwrap();
-                stream.read_exact(&mut vec![0; length]).unwrap();
                 let payload = if busy {
                     json!({"error":{"type":"overloaded_error","message":"busy"}})
                 } else {
@@ -2376,12 +2485,6 @@ mod congestion_loopback {
                 }
             }
         });
-        struct Collect(String);
-        impl StreamSink for Collect {
-            fn on_text(&mut self, text: &str) {
-                self.0.push_str(text);
-            }
-        }
         let mut request = CompletionRequest::new(ApiStyle::Chat, url, "test", vec![]);
         request.timeouts.receive_poll_ms = 20;
         request.timeouts.idle_ms = 5000;

@@ -37,7 +37,12 @@ pub static CONTROLS: &[Control] = &[
         children: false,
         props: &[
             Prop::text("text", "The text.").required(),
-            Prop::choice("role", &["note", "hint", "heading"], "`hint` for dim help text, `heading` above a group.").fixed(),
+            Prop::choice(
+                "role",
+                &["note", "hint", "heading"],
+                "`hint` for dim help text, `heading` above a group.",
+            )
+            .fixed(),
         ],
         events: &[],
         draw: |ui, node, out| {
@@ -67,9 +72,15 @@ pub static CONTROLS: &[Control] = &[
         events: &[Event::PRESS],
         draw: |ui, node, out| {
             let label = node.text("label", out);
-            let options = if node.text("tone", out) == "primary" { Button::Primary } else { Button::Normal };
+            let options = if node.text("tone", out) == "primary" {
+                Button::Primary
+            } else {
+                Button::Normal
+            };
             // Not `Button::Enabled`: that one looks the label up in the app's catalogues.
-            let response = ui.add_enabled_ui(node.flag("enabled", out), |ui| button(ui, label, options)).inner;
+            let response = ui
+                .add_enabled_ui(node.flag("enabled", out), |ui| button(ui, label, options))
+                .inner;
             out.publish(node, &response);
             if response.clicked() {
                 out.press(node);
@@ -81,7 +92,10 @@ pub static CONTROLS: &[Control] = &[
         since: 2,
         summary: "An on/off box with its label. Sends the new state when clicked.",
         children: false,
-        props: &[Prop::text("label", "What it turns on.").required(), Prop::flag("value", "On or off.")],
+        props: &[
+            Prop::text("label", "What it turns on.").required(),
+            Prop::flag("value", "On or off."),
+        ],
         events: &[Event::CHANGE],
         draw: |ui, node, out| {
             let label = node.text("label", out);
@@ -104,7 +118,9 @@ pub static CONTROLS: &[Control] = &[
             Prop::text("label", "The row's label.").required(),
             Prop::number("value", "The value."),
             Prop::number("min", "The lowest value.").fixed(),
-            Prop::number("max", "The highest value.").or(Fallback::Number(1.0)).fixed(),
+            Prop::number("max", "The highest value.")
+                .or(Fallback::Number(1.0))
+                .fixed(),
             Prop::number("step", "The step between values; 0 for any value.").fixed(),
         ],
         events: &[Event::CHANGE],
@@ -115,7 +131,10 @@ pub static CONTROLS: &[Control] = &[
             let source = node.number("value", out).clamp(min, max);
             let mut value = out.shown(ui, node, number(source)).as_f64().unwrap_or(source);
             let step = node.number("step", out);
-            let options = Slider { step: (step > 0.0).then_some(step), ..Default::default() };
+            let options = Slider {
+                step: (step > 0.0).then_some(step),
+                ..Default::default()
+            };
             let response = row(ui, &label, |ui| slider(ui, &mut value, min..=max, options));
             out.publish(node, &response);
             if response.changed() || response.dragged() {

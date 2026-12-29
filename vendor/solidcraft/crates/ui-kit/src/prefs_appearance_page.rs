@@ -68,7 +68,8 @@ pub trait AppearanceHost {
     /// Whether the operating system is dark now, for the Day and Night themes: by default what the
     /// window toolkit says, else whether the theme in use is dark.
     fn system_dark(&self, ctx: &egui::Context) -> bool {
-        ctx.system_theme().map_or_else(solidcraft_theme::is_dark, |theme| theme == egui::Theme::Dark)
+        ctx.system_theme()
+            .map_or_else(solidcraft_theme::is_dark, |theme| theme == egui::Theme::Dark)
     }
     /// Whether a theme file the host follows is on: the browser then shows no theme as chosen.
     fn following_theme_file(&self) -> bool {
@@ -169,19 +170,30 @@ fn theme(host: &mut impl AppearanceHost, ui: &mut Ui) {
     if !host.offers("theme") {
         return;
     }
-    let count = host.theme_count().map(|count| solidcraft_ui_text::format("prefs.appearance.theme_count", &[("count", &count.to_string())]));
-    crate::settings_section_count(ui, "theme", solidcraft_ui_text::tr_by_id("ui.theme"), count.as_deref(), |ui| {
-        let locked = host.locked("theme");
-        crate::settings_locked_row(ui, locked, |ui| host.theme_picker(ui));
-        host.theme_rows(ui);
-    });
+    let count = host
+        .theme_count()
+        .map(|count| solidcraft_ui_text::format("prefs.appearance.theme_count", &[("count", &count.to_string())]));
+    crate::settings_section_count(
+        ui,
+        "theme",
+        solidcraft_ui_text::tr_by_id("ui.theme"),
+        count.as_deref(),
+        |ui| {
+            let locked = host.locked("theme");
+            crate::settings_locked_row(ui, locked, |ui| host.theme_picker(ui));
+            host.theme_rows(ui);
+        },
+    );
 }
 
 /// The view section: the host's own view rows, then the host's theme file rows. A host without
 /// view rows has the theme file rows under a neutral heading.
 fn view(host: &mut impl AppearanceHost, ui: &mut Ui, t: &Tokens) {
     let (key, heading) = if host.has_view_rows() {
-        ("viewport_logo", solidcraft_ui_text::tr_by_id("prefs.appearance.viewport_logo"))
+        (
+            "viewport_logo",
+            solidcraft_ui_text::tr_by_id("prefs.appearance.viewport_logo"),
+        )
     } else {
         ("colour", solidcraft_ui_text::tr_by_id("prefs.appearance.colour"))
     };
@@ -222,18 +234,30 @@ fn scale(s: &mut AppearanceSettings, host: &mut impl AppearanceHost, ui: &mut Ui
 /// The interface scale's slider and presets; returns the scale they leave, for the preview.
 fn scale_controls(ui_scale: &mut f32, language: &str, ui: &mut Ui) -> f32 {
     crate::settings_form(ui, 0.0, |ui| {
-        crate::row(ui, solidcraft_ui_text::tr_by_id("prefs.appearance.interface_scale"), |ui| {
-            let response = crate::named_control(ui, solidcraft_ui_text::tr_by_id("prefs.appearance.interface_scale"), |ui| {
-                crate::slider(
+        crate::row(
+            ui,
+            solidcraft_ui_text::tr_by_id("prefs.appearance.interface_scale"),
+            |ui| {
+                let response = crate::named_control(
                     ui,
-                    ui_scale,
-                    UI_SCALE,
-                    crate::Slider { step: Some(0.05), format: |v| format!("{:.0} %", v * 100.0), ..Default::default() },
+                    solidcraft_ui_text::tr_by_id("prefs.appearance.interface_scale"),
+                    |ui| {
+                        crate::slider(
+                            ui,
+                            ui_scale,
+                            UI_SCALE,
+                            crate::Slider {
+                                step: Some(0.05),
+                                format: |v| format!("{:.0} %", v * 100.0),
+                                ..Default::default()
+                            },
+                        )
+                    },
                 )
-            })
-            .backing_on_hover_text(solidcraft_ui_text::tr_by_id("prefs.scale_note"));
-            registry::publish_target("prefs:scale", response.rect);
-        });
+                .backing_on_hover_text(solidcraft_ui_text::tr_by_id("prefs.scale_note"));
+                registry::publish_target("prefs:scale", response.rect);
+            },
+        );
     });
     ui.horizontal_wrapped(|ui| {
         let locale = solidcraft_ui_text::Locale::for_language(language);
@@ -242,7 +266,11 @@ fn scale_controls(ui_scale: &mut f32, language: &str, ui: &mut Ui) -> f32 {
             let chip = crate::button(
                 ui,
                 locale.format("prefs.structure.scale_percent", &[("percent", &percent)]),
-                if (*ui_scale - value).abs() < 0.001 { crate::Button::SmallSelected } else { crate::Button::Small },
+                if (*ui_scale - value).abs() < 0.001 {
+                    crate::Button::SmallSelected
+                } else {
+                    crate::Button::Small
+                },
             );
             registry::publish_target(&format!("prefs:scale_preset:{percent}"), chip.rect);
             if chip.clicked() {
@@ -273,35 +301,51 @@ fn colour_vision(s: &mut AppearanceSettings, host: &mut impl AppearanceHost, ui:
     if !host.offers("color_vision") {
         return;
     }
-    crate::settings_section(ui, "colour_vision", solidcraft_ui_text::tr_by_id("ui.colour_vision"), |ui| {
-        let mode = s.color_vision;
-        let locked = host.locked("color_vision");
-        crate::settings_locked_below(ui, locked, |ui| {
-            crate::settings_form(ui, t.form_label_width, |ui| {
-                let label = solidcraft_ui_text::tr_by_id("ui.colour_vision_mode");
-                crate::settings_row_help(ui, label, solidcraft_ui_text::tr_by_id("prefs.appearance.colour_vision_help"), |ui| {
-                    let modes = ColorVision::ALL;
-                    let labels: Vec<_> = modes.iter().map(|m| solidcraft_ui_text::tr_by_id(m.label_id())).collect();
-                    let mut selected = modes.iter().position(|m| *m == mode).unwrap_or(0);
-                    if crate::settings_segments(ui, label, &mut selected, &labels)
-                        && let Some(chosen) = modes.get(selected)
-                    {
-                        s.color_vision = *chosen;
-                    }
-                    if let Some(rect) = registry::rect_of(&format!("dialog:segments:{label}")) {
-                        registry::publish_target("prefs:color_vision", rect);
-                    }
-                    for each in ColorVision::ALL {
-                        if let Some(at) = registry::handle_at(&format!("dialog:{label}:{}", solidcraft_ui_text::tr_by_id(each.label_id()))) {
-                            registry::publish_handle(&format!("prefs:color_vision:{}", each.id()), at);
-                        }
-                    }
+    crate::settings_section(
+        ui,
+        "colour_vision",
+        solidcraft_ui_text::tr_by_id("ui.colour_vision"),
+        |ui| {
+            let mode = s.color_vision;
+            let locked = host.locked("color_vision");
+            crate::settings_locked_below(ui, locked, |ui| {
+                crate::settings_form(ui, t.form_label_width, |ui| {
+                    let label = solidcraft_ui_text::tr_by_id("ui.colour_vision_mode");
+                    crate::settings_row_help(
+                        ui,
+                        label,
+                        solidcraft_ui_text::tr_by_id("prefs.appearance.colour_vision_help"),
+                        |ui| {
+                            let modes = ColorVision::ALL;
+                            let labels: Vec<_> = modes
+                                .iter()
+                                .map(|m| solidcraft_ui_text::tr_by_id(m.label_id()))
+                                .collect();
+                            let mut selected = modes.iter().position(|m| *m == mode).unwrap_or(0);
+                            if crate::settings_segments(ui, label, &mut selected, &labels)
+                                && let Some(chosen) = modes.get(selected)
+                            {
+                                s.color_vision = *chosen;
+                            }
+                            if let Some(rect) = registry::rect_of(&format!("dialog:segments:{label}")) {
+                                registry::publish_target("prefs:color_vision", rect);
+                            }
+                            for each in ColorVision::ALL {
+                                if let Some(at) = registry::handle_at(&format!(
+                                    "dialog:{label}:{}",
+                                    solidcraft_ui_text::tr_by_id(each.label_id())
+                                )) {
+                                    registry::publish_handle(&format!("prefs:color_vision:{}", each.id()), at);
+                                }
+                            }
+                        },
+                    );
                 });
             });
-        });
-        host.colour_vision_samples(ui, s.color_vision);
-        if s.color_vision != mode {
-            ui.ctx().request_repaint();
-        }
-    });
+            host.colour_vision_samples(ui, s.color_vision);
+            if s.color_vision != mode {
+                ui.ctx().request_repaint();
+            }
+        },
+    );
 }

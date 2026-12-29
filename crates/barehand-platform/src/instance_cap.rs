@@ -53,6 +53,8 @@ pub enum DelegatePhase {
 pub struct DelegateProgress {
     pub transcript: String,
     pub session_id: Option<String>,
+    /// A parent is not the transcript owner. Keep its children visible while it works.
+    pub parent_id: Option<String>,
     pub model: String,
     pub phase: DelegatePhase,
     pub tool_description: String,
@@ -63,6 +65,7 @@ pub struct DelegateProgress {
 impl DelegateProgress {
     fn bounded(mut self) -> Self {
         self.transcript = bounded_text(&self.transcript, 2048);
+        self.parent_id = self.parent_id.map(|id| bounded_text(&id, 128));
         self.model = bounded_text(&self.model, 160);
         self.session_id = self.session_id.map(|id| bounded_text(&id, 160));
         self.tool_description = bounded_text(&self.tool_description, 240);

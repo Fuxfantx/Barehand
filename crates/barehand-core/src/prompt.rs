@@ -99,9 +99,10 @@ mod tests {
         assert!(SYSTEM_PROMPT_TEMPLATE.contains("Tool: shell with `barehand -h`."));
         assert!(SYSTEM_PROMPT_TEMPLATE.contains("Context {ctx_size}, transcript: {transcript_path}"));
         assert!(SYSTEM_PROMPT_TEMPLATE.contains("without breaking prefix-cache"));
-        assert!(SYSTEM_PROMPT_TEMPLATE.contains(
-            "After each turn, Barehand appends turn-number, context-used, cost-so-far & time-elapsed."
-        ));
+        assert!(
+            SYSTEM_PROMPT_TEMPLATE
+                .contains("After each turn, Barehand appends turn-number, context-used, cost-so-far & time-elapsed.")
+        );
         assert!(!SYSTEM_PROMPT_TEMPLATE.contains("Context is the percentage"));
         assert!(!SYSTEM_PROMPT_TEMPLATE.ends_with('\n'));
         assert!(SYSTEM_PROMPT_TEMPLATE.ends_with("without calling a tool."));

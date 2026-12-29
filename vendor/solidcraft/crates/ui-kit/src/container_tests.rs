@@ -2,7 +2,11 @@ use super::*;
 use egui::Ui;
 
 fn raw_input() -> egui::RawInput {
-    egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 400.0))), focused: true, ..Default::default() }
+    egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 400.0))),
+        focused: true,
+        ..Default::default()
+    }
 }
 
 /// A caller converted from egui's `on_hover_text` keeps what that gave screen readers: the
@@ -29,9 +33,18 @@ fn backing_hover_text_describes_the_widget_for_accessibility() {
             .find(|(_, n)| n.role() == role && (n.label() == Some(name) || n.value() == Some(name)))
             .map(|(_, n)| n.description().map(str::to_owned))
     };
-    assert_eq!(described(egui::accesskit::Role::CheckBox, "Keep"), Some(Some("Keeps the file".into())));
-    assert_eq!(described(egui::accesskit::Role::CheckBox, "Open"), Some(Some("Opens it".into())));
-    assert_eq!(described(egui::accesskit::Role::Label, "Note"), Some(Some("A note".into())));
+    assert_eq!(
+        described(egui::accesskit::Role::CheckBox, "Keep"),
+        Some(Some("Keeps the file".into()))
+    );
+    assert_eq!(
+        described(egui::accesskit::Role::CheckBox, "Open"),
+        Some(Some("Opens it".into()))
+    );
+    assert_eq!(
+        described(egui::accesskit::Role::Label, "Note"),
+        Some(Some("A note".into()))
+    );
 }
 
 /// A surface that is translucent only to be seen through (or because a host fades it) is not a
@@ -42,7 +55,10 @@ fn a_see_through_container_never_blurs_but_a_glass_card_does() {
     let glass = Container::for_layout(LayoutMode::Floating, Surface::Panel);
     assert!(glass.blurs());
     assert!(!glass.see_through().blurs());
-    assert!(!Container::for_layout(LayoutMode::Floating, Surface::Canvas).blurs(), "only adaptive surfaces are glass");
+    assert!(
+        !Container::for_layout(LayoutMode::Floating, Surface::Canvas).blurs(),
+        "only adaptive surfaces are glass"
+    );
     // The decision does not leak: `see_through` is a per-value flag, not a global switch.
     assert!(glass.blurs());
 
@@ -89,7 +105,11 @@ fn blurred_backdrop_keeps_focus_requested_during_a_viewport_click() {
                 assert_eq!(ctx.memory(|memory| memory.focused()), Some(id));
                 let state = crate::blur::panel_state(ui.painter(), response.rect.expand(5.0));
                 assert_eq!(state[1], 1.0, "the backdrop contains the focused field");
-                assert_eq!(ctx.memory(|memory| memory.focused()), Some(id), "decoration must preserve focus");
+                assert_eq!(
+                    ctx.memory(|memory| memory.focused()),
+                    Some(id),
+                    "decoration must preserve focus"
+                );
                 let outside = egui::Rect::from_min_size(pointer, egui::vec2(10.0, 10.0));
                 assert_eq!(crate::blur::panel_state(ui.painter(), outside)[1], 0.0);
                 assert_eq!(ctx.memory(|memory| memory.focused()), Some(id));
@@ -129,14 +149,18 @@ fn long_help_with_room_below(dialog: bool) {
         }
         let output = crate::test_support::raw_frame(&ctx, input, |ui| {
             if dialog {
-                crate::Window::new(ui.scope_id().with("help_dialog"), "settings", "Options").show(ui.ctx(), true, |ui| {
-                    crate::row(ui, "Field", |ui| {
-                        let response = ui.button("Control");
-                        button = response.rect;
-                        response.backing_on_hover_help(help);
-                    });
-                    ui.add_space(200.0);
-                });
+                crate::Window::new(ui.scope_id().with("help_dialog"), "settings", "Options").show(
+                    ui.ctx(),
+                    true,
+                    |ui| {
+                        crate::row(ui, "Field", |ui| {
+                            let response = ui.button("Control");
+                            button = response.rect;
+                            response.backing_on_hover_help(help);
+                        });
+                        ui.add_space(200.0);
+                    },
+                );
             } else {
                 let response = ui.button("Control");
                 button = response.rect;
@@ -150,5 +174,8 @@ fn long_help_with_room_below(dialog: bool) {
         }
     }
     let painted = painted.expect("long tooltip is painted");
-    assert!(painted.top() >= button.bottom(), "help {painted:?} stays below {button:?}");
+    assert!(
+        painted.top() >= button.bottom(),
+        "help {painted:?} stays below {button:?}"
+    );
 }

@@ -22,8 +22,9 @@ pub fn take_horizontal_wheel(ui: &Ui, offset: f32, max_offset: f32) -> f32 {
 /// Over `ui`'s clip rect, on top of any popup, a plain vertical wheel moves a sideways strip
 /// sideways. Shift and a horizontal wheel pass unchanged, as does a wheel anywhere else.
 pub fn plain_wheel_sideways(ui: &Ui) {
-    let over =
-        ui.input(|i| i.pointer.hover_pos()).is_some_and(|pos| ui.clip_rect().contains(pos) && ui.ctx().layer_id_at(pos) == Some(ui.layer_id()));
+    let over = ui
+        .input(|i| i.pointer.hover_pos())
+        .is_some_and(|pos| ui.clip_rect().contains(pos) && ui.ctx().layer_id_at(pos) == Some(ui.layer_id()));
     if over {
         ui.input_mut(|i| {
             if !i.modifiers.shift && i.smooth_scroll_delta.x == 0.0 {

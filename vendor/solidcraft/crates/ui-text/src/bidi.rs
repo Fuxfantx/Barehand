@@ -23,7 +23,8 @@ const UNIT_END: &str = "\u{202C}\u{2069}";
 /// Whether `text` has a character from a right-to-left script (Hebrew, Arabic, Syriac, Thaana,
 /// N'Ko, Samaritan, Mandaic and their presentation forms).
 pub fn has_rtl(text: &str) -> bool {
-    text.chars().any(|c| matches!(c, '\u{0590}'..='\u{08FF}' | '\u{FB1D}'..='\u{FDFF}' | '\u{FE70}'..='\u{FEFC}'))
+    text.chars()
+        .any(|c| matches!(c, '\u{0590}'..='\u{08FF}' | '\u{FB1D}'..='\u{FDFF}' | '\u{FE70}'..='\u{FEFC}'))
 }
 
 /// `text` in the order egui draws correctly (see the module notes). Text without right-to-left
@@ -139,7 +140,14 @@ mod tests {
 
     #[test]
     fn left_to_right_text_is_unchanged() {
-        for text in ["Extrude", "Save changes to Bracket?", "Units: mm", "", "a\nb", "↖ 2 selected"] {
+        for text in [
+            "Extrude",
+            "Save changes to Bracket?",
+            "Units: mm",
+            "",
+            "a\nb",
+            "↖ 2 selected",
+        ] {
             assert!(matches!(visual(text), Cow::Borrowed(t) if t == text), "{text}");
         }
     }
@@ -181,7 +189,10 @@ mod tests {
     #[test]
     fn placeholders_stay_whole_where_they_stand() {
         // "Save the changes to {name}?": the question mark ends the sentence on the left.
-        assert_eq!(visual_template("לשמור את השינויים ב־{name}?"), "?{name}ב־ השינויים את לשמור");
+        assert_eq!(
+            visual_template("לשמור את השינויים ב־{name}?"),
+            "?{name}ב־ השינויים את לשמור"
+        );
         assert_eq!(visual_template("{count} נבחרו"), "נבחרו {count}");
         assert_eq!(visual_template("Save {name}?"), "Save {name}?");
         // Unmarked, the Latin placeholder name would make the whole line left to right.

@@ -50,7 +50,13 @@ pub fn handle_at(name: &str) -> Option<egui::Pos2> {
 
 /// Every handle drawn last frame whose name starts with `prefix`.
 pub fn handles(prefix: &str) -> Vec<(String, egui::Pos2)> {
-    HANDLES.with(|h| h.borrow().iter().filter(|(n, _)| n.starts_with(prefix)).map(|(n, at)| (n.to_string(), *at)).collect())
+    HANDLES.with(|h| {
+        h.borrow()
+            .iter()
+            .filter(|(n, _)| n.starts_with(prefix))
+            .map(|(n, at)| (n.to_string(), *at))
+            .collect()
+    })
 }
 
 /// A painted part's rect this frame, by name ("toolbar", "workspace_switcher").
@@ -65,7 +71,13 @@ pub fn rect_of(name: &str) -> Option<egui::Rect> {
 
 /// Every rect published this frame whose name starts with `prefix`, in publish order (for checks).
 pub fn rects(prefix: &str) -> Vec<(String, egui::Rect)> {
-    RECTS.with(|r| r.borrow().iter().filter(|(name, _)| name.starts_with(prefix)).cloned().collect())
+    RECTS.with(|r| {
+        r.borrow()
+            .iter()
+            .filter(|(name, _)| name.starts_with(prefix))
+            .cloned()
+            .collect()
+    })
 }
 
 /// A number about this frame's drawing, by name ("axis_view_highlights": the axis view's highlighted tips).
@@ -156,11 +168,25 @@ mod tests {
         publish_shared_handle(&row, pos2(1.0, 1.0));
         publish_handle("row:Sketches", pos2(2.0, 2.0));
         assert_eq!(handle_at("row:Bodies"), Some(pos2(1.0, 1.0)));
-        assert_eq!(handles("row:"), [("row:Bodies".to_string(), pos2(1.0, 1.0)), ("row:Sketches".to_string(), pos2(2.0, 2.0))]);
+        assert_eq!(
+            handles("row:"),
+            [
+                ("row:Bodies".to_string(), pos2(1.0, 1.0)),
+                ("row:Sketches".to_string(), pos2(2.0, 2.0))
+            ]
+        );
         publish_handle("row:Bodies", pos2(3.0, 3.0));
-        assert_eq!(handle_at("row:Bodies"), Some(pos2(3.0, 3.0)), "a plain publish after a shared one wins");
+        assert_eq!(
+            handle_at("row:Bodies"),
+            Some(pos2(3.0, 3.0)),
+            "a plain publish after a shared one wins"
+        );
         publish_shared_handle(&row, pos2(4.0, 4.0));
-        assert_eq!(handle_at("row:Bodies"), Some(pos2(4.0, 4.0)), "a shared publish after a plain one wins");
+        assert_eq!(
+            handle_at("row:Bodies"),
+            Some(pos2(4.0, 4.0)),
+            "a shared publish after a plain one wins"
+        );
         assert_eq!(&*row, "row:Bodies", "publishing leaves the kept name as it was");
         clear_handles();
         assert_eq!(handle_at("row:Bodies"), None);
@@ -178,7 +204,13 @@ mod tests {
         let rows: Vec<String> = handles("row:").into_iter().map(|(n, _)| n).collect();
         assert_eq!(rows, ["row:Bodies", "row:Sketches"]);
         assert_eq!(handles("").len(), 3);
-        assert_eq!(rects("dialog:"), [("dialog:a".to_string(), square(0.0)), ("dialog:c".to_string(), square(2.0))]);
+        assert_eq!(
+            rects("dialog:"),
+            [
+                ("dialog:a".to_string(), square(0.0)),
+                ("dialog:c".to_string(), square(2.0))
+            ]
+        );
         assert!(rects("none:").is_empty());
     }
 

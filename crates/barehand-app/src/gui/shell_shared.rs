@@ -14,8 +14,8 @@ use std::sync::{Mutex, TryLockError};
 use std::time::{Duration, Instant};
 
 use barehand_core::CancelToken;
-use barehand_shell::{SharedShell, ShellError, ShellResult};
-use barehand_terminal::{Pty, PtySubscription};
+use barehand_shell::{SharedOutput, SharedShell, ShellError, ShellResult};
+use barehand_terminal::{Pty, PtySubscription, Transcript};
 
 static NEXT_NONCE: AtomicU64 = AtomicU64::new(0);
 
@@ -81,7 +81,7 @@ impl SharedShell for TerminalLaunch {
         &self,
         command: &str,
         cancel: &CancelToken,
-        on_chunk: &mut dyn FnMut(&[u8]),
+        on_chunk: &mut dyn FnMut(SharedOutput<'_>),
     ) -> Result<ShellResult, ShellError> {
         if cancel.is_cancelled() {
             return Err(ShellError::Cancelled);
@@ -167,7 +167,7 @@ impl SharedTerminal {
     }
 
     fn write_command(&self, path: &Path) -> Result<(), ShellError> {
-        let input = script_invocation(path);
+        let input = script_invocation(path, &self.nonce);
         self.pty
             .write_bytes(input.as_bytes())
             .map(drop)
@@ -175,6 +175,25 @@ impl SharedTerminal {
                 path: PathBuf::from("<shared-terminal>"),
                 message: error.to_string(),
             })
+    }
+
+    fn finish_output(&self, text: Option<Transcript>, on_chunk: &mut dyn FnMut(SharedOutput<'_>)) {
+        if let Some(text) = text {
+            on_chunk(SharedOutput {
+                reset: false,
+                history: text.screen(),
+                screen: "",
+            });
+        }
+        let typed = self.take_user_input();
+        if !typed.trim().is_empty() {
+            let note = format!("\n[person input during the call: {typed}]\n");
+            on_chunk(SharedOutput {
+                reset: false,
+                history: &note,
+                screen: "",
+            });
+        }
     }
 
     fn prefix(&self) -> Vec<u8> {
@@ -195,10 +214,10 @@ fn report_capture_loss(rx: &PtySubscription, before: u64) -> Result<(), ShellErr
     })
 }
 
-fn script_invocation(path: &Path) -> String {
+fn script_invocation(path: &Path, nonce: &str) -> String {
     let path = path.to_string_lossy().replace('\'', "''");
     format!(
-        "$env:GIT_PAGER='cat'; $env:PAGER='cat'; $env:SYSTEMD_PAGER='cat'; $global:LASTEXITCODE=0; try {{ . '{path}' }} catch {{ $global:LASTEXITCODE=1; Write-Error -ErrorRecord $_ }}\r"
+        "$env:GIT_PAGER='cat'; $env:PAGER='cat'; $env:SYSTEMD_PAGER='cat'; $global:LASTEXITCODE=0; try {{ [Console]::Out.Write(\"$([char]27)]1337;barehand={nonce};start;$([Console]::CursorTop)$([char]7)\"); . '{path}' }} catch {{ $global:LASTEXITCODE=1; Write-Error -ErrorRecord $_ }}\r"
     )
 }
 
@@ -215,7 +234,7 @@ impl SharedShell for SharedTerminal {
         &self,
         command: &str,
         cancel: &CancelToken,
-        on_chunk: &mut dyn FnMut(&[u8]),
+        on_chunk: &mut dyn FnMut(SharedOutput<'_>),
     ) -> Result<ShellResult, ShellError> {
         // Waiting for another caller must not make cancellation unresponsive.
         let _run = loop {
@@ -267,7 +286,7 @@ impl SharedShell for SharedTerminal {
         self.write_command(script.path())?;
         let started = Instant::now();
         let mut filter = MarkerFilter::new(self.prefix());
-        let mut text = VtText::default();
+        let mut text: Option<Transcript> = None;
         let mut interrupted = false;
         let mut grace_until = None;
         loop {
@@ -283,14 +302,22 @@ impl SharedShell for SharedTerminal {
             }
             match rx.recv_timeout(Duration::from_millis(50)) {
                 Ok(chunk) => {
-                    if let Some(marker) = filter.push(&chunk, &mut |raw| text.push(raw, on_chunk)) {
+                    let marker = filter.push_until(
+                        &chunk,
+                        &mut |row, raw| {
+                            // Ignore the prompt and PSReadLine's (often repainted) script invocation.
+                            let Some(row) = row else { return };
+                            let size = self.pty.size();
+                            let capture = text.get_or_insert_with(|| Transcript::new(size, row));
+                            let (reset, history, screen) = capture.update(raw, size);
+                            on_chunk(SharedOutput { reset, history, screen });
+                        },
+                        false,
+                    );
+                    if let Some(marker) = marker {
                         self.ready.store(marker.ready, Ordering::Release);
+                        self.finish_output(text, on_chunk);
                         report_capture_loss(&rx, dropped_before)?;
-                        let typed = self.take_user_input();
-                        if !typed.trim().is_empty() {
-                            let note = format!("\n[person input during the call: {typed}]\n");
-                            on_chunk(note.as_bytes());
-                        }
                         return Ok(ShellResult {
                             exit_code: if interrupted { None } else { marker.exit_code },
                             killed: interrupted,
@@ -307,16 +334,12 @@ impl SharedShell for SharedTerminal {
             report_capture_loss(&rx, dropped_before)?;
         }
         report_capture_loss(&rx, dropped_before)?;
+        self.finish_output(text, on_chunk);
         if !interrupted {
             return Err(ShellError::Io {
                 path: PathBuf::from("<shared-terminal>"),
                 message: "the terminal closed without a completion marker; command completion is unknown".into(),
             });
-        }
-        let typed = self.take_user_input();
-        if !typed.trim().is_empty() {
-            let note = format!("\n[person input during the call: {typed}]\n");
-            on_chunk(note.as_bytes());
         }
         Ok(ShellResult {
             exit_code: None,
@@ -325,107 +348,6 @@ impl SharedShell for SharedTerminal {
             duration: started.elapsed(),
             output_bytes: filter.bytes,
         })
-    }
-}
-
-/// Remove terminal control sequences from the record while the live terminal keeps them.
-///
-/// The terminal is the person's coloured screen; the shell tool's result is the plain text of that
-/// screen. `clear` used to put its SGR/cursor sequences (and the colored prompt around them) into
-/// the conversation. The parser here mirrors the reference terminal's plain `text()`.
-#[derive(Default)]
-struct VtText {
-    state: VtState,
-    last_cr: bool,
-    clean: Vec<u8>,
-}
-
-#[derive(Default)]
-enum VtState {
-    #[default]
-    Ground,
-    Escape,
-    Csi,
-    Osc,
-    OscEscape,
-    String,
-    StringEscape,
-}
-
-impl VtText {
-    fn push(&mut self, raw: &[u8], on_chunk: &mut dyn FnMut(&[u8])) {
-        let clean = &mut self.clean;
-        clean.clear();
-        clean.reserve(raw.len());
-        for byte in raw {
-            match self.state {
-                VtState::Ground => match *byte {
-                    0x1b => {
-                        self.state = VtState::Escape;
-                        self.last_cr = false;
-                    }
-                    b'\r' => {
-                        clean.push(b'\n');
-                        self.last_cr = true;
-                    }
-                    b'\n' => {
-                        if self.last_cr {
-                            self.last_cr = false;
-                        } else {
-                            clean.push(b'\n');
-                        }
-                    }
-                    b'\t' => {
-                        clean.push(b'\t');
-                        self.last_cr = false;
-                    }
-                    byte if byte < 0x20 || byte == 0x7f => {
-                        self.last_cr = false;
-                    }
-                    byte => {
-                        clean.push(byte);
-                        self.last_cr = false;
-                    }
-                },
-                VtState::Escape => match *byte {
-                    b'[' => self.state = VtState::Csi,
-                    b']' => self.state = VtState::Osc,
-                    b'P' | b'X' | b'^' | b'_' => self.state = VtState::String,
-                    0x20..=0x2f => {}
-                    0x30..=0x7e => self.state = VtState::Ground,
-                    _ => self.state = VtState::Ground,
-                },
-                VtState::Csi => match *byte {
-                    0x40..=0x7e => self.state = VtState::Ground,
-                    0x1b => self.state = VtState::Escape,
-                    _ => {}
-                },
-                VtState::Osc => match *byte {
-                    0x07 => self.state = VtState::Ground,
-                    0x1b => self.state = VtState::OscEscape,
-                    _ => {}
-                },
-                VtState::OscEscape => match *byte {
-                    b'\\' => self.state = VtState::Ground,
-                    0x07 => self.state = VtState::Ground,
-                    0x1b => {}
-                    _ => self.state = VtState::Osc,
-                },
-                VtState::String => {
-                    if *byte == 0x1b {
-                        self.state = VtState::StringEscape;
-                    }
-                }
-                VtState::StringEscape => match *byte {
-                    b'\\' => self.state = VtState::Ground,
-                    0x1b => {}
-                    _ => self.state = VtState::String,
-                },
-            }
-        }
-        if !clean.is_empty() {
-            on_chunk(clean);
-        }
     }
 }
 
@@ -445,7 +367,7 @@ fn wait_for_armed(rx: &mut PtySubscription, prefix: Vec<u8>, cancel: &CancelToke
         }
         match rx.recv_timeout(Duration::from_millis(50)) {
             Ok(chunk) => {
-                if filter.push_until(&chunk, &mut |_| {}, true).is_some() {
+                if filter.push_until(&chunk, &mut |_, _| {}, true).is_some() {
                     return Ok(());
                 }
             }
@@ -465,6 +387,7 @@ struct MarkerFilter {
     prefix: Vec<u8>,
     pending: Vec<u8>,
     bytes: u64,
+    start_row: Option<u16>,
 }
 
 impl MarkerFilter {
@@ -473,16 +396,23 @@ impl MarkerFilter {
             prefix,
             pending: Vec::new(),
             bytes: 0,
+            start_row: None,
         }
     }
 
-    /// Feed a raw chunk. Returns the parsed marker when the prompt closes the run.
+    #[cfg(test)]
     fn push(&mut self, chunk: &[u8], on_chunk: &mut dyn FnMut(&[u8])) -> Option<Marker> {
-        self.push_until(chunk, on_chunk, false)
+        self.push_until(chunk, &mut |_, raw| on_chunk(raw), false)
     }
 
-    fn push_until(&mut self, chunk: &[u8], on_chunk: &mut dyn FnMut(&[u8]), armed_only: bool) -> Option<Marker> {
+    fn push_until(
+        &mut self,
+        chunk: &[u8],
+        on_chunk: &mut dyn FnMut(Option<u16>, &[u8]),
+        armed_only: bool,
+    ) -> Option<Marker> {
         self.pending.extend_from_slice(chunk);
+        let mut emit_from = 0;
         let mut search = 0;
         let mut emit_len = self.pending.len();
         let mut found = None;
@@ -493,8 +423,16 @@ impl MarkerFilter {
             // Never consume a later valid marker as part of a corrupt or overlong candidate.
             // Bound each scan and drain once, even when a chunk holds many false starts.
             if let Some(end) = after.iter().take(129).position(|byte| *byte == 0x07) {
-                if let Ok(payload) = std::str::from_utf8(&after[..end])
-                    && let Some(marker) = parse_payload(payload)
+                let Ok(payload) = std::str::from_utf8(&after[..end]) else {
+                    continue;
+                };
+                if let Some(row) = payload.strip_prefix("start;").and_then(|s| s.parse().ok()) {
+                    self.start_row = Some(row);
+                    search += end + 1;
+                    emit_from = search;
+                    continue;
+                }
+                if let Some(marker) = parse_payload(payload)
                     && (!armed_only || marker.ready)
                 {
                     emit_len = at;
@@ -509,9 +447,9 @@ impl MarkerFilter {
         if emit_len == self.pending.len() {
             emit_len -= longest_suffix_prefix(&self.pending, &self.prefix);
         }
-        if emit_len > 0 {
-            self.bytes += emit_len as u64;
-            on_chunk(&self.pending[..emit_len]);
+        if emit_len > emit_from {
+            self.bytes += (emit_len - emit_from) as u64;
+            on_chunk(self.start_row, &self.pending[emit_from..emit_len]);
         }
         if found.is_some() {
             self.pending.clear();
@@ -613,7 +551,7 @@ mod tests {
     fn startup_ignores_unarmed_prompts_without_losing_the_ready_marker_in_the_same_chunk() {
         let mut filter = MarkerFilter::new(b"marker;".to_vec());
         let marker = filter
-            .push_until(b"marker;0;1;0\x07setup marker;2;0;1\x07", &mut |_| {}, true)
+            .push_until(b"marker;0;1;0\x07setup marker;2;0;1\x07", &mut |_, _| {}, true)
             .unwrap();
         assert!(marker.ready);
         assert_eq!(marker.exit_code, Some(2));
@@ -638,19 +576,31 @@ mod tests {
     }
 
     #[test]
-    fn the_tool_text_drops_colour_cursor_and_clear_sequences() {
-        let mut text = VtText::default();
-        let mut out = Vec::new();
-        text.push(
-            b"\x1b[93mStart\x1b[0m\r\n\x1b[2J\x1b[?25l\x1b]0;title\x07tail",
-            &mut |bytes| out.extend_from_slice(bytes),
-        );
-        assert_eq!(String::from_utf8_lossy(&out), "Start\ntail");
-        let mut split = VtText::default();
-        let mut out = Vec::new();
-        split.push(b"a\x1b[9", &mut |bytes| out.extend_from_slice(bytes));
-        split.push(b"3mb", &mut |bytes| out.extend_from_slice(bytes));
-        assert_eq!(String::from_utf8_lossy(&out), "ab");
+    fn command_start_and_completion_can_share_a_packet_or_split_anywhere() {
+        let bytes = b"echo and prompt\x1b]my;start;17\x07out\x1b]my;0;1;1\x07PS>";
+        for split in 0..=bytes.len() {
+            let mut filter = MarkerFilter::new(b"\x1b]my;".to_vec());
+            let mut output = Vec::new();
+            let mut sink = |row, raw: &[u8]| {
+                if let Some(row) = row {
+                    assert_eq!(row, 17);
+                    output.extend_from_slice(raw);
+                }
+            };
+            let marker = filter
+                .push_until(&bytes[..split], &mut sink, false)
+                .or_else(|| filter.push_until(&bytes[split..], &mut sink, false))
+                .unwrap();
+            assert!(marker.ready);
+            assert_eq!(output, b"out");
+        }
+    }
+
+    fn collect(output: &mut Vec<u8>, chunk: SharedOutput<'_>) {
+        if chunk.reset {
+            output.clear();
+        }
+        output.extend_from_slice(chunk.history.as_bytes());
     }
 
     fn test_terminal() -> Option<SharedTerminal> {
@@ -670,7 +620,7 @@ mod tests {
             }
         });
         let mut output = Vec::new();
-        let result = bridge.run(command, &cancel, &mut |chunk| output.extend_from_slice(chunk));
+        let result = bridge.run(command, &cancel, &mut |chunk| collect(&mut output, chunk));
         let _ = done.send(());
         watchdog.join().unwrap();
         let result = result.expect("shared terminal run");
@@ -709,6 +659,27 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "device test: real PowerShell ConPTY cursor movement and clear"]
+    fn real_terminal_replaces_and_clears_its_own_lines() {
+        let bridge = test_terminal().unwrap();
+        let (_, text) = device_run(
+            &bridge,
+            r#"Write-Output 'keep';[Console]::Write('stale');Start-Sleep -Milliseconds 100;[Console]::Write("`r$([char]27)[2K");Write-Output 'ok'"#,
+        );
+        assert_eq!(text, "keep\nok");
+        let (_, text) = device_run(
+            &bridge,
+            "Write-Output 'one';Write-Output 'two';Start-Sleep -Milliseconds 100;[Console]::SetCursorPosition(0,[Console]::CursorTop-2);Write-Output 'new';Write-Output 'end'",
+        );
+        assert_eq!(text, "new\nend");
+        let (_, text) = device_run(
+            &bridge,
+            "1..70 | % {Write-Output 'before'};Start-Sleep -Milliseconds 100; Clear-Host; Write-Output 'after'",
+        );
+        assert_eq!(text, "after");
+    }
+
+    #[test]
     #[ignore = "device test: real PowerShell ConPTY unicode and long output"]
     fn unicode_and_long_output_keep_the_final_completion_marker() {
         let bridge = test_terminal().expect("PowerShell is installed");
@@ -730,14 +701,14 @@ mod tests {
         let cancel = CancelToken::new();
         let mut output = Vec::new();
         let result = bridge
-            .run(command, &cancel, &mut |chunk| output.extend_from_slice(chunk))
+            .run(command, &cancel, &mut |chunk| collect(&mut output, chunk))
             .expect("shared run");
         let text = String::from_utf8_lossy(&output);
         assert!(text.contains(expected), "{text:?}");
         assert_eq!(result.exit_code, Some(0), "{text:?}");
         let mut output = Vec::new();
         let result = bridge
-            .run(command, &cancel, &mut |chunk| output.extend_from_slice(chunk))
+            .run(command, &cancel, &mut |chunk| collect(&mut output, chunk))
             .expect("second shared run");
         let text = String::from_utf8_lossy(&output);
         assert!(text.contains(expected), "{text:?}");
@@ -751,7 +722,7 @@ mod tests {
     }
     #[test]
     fn submission_is_a_single_command_even_for_quoted_paths() {
-        let command = script_invocation(Path::new("C:/a'b/tool.ps1"));
+        let command = script_invocation(Path::new("C:/a'b/tool.ps1"), "7");
         assert!(command.contains(". 'C:/a''b/tool.ps1'"));
         assert!(command.contains("$env:GIT_PAGER='cat'"));
         assert_eq!(command.bytes().filter(|byte| *byte == b'\r').count(), 1);
@@ -829,7 +800,7 @@ mod tests {
         let mut output = Vec::new();
         let result = bridge
             .run("Write-Output 'recovered'", &CancelToken::new(), &mut |chunk| {
-                output.extend_from_slice(chunk)
+                collect(&mut output, chunk)
             })
             .unwrap();
         assert_eq!(result.exit_code, Some(0));

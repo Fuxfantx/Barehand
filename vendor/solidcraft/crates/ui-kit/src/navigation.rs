@@ -91,8 +91,18 @@ pub struct NavigationMetrics {
 impl NavigationMetrics {
     pub fn for_size(size: NavigationSize) -> Self {
         match size {
-            NavigationSize::Regular => Self { button: 32.0, icon: 18.0, radius: 10, button_radius: 7 },
-            NavigationSize::Compact => Self { button: 26.0, icon: 16.0, radius: 9, button_radius: 6 },
+            NavigationSize::Regular => Self {
+                button: 32.0,
+                icon: 18.0,
+                radius: 10,
+                button_radius: 7,
+            },
+            NavigationSize::Compact => Self {
+                button: 26.0,
+                icon: 16.0,
+                radius: 9,
+                button_radius: 6,
+            },
         }
     }
     pub fn height(self) -> f32 {
@@ -122,7 +132,13 @@ pub enum NavigationFill {
 }
 
 /// Actions never latch, and keyboard focus has its own outline rather than a fill.
-pub fn navigation_visual(kind: NavigationKind, active: bool, hovered: bool, pressed: bool, keyboard_focus: bool) -> (NavigationFill, bool) {
+pub fn navigation_visual(
+    kind: NavigationKind,
+    active: bool,
+    hovered: bool,
+    pressed: bool,
+    keyboard_focus: bool,
+) -> (NavigationFill, bool) {
     let fill = if pressed || (active && kind == NavigationKind::Menu) {
         NavigationFill::Press
     } else if active && matches!(kind, NavigationKind::Tool | NavigationKind::Toggle) {
@@ -155,7 +171,11 @@ pub fn navigation_ink(t: &Tokens, fill: NavigationFill) -> egui::Color32 {
     if fill != NavigationFill::Active {
         return t.form_ink;
     }
-    if solidcraft_theme::contrast_ratio(t.form_primary, t.selected_bg) >= NAV_ACTIVE_MIN_CONTRAST { t.form_primary } else { t.selected_ink }
+    if solidcraft_theme::contrast_ratio(t.form_primary, t.selected_bg) >= NAV_ACTIVE_MIN_CONTRAST {
+        t.form_primary
+    } else {
+        t.selected_ink
+    }
 }
 
 /// WCAG small-text contrast for an active slot's label on its selected fill.
@@ -176,17 +196,28 @@ pub fn navigation_button(ui: &mut Ui, rect: Rect, button: NavigationButton<'_>) 
 
 pub fn navigation_button_editable(ui: &mut Ui, rect: Rect, button: NavigationButton<'_>, editing: bool) -> Response {
     let t = Tokens::get();
-    let metrics = NavigationMetrics::for_size(if rect.height() < NavigationMetrics::for_size(NavigationSize::Regular).button {
-        NavigationSize::Compact
-    } else {
-        NavigationSize::Regular
-    });
-    let response = ui.interact(rect, ui.make_persistent_id(("nav_slot", button.id)), if editing { Sense::click_and_drag() } else { Sense::click() });
+    let metrics = NavigationMetrics::for_size(
+        if rect.height() < NavigationMetrics::for_size(NavigationSize::Regular).button {
+            NavigationSize::Compact
+        } else {
+            NavigationSize::Regular
+        },
+    );
+    let response = ui.interact(
+        rect,
+        ui.make_persistent_id(("nav_slot", button.id)),
+        if editing {
+            Sense::click_and_drag()
+        } else {
+            Sense::click()
+        },
+    );
     let pressed = response.is_pointer_button_down_on();
     if pressed || response.clicked_by(egui::PointerButton::Primary) {
         response.surrender_focus();
     }
-    let other_drag = ui.ctx().dragged_id().is_some_and(|id| id != response.id) || ui.ctx().drag_stopped_id().is_some_and(|id| id != response.id);
+    let other_drag = ui.ctx().dragged_id().is_some_and(|id| id != response.id)
+        || ui.ctx().drag_stopped_id().is_some_and(|id| id != response.id);
     let hovered = response.hovered() && !other_drag;
     let (mut fill, focus) = navigation_visual(button.kind, button.selected, hovered, pressed, response.has_focus());
     if fill == NavigationFill::Active && !editing && crate::navigation_bar::strong(button.id) {
@@ -198,13 +229,18 @@ pub fn navigation_button_editable(ui: &mut Ui, rect: Rect, button: NavigationBut
     if focus {
         ui.painter().rect_stroke(
             rect.expand(NAV_FOCUS_OFFSET + NAV_FOCUS_WIDTH),
-            metrics.button_radius.saturating_add((NAV_FOCUS_OFFSET + NAV_FOCUS_WIDTH) as u8),
+            metrics
+                .button_radius
+                .saturating_add((NAV_FOCUS_OFFSET + NAV_FOCUS_WIDTH) as u8),
             egui::Stroke::new(NAV_FOCUS_WIDTH, t.form_primary),
             egui::StrokeKind::Inside,
         );
     }
     let ink = navigation_ink(&t, fill);
-    let text = button.labels.then(|| ui.painter().layout_no_wrap(button.label.to_owned(), crate::type_face::medium(NAV_TEXT), ink));
+    let text = button.labels.then(|| {
+        ui.painter()
+            .layout_no_wrap(button.label.to_owned(), crate::type_face::medium(NAV_TEXT), ink)
+    });
     let mut x = if button.menu {
         rect.left() + NAV_MENU_LEFT + if editing { NAV_BORDER } else { 0.0 }
     } else {
@@ -212,18 +248,25 @@ pub fn navigation_button_editable(ui: &mut Ui, rect: Rect, button: NavigationBut
     };
     icons::paint_ink(
         ui.painter(),
-        Rect::from_center_size(pos2(x + metrics.icon / 2.0, rect.center().y), vec2(metrics.icon, metrics.icon)),
+        Rect::from_center_size(
+            pos2(x + metrics.icon / 2.0, rect.center().y),
+            vec2(metrics.icon, metrics.icon),
+        ),
         button.icon,
         ink,
     );
     x += metrics.icon;
     if let Some(text) = text {
         x += if button.menu { NAV_MENU_GAP } else { NAV_LABEL_GAP };
-        ui.painter().galley(pos2(x, rect.center().y - text.size().y / 2.0), text, ink);
+        ui.painter()
+            .galley(pos2(x, rect.center().y - text.size().y / 2.0), text, ink);
     }
     if button.menu {
         let chevron = Rect::from_center_size(
-            pos2(rect.right() - NAV_MENU_RIGHT - if editing { NAV_BORDER } else { 0.0 } - NAV_CHEVRON / 2.0, rect.center().y),
+            pos2(
+                rect.right() - NAV_MENU_RIGHT - if editing { NAV_BORDER } else { 0.0 } - NAV_CHEVRON / 2.0,
+                rect.center().y,
+            ),
             vec2(NAV_CHEVRON, NAV_CHEVRON),
         );
         icons::paint_ink_flipped(ui.painter(), chevron, "chevron", t.form_dim);
@@ -231,7 +274,8 @@ pub fn navigation_button_editable(ui: &mut Ui, rect: Rect, button: NavigationBut
     if hovered {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), button.selected, button.label));
+    response
+        .widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), button.selected, button.label));
     response
 }
 
@@ -246,11 +290,13 @@ pub fn navigation_separator(ui: &Ui, rect: Rect) {
 
 pub fn navigation_edit_outline(ui: &Ui, rect: Rect, hidden: bool, selected: bool) {
     let t = Tokens::get();
-    let metrics = NavigationMetrics::for_size(if rect.height() < NavigationMetrics::for_size(NavigationSize::Regular).button {
-        NavigationSize::Compact
-    } else {
-        NavigationSize::Regular
-    });
+    let metrics = NavigationMetrics::for_size(
+        if rect.height() < NavigationMetrics::for_size(NavigationSize::Regular).button {
+            NavigationSize::Compact
+        } else {
+            NavigationSize::Regular
+        },
+    );
     let mut painter = ui.painter().clone();
     if hidden {
         painter.multiply_opacity(NAV_HIDDEN_OPACITY);
@@ -265,7 +311,12 @@ pub fn navigation_edit_outline(ui: &Ui, rect: Rect, hidden: bool, selected: bool
         if let Some(first) = points.first().copied() {
             points.push(first);
         }
-        painter.extend(egui::Shape::dashed_line(&points, egui::Stroke::new(NAV_BORDER, t.control_border), t.space_4, t.space_3));
+        painter.extend(egui::Shape::dashed_line(
+            &points,
+            egui::Stroke::new(NAV_BORDER, t.control_border),
+            t.space_4,
+            t.space_3,
+        ));
     }
     if selected {
         painter.rect_stroke(
@@ -281,7 +332,11 @@ pub fn navigation_surface(ui: &Ui, rect: Rect, size: NavigationSize, editing: bo
     let t = Tokens::get();
     let frame = super::Container::new(ui.ctx(), super::Surface::Navigation)
         .frame(ui.ctx(), t.dialog_body, crate::frame::Side::Left)
-        .fill(if editing { t.dialog_body } else { t.dialog_body.gamma_multiply(0.97) })
+        .fill(if editing {
+            t.dialog_body
+        } else {
+            t.dialog_body.gamma_multiply(0.97)
+        })
         .stroke(egui::Stroke::new(NAV_BORDER, t.dialog_border))
         .corner_radius(NavigationMetrics::for_size(size).radius);
     super::Container::paint_frame(ui.painter(), frame, rect.shrink(NAV_BORDER));

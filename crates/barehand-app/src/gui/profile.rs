@@ -247,7 +247,11 @@ impl App {
             || !self.composer.is_empty()
             || !self.composer_attachments.is_empty()
             || !self.drafts.is_empty()
-            || !self.draft_files.pending.is_empty();
+            || !self.draft_files.pending.is_empty()
+            || self
+                .workers
+                .values()
+                .any(|worker| matches!(worker.unconfirmed, Some(Submitted::Draft(_))));
     }
 
     /// Snapshot the store plus the active composer without copying image bytes.
@@ -271,6 +275,19 @@ impl App {
                 .or_default()
                 .files
                 .splice(..0, files.iter().cloned());
+        }
+        // Pending direct input still belongs to this conversation until the agent commits it.
+        // Keep it out of the editable draft: the user may already be composing the next message.
+        for (key, worker) in &self.workers {
+            if let Some(Submitted::Draft(original)) = &worker.unconfirmed
+                && let Some(mut pending) = store_draft(&original.text, &original.attachments)
+            {
+                if let Some(later) = stored.remove(key) {
+                    append_draft_text(&mut pending.text, later.text);
+                    pending.files.extend(later.files);
+                }
+                stored.insert(key.clone(), pending);
+            }
         }
         stored
     }

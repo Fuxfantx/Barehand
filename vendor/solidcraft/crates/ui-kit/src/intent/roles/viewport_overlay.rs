@@ -5,19 +5,38 @@ use solidcraft_theme::Tokens;
 use solidcraft_ui_intent::{Node, NodeKind};
 
 pub fn note(painter: &Painter, rect: Rect, node: &Node) {
-    let NodeKind::Text { text, .. } = &node.kind else { return };
+    let NodeKind::Text { text, .. } = &node.kind else {
+        return;
+    };
     let t = Tokens::get();
     let text = resolve(text);
     match node.id.as_str() {
         "viewport_overlay/placement" => {
-            painter.text(pos2(rect.center().x, rect.bottom() - 24.0), Align2::CENTER_BOTTOM, text, FontId::proportional(t.font_button), t.error);
+            painter.text(
+                pos2(rect.center().x, rect.bottom() - 24.0),
+                Align2::CENTER_BOTTOM,
+                text,
+                FontId::proportional(t.font_button),
+                t.error,
+            );
         }
         "viewport_overlay/unavailable" => {
-            let galley = painter.layout(text, FontId::proportional(t.font_body), t.text, (rect.width() * 0.6).max(200.0));
+            let galley = painter.layout(
+                text,
+                FontId::proportional(t.font_body),
+                t.text,
+                (rect.width() * 0.6).max(200.0),
+            );
             painter.galley(rect.center() - galley.size() / 2.0, galley, t.text);
         }
         "viewport_overlay/preparing" => {
-            painter.text(rect.center(), Align2::CENTER_CENTER, text, FontId::proportional(t.font_body), t.text_dim);
+            painter.text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                text,
+                FontId::proportional(t.font_body),
+                t.text_dim,
+            );
         }
         _ => {}
     }
@@ -34,7 +53,9 @@ pub struct StatusControls {
 
 impl StatusControls {
     pub fn item(self, node: Node) -> Option<StatusItem> {
-        let NodeKind::StatusItem { label, value, .. } = node.kind else { return None };
+        let NodeKind::StatusItem { label, value, .. } = node.kind else {
+            return None;
+        };
         Some(StatusItem {
             id: self.id,
             kind: self.kind,

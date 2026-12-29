@@ -62,8 +62,13 @@ impl ResponsesState {
     /// Handle one event.
     pub(crate) fn handle(&mut self, event: &SseEvent, sink: &mut dyn StreamSink) -> Result<(), ProviderError> {
         let data = event.data.trim();
-        if data.is_empty() || data == "[DONE]" {
+        if data.is_empty() {
             return Ok(());
+        }
+        if data == "[DONE]" {
+            // Some gateways leave the connection open after this marker. It cannot
+            // substitute for a Responses terminal object or authorize partial tools.
+            return Err(Self::truncated());
         }
         let mut value = crate::event_json(crate::ApiStyle::Responses, event, data)?;
         let kind = value
@@ -81,9 +86,22 @@ impl ResponsesState {
                     sink.on_text(delta);
                 }
             }
-            "response.output_text.done" => {
+            "response.output_text.done" | "response.content_part.done" => {
+                let content = value.get("part").unwrap_or(&value);
+                if kind == "response.content_part.done" {
+                    match content.get("type").and_then(Value::as_str) {
+                        Some("output_text" | "text") => {}
+                        Some("refusal") => {
+                            if let Some(text) = content.get("refusal").and_then(Value::as_str) {
+                                self.append_refusal_done(text, sink);
+                            }
+                            return Ok(());
+                        }
+                        _ => return Ok(()),
+                    }
+                }
                 let part = self.text_part(&value);
-                if let Some(text) = value.get("text").and_then(Value::as_str) {
+                if let Some(text) = content.get("text").and_then(Value::as_str) {
                     let displayed = self.part_mut(part);
                     if let Some(suffix) = text.strip_prefix(displayed.as_str())
                         && !suffix.is_empty()
@@ -94,22 +112,31 @@ impl ResponsesState {
                 }
             }
             "response.refusal.delta" => {
-                if let Some(delta) = value.get("delta").and_then(Value::as_str) {
+                if let Some(delta) = value.get("delta").and_then(Value::as_str).filter(|s| !s.is_empty()) {
                     self.refusal.push_str(delta);
+                    sink.on_partial_output();
                 }
             }
             "response.refusal.done" => {
-                if self.refusal.is_empty()
-                    && let Some(text) = value.get("refusal").and_then(Value::as_str)
-                {
-                    self.refusal.push_str(text);
+                if let Some(text) = value.get("refusal").and_then(Value::as_str) {
+                    self.append_refusal_done(text, sink);
                 }
             }
-            "response.reasoning_summary_text.delta" | "response.reasoning_summary_text.done" => {
+            "response.reasoning_summary_text.delta"
+            | "response.reasoning_summary_text.done"
+            | "response.reasoning_summary_part.done" => {
                 self.summary.push(&value, kind.ends_with(".done"), sink);
             }
-            "response.reasoning_text.delta" => {
-                if let Some(delta) = value.get("delta").and_then(Value::as_str)
+            "response.reasoning_text.delta" | "response.reasoning.delta" | "response.reasoning_text.done" => {
+                let delta = if kind.ends_with(".done") {
+                    value
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .and_then(|text| text.strip_prefix(&self.reasoning))
+                } else {
+                    value.get("delta").and_then(Value::as_str)
+                };
+                if let Some(delta) = delta
                     && !delta.is_empty()
                 {
                     self.reasoning.push_str(delta);
@@ -122,11 +149,22 @@ impl ResponsesState {
                         Some("message") if kind == "response.output_item.done" => {
                             self.absorb_message_item(&value, item, sink);
                         }
+                        Some("reasoning") if kind == "response.output_item.done" => {
+                            let index = value.get("output_index").and_then(Value::as_u64).unwrap_or(0);
+                            if let Some(parts) = item.get("summary").and_then(Value::as_array) {
+                                for (i, part) in parts.iter().enumerate() {
+                                    self.summary.push_part((index, i as u64), part, true, sink);
+                                }
+                            }
+                        }
                         Some("message") => self.remember_message_item(&value, item),
                         Some("function_call") => {
                             let call = self.call_for_event(&value, item.get("id").and_then(Value::as_str))?;
                             apply_call_item(call, item);
                             announce(call, sink);
+                            if !call.announced && !call.arguments.is_empty() {
+                                sink.on_partial_output();
+                            }
                         }
                         _ => {}
                     }
@@ -147,11 +185,18 @@ impl ResponsesState {
                         call.arguments.clear();
                     }
                     call.arguments.push_str(text);
+                    if !text.is_empty() {
+                        sink.on_partial_output();
+                    }
                 }
             }
             "response.created" | "response.in_progress" => {
                 if let Some(usage) = value.get("response").and_then(|r| r.get("usage")) {
+                    let previous = self.usage.output_tokens;
                     usage::apply_chat(&mut self.usage, usage);
+                    if self.usage.output_tokens > previous {
+                        sink.on_output_tokens(self.usage.output_tokens);
+                    }
                 }
             }
             "response.completed" | "response.incomplete" | "response.done" => {
@@ -236,7 +281,7 @@ impl ResponsesState {
             self.append_message_done_text(output_index, &text, sink);
         }
         if !refusal.is_empty() {
-            self.append_refusal_done(&refusal);
+            self.append_refusal_done(&refusal, sink);
         }
     }
 
@@ -370,18 +415,12 @@ impl ResponsesState {
         rest
     }
 
-    fn append_refusal_done(&mut self, text: &str) {
-        if text.is_empty() {
-            return;
-        }
-        if self.refusal.is_empty() {
-            self.refusal.push_str(text);
-            return;
-        }
+    fn append_refusal_done(&mut self, text: &str, sink: &mut dyn StreamSink) {
         if let Some(suffix) = text.strip_prefix(&self.refusal)
             && !suffix.is_empty()
         {
             self.refusal.push_str(suffix);
+            sink.on_partial_output();
         }
     }
 
@@ -429,15 +468,17 @@ impl ResponsesState {
         Ok(call)
     }
 
+    fn truncated() -> ProviderError {
+        ProviderError::new(
+            ProviderErrorKind::Truncated,
+            "the provider closed the Responses stream before response.completed",
+        )
+        .retryable()
+    }
+
     /// Finalize; without a terminal event this is a retryable truncation.
     pub(crate) fn finish(mut self) -> Result<Completion, ProviderError> {
-        let Some(terminal) = self.terminal.take() else {
-            return Err(ProviderError::new(
-                ProviderErrorKind::Truncated,
-                "the provider closed the Responses stream before response.completed",
-            )
-            .retryable());
-        };
+        let terminal = self.terminal.take().ok_or_else(Self::truncated)?;
         if let Some(response) = self.final_response.take().filter(Value::is_object) {
             let parsed = parse_response_object(&response, self.usage, true)?;
             drop(response);
@@ -557,6 +598,18 @@ impl Summary {
     }
 
     fn push(&mut self, value: &Value, done: bool, sink: &mut dyn StreamSink) {
+        let part = (
+            value.get("output_index").and_then(Value::as_u64).unwrap_or(0),
+            value.get("summary_index").and_then(Value::as_u64).unwrap_or(0),
+        );
+        self.push_part(part, value.get("part").unwrap_or(value), done, sink);
+    }
+
+    fn push_part(&mut self, part: (u64, u64), value: &Value, done: bool, sink: &mut dyn StreamSink) {
+        // item.done includes earlier, already displayed parts of the same output.
+        if done && self.part.is_some_and(|current| part < current) {
+            return;
+        }
         let Some(text) = value
             .get(if done { "text" } else { "delta" })
             .and_then(Value::as_str)
@@ -564,10 +617,6 @@ impl Summary {
         else {
             return;
         };
-        let part = (
-            value.get("output_index").and_then(Value::as_u64).unwrap_or(0),
-            value.get("summary_index").and_then(Value::as_u64).unwrap_or(0),
-        );
         let previous_len = self.text.len();
         if self.part != Some(part) {
             self.begin_part();
@@ -1251,11 +1300,14 @@ mod tests {
         let mut sink = Summaries::default();
         for value in [
             json!({"type":"response.reasoning_text.delta", "delta":"raw fixture"}),
+            json!({"type":"response.reasoning_text.done", "text":"raw fixture"}),
             json!({"type":"response.reasoning_summary_text.delta", "output_index":0, "summary_index":0, "delta":"**First**"}),
             json!({"type":"response.reasoning_summary_text.done", "output_index":0, "summary_index":0, "text":"**First**"}),
             json!({"type":"response.reasoning_summary_text.delta", "output_index":0, "summary_index":1, "delta":"Check `"}),
             json!({"type":"response.reasoning_summary_text.done", "output_index":0, "summary_index":1, "text":"Check `code`."}),
-            json!({"type":"response.reasoning_summary_text.done", "output_index":1, "summary_index":0, "text":"Next item"}),
+            json!({"type":"response.output_item.done", "output_index":0, "item":{"type":"reasoning","summary":[{"text":"**First**"},{"text":"Check `code`."}]}}),
+            json!({"type":"response.reasoning_summary_part.done", "output_index":1, "summary_index":0, "part":{"text":"Next"}}),
+            json!({"type":"response.output_item.done", "output_index":1, "item":{"type":"reasoning","summary":[{"text":"Next item"}]}}),
             json!({"type":"response.completed", "response":{"status":"completed"}}),
         ] {
             state.handle(&event(value), &mut sink).unwrap();

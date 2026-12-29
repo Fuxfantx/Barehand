@@ -31,7 +31,12 @@ impl Test {
     fn new(kind: Value) -> Self {
         let ctx = context();
         ctx.enable_accesskit();
-        Self { ctx, state: Default::default(), queue: Default::default(), d: description(kind) }
+        Self {
+            ctx,
+            state: Default::default(),
+            queue: Default::default(),
+            d: description(kind),
+        }
     }
     fn frame(&mut self, events: Vec<egui::Event>) -> egui::FullOutput {
         self.frame_at_width(720.0, events)
@@ -50,8 +55,16 @@ impl Test {
         self.queue.drain().into_iter().map(|s| s.intent).collect()
     }
     fn focus(&mut self) {
-        self.state
-            .apply_effects(&self.ctx, &[(self.d.instance.clone(), Effect::FocusRequest { node: self.d.root.id.clone(), reason: FocusReason::Auto })]);
+        self.state.apply_effects(
+            &self.ctx,
+            &[(
+                self.d.instance.clone(),
+                Effect::FocusRequest {
+                    node: self.d.root.id.clone(),
+                    reason: FocusReason::Auto,
+                },
+            )],
+        );
         self.frame(vec![]);
         self.frame(vec![]);
     }
@@ -77,7 +90,10 @@ fn action_set_row_rects_follow_button_order_and_spacing() {
     let gap = solidcraft_theme::Tokens::get().space_4;
     for purpose in ["plain", "exit"] {
         for overflow in [false, true] {
-            let mut children = vec![json!({"id":"test/cancel","kind":action()}), json!({"id":"test/apply","kind":action()})];
+            let mut children = vec![
+                json!({"id":"test/cancel","kind":action()}),
+                json!({"id":"test/apply","kind":action()}),
+            ];
             if overflow {
                 children.push(json!({"id":"test/extra","kind":action(),"hints":{"priority":"overflow"}}));
             }
@@ -90,12 +106,21 @@ fn action_set_row_rects_follow_button_order_and_spacing() {
                     buttons.push(rect("intent:test"));
                 }
                 for (i, button) in buttons.iter().enumerate() {
-                    assert!(button.is_positive() && button.left() >= 0.0 && button.right() <= width, "{purpose} at {width}: {buttons:?}");
-                    assert!(buttons[i + 1..].iter().all(|other| !button.intersects(*other)), "{purpose} at {width}: {buttons:?}");
+                    assert!(
+                        button.is_positive() && button.left() >= 0.0 && button.right() <= width,
+                        "{purpose} at {width}: {buttons:?}"
+                    );
+                    assert!(
+                        buttons[i + 1..].iter().all(|other| !button.intersects(*other)),
+                        "{purpose} at {width}: {buttons:?}"
+                    );
                 }
                 for pair in buttons.windows(2) {
                     if pair[0].y_range().intersects(pair[1].y_range()) {
-                        assert!((pair[1].left() - pair[0].right() - gap).abs() <= 1.0, "{purpose} at {width}: {buttons:?}");
+                        assert!(
+                            (pair[1].left() - pair[0].right() - gap).abs() <= 1.0,
+                            "{purpose} at {width}: {buttons:?}"
+                        );
                     } else {
                         assert!(pair[0].bottom() < pair[1].top(), "{purpose} at {width}: {buttons:?}");
                     }
@@ -125,7 +150,10 @@ fn sections_keep_their_left_edge_after_exit_actions_and_modal_contents_are_inset
     let body = measured[&NodeId::new("test/body").unwrap()];
     let title = heading("Preview");
     let content = frame.shrink(solidcraft_theme::Tokens::get().space_12);
-    assert!(content.contains_rect(title) && content.contains_rect(body), "{frame:?}, {title:?}, {body:?}");
+    assert!(
+        content.contains_rect(title) && content.contains_rect(body),
+        "{frame:?}, {title:?}, {body:?}"
+    );
     test.frame(vec![]);
     let behind = solidcraft_ui_registry::rect_of("intent:test/a").unwrap().center();
     test.frame(pointer(behind, true));
@@ -143,9 +171,17 @@ fn status_line_only_activates_enabled_actions() {
     let sink = test.queue.sink(HostInstance::default());
     let frame = |events| {
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(720.0, 480.0));
-        raw_frame(&test.ctx, egui::RawInput { events, screen_rect: Some(screen), ..Default::default() }, |ui| {
-            roles::status_line::show(ui, &test.d, &sink, &|_, _| None);
-        });
+        raw_frame(
+            &test.ctx,
+            egui::RawInput {
+                events,
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                roles::status_line::show(ui, &test.d, &sink, &|_, _| None);
+            },
+        );
     };
     frame(vec![]);
     for id in ["test/disabled", "test/enabled"] {
@@ -165,19 +201,34 @@ fn action_click_and_accessible_name() {
     test.frame(vec![]);
     let output = test.frame(vec![]);
     let tree = output.platform_output.accesskit_update.unwrap();
-    assert!(tree.nodes.iter().any(|(_, n)| n.role() == egui::accesskit::Role::Button && n.label() == Some("Apply this change")));
+    assert!(
+        tree.nodes
+            .iter()
+            .any(|(_, n)| n.role() == egui::accesskit::Role::Button && n.label() == Some("Apply this change"))
+    );
     let center = solidcraft_ui_registry::rect_of("intent:test").unwrap().center();
     test.frame(pointer(center, true));
     test.frame(pointer(center, false));
     let activated: Vec<_> = test.intents().into_iter().filter(|i| i.act == Act::Activate).collect();
-    assert_eq!(activated, vec![Intent { node: test.d.root.id.clone(), instance: test.d.instance.clone(), act: Act::Activate, phase: Phase::Commit }]);
+    assert_eq!(
+        activated,
+        vec![Intent {
+            node: test.d.root.id.clone(),
+            instance: test.d.instance.clone(),
+            act: Act::Activate,
+            phase: Phase::Commit
+        }]
+    );
 }
 
 #[test]
 fn translated_and_user_labels_share_one_stable_action_identity() {
     let mut test = Test::new(action());
     if let NodeKind::Action(a) = &mut test.d.root.kind {
-        a.label = Text::Msg { id: MessageId("ui.cancel".into()), args: Default::default() };
+        a.label = Text::Msg {
+            id: MessageId("ui.cancel".into()),
+            args: Default::default(),
+        };
     }
     let name = |output: &egui::FullOutput, title: &str| {
         output
@@ -212,14 +263,23 @@ fn open_menu(test: &mut Test, trigger: &str) {
 
 #[test]
 fn disabling_a_collection_row_closes_its_badge_menu() {
-    let mut test = Test::new(json!({"collection":{"shape":"list","columns":[],"selection_actions":[],"total_rows":1,
+    let mut test = Test::new(
+        json!({"collection":{"shape":"list","columns":[],"selection_actions":[],"total_rows":1,
         "window":{"start":0,"rows":[{"id":"test/row","depth":0,"label":{"user":"Row"},"selected":false,"availability":"enabled",
-            "cells":[],"badges":[{"id":"test/row/menu","kind":{"menu":{"label":{"user":"Options"},"children":[{"id":"test/row/menu/apply","kind":action()}]}}}]}]}}}));
+            "cells":[],"badges":[{"id":"test/row/menu","kind":{"menu":{"label":{"user":"Options"},"children":[{"id":"test/row/menu/apply","kind":action()}]}}}]}]}}}),
+    );
     open_menu(&mut test, "intent:test/row/menu");
     let apply = NodeId::new("test/row/menu/apply").unwrap();
-    let pos = test.ctx.read_response(test.state.modules[&test.d.module].widgets[&apply]).unwrap().rect.center();
+    let pos = test
+        .ctx
+        .read_response(test.state.modules[&test.d.module].widgets[&apply])
+        .unwrap()
+        .rect
+        .center();
     test.frame(pointer(pos, true));
-    let NodeKind::Collection(list) = &mut test.d.root.kind else { panic!("collection fixture") };
+    let NodeKind::Collection(list) = &mut test.d.root.kind else {
+        panic!("collection fixture")
+    };
     list.window.rows[0].availability = Availability::Disabled(Text::User("Locked".into()));
     test.frame(pointer(pos, false));
     let state = &test.state.modules[&test.d.module];
@@ -230,9 +290,9 @@ fn disabling_a_collection_row_closes_its_badge_menu() {
 
 #[test]
 fn a_gallery_command_inside_two_submenus_can_be_activated() {
-    let menu =
-        json!({"id":"test/family/menu","kind":{"menu":{"label":{"user":"Tools"},"children":[{"id":"test/family/menu/apply","kind":action()}]}}});
-    let family = json!({"id":"test/family","kind":{"group":{"purpose":"section","label":{"user":"Family"},"children":[menu]}}});
+    let menu = json!({"id":"test/family/menu","kind":{"menu":{"label":{"user":"Tools"},"children":[{"id":"test/family/menu/apply","kind":action()}]}}});
+    let family =
+        json!({"id":"test/family","kind":{"group":{"purpose":"section","label":{"user":"Family"},"children":[menu]}}});
     let mut test = Test::new(json!({"action_set":{"purpose":"gallery","children":[family]}}));
     open_menu(&mut test, "intent:test");
     for _ in 0..2 {
@@ -241,7 +301,11 @@ fn a_gallery_command_inside_two_submenus_can_be_activated() {
         test.frame(vec![]);
     }
     test.frame(key(egui::Key::Enter));
-    assert!(test.intents().iter().any(|i| i.node.as_str() == "test/family/menu/apply" && i.act == Act::Activate));
+    assert!(
+        test.intents()
+            .iter()
+            .any(|i| i.node.as_str() == "test/family/menu/apply" && i.act == Act::Activate)
+    );
 }
 
 #[test]
@@ -256,7 +320,12 @@ fn replacing_a_focused_subject_isolates_its_draft_and_keyboard_input() {
     test.intents();
     test.d.instance.instance += 1;
     test.text("7");
-    assert!(!test.state.modules[&test.d.module].widgets.values().any(|id| *id == editor));
+    assert!(
+        !test.state.modules[&test.d.module]
+            .widgets
+            .values()
+            .any(|id| *id == editor)
+    );
     assert!(!test.state.modules[&test.d.module].edits.contains_key(&test.d.root.id));
     assert!(!test.intents().iter().any(|i| matches!(i.act, Act::Set(_) | Act::Focus)));
 }
@@ -265,17 +334,25 @@ fn replacing_a_focused_subject_isolates_its_draft_and_keyboard_input() {
 fn disabled_fields_retain_focus_requests_only_for_the_requesting_instance() {
     for replace in [false, true] {
         let mut test = Test::new(number("on_submit"));
-        let NodeKind::Value(v) = &mut test.d.root.kind else { panic!("value fixture") };
+        let NodeKind::Value(v) = &mut test.d.root.kind else {
+            panic!("value fixture")
+        };
         v.availability = Availability::Disabled(Text::User("Locked".into()));
         test.focus();
         assert!(test.ctx.memory(|m| m.focused()).is_none());
         if replace {
             test.d.instance.instance += 1;
         }
-        let NodeKind::Value(v) = &mut test.d.root.kind else { panic!("value fixture") };
+        let NodeKind::Value(v) = &mut test.d.root.kind else {
+            panic!("value fixture")
+        };
         v.availability = Availability::Enabled;
         test.frame(vec![]);
-        assert_eq!(test.ctx.memory(|m| m.has_focus(widget_id(&test.d.instance, &test.d.root.id))), !replace);
+        assert_eq!(
+            test.ctx
+                .memory(|m| m.has_focus(widget_id(&test.d.instance, &test.d.root.id))),
+            !replace
+        );
     }
 }
 
@@ -292,13 +369,27 @@ fn disabled_slider_release_cancels_only_a_live_preview() {
         let preview = policy == "on_release";
         assert_eq!(test.intents().iter().any(|i| i.phase == Phase::Live), preview);
         assert!(test.state.modules[&test.d.module].drags.contains_key(&test.d.root.id));
-        let NodeKind::Value(v) = &mut test.d.root.kind else { panic!("value fixture") };
+        let NodeKind::Value(v) = &mut test.d.root.kind else {
+            panic!("value fixture")
+        };
         v.availability = Availability::Disabled(Text::User("Locked".into()));
         test.frame(vec![]);
         test.frame(pointer(to, false));
         assert!(test.state.modules[&test.d.module].drags.is_empty());
-        let sets: Vec<_> = test.intents().into_iter().filter(|i| matches!(i.act, Act::Set(_))).map(|i| (i.act, i.phase)).collect();
-        assert_eq!(sets, if preview { vec![(Act::Set(ValueData::Number(1.0)), Phase::Cancel)] } else { vec![] });
+        let sets: Vec<_> = test
+            .intents()
+            .into_iter()
+            .filter(|i| matches!(i.act, Act::Set(_)))
+            .map(|i| (i.act, i.phase))
+            .collect();
+        assert_eq!(
+            sets,
+            if preview {
+                vec![(Act::Set(ValueData::Number(1.0)), Phase::Cancel)]
+            } else {
+                vec![]
+            }
+        );
     }
 }
 
@@ -315,13 +406,20 @@ fn forward_tab_wraps_before_a_control_drawn_after_the_modal() {
     raw_frame(&test.ctx, Default::default(), |_| {});
     test.ctx.memory_mut(|m| m.request_focus(last));
     let sink = test.queue.sink(HostInstance::default());
-    raw_frame(&test.ctx, egui::RawInput { events: key(egui::Key::Tab), ..Default::default() }, |ui| {
-        present(ui, &test.d, &mut test.state, &sink);
-        assert!(ui.memory(|m| m.allows_interaction(ui.layer_id())));
-        let sibling = ui.button("Background");
-        assert!(!sibling.has_focus());
-        assert_eq!(ui.memory(|m| m.focused()), Some(first));
-    });
+    raw_frame(
+        &test.ctx,
+        egui::RawInput {
+            events: key(egui::Key::Tab),
+            ..Default::default()
+        },
+        |ui| {
+            present(ui, &test.d, &mut test.state, &sink);
+            assert!(ui.memory(|m| m.allows_interaction(ui.layer_id())));
+            let sibling = ui.button("Background");
+            assert!(!sibling.has_focus());
+            assert_eq!(ui.memory(|m| m.focused()), Some(first));
+        },
+    );
 }
 
 #[test]
@@ -337,22 +435,45 @@ fn menu_rows_route_to_the_action_and_the_embedded_editor() {
         test.frame(vec![]);
     }
     let field = NodeId::new("test/depth").unwrap();
-    test.state.apply_effects(&test.ctx, &[(test.d.instance.clone(), Effect::FocusRequest { node: field.clone(), reason: FocusReason::User })]);
+    test.state.apply_effects(
+        &test.ctx,
+        &[(
+            test.d.instance.clone(),
+            Effect::FocusRequest {
+                node: field.clone(),
+                reason: FocusReason::User,
+            },
+        )],
+    );
     test.frame(vec![]);
     test.text("3");
     assert!(test.intents().iter().any(|i| i.node == field && i.phase == Phase::Live));
     let button = solidcraft_ui_registry::rect_of("intent:test/apply").unwrap().center();
     test.frame(pointer(button, true));
     test.frame(pointer(button, false));
-    assert!(test.intents().iter().any(|i| i.node.as_str() == "test/apply" && i.act == Act::Activate));
+    assert!(
+        test.intents()
+            .iter()
+            .any(|i| i.node.as_str() == "test/apply" && i.act == Act::Activate)
+    );
 }
 
 #[test]
 fn auto_focus_targets_the_requested_editor_and_reports_focus() {
-    let mut test =
-        Test::new(json!({"focus_scope":{"children":[{"id":"test/a","kind":number("on_change")},{"id":"test/b","kind":number("on_change")}]}}));
+    let mut test = Test::new(
+        json!({"focus_scope":{"children":[{"id":"test/a","kind":number("on_change")},{"id":"test/b","kind":number("on_change")}]}}),
+    );
     let id = NodeId::new("test/b").unwrap();
-    test.state.apply_effects(&test.ctx, &[(test.d.instance.clone(), Effect::FocusRequest { node: id.clone(), reason: FocusReason::Auto })]);
+    test.state.apply_effects(
+        &test.ctx,
+        &[(
+            test.d.instance.clone(),
+            Effect::FocusRequest {
+                node: id.clone(),
+                reason: FocusReason::Auto,
+            },
+        )],
+    );
     test.frame(vec![]);
     assert_eq!(test.ctx.memory(|m| m.focused()), Some(widget_id(&test.d.instance, &id)));
     assert!(test.intents().iter().any(|i| i.node == id && i.act == Act::Focus));
@@ -365,9 +486,16 @@ fn number_edit_live_then_enter_commits() {
     test.text("2");
     let typed = test.draft().parse().unwrap();
     let live = test.intents();
-    assert!(live.iter().any(|i| i.phase == Phase::Live && i.act == Act::Set(ValueData::Number(typed))));
+    assert!(
+        live.iter()
+            .any(|i| i.phase == Phase::Live && i.act == Act::Set(ValueData::Number(typed)))
+    );
     test.frame(key(egui::Key::Enter));
-    assert!(test.intents().iter().any(|i| i.phase == Phase::Commit && i.act == Act::Set(ValueData::Number(typed))));
+    assert!(
+        test.intents()
+            .iter()
+            .any(|i| i.phase == Phase::Commit && i.act == Act::Set(ValueData::Number(typed)))
+    );
 }
 
 #[test]
@@ -377,7 +505,11 @@ fn escape_cancels_the_edit_without_submitting() {
     test.text("4");
     assert!(!test.intents().iter().any(|i| matches!(i.act, Act::Set(_))));
     test.frame(key(egui::Key::Escape));
-    let sets: Vec<_> = test.intents().into_iter().filter(|i| matches!(i.act, Act::Set(_))).collect();
+    let sets: Vec<_> = test
+        .intents()
+        .into_iter()
+        .filter(|i| matches!(i.act, Act::Set(_)))
+        .collect();
     assert_eq!(sets.len(), 1);
     assert_eq!(sets[0].phase, Phase::Cancel);
     assert_eq!(test.draft(), "1");
@@ -400,7 +532,10 @@ fn revision_controls_focused_draft_replacement() {
     }
     test.frame(vec![]);
     assert_eq!(test.draft(), "98");
-    assert!(test.ctx.memory(|m| m.has_focus(widget_id(&test.d.instance, &test.d.root.id))));
+    assert!(
+        test.ctx
+            .memory(|m| m.has_focus(widget_id(&test.d.instance, &test.d.root.id)))
+    );
 }
 
 #[test]
@@ -409,7 +544,12 @@ fn hover_and_scroll_over_stepped_sliders_post_no_intents() {
     test.d.root.hints.continuous = Some(Continuous(true));
     for value in [0.6, 0.623] {
         if let NodeKind::Value(v) = &mut test.d.root.kind {
-            v.ty = ValueType::Number { unit: None, min: Some(0.0), max: Some(1.0), step: Some(0.05) };
+            v.ty = ValueType::Number {
+                unit: None,
+                min: Some(0.0),
+                max: Some(1.0),
+                step: Some(0.05),
+            };
             v.value = ValueData::Number(value);
         }
         let mut positions = Vec::new();
@@ -438,7 +578,10 @@ fn hover_and_scroll_over_stepped_sliders_post_no_intents() {
                 positions.push(area.state.clamped_offset().y);
             });
         }
-        assert!(positions.windows(2).any(|p| p[0] != p[1]), "the test must actually scroll");
+        assert!(
+            positions.windows(2).any(|p| p[0] != p[1]),
+            "the test must actually scroll"
+        );
         assert!(test.intents().is_empty(), "idle slider changed {value}");
     }
 }
@@ -453,7 +596,11 @@ fn idle_angle_matches_the_kit_angle_field_and_keeps_exact_radians_on_blur() {
         let mut degrees = 0.5_f64.to_degrees();
         crate::angle_field(ui, &mut degrees);
     });
-    let expected = text_shapes(&reference).find(|s| s.galley.text().contains("28.")).unwrap().galley.text();
+    let expected = text_shapes(&reference)
+        .find(|s| s.galley.text().contains("28."))
+        .unwrap()
+        .galley
+        .text();
     assert!(!expected.contains("28.64788975654116"));
     let output = test.frame(vec![]);
     assert!(text_shapes(&output).any(|s| s.galley.text() == expected));
@@ -461,16 +608,25 @@ fn idle_angle_matches_the_kit_angle_field_and_keeps_exact_radians_on_blur() {
     test.frame(pointer(pos, true));
     test.frame(pointer(pos, false));
     test.frame(vec![]);
-    assert!(test.ctx.memory(|m| m.has_focus(widget_id(&test.d.instance, &test.d.root.id))));
+    assert!(
+        test.ctx
+            .memory(|m| m.has_focus(widget_id(&test.d.instance, &test.d.root.id)))
+    );
     test.frame(key(egui::Key::Enter));
-    assert!(test.intents().iter().any(|i| i.phase == Phase::Commit && i.act == Act::Set(ValueData::Angle(0.5))));
+    assert!(
+        test.intents()
+            .iter()
+            .any(|i| i.phase == Phase::Commit && i.act == Act::Set(ValueData::Angle(0.5)))
+    );
 }
 
 #[test]
 fn text_and_search_use_proportional_type_and_expressions_use_monospace() {
-    for (ty, family) in
-        [("text", egui::FontFamily::Proportional), ("search", egui::FontFamily::Proportional), ("expression", egui::FontFamily::Monospace)]
-    {
+    for (ty, family) in [
+        ("text", egui::FontFamily::Proportional),
+        ("search", egui::FontFamily::Proportional),
+        ("expression", egui::FontFamily::Monospace),
+    ] {
         let mut kind = number("on_change");
         kind["value"]["ty"] = json!(ty);
         kind["value"]["value"] = json!({(ty):"Bracket A"});
@@ -483,10 +639,15 @@ fn text_and_search_use_proportional_type_and_expressions_use_monospace() {
 
 #[test]
 fn notice_fills_the_form_width_and_insets_its_message() {
-    let mut test = Test::new(json!({"notice":{"severity":"info","text":{"user":"The preview is ready."},"actions":[],"lifetime":"persistent"}}));
+    let mut test = Test::new(
+        json!({"notice":{"severity":"info","text":{"user":"The preview is ready."},"actions":[],"lifetime":"persistent"}}),
+    );
     let output = test.frame(vec![]);
     let band = test.state.modules[&test.d.module].measured[&test.d.root.id];
-    let message = text_shapes(&output).find(|s| s.galley.text() == "The preview is ready.").unwrap().visual_bounding_rect();
+    let message = text_shapes(&output)
+        .find(|s| s.galley.text() == "The preview is ready.")
+        .unwrap()
+        .visual_bounding_rect();
     assert!(band.width() >= 700.0 && band.contains_rect(message));
     assert!(message.left() > band.left() && message.top() > band.top());
 }
@@ -503,7 +664,11 @@ fn reference_picks_precede_clear_and_fit_in_the_control_row() {
     assert!(pick.is_positive() && clear.is_positive() && pick.right() <= clear.left() && clear.right() <= 720.0);
     test.frame(pointer(clear.center(), true));
     test.frame(pointer(clear.center(), false));
-    assert!(test.intents().iter().any(|i| i.act == Act::Set(ValueData::Reference(Vec::new()))));
+    assert!(
+        test.intents()
+            .iter()
+            .any(|i| i.act == Act::Set(ValueData::Reference(Vec::new())))
+    );
 }
 
 #[test]
@@ -516,9 +681,18 @@ fn slider_releases_the_last_live_value_even_without_a_snapshot_update() {
     let to = egui::pos2(rect.left() + rect.width() * 0.7, rect.center().y);
     test.frame(pointer(from, true));
     test.frame(vec![egui::Event::PointerMoved(to)]);
-    let live = test.intents().into_iter().rfind(|i| i.phase == Phase::Live).unwrap().act;
+    let live = test
+        .intents()
+        .into_iter()
+        .rfind(|i| i.phase == Phase::Live)
+        .unwrap()
+        .act;
     test.frame(pointer(to, false));
-    let commits: Vec<_> = test.intents().into_iter().filter(|i| i.phase == Phase::Commit && matches!(i.act, Act::Set(_))).collect();
+    let commits: Vec<_> = test
+        .intents()
+        .into_iter()
+        .filter(|i| i.phase == Phase::Commit && matches!(i.act, Act::Set(_)))
+        .collect();
     assert_eq!(commits.len(), 1);
     assert_eq!(commits[0].act, live);
 }
@@ -533,11 +707,22 @@ fn a_slider_hidden_mid_drag_commits_its_last_live_value() {
     let to = egui::pos2(rect.left() + rect.width() * 0.7, rect.center().y);
     test.frame(pointer(from, true));
     test.frame(vec![egui::Event::PointerMoved(to)]);
-    let live = test.intents().into_iter().rfind(|i| i.phase == Phase::Live).unwrap().act;
-    let NodeKind::Value(value) = &mut test.d.root.kind else { panic!("value fixture") };
+    let live = test
+        .intents()
+        .into_iter()
+        .rfind(|i| i.phase == Phase::Live)
+        .unwrap()
+        .act;
+    let NodeKind::Value(value) = &mut test.d.root.kind else {
+        panic!("value fixture")
+    };
     value.availability = Availability::Hidden;
     test.frame(vec![]);
-    let commits: Vec<_> = test.intents().into_iter().filter(|i| i.phase == Phase::Commit && matches!(i.act, Act::Set(_))).collect();
+    let commits: Vec<_> = test
+        .intents()
+        .into_iter()
+        .filter(|i| i.phase == Phase::Commit && matches!(i.act, Act::Set(_)))
+        .collect();
     assert_eq!(commits.len(), 1);
     assert_eq!(commits[0].act, live);
 }
@@ -546,12 +731,21 @@ fn a_slider_hidden_mid_drag_commits_its_last_live_value() {
 fn drafts_accept_the_kits_number_spellings_exactly() {
     let ctx = context();
     let value = |ty: Value, data: Value| -> ValueNode {
-        serde_json::from_value(json!({"label":null,"ty":ty,"value":data,"revision":0,"availability":"enabled","commit":"on_submit"})).unwrap()
+        serde_json::from_value(
+            json!({"label":null,"ty":ty,"value":data,"revision":0,"availability":"enabled","commit":"on_submit"}),
+        )
+        .unwrap()
     };
     let integer = value(json!({"integer":{"min":null,"max":null}}), json!({"integer":0}));
-    assert_eq!(values::parse(&ctx, &integer, "\u{2212}12"), Some(ValueData::Integer(-12)));
+    assert_eq!(
+        values::parse(&ctx, &integer, "\u{2212}12"),
+        Some(ValueData::Integer(-12))
+    );
     assert_eq!(values::parse(&ctx, &integer, "1 000"), Some(ValueData::Integer(1000)));
-    assert_eq!(values::parse(&ctx, &integer, "9007199254740993"), Some(ValueData::Integer(9_007_199_254_740_993)));
+    assert_eq!(
+        values::parse(&ctx, &integer, "9007199254740993"),
+        Some(ValueData::Integer(9_007_199_254_740_993))
+    );
     assert_eq!(values::parse(&ctx, &integer, "1.5"), None);
     let length = value(json!("length"), json!({"length":0.0}));
     assert_eq!(values::parse(&ctx, &length, "2,5"), Some(ValueData::Length(2.5)));
@@ -560,7 +754,10 @@ fn drafts_accept_the_kits_number_spellings_exactly() {
 #[test]
 fn reversed_bounds_given_straight_to_present_draw_the_plain_editor() {
     // `present` takes descriptions that skipped validation; the kit's ranged widgets panic on them.
-    for (ty, value) in [(json!({"integer":{"min":5,"max":1}}), json!({"integer":3})), (json!({"number":{"min":5,"max":1}}), json!({"number":3}))] {
+    for (ty, value) in [
+        (json!({"integer":{"min":5,"max":1}}), json!({"integer":3})),
+        (json!({"number":{"min":5,"max":1}}), json!({"number":3})),
+    ] {
         for continuous in [false, true] {
             let mut test = Test::new(
                 json!({"value":{"label":{"user":"Count"},"ty":ty,"value":value,"revision":0,"availability":"enabled","commit":"on_submit"}}),
@@ -575,17 +772,31 @@ fn reversed_bounds_given_straight_to_present_draw_the_plain_editor() {
 
 #[test]
 fn blur_submits_the_focused_field() {
-    let mut test =
-        Test::new(json!({"focus_scope":{"children":[{"id":"test/depth","kind":number("on_submit")},{"id":"test/apply","kind":action()}]}}));
+    let mut test = Test::new(
+        json!({"focus_scope":{"children":[{"id":"test/depth","kind":number("on_submit")},{"id":"test/apply","kind":action()}]}}),
+    );
     let depth = NodeId::new("test/depth").unwrap();
-    test.state.apply_effects(&test.ctx, &[(test.d.instance.clone(), Effect::FocusRequest { node: depth.clone(), reason: FocusReason::User })]);
+    test.state.apply_effects(
+        &test.ctx,
+        &[(
+            test.d.instance.clone(),
+            Effect::FocusRequest {
+                node: depth.clone(),
+                reason: FocusReason::User,
+            },
+        )],
+    );
     test.frame(vec![]);
     test.text("5");
     let control = solidcraft_ui_registry::rect_of("intent:test/apply").unwrap().center();
     test.frame(pointer(control, true));
     test.frame(pointer(control, false));
     test.frame(vec![]);
-    assert!(test.intents().iter().any(|i| i.node == depth && i.phase == Phase::Commit && matches!(i.act, Act::Set(ValueData::Number(_)))));
+    assert!(
+        test.intents()
+            .iter()
+            .any(|i| i.node == depth && i.phase == Phase::Commit && matches!(i.act, Act::Set(ValueData::Number(_))))
+    );
 }
 
 #[test]
@@ -624,24 +835,46 @@ fn every_kind_presents_and_canvas_draws_its_fallback() {
 #[test]
 fn collection_measures_only_supplied_rows_and_reserves_the_full_height() {
     let rows: Vec<_> = (250..280).map(|i| json!({"id":format!("test/row:{i}"),"depth":0,"label":{"user":i.to_string()},"selected":false,"availability":"enabled","badges":[],"cells":[]})).collect();
-    let mut test =
-        Test::new(json!({"collection":{"shape":"list","columns":[],"selection_actions":[],"total_rows":10000,"window":{"start":250,"rows":rows}}}));
+    let mut test = Test::new(
+        json!({"collection":{"shape":"list","columns":[],"selection_actions":[],"total_rows":10000,"window":{"start":250,"rows":rows}}}),
+    );
     let offset = 250.0 * crate::TREE_ROW_HEIGHT;
-    test.state.module(&test.d.module, 17).0.scroll.insert(test.d.root.id.clone(), offset);
+    test.state
+        .module(&test.d.module, 17)
+        .0
+        .scroll
+        .insert(test.d.root.id.clone(), offset);
     test.frame(vec![]);
     let output = test.frame(vec![]);
     let visible = test.state.visible_rows(&test.d.module, &test.d.root.id).unwrap();
-    assert!(visible.contains(&250) && !visible.contains(&200) && !visible.contains(&500), "{visible:?}");
+    assert!(
+        visible.contains(&250) && !visible.contains(&200) && !visible.contains(&500),
+        "{visible:?}"
+    );
     let access = output.platform_output.accesskit_update.unwrap();
-    assert_eq!(access.nodes.iter().filter(|(_, n)| n.role() == egui::accesskit::Role::ListItem).count(), 30);
+    assert_eq!(
+        access
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.role() == egui::accesskit::Role::ListItem)
+            .count(),
+        30
+    );
     let state = &test.state.modules[&test.d.module];
     assert_eq!(state.measured.len(), 31);
     assert!(state.measured.contains_key(&NodeId::new("test/row:279").unwrap()));
     assert_eq!(state.scroll[&test.d.root.id], offset);
-    test.state.module(&test.d.module, 17).0.scroll.insert(test.d.root.id.clone(), 1_000_000.0);
+    test.state
+        .module(&test.d.module, 17)
+        .0
+        .scroll
+        .insert(test.d.root.id.clone(), 1_000_000.0);
     test.frame(vec![]);
     let end = test.state.modules[&test.d.module].scroll[&test.d.root.id];
-    assert!((10_000.0 * crate::TREE_ROW_HEIGHT - 1200.0..=10_000.0 * crate::TREE_ROW_HEIGHT).contains(&end), "{end}");
+    assert!(
+        (10_000.0 * crate::TREE_ROW_HEIGHT - 1200.0..=10_000.0 * crate::TREE_ROW_HEIGHT).contains(&end),
+        "{end}"
+    );
 }
 
 #[test]
@@ -653,7 +886,10 @@ fn legacy_plain_text_fields_keep_their_monospace_font() {
     });
     for label in ["regular", "scrollable", "reserved"] {
         let drawn = text_shapes(&output).find(|s| s.galley.text() == label).unwrap();
-        assert_eq!(drawn.galley.job.sections[0].format.font_id.family, egui::FontFamily::Monospace);
+        assert_eq!(
+            drawn.galley.job.sections[0].format.font_id.family,
+            egui::FontFamily::Monospace
+        );
     }
 }
 
@@ -667,7 +903,11 @@ fn large_explicit_numeric_edit_survives_submission() {
     test.replace_text("2000000000000001");
     assert_eq!(test.draft(), "2000000000000001");
     test.frame(key(egui::Key::Enter));
-    assert!(test.intents().iter().any(|i| i.phase == Phase::Commit && i.act == Act::Set(ValueData::Number(2000000000000001.0))));
+    assert!(
+        test.intents()
+            .iter()
+            .any(|i| i.phase == Phase::Commit && i.act == Act::Set(ValueData::Number(2000000000000001.0)))
+    );
 }
 
 #[test]
@@ -679,7 +919,15 @@ fn continuous_fields_with_one_bound_use_the_numeric_editor() {
         let mut test = Test::new(kind);
         test.d.root.hints.continuous = Some(Continuous(true));
         let output = test.frame(vec![]);
-        assert!(output.platform_output.accesskit_update.unwrap().nodes.iter().any(|(_, n)| n.role() == egui::accesskit::Role::SpinButton));
+        assert!(
+            output
+                .platform_output
+                .accesskit_update
+                .unwrap()
+                .nodes
+                .iter()
+                .any(|(_, n)| n.role() == egui::accesskit::Role::SpinButton)
+        );
     }
 }
 
@@ -695,7 +943,13 @@ fn on_submit_slider_only_sends_the_released_value() {
     test.frame(vec![egui::Event::PointerMoved(to)]);
     assert!(!test.intents().iter().any(|i| matches!(i.act, Act::Set(_))));
     test.frame(pointer(to, false));
-    assert_eq!(test.intents().iter().filter(|i| i.phase == Phase::Commit && matches!(i.act, Act::Set(ValueData::Number(x)) if x > 1.0)).count(), 1);
+    assert_eq!(
+        test.intents()
+            .iter()
+            .filter(|i| i.phase == Phase::Commit && matches!(i.act, Act::Set(ValueData::Number(x)) if x > 1.0))
+            .count(),
+        1
+    );
 }
 
 #[test]
@@ -708,7 +962,10 @@ fn tabs_and_steps_skip_hidden_children() {
         ]}}));
         let output = test.frame(vec![]);
         assert!(!text_shapes(&output).any(|s| s.galley.text().contains("Apply this change")));
-        assert_eq!(test.state.modules[&test.d.module].pages[&test.d.root.id].as_str(), "test/visible");
+        assert_eq!(
+            test.state.modules[&test.d.module].pages[&test.d.root.id].as_str(),
+            "test/visible"
+        );
     }
 }
 
@@ -719,26 +976,50 @@ fn leaving_a_tab_finalizes_its_draft_once() {
             {"id":"test/depth","kind":number("on_submit")},{"id":"test/action","kind":action()}
         ]}}));
         let depth = NodeId::new("test/depth").unwrap();
-        test.state.apply_effects(&test.ctx, &[(test.d.instance.clone(), Effect::FocusRequest { node: depth.clone(), reason: FocusReason::User })]);
+        test.state.apply_effects(
+            &test.ctx,
+            &[(
+                test.d.instance.clone(),
+                Effect::FocusRequest {
+                    node: depth.clone(),
+                    reason: FocusReason::User,
+                },
+            )],
+        );
         test.frame(vec![]);
         test.frame(vec![]);
         test.replace_text(input);
-        test.state.modules.get_mut(&test.d.module).unwrap().pages.insert(test.d.root.id.clone(), NodeId::new("test/action").unwrap());
+        test.state
+            .modules
+            .get_mut(&test.d.module)
+            .unwrap()
+            .pages
+            .insert(test.d.root.id.clone(), NodeId::new("test/action").unwrap());
         test.frame(vec![]);
         test.frame(vec![]);
-        let sets: Vec<_> = test.intents().into_iter().filter(|i| matches!(i.act, Act::Set(_))).collect();
+        let sets: Vec<_> = test
+            .intents()
+            .into_iter()
+            .filter(|i| matches!(i.act, Act::Set(_)))
+            .collect();
         assert_eq!(sets.len(), 1);
-        assert_eq!((sets[0].phase, &sets[0].act), (phase, &Act::Set(ValueData::Number(value))));
+        assert_eq!(
+            (sets[0].phase, &sets[0].act),
+            (phase, &Act::Set(ValueData::Number(value)))
+        );
     }
 }
 
 #[test]
 fn gallery_choice_popup_accepts_an_option_outside_the_parent_menu() {
-    let options: Vec<_> = (0..6).map(|id| json!({"id":id.to_string(),"label":{"user":format!("Option {id}")},"availability":"enabled"})).collect();
+    let options: Vec<_> = (0..6)
+        .map(|id| json!({"id":id.to_string(),"label":{"user":format!("Option {id}")},"availability":"enabled"}))
+        .collect();
     let mut choice = number("on_submit");
     choice["value"]["ty"] = json!({"choice":{"options":options,"cardinality":"one"}});
     choice["value"]["value"] = json!({"choice":["0"]});
-    let mut test = Test::new(json!({"action_set":{"purpose":"gallery","children":[{"id":"test/choice","kind":choice}]}}));
+    let mut test =
+        Test::new(json!({"action_set":{"purpose":"gallery","children":[{"id":"test/choice","kind":choice}]}}));
     test.frame(vec![]);
     let trigger = solidcraft_ui_registry::rect_of("intent:test").unwrap().center();
     test.frame(pointer(trigger, true));
@@ -758,7 +1039,11 @@ fn gallery_choice_popup_accepts_an_option_outside_the_parent_menu() {
     test.frame(pointer(option, true));
     assert!(test.state.modules[&test.d.module].open_menus.contains(&test.d.root.id));
     test.frame(pointer(option, false));
-    assert!(test.intents().iter().any(|i| i.node == id && i.phase == Phase::Commit && i.act == Act::Set(ValueData::Choice(vec!["5".into()]))));
+    assert!(
+        test.intents().iter().any(|i| i.node == id
+            && i.phase == Phase::Commit
+            && i.act == Act::Set(ValueData::Choice(vec!["5".into()])))
+    );
     let outside = egui::pos2(710.0, 1190.0);
     test.frame(pointer(outside, true));
     assert!(!test.state.modules[&test.d.module].open_menus.contains(&test.d.root.id));
@@ -784,18 +1069,29 @@ fn arrow_navigation_reaches_the_menu_numeric_editor() {
     test.frame(key(egui::Key::Enter));
     assert!(test.state.modules[&test.d.module].open_menus.contains(&test.d.root.id));
     let depth = NodeId::new("test/depth").unwrap();
-    assert!(test.intents().iter().any(|i| i.node == depth && i.phase == Phase::Commit && i.act == Act::Set(ValueData::Number(7.0))));
+    assert!(
+        test.intents()
+            .iter()
+            .any(|i| i.node == depth && i.phase == Phase::Commit && i.act == Act::Set(ValueData::Number(7.0)))
+    );
 }
 
 #[test]
 fn the_host_can_supply_the_visible_table_window_after_scrolling() {
-    let mut test =
-        Test::new(json!({"collection":{"shape":"table","columns":[],"selection_actions":[],"total_rows":10000,"window":{"start":0,"rows":[]}}}));
-    test.state.module(&test.d.module, 17).0.scroll.insert(test.d.root.id.clone(), 500.0 * crate::table_row_height());
+    let mut test = Test::new(
+        json!({"collection":{"shape":"table","columns":[],"selection_actions":[],"total_rows":10000,"window":{"start":0,"rows":[]}}}),
+    );
+    test.state
+        .module(&test.d.module, 17)
+        .0
+        .scroll
+        .insert(test.d.root.id.clone(), 500.0 * crate::table_row_height());
     test.frame(vec![]);
     let wanted = test.state.visible_rows(&test.d.module, &test.d.root.id).unwrap();
     assert!(wanted.contains(&500) && wanted.start > 400, "{wanted:?}");
-    let NodeKind::Collection(c) = &mut test.d.root.kind else { unreachable!() };
+    let NodeKind::Collection(c) = &mut test.d.root.kind else {
+        unreachable!()
+    };
     c.window.start = wanted.start;
     c.window.rows = wanted.clone().map(|i| serde_json::from_value(json!({"id":format!("test/row:{i}"),"depth":0,"label":{"user":i.to_string()},"selected":false,"availability":"enabled","badges":[],"cells":[]})).unwrap()).collect();
     test.frame(vec![]);

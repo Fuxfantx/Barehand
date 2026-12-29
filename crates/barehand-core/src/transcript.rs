@@ -417,12 +417,16 @@ pub fn sync_system_prompt(
     transcript_path: &Path,
     context_size: &str,
     input_type: InputType,
+    progress_updates: bool,
 ) -> bool {
     let path = std::path::absolute(transcript_path)
         .unwrap_or_else(|_| transcript_path.to_path_buf())
         .to_string_lossy()
         .into_owned();
-    let desired = expand_prompt_for(&path, context_size, input_type);
+    let mut desired = expand_prompt_for(&path, context_size, input_type);
+    if progress_updates {
+        desired.push_str("\n\nFor work that takes several steps, give the user brief progress updates in their language before using tools and at meaningful milestones. Focus on findings or blockers, not a narration of routine actions.");
+    }
     // Preserve the first prompt's position. Compact later duplicates in one
     // pass; removing each in turn shifts a long transcript quadratically.
     let mut first = None;
@@ -1169,7 +1173,19 @@ mod tests {
     }
 
     fn sync(items: &mut Vec<Value>, context: &str, input_type: InputType) -> bool {
-        sync_system_prompt(items, Path::new(r"C:\x\transcript.json"), context, input_type)
+        sync_system_prompt(items, Path::new(r"C:\x\transcript.json"), context, input_type, false)
+    }
+
+    #[test]
+    fn progress_is_a_reversible_part_of_the_one_managed_prompt() {
+        let mut items = Vec::new();
+        let path = Path::new("log");
+        for enabled in [false, true, false] {
+            assert!(sync_system_prompt(&mut items, path, "128K", InputType::Text, enabled));
+            assert_eq!(items.len(), 1);
+            assert_eq!(system_prompt(&items).unwrap().contains("progress updates"), enabled);
+            assert!(!sync_system_prompt(&mut items, path, "128K", InputType::Text, enabled));
+        }
     }
 
     #[test]

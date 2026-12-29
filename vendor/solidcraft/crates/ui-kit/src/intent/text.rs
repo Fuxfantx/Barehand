@@ -27,9 +27,10 @@ pub(super) fn label(node: &Node) -> String {
         NodeKind::Group { label, .. } | NodeKind::ActionSet { label, .. } => label.as_ref(),
         NodeKind::Modal { title, .. } => Some(title),
         NodeKind::Text { text, .. } | NodeKind::Notice { text, .. } => Some(text),
-        NodeKind::Readout { label, .. } | NodeKind::Progress { label, .. } | NodeKind::Menu { label, .. } | NodeKind::StatusItem { label, .. } => {
-            Some(label)
-        }
+        NodeKind::Readout { label, .. }
+        | NodeKind::Progress { label, .. }
+        | NodeKind::Menu { label, .. }
+        | NodeKind::StatusItem { label, .. } => Some(label),
         NodeKind::Action(action) => Some(&action.label),
         NodeKind::Value(value) => value.label.as_ref(),
         NodeKind::Deferred { placeholder, .. } => placeholder.as_ref(),
@@ -47,7 +48,11 @@ pub(super) fn availability(node: &Node) -> &Availability {
 }
 
 pub(super) fn reason(state: &Availability) -> Option<String> {
-    if let Availability::Disabled(text) = state { Some(resolve(text)) } else { None }
+    if let Availability::Disabled(text) = state {
+        Some(resolve(text))
+    } else {
+        None
+    }
 }
 
 pub(super) fn tone(severity: Severity) -> crate::StatusTone {

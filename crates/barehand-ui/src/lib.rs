@@ -3,12 +3,12 @@
 
 pub mod brand;
 mod brand_anim;
-pub mod brand_motion;
 mod brand_data;
+pub mod brand_motion;
 pub mod fonts;
 pub mod icons;
-pub mod motion;
 mod icons_data;
+pub mod motion;
 mod provider_data;
 mod provider_images;
 pub mod theme;

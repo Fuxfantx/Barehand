@@ -7,72 +7,74 @@ use barehand_core::config::Language;
 use barehand_ui::fonts;
 use barehand_ui::icons::IconCache;
 use barehand_ui::theme::{self, Palette};
-use barehand_ui::widgets::{self, ButtonKind, layout_text, truncated_line};
+use barehand_ui::widgets::{self, ButtonKind, layout_text};
 use egui::{FontId, Id, Pos2, Rect, Sense, Ui, Vec2};
 
-/// Draw a failed turn's receipt: red mark, soft secondary text, and a quiet `Try again` button
-/// beside the text when there is room. Returns `true` when `Try again` was clicked.
-pub(crate) fn draw_failed_turn(
+const PAD_X: f32 = 12.0;
+const PAD_Y: f32 = 9.0;
+const ICON: f32 = 16.0;
+const GAP: f32 = 8.0;
+const ACTION_H: f32 = 26.0;
+const ACTION_GAP: f32 = 12.0;
+
+#[derive(Clone, Copy)]
+pub(super) enum Status {
+    Failed(Option<(Id, Language)>),
+    Retrying,
+}
+
+/// The icon, message and inline action share a single midline. On smaller surfaces
+/// give the message the whole text column and put the action in its own row.
+pub(super) fn draw(
     ui: &mut Ui,
     icons: &mut IconCache,
-    id: Id,
+    status: Status,
     text: &str,
-    retry: Option<Language>,
     width: f32,
     palette: Palette,
 ) -> bool {
-    // Text starts after the 23 px icon gutter and keeps an 8 px right margin.
-    let inner_w = (width - 23.0 - 8.0).max(1.0);
+    let (accent, tint, ink, action) = match status {
+        Status::Failed(action) => (palette.red, 0.09, palette.soft, action),
+        Status::Retrying => (palette.amber, 0.13, palette.ink, None),
+    };
     let font = FontId::new(12.5, fonts::regular());
-    let line_h = 20.0;
-    let button = retry.map(|language| {
+    let inner = (width - 2.0 * PAD_X).max(1.0);
+    let column = (inner - ICON - GAP).max(1.0);
+    let button = action.map(|(id, language)| {
         let label = t(language, "Try again", "重试");
-        let width = truncated_line(ui.ctx(), label, font.clone(), palette.soft, inner_w)
-            .size()
-            .x
-            + 18.0;
-        (label, width.min(inner_w), language)
+        let width = widgets::button_label_width(ui.ctx(), label, font.clone()).min(inner);
+        (id, language, label, width)
     });
-    let btn_w = button.map_or(0.0, |(_, width, _)| width + 12.0);
-    let beside = button.is_some() && inner_w >= btn_w + 140.0;
-    let text_wrap = if beside { (inner_w - btn_w).max(40.0) } else { inner_w };
-    let galley = layout_text(ui.ctx(), text, font.clone(), palette.soft, text_wrap, Some(line_h));
-    let body_h = galley.size().y.max(line_h);
-    // Beside the text the row is at least the button's height so its hit rect stays inside the
-    // receipt; below the text it adds one button row plus the same 6 px gap the receipt pads with.
-    let block_h = if beside { body_h.max(26.0) } else { body_h };
-    let extra_below = if button.is_some() && !beside { 26.0 + 6.0 } else { 0.0 };
-    let height = block_h + extra_below + 6.0;
+    let action_w = button.map_or(0.0, |(_, _, _, w)| w + ACTION_GAP);
+    let stacked = button.is_some() && column < action_w + 140.0;
+    let wrap = if stacked { column } else { column - action_w };
+    let galley = layout_text(ui.ctx(), text, font.clone(), ink, wrap, Some(20.0));
+    let mut row_h = galley.size().y.max(20.0);
+    if button.is_some() && !stacked {
+        row_h = row_h.max(ACTION_H);
+    }
+    let height = 2.0 * PAD_Y + row_h + if stacked { GAP + ACTION_H } else { 0.0 };
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
-    let painter = ui.painter().clone();
-    painter.rect_filled(
-        rect.expand2(Vec2::new(0.0, 4.0)),
-        theme::ROW_RADIUS,
-        palette.bg.lerp_to_gamma(palette.red, 0.09),
-    );
-    let text_top = rect.top() + (block_h - body_h) * 0.5;
-    icons.paint(
-        ui.ctx(),
-        &painter,
-        "alert",
-        Rect::from_center_size(Pos2::new(rect.left() + 7.5, text_top + line_h * 0.5), Vec2::splat(15.0)),
-        palette.red,
-    );
-    let text_x = rect.left() + 23.0;
-    let _ = super::selectable::galley(
-        ui,
-        Rect::from_min_size(Pos2::new(text_x, text_top), Vec2::new(text_wrap, body_h)),
-        galley,
-    );
-    let Some((label, button_width, language)) = button else {
+    let painter = ui.painter();
+    painter.rect_filled(rect, theme::ROW_RADIUS, palette.bg.lerp_to_gamma(accent, tint));
+    let mid = rect.top() + PAD_Y + row_h * 0.5;
+    let icon = Rect::from_center_size(Pos2::new(rect.left() + PAD_X + ICON * 0.5, mid), Vec2::splat(ICON));
+    icons.paint_optical(ui.ctx(), painter, "alert", icon, accent);
+    let text_x = icon.right() + GAP;
+    let cell = Rect::from_min_size(Pos2::new(text_x, rect.top() + PAD_Y), Vec2::new(wrap, row_h));
+    let pos = widgets::ink_centered_top(&galley, text_x, mid);
+    let _ = super::selectable::galley_in_cell(ui, cell, pos, galley);
+
+    let Some((id, language, label, button_width)) = button else {
         return false;
     };
-    let button_pos = if beside {
-        Pos2::new(text_x + text_wrap + 12.0, rect.top() + (block_h - 26.0) * 0.5)
+    let right_aligned = rect.right() - PAD_X - button_width;
+    let button_pos = if stacked {
+        Pos2::new(text_x.min(right_aligned), cell.bottom() + GAP)
     } else {
-        Pos2::new(text_x, rect.top() + block_h + 6.0)
+        Pos2::new(right_aligned, mid - ACTION_H * 0.5)
     };
-    let rect = Rect::from_min_size(button_pos, Vec2::new(button_width, 26.0));
+    let rect = Rect::from_min_size(button_pos, Vec2::new(button_width, ACTION_H));
     let response = ui.interact(rect, id.with("again"), Sense::click());
     widgets::paint_button_label(ui, rect, &response, label, font, ButtonKind::Secondary, palette);
     response
@@ -83,38 +85,6 @@ pub(crate) fn draw_failed_turn(
         ))
         .on_hover_cursor(egui::CursorIcon::PointingHand)
         .clicked()
-}
-
-/// Draw an in-flight provider retry as an amber-tinted notice without a side bar.
-pub(crate) fn draw_retry_status(ui: &mut Ui, icons: &mut IconCache, text: &str, width: f32, palette: Palette) {
-    let inner_w = (width - 36.0).max(20.0);
-    let galley = layout_text(
-        ui.ctx(),
-        text,
-        FontId::new(12.5, fonts::regular()),
-        palette.ink,
-        inner_w,
-        Some(20.0),
-    );
-    let body_h = galley.size().y.max(20.0);
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, body_h + 18.0), Sense::hover());
-    let painter = ui.painter().clone();
-    painter.rect_filled(rect, theme::ROW_RADIUS, palette.bg.lerp_to_gamma(palette.amber, 0.13));
-    icons.paint(
-        ui.ctx(),
-        &painter,
-        "alert",
-        Rect::from_center_size(Pos2::new(rect.left() + 19.5, rect.top() + 19.0), Vec2::splat(15.0)),
-        palette.amber,
-    );
-    let _ = super::selectable::galley(
-        ui,
-        Rect::from_min_size(
-            Pos2::new(rect.left() + 36.0, rect.top() + 9.0),
-            Vec2::new(inner_w, body_h),
-        ),
-        galley,
-    );
 }
 
 #[cfg(test)]
@@ -145,12 +115,11 @@ mod tests {
             let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
                 ui.set_width(width);
                 let top = ui.cursor().min;
-                let clicked = draw_failed_turn(
+                let clicked = draw(
                     ui,
                     &mut icons,
-                    Id::unique("failed-turn-test"),
+                    Status::Failed(Some((Id::unique("failed-turn-test"), Language::English))),
                     "The turn failed.",
-                    Some(Language::English),
                     width,
                     palette,
                 );
@@ -162,6 +131,15 @@ mod tests {
                 .into_iter()
                 .find(|(rect, _, _)| (rect.height() - 26.0).abs() < 0.01)
                 .unwrap_or_else(|| panic!("no 26 px Try again button at width {width}"));
+            if width >= 160.0 {
+                assert!(
+                    output.shapes.iter().any(|shape| matches!(&shape.shape,
+                        Shape::Text(text) if text.galley.text() == "Try again" && !text.galley.elided
+                            && button.0.expand(0.5).contains_rect(text.galley.rect.translate(text.pos.to_vec2()))
+                    )),
+                    "incomplete Try again label at {width}"
+                );
+            }
             assert_eq!(button.1.nw, 7, "a 26 px button takes the shared 7 px radius");
             assert!(
                 button.0.top() >= receipt.top() - 0.01 && button.0.bottom() <= receipt.bottom() + 0.01,
@@ -177,6 +155,62 @@ mod tests {
     }
 
     #[test]
+    fn alert_message_and_inline_action_share_the_visible_ink_axis() {
+        let ctx = egui::Context::default();
+        fonts::install(&ctx);
+        let mut icons = IconCache::new();
+        let palette = Palette::light();
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            ctx.set_pixels_per_point(scale);
+            for (status, info) in [
+                (Status::Retrying, "连接异常 — retrying in 3s"),
+                (
+                    Status::Failed(Some((Id::unique("en"), Language::English))),
+                    "Error: 无法连接 gRPC",
+                ),
+                (
+                    Status::Failed(Some((Id::unique("zh"), Language::Chinese))),
+                    "请求超时 HTTP 504\nTry again 稍后重试",
+                ),
+            ] {
+                let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    draw(ui, &mut icons, status, info, 520.0, palette);
+                });
+                output.textures_delta.clear();
+                let axis = output
+                    .shapes
+                    .iter()
+                    .find_map(|shape| match &shape.shape {
+                        Shape::Mesh(mesh) => Some(mesh.calc_bounds().center().y),
+                        _ => None,
+                    })
+                    .expect("alert SVG");
+                let mut labels = 0;
+                for shape in &output.shapes {
+                    if let Shape::Text(text) = &shape.shape {
+                        let center = text.pos.y + text.galley.mesh_bounds.center().y;
+                        assert!(
+                            (center - axis).abs() < 0.01,
+                            "{scale}x {:?}: {center} vs {axis}",
+                            text.galley.text()
+                        );
+                        labels += 1;
+                    }
+                }
+                let button = painted_rects(&output.shapes)
+                    .into_iter()
+                    .find(|(rect, _, _)| (rect.height() - ACTION_H).abs() < 0.01);
+                if matches!(status, Status::Failed(_)) {
+                    assert!((button.unwrap().0.center().y - axis).abs() < 0.01);
+                    assert_eq!(labels, 2);
+                } else {
+                    assert_eq!(labels, 1);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn the_retry_notice_uses_the_shared_row_radius() {
         let ctx = egui::Context::default();
         fonts::install(&ctx);
@@ -184,7 +218,7 @@ mod tests {
         let mut icons = IconCache::new();
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
             ui.set_width(300.0);
-            draw_retry_status(ui, &mut icons, "Retrying in 5 s", 300.0, palette);
+            draw(ui, &mut icons, Status::Retrying, "Retrying in 5 s", 300.0, palette);
         });
         output.textures_delta.clear();
         let tint = palette.bg.lerp_to_gamma(palette.amber, 0.13);

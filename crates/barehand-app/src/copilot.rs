@@ -8,9 +8,9 @@
 
 use std::sync::Arc;
 
+use crate::connections::sign_in_reply as send;
 use barehand_core::CancelToken;
 use barehand_http::{HttpRequest, Transport};
-use crate::connections::sign_in_reply as send;
 use serde_json::Value;
 
 /// Copilot's public editor OAuth client id, the same for every user.
@@ -79,10 +79,7 @@ fn json(body: &str) -> Result<Value, String> {
 }
 
 /// Step one: ask GitHub for a device code.
-pub fn request_device_code(
-    transport: &dyn Transport,
-    cancel: &CancelToken,
-) -> Result<DeviceCode, String> {
+pub fn request_device_code(transport: &dyn Transport, cancel: &CancelToken) -> Result<DeviceCode, String> {
     let body = serde_json::json!({"client_id": CLIENT_ID, "scope": SCOPE}).to_string();
     let request = HttpRequest::post_json(DEVICE_CODE_URL, body.into_bytes())
         .header("Accept", "application/json")
@@ -111,7 +108,11 @@ pub fn request_device_code(
             .and_then(Value::as_str)
             .unwrap_or(VERIFICATION_URI)
             .to_owned(),
-        expires_in: value.get("expires_in").and_then(Value::as_u64).unwrap_or(900).min(86_400),
+        expires_in: value
+            .get("expires_in")
+            .and_then(Value::as_u64)
+            .unwrap_or(900)
+            .min(86_400),
         interval: value.get("interval").and_then(Value::as_u64).unwrap_or(5),
     })
 }
@@ -154,11 +155,7 @@ pub fn poll_access_token(
 }
 
 /// Step three: exchange the GitHub token for a Copilot API token.
-pub fn exchange(
-    transport: &dyn Transport,
-    cancel: &CancelToken,
-    github_token: &str,
-) -> Result<CopilotSession, String> {
+pub fn exchange(transport: &dyn Transport, cancel: &CancelToken, github_token: &str) -> Result<CopilotSession, String> {
     let request = HttpRequest::get(EXCHANGE_URL)
         .header("Accept", "application/json")
         .header("Authorization", format!("token {github_token}"))
@@ -176,10 +173,7 @@ pub fn exchange(
         .get("token")
         .and_then(Value::as_str)
         .ok_or("the Copilot token reply had no `token`")?;
-    let expires_at = value
-        .get("expires_at")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
+    let expires_at = value.get("expires_at").and_then(Value::as_u64).unwrap_or(0);
     let api = value
         .get("endpoints")
         .and_then(|endpoints| endpoints.get("api"))
@@ -199,10 +193,7 @@ pub fn api_headers() -> Vec<(String, String)> {
     vec![
         ("Copilot-Integration-Id".into(), INTEGRATION_ID.into()),
         ("Editor-Version".into(), EDITOR_VERSION.into()),
-        (
-            "User-Agent".into(),
-            "GitHubCopilotChat/0.26.0".into(),
-        ),
+        ("User-Agent".into(), "GitHubCopilotChat/0.26.0".into()),
     ]
 }
 
@@ -276,7 +267,6 @@ mod tests {
     use super::*;
     use crate::test_support::ScriptedTransport;
 
-
     fn cancel() -> CancelToken {
         CancelToken::new()
     }
@@ -312,8 +302,14 @@ mod tests {
             interval: 5,
         };
         let cancel = cancel();
-        assert_eq!(poll_access_token(&transport, &cancel, &audience).unwrap(), Poll::Pending);
-        assert_eq!(poll_access_token(&transport, &cancel, &audience).unwrap(), Poll::SlowDown);
+        assert_eq!(
+            poll_access_token(&transport, &cancel, &audience).unwrap(),
+            Poll::Pending
+        );
+        assert_eq!(
+            poll_access_token(&transport, &cancel, &audience).unwrap(),
+            Poll::SlowDown
+        );
         assert_eq!(
             poll_access_token(&transport, &cancel, &audience).unwrap(),
             Poll::Token {
@@ -343,7 +339,10 @@ mod tests {
             interval: 5,
         };
         let cancel = cancel();
-        assert_eq!(poll_access_token(&transport, &cancel, &audience).unwrap(), Poll::Expired);
+        assert_eq!(
+            poll_access_token(&transport, &cancel, &audience).unwrap(),
+            Poll::Expired
+        );
         assert_eq!(poll_access_token(&transport, &cancel, &audience).unwrap(), Poll::Denied);
         assert!(poll_access_token(&transport, &cancel, &audience).is_err());
     }
@@ -388,13 +387,7 @@ mod tests {
         let mut seen_code: Option<String> = None;
         let mut sleep_calls = 0usize;
         let mut announce = |code: &DeviceCode| seen_code = Some(code.user_code.clone());
-        let session = sign_in(
-            &transport,
-            &cancel,
-            &mut announce,
-            &mut |_| sleep_calls += 1,
-        )
-        .expect("sign in");
+        let session = sign_in(&transport, &cancel, &mut announce, &mut |_| sleep_calls += 1).expect("sign in");
         assert_eq!(session.token, "tid_abc");
         assert_eq!(seen_code.as_deref(), Some("WXYZ-9876"));
         assert_eq!(sleep_calls, 1, "one wait after the pending poll");

@@ -31,16 +31,30 @@ pub struct ChoiceOption {
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum ValueType {
     Bool,
-    Number { unit: Option<String>, min: Option<f64>, max: Option<f64>, step: Option<f64> },
-    Integer { min: Option<i64>, max: Option<i64> },
+    Number {
+        unit: Option<String>,
+        min: Option<f64>,
+        max: Option<f64>,
+        step: Option<f64>,
+    },
+    Integer {
+        min: Option<i64>,
+        max: Option<i64>,
+    },
     Length,
     Angle,
     Expression,
     Text,
     Search,
     Color,
-    Choice { options: Vec<ChoiceOption>, cardinality: Cardinality },
-    Reference { filter: Vec<String>, multiplicity: Cardinality },
+    Choice {
+        options: Vec<ChoiceOption>,
+        cardinality: Cardinality,
+    },
+    Reference {
+        filter: Vec<String>,
+        multiplicity: Cardinality,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]

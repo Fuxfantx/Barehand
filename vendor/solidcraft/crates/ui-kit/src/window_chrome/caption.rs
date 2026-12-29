@@ -33,7 +33,12 @@ pub struct PxRect {
 
 impl PxRect {
     pub const fn new(min_x: i32, min_y: i32, max_x: i32, max_y: i32) -> Self {
-        Self { min_x, min_y, max_x, max_y }
+        Self {
+            min_x,
+            min_y,
+            max_x,
+            max_y,
+        }
     }
 
     pub fn contains(&self, x: i32, y: i32) -> bool {
@@ -157,7 +162,9 @@ fn windows() -> MutexGuard<'static, Vec<Window>> {
 fn report(window: u64, change: impl FnOnce(&mut Window) -> bool) {
     let ui = {
         let mut windows = windows();
-        let Some(entry) = windows.iter_mut().find(|w| w.id == window) else { return };
+        let Some(entry) = windows.iter_mut().find(|w| w.id == window) else {
+            return;
+        };
         if !change(entry) {
             return;
         }
@@ -173,7 +180,13 @@ fn report(window: u64, change: impl FnOnce(&mut Window) -> bool) {
 
 /// The bar `window` laid out this pass (`None`: it laid out none), drawn by `viewport` of `ctx`.
 /// `true` when the platform is to be asked to hook the window: once, the first time it has a bar.
-pub(super) fn publish(window: u64, ctx: &Context, viewport: ViewportId, pixels_per_point: f32, layout: Option<CaptionLayout>) -> bool {
+pub(super) fn publish(
+    window: u64,
+    ctx: &Context,
+    viewport: ViewportId,
+    pixels_per_point: f32,
+    layout: Option<CaptionLayout>,
+) -> bool {
     let mut windows = windows();
     let index = match windows.iter().position(|w| w.id == window) {
         Some(index) => index,
@@ -184,7 +197,9 @@ pub(super) fn publish(window: u64, ctx: &Context, viewport: ViewportId, pixels_p
             windows.len() - 1
         }
     };
-    let Some(entry) = windows.get_mut(index) else { return false };
+    let Some(entry) = windows.get_mut(index) else {
+        return false;
+    };
     if entry.ui.as_ref().is_none_or(|(_, drawn_by)| *drawn_by != viewport) {
         entry.ui = Some((ctx.clone(), viewport));
     }
@@ -248,7 +263,9 @@ pub(super) fn take_reported(window: u64) -> Option<Reported> {
         secondary_clicks: std::mem::take(&mut entry.secondary_clicks),
         pixels_per_point: entry.pixels_per_point,
     };
-    let news = reported.pointer != PointerChange::Same || !reported.presses.is_empty() || !reported.secondary_clicks.is_empty();
+    let news = reported.pointer != PointerChange::Same
+        || !reported.presses.is_empty()
+        || !reported.secondary_clicks.is_empty();
     (news || reported.pointer_at.is_some()).then_some(reported)
 }
 
@@ -271,13 +288,21 @@ pub fn hooked(window: u64) {
 /// What the title bar of `window` has at client pixel (`x`, `y`); [`CaptionHit::Outside`] for a
 /// window with no bar.
 pub fn hit(window: u64, x: i32, y: i32) -> CaptionHit {
-    windows().iter().find(|w| w.id == window).and_then(|w| w.layout.as_ref()).map_or(CaptionHit::Outside, |layout| layout.hit(x, y))
+    windows()
+        .iter()
+        .find(|w| w.id == window)
+        .and_then(|w| w.layout.as_ref())
+        .map_or(CaptionHit::Outside, |layout| layout.hit(x, y))
 }
 
 /// The bar of `window` and its maximize button, for the system's question about the title bar's
 /// geometry (`WM_GETTITLEBARINFOEX` on Windows).
 pub fn title_bar(window: u64) -> Option<(PxRect, Option<PxRect>)> {
-    windows().iter().find(|w| w.id == window).and_then(|w| w.layout.as_ref()).map(|layout| (layout.bar, layout.maximize))
+    windows()
+        .iter()
+        .find(|w| w.id == window)
+        .and_then(|w| w.layout.as_ref())
+        .map(|layout| (layout.bar, layout.maximize))
 }
 
 /// Where the pointer is over the caption or the top resize band of `window`, in client pixels;
@@ -341,7 +366,11 @@ mod tests {
     fn layout() -> CaptionLayout {
         CaptionLayout {
             bar: PxRect::new(0, 0, 1000, 40),
-            interactive: vec![PxRect::new(10, 5, 120, 35), PxRect::new(862, 0, 908, 40), PxRect::new(954, 0, 1000, 40)],
+            interactive: vec![
+                PxRect::new(10, 5, 120, 35),
+                PxRect::new(862, 0, 908, 40),
+                PxRect::new(954, 0, 1000, 40),
+            ],
             maximize: Some(PxRect::new(908, 0, 954, 40)),
         }
     }
@@ -356,7 +385,10 @@ mod tests {
         assert_eq!(l.hit(500, 40), CaptionHit::Outside, "max is exclusive: below the bar");
         assert_eq!(l.hit(-1, 20), CaptionHit::Outside);
         // A menu lying over the maximize button takes it.
-        let covered = CaptionLayout { interactive: vec![PxRect::new(900, 0, 1000, 300)], ..layout() };
+        let covered = CaptionLayout {
+            interactive: vec![PxRect::new(900, 0, 1000, 300)],
+            ..layout()
+        };
         assert_eq!(covered.hit(930, 20), CaptionHit::Client);
     }
 
@@ -365,21 +397,50 @@ mod tests {
         let ctx = Context::default();
         let (main, pop_out) = (BASE + 1, BASE + 2);
         assert_eq!(hit(main, 500, 20), CaptionHit::Outside, "nothing published");
-        assert!(!publish(main, &ctx, ViewportId::ROOT, 1.0, None), "a window without a bar is not tracked");
-        assert!(publish(main, &ctx, ViewportId::ROOT, 1.0, Some(layout())), "the first bar: the platform is asked to hook it");
-        assert!(!publish(main, &ctx, ViewportId::ROOT, 1.0, Some(layout())), "asked once");
-        let small = CaptionLayout { bar: PxRect::new(0, 0, 480, 34), ..Default::default() };
-        assert!(publish(pop_out, &ctx, ViewportId::from_hash_of("pop-out"), 1.0, Some(small.clone())));
+        assert!(
+            !publish(main, &ctx, ViewportId::ROOT, 1.0, None),
+            "a window without a bar is not tracked"
+        );
+        assert!(
+            publish(main, &ctx, ViewportId::ROOT, 1.0, Some(layout())),
+            "the first bar: the platform is asked to hook it"
+        );
+        assert!(
+            !publish(main, &ctx, ViewportId::ROOT, 1.0, Some(layout())),
+            "asked once"
+        );
+        let small = CaptionLayout {
+            bar: PxRect::new(0, 0, 480, 34),
+            ..Default::default()
+        };
+        assert!(publish(
+            pop_out,
+            &ctx,
+            ViewportId::from_hash_of("pop-out"),
+            1.0,
+            Some(small.clone())
+        ));
         assert_eq!(hit(main, 930, 20), CaptionHit::MaximizeButton);
-        assert_eq!(hit(pop_out, 930, 20), CaptionHit::Outside, "the pop-out's bar is its own, 480 wide");
+        assert_eq!(
+            hit(pop_out, 930, 20),
+            CaptionHit::Outside,
+            "the pop-out's bar is its own, 480 wide"
+        );
         assert_eq!(hit(pop_out, 200, 20), CaptionHit::Drag);
-        assert_eq!(title_bar(main), Some((PxRect::new(0, 0, 1000, 40), Some(PxRect::new(908, 0, 954, 40)))));
+        assert_eq!(
+            title_bar(main),
+            Some((PxRect::new(0, 0, 1000, 40), Some(PxRect::new(908, 0, 954, 40))))
+        );
         assert_eq!(title_bar(pop_out), Some((small.bar, None)));
         // A pass without a bar (full screen): the window has none, and is not asked for again.
         assert!(!publish(main, &ctx, ViewportId::ROOT, 1.0, None));
         assert_eq!((hit(main, 500, 20), title_bar(main)), (CaptionHit::Outside, None));
         closed(pop_out);
-        assert_eq!(hit(pop_out, 200, 20), CaptionHit::Outside, "a closed window is forgotten");
+        assert_eq!(
+            hit(pop_out, 200, 20),
+            CaptionHit::Outside,
+            "a closed window is forgotten"
+        );
         closed(main);
     }
 
@@ -390,7 +451,10 @@ mod tests {
         // The main window is hooked when it is created, before it has drawn anything.
         hooked(early);
         assert!(is_hooked(early));
-        assert!(!publish(early, &ctx, ViewportId::ROOT, 1.0, Some(layout())), "hooked already: not asked for");
+        assert!(
+            !publish(early, &ctx, ViewportId::ROOT, 1.0, Some(layout())),
+            "hooked already: not asked for"
+        );
         // Another window is hooked when the platform answers the request its first bar made.
         assert!(!is_hooked(late));
         assert!(publish(late, &ctx, ViewportId::ROOT, 1.0, Some(layout())));
@@ -416,12 +480,19 @@ mod tests {
         pointer(window, Some((400, 20)));
         pressed(window, 400, 20);
         let reported = take_reported(window).expect("the pointer and a press");
-        assert_eq!((reported.pointer, reported.presses, reported.pixels_per_point), (PointerChange::Moved((400, 20)), vec![(400, 20)], 1.5));
+        assert_eq!(
+            (reported.pointer, reported.presses, reported.pixels_per_point),
+            (PointerChange::Moved((400, 20)), vec![(400, 20)], 1.5)
+        );
         // Told once. While the pointer stays on the caption the UI can still ask where it is.
         let still = |window| take_reported(window).map(|r| (r.pointer, r.pointer_at, r.presses.len()));
         assert_eq!(still(window), Some((PointerChange::Same, Some((400, 20)), 0)));
         pointer(window, Some((400, 20)));
-        assert_eq!(still(window), Some((PointerChange::Same, Some((400, 20)), 0)), "the same place is no news");
+        assert_eq!(
+            still(window),
+            Some((PointerChange::Same, Some((400, 20)), 0)),
+            "the same place is no news"
+        );
         pointer(window, None);
         assert_eq!(still(window), Some((PointerChange::Left, None, 0)));
         assert_eq!(take_reported(window), None, "and nothing once it has left");

@@ -17,5 +17,5 @@ pub mod session;
 pub mod time;
 pub mod transcript;
 
-pub use error::{Error, Result};
 pub use cancel::CancelToken;
+pub use error::{Error, Result};

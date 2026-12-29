@@ -178,7 +178,10 @@ pub fn query(ui: &Ui) -> String {
 /// A child that does not move the parent until [`commit_search_child`] says this group matched.
 /// An invisible child only counts hits, so a miss cannot paint over the setting that matched.
 pub fn detached_child(ui: &mut Ui, salt: impl std::hash::Hash + std::fmt::Debug, invisible: bool) -> Ui {
-    let mut builder = UiBuilder::new().id_salt(salt).max_rect(ui.available_rect_before_wrap()).layout(egui::Layout::top_down(egui::Align::Min));
+    let mut builder = UiBuilder::new()
+        .id_salt(salt)
+        .max_rect(ui.available_rect_before_wrap())
+        .layout(egui::Layout::top_down(egui::Align::Min));
     if invisible {
         builder = builder.invisible();
     }
@@ -216,7 +219,13 @@ pub fn search_layout_mark(ui: &Ui) -> SearchLayoutMark {
         heading_open: state.heading_open,
         child_matched: state.child_matched,
     })
-    .unwrap_or(SearchLayoutMark { page_shown: false, section_shown: String::new(), hits: 0, heading_open: false, child_matched: false })
+    .unwrap_or(SearchLayoutMark {
+        page_shown: false,
+        section_shown: String::new(),
+        hits: 0,
+        heading_open: false,
+        child_matched: false,
+    })
 }
 
 pub fn restore_search_layout(ui: &Ui, mark: SearchLayoutMark) {
@@ -244,7 +253,10 @@ pub fn rewind_search_layout(ui: &Ui) {
 }
 
 pub fn shows_all(ui: &Ui) -> bool {
-    with(ui, |state| state.section_matches || state.block_matches || state.force > 0 || state.heading_open || state.passthrough > 0).unwrap_or(false)
+    with(ui, |state| {
+        state.section_matches || state.block_matches || state.force > 0 || state.heading_open || state.passthrough > 0
+    })
+    .unwrap_or(false)
 }
 
 /// Stray notes, figures and buttons. A matching row opts out with [`push_passthrough`].
@@ -325,7 +337,12 @@ pub fn block_gate(ui: &Ui, label: &str, hint: Option<&str>) -> Option<BlockGate>
         let discover = !state.seen_blocks.contains(&key);
         let show = state.section_matches || state.force > 0 || label_hit || state.open_blocks.contains(&key);
         state.block_matches = state.section_matches || state.force > 0 || label_hit;
-        BlockGate { key, discover, show, matched: state.block_matches }
+        BlockGate {
+            key,
+            discover,
+            show,
+            matched: state.block_matches,
+        }
     })
 }
 
@@ -364,7 +381,9 @@ pub fn pop_force(ui: &Ui) {
 }
 
 pub fn set_control(ui: &Ui, label: &str) {
-    with(ui, |state| state.key = format!("{}\n{}\n{}", state.page, state.section, label));
+    with(ui, |state| {
+        state.key = format!("{}\n{}\n{}", state.page, state.section, label)
+    });
 }
 
 /// Key a row that has no label of its own by its place in the section, so two of them do not share
@@ -439,7 +458,10 @@ pub fn visible(ui: &mut Ui, texts: &[&str]) -> bool {
 /// is drawn in.
 pub fn follows_hidden(ui: &Ui) -> bool {
     let me = ui.unique_id();
-    with(ui, |state| state.hidden_in.as_ref().is_some_and(|chain| chain.contains(&me))).unwrap_or(false)
+    with(ui, |state| {
+        state.hidden_in.as_ref().is_some_and(|chain| chain.contains(&me))
+    })
+    .unwrap_or(false)
 }
 
 /// The rectangle a search outline draws around a setting: the setting's own, with room on every
@@ -534,9 +556,14 @@ pub fn reveal(ui: &mut Ui) {
         ui.label(RichText::new(page).strong().size(t.font_label).color(t.form_ink));
     }
     if draw_section {
-        let response = ui.label(RichText::new(section.to_uppercase()).size(t.font_small).color(t.text_dim));
+        let response = ui.label(
+            RichText::new(section.to_uppercase())
+                .size(t.font_small)
+                .color(t.text_dim),
+        );
         // A setting with the section's name owns its search stop and reveal target.
-        let setting_owns_label = with(ui, |state| state.key.rsplit('\n').next() == Some(section.as_str())).unwrap_or(false);
+        let setting_owns_label =
+            with(ui, |state| state.key.rsplit('\n').next() == Some(section.as_str())).unwrap_or(false);
         if !setting_owns_label {
             remember(ui, &section, response.rect);
         }
@@ -544,7 +571,11 @@ pub fn reveal(ui: &mut Ui) {
 }
 
 pub fn hidden_response(ui: &mut Ui) -> Response {
-    let mut child = ui.new_child(UiBuilder::new().invisible().max_rect(Rect::from_min_size(Pos2::ZERO, vec2(1.0, 1.0))));
+    let mut child = ui.new_child(
+        UiBuilder::new()
+            .invisible()
+            .max_rect(Rect::from_min_size(Pos2::ZERO, vec2(1.0, 1.0))),
+    );
     child.allocate_response(Vec2::ZERO, Sense::hover())
 }
 
@@ -603,7 +634,10 @@ fn setting_score(query: &str, text: &str) -> u32 {
     if text.starts_with(&query) {
         return 1000;
     }
-    if text.split(|c: char| !c.is_alphanumeric()).any(|word| !word.is_empty() && word.starts_with(&query)) {
+    if text
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|word| !word.is_empty() && word.starts_with(&query))
+    {
         return 800;
     }
     if query.chars().count() >= 3 && text.contains(&query) {
@@ -624,15 +658,20 @@ pub fn matches_text(query: &str, texts: &[&str]) -> bool {
 /// Words that find a setting even though they are not written on it.
 fn keywords(text: &str) -> &'static [&'static str] {
     let sketch: &'static [&'static str] = match fold(text).as_str() {
-        "center and midpoint guides" | "centre and midpoint guides" => {
-            &["center and midpoint alignment guides", "centre and midpoint alignment guides"]
-        }
+        "center and midpoint guides" | "centre and midpoint guides" => &[
+            "center and midpoint alignment guides",
+            "centre and midpoint alignment guides",
+        ],
         "guides from sketch points too" => &["alignment guides from end points and corners while drawing"],
-        "snap to where two guides cross" => &["auto snap to recent centers and midpoints", "auto snap to recent centres and midpoints"],
+        "snap to where two guides cross" => &[
+            "auto snap to recent centers and midpoints",
+            "auto snap to recent centres and midpoints",
+        ],
         "line up with other sketch points" => &["line up with other sketch points while drawing"],
-        "center-point arc follows the cursor" | "centre-point arc follows the cursor" => {
-            &["center point arc follows the cursor's direction", "centre point arc follows the cursor's direction"]
-        }
+        "center-point arc follows the cursor" | "centre-point arc follows the cursor" => &[
+            "center point arc follows the cursor's direction",
+            "centre point arc follows the cursor's direction",
+        ],
         "dimension new shapes fully" => &["dimension new shapes"],
         "place from the sketch origin" => &["also place them from the origin (fully constrained)"],
         "shortcut again switches mode" => &["pressing a tool's shortcut again switches its mode"],
@@ -640,8 +679,14 @@ fn keywords(text: &str) -> &'static [&'static str] {
         "return to the view before" => &["return to the previous view"],
         "keep" => &["keep the current view"],
         "unless turned" => &["return unless rotated"],
-        "state icons" => &["sketch icons in the color of their state", "sketch icons in the colour of their state"],
-        "conflict color" | "conflict colour" => &["conflicting geometry in the conflict color", "conflicting geometry in the conflict colour"],
+        "state icons" => &[
+            "sketch icons in the color of their state",
+            "sketch icons in the colour of their state",
+        ],
+        "conflict color" | "conflict colour" => &[
+            "conflicting geometry in the conflict color",
+            "conflicting geometry in the conflict colour",
+        ],
         "hide glyphs zoomed out" => &["hide constraint glyphs when zoomed out"],
         "prefer movable points where they overlap" => &["prefer movable sketch points when points overlap"],
         "select other reaches hidden geometry" => &["select hidden geometry with select other"],
@@ -658,9 +703,15 @@ fn keywords(text: &str) -> &'static [&'static str] {
         "files from unknown programs" => &["for files from unknown programs"],
         "origin visibility" => &["hide origin by default", "hide the origin folder in new designs"],
         "update changed links when a tab comes back" => &["update changed linked designs when a tab comes back"],
-        "double-click a component to activate it" => &["double-click a component to activate it, or to edit a linked one in place"],
+        "double-click a component to activate it" => {
+            &["double-click a component to activate it, or to edit a linked one in place"]
+        }
         "insert design lists open designs first" => &["insert design lists the designs open in other tabs first"],
-        "snap to centers" | "snap to centres" => &["snap to face and edge centers", "snap to face and edge centres", "hole snapping"],
+        "snap to centers" | "snap to centres" => &[
+            "snap to face and edge centers",
+            "snap to face and edge centres",
+            "hole snapping",
+        ],
         "move by click or drag" => &["move holes by clicking or dragging"],
         "use joint motion handles for move" => &["use joint motion handles for assembly move"],
         "near-axis step" => &["near-axis rotation step (°)", "coarse rotation"],
@@ -784,13 +835,16 @@ fn english_hit(query: &str, shown: &str) -> bool {
 
 /// A text field or drag value had the keyboard on the previous frame.
 pub fn shift_key_sink(ctx: &Context) -> bool {
-    let held = ctx.data(|data| data.get_temp::<bool>(Id::unique(SINK_NOW))).unwrap_or(false);
+    let held = ctx
+        .data(|data| data.get_temp::<bool>(Id::unique(SINK_NOW)))
+        .unwrap_or(false);
     ctx.data_mut(|data| data.insert_temp(Id::unique(SINK_NOW), false));
     held
 }
 
 pub fn key_sink(ctx: &Context) -> bool {
-    ctx.data(|data| data.get_temp::<bool>(Id::unique(SINK_PREV))).unwrap_or(false)
+    ctx.data(|data| data.get_temp::<bool>(Id::unique(SINK_PREV)))
+        .unwrap_or(false)
 }
 
 pub fn note_key_sink(ctx: &Context) {
@@ -819,9 +873,20 @@ pub fn set_cursor(ctx: &Context, cursor: usize) {
 
 /// Keep this pass's matches for the next frame's keys.
 pub fn store_nav(ui: &Ui) {
-    let (query, hits) =
-        with(ui, |state| (state.query.clone(), state.nav.iter().map(|hit| NavHit { page: hit.page, label: hit.label.clone() }).collect::<Vec<_>>()))
-            .unwrap_or_default();
+    let (query, hits) = with(ui, |state| {
+        (
+            state.query.clone(),
+            state
+                .nav
+                .iter()
+                .map(|hit| NavHit {
+                    page: hit.page,
+                    label: hit.label.clone(),
+                })
+                .collect::<Vec<_>>(),
+        )
+    })
+    .unwrap_or_default();
     ui.ctx().data_mut(|data| {
         let store = data.get_temp_mut_or_default::<NavStore>(Id::unique(NAV));
         store.query = query;
@@ -840,7 +905,11 @@ pub fn remember(ui: &mut Ui, label: &str, rect: Rect) {
 /// [`remember`] for a row whose hint can match too: a row found only by its hint is still a
 /// stop for the arrow keys, and its label stays the target Enter opens.
 pub fn remember_matched(ui: &mut Ui, label: &str, hint: Option<&str>, rect: Rect) {
-    if !ui.is_visible() || !querying(ui) || label.is_empty() || !(text_hit(ui, label) || hint.is_some_and(|hint| text_hit(ui, hint))) {
+    if !ui.is_visible()
+        || !querying(ui)
+        || label.is_empty()
+        || !(text_hit(ui, label) || hint.is_some_and(|hint| text_hit(ui, hint)))
+    {
         return;
     }
     if with(ui, |state| state.hiding > 0).unwrap_or(true) {
@@ -852,13 +921,21 @@ pub fn remember_matched(ui: &mut Ui, label: &str, hint: Option<&str>, rect: Rect
     });
     let selected = with(ui, |state| {
         let selected = state.nav.len() == cursor;
-        state.nav.push(PaintedHit { page: state.page_index, label: label.to_string() });
+        state.nav.push(PaintedHit {
+            page: state.page_index,
+            label: label.to_string(),
+        });
         selected.then(|| state.prefix.clone())
     })
     .flatten();
     let Some(prefix) = selected else { return };
     let t = Tokens::get();
-    ui.painter().rect_stroke(outline(rect), t.radius_sm, egui::Stroke::new(t.space_2, t.form_primary), egui::StrokeKind::Outside);
+    ui.painter().rect_stroke(
+        outline(rect),
+        t.radius_sm,
+        egui::Stroke::new(t.space_2, t.form_primary),
+        egui::StrokeKind::Outside,
+    );
     // Only when Up/Down moved the cursor: following it every frame pins the list to the match.
     if scroll {
         ui.scroll_to_rect(rect, Some(egui::Align::Center));
@@ -882,7 +959,12 @@ pub fn current_reveal(ctx: &Context) -> Option<Reveal> {
 }
 
 pub fn reveal_for(page: usize, label: &str, prefix: &str) -> Reveal {
-    Reveal { page, label: label.to_string(), until: f64::NAN, prefix: prefix.to_string() }
+    Reveal {
+        page,
+        label: label.to_string(),
+        until: f64::NAN,
+        prefix: prefix.to_string(),
+    }
 }
 
 impl Reveal {
@@ -902,7 +984,9 @@ impl Reveal {
 
 /// Scroll the opened setting into view and outline it until [`Reveal::until`].
 pub fn follow(ui: &Ui, label: &str, rect: Rect) {
-    let Some(mut reveal) = ui.data(|data| data.get_temp::<Reveal>(Id::unique(REVEAL_ID))) else { return };
+    let Some(mut reveal) = ui.data(|data| data.get_temp::<Reveal>(Id::unique(REVEAL_ID))) else {
+        return;
+    };
     if fold(label) != fold(&reveal.label) {
         return;
     }
@@ -922,7 +1006,12 @@ pub fn follow(ui: &Ui, label: &str, rect: Rect) {
     }
     ui.scroll_to_rect(rect, Some(egui::Align::Center));
     let t = Tokens::get();
-    ui.painter().rect_stroke(outline(rect), t.radius_sm, egui::Stroke::new(t.space_2, t.form_primary), egui::StrokeKind::Outside);
+    ui.painter().rect_stroke(
+        outline(rect),
+        t.radius_sm,
+        egui::Stroke::new(t.space_2, t.form_primary),
+        egui::StrokeKind::Outside,
+    );
     solidcraft_ui_registry::publish_handle(&format!("{}:revealed", reveal.prefix), rect.center());
 }
 
@@ -941,7 +1030,10 @@ mod tests {
         crate::test_support::install_catalog();
         let _language = solidcraft_ui_text::scope("de");
         let label = solidcraft_ui_text::tr_by_id("prefs.sketch.state_icons");
-        assert!(matches_text("Skizzensymbole", &[label]), "{label} is the former Skizzensymbole in der Farbe ihres Zustands");
+        assert!(
+            matches_text("Skizzensymbole", &[label]),
+            "{label} is the former Skizzensymbole in der Farbe ihres Zustands"
+        );
         assert!(!matches_text("Qqqq", &[label]));
     }
 
@@ -959,8 +1051,16 @@ mod tests {
                     let _search = begin(ui, filter, "prefs");
                     begin_page(ui, PAGE_LAYOUT, "Layout");
                     for label in ["Performance", "Quality"] {
-                        let card =
-                            Card { label, sub: None, selected: false, enabled: false, options: None, check: false, aspect: 1.0, figure: &|_, _| {} };
+                        let card = Card {
+                            label,
+                            sub: None,
+                            selected: false,
+                            enabled: false,
+                            options: None,
+                            check: false,
+                            aspect: 1.0,
+                            figure: &|_, _| {},
+                        };
                         let response = match kind {
                             0 => crate::picture_card(ui, &card, 100.0),
                             1 => crate::toggle_tile(ui, &card, 100.0),
@@ -983,7 +1083,15 @@ mod tests {
             let (_, _, hits) = nav(&ctx);
             assert_eq!(hits.len(), 1, "control {kind} owns one real keyboard target");
             assert_eq!((hits[0].page, hits[0].label.as_str()), (PAGE_LAYOUT, "Quality"));
-            set_reveal(&ctx, Some(Reveal { page: PAGE_LAYOUT, label: "Quality".into(), until: f64::MAX, prefix: "prefs".into() }));
+            set_reveal(
+                &ctx,
+                Some(Reveal {
+                    page: PAGE_LAYOUT,
+                    label: "Quality".into(),
+                    until: f64::MAX,
+                    prefix: "prefs".into(),
+                }),
+            );
             solidcraft_ui_registry::clear_handles();
             // The search is cleared before the selected setting is revealed.
             crate::test_support::raw_frame(&ctx, Default::default(), |ui| {
@@ -1005,12 +1113,20 @@ mod tests {
                     2 => crate::preset_card(ui, "Quality", "", false, false, &|_, _, _| {}, 100.0),
                     _ => crate::settings_chip(ui, "Quality", Default::default()),
                 };
-                assert_eq!(solidcraft_ui_registry::handle_at("prefs:revealed"), Some(response.rect.center()));
+                assert_eq!(
+                    solidcraft_ui_registry::handle_at("prefs:revealed"),
+                    Some(response.rect.center())
+                );
             });
             // Past its time on egui's frame clock, the row draws on with no outline and no handle.
             set_reveal(
                 &ctx,
-                Some(Reveal { page: PAGE_LAYOUT, label: "Quality".into(), until: ctx.input(|i| i.time) * 1000.0 - 1.0, prefix: "prefs".into() }),
+                Some(Reveal {
+                    page: PAGE_LAYOUT,
+                    label: "Quality".into(),
+                    until: ctx.input(|i| i.time) * 1000.0 - 1.0,
+                    prefix: "prefs".into(),
+                }),
             );
             solidcraft_ui_registry::clear_handles();
             crate::test_support::raw_frame(&ctx, Default::default(), |ui| {
@@ -1034,7 +1150,11 @@ mod tests {
                 };
                 assert!(!response.clicked());
             });
-            assert_eq!(solidcraft_ui_registry::handle_at("prefs:revealed"), None, "the outline's time is up");
+            assert_eq!(
+                solidcraft_ui_registry::handle_at("prefs:revealed"),
+                None,
+                "the outline's time is up"
+            );
         }
     }
 
@@ -1061,9 +1181,13 @@ mod tests {
                                         crate::checkbox(ui, label, &mut on);
                                     } else {
                                         let size = vec2(200.0, 20.0);
-                                        ui.allocate_ui_with_layout(size, egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                                            crate::checkbox(ui, label, &mut on);
-                                        });
+                                        ui.allocate_ui_with_layout(
+                                            size,
+                                            egui::Layout::left_to_right(egui::Align::Center),
+                                            |ui| {
+                                                crate::checkbox(ui, label, &mut on);
+                                            },
+                                        );
                                     }
                                     icons.push(crate::help_icon(ui, "Help").rect);
                                 });
@@ -1071,7 +1195,10 @@ mod tests {
                             store_nav(ui);
                         });
                     }
-                    let shown: Vec<bool> = order.iter().map(|label| filter.is_empty() || *label == "Quality").collect();
+                    let shown: Vec<bool> = order
+                        .iter()
+                        .map(|label| filter.is_empty() || *label == "Quality")
+                        .collect();
                     let drawn: Vec<bool> = icons.iter().map(|rect| rect.is_positive()).collect();
                     assert_eq!(drawn, shown, "layout {layout}, order {order:?}, filter {filter:?}");
                 }
@@ -1084,22 +1211,45 @@ mod tests {
     fn a_result_outline_leaves_room_around_the_whole_setting() {
         let rect = Rect::from_min_size(egui::pos2(10.0, 10.0), vec2(100.0, 20.0));
         let around = outline(rect);
-        assert!(around.left() < rect.left() && around.right() > rect.right(), "{around:?} around {rect:?}");
-        assert!(around.top() < rect.top() && around.bottom() > rect.bottom(), "{around:?} around {rect:?}");
+        assert!(
+            around.left() < rect.left() && around.right() > rect.right(),
+            "{around:?} around {rect:?}"
+        );
+        assert!(
+            around.top() < rect.top() && around.bottom() > rect.bottom(),
+            "{around:?} around {rect:?}"
+        );
     }
 
     #[test]
     fn shared_picture_choices_index_the_row_or_option_once_and_learn_aliases() {
         use crate::PictureChoice;
-        let choices =
-            [PictureChoice { key: "on", label: "Anti-aliasing", figure: |_, _| {} }, PictureChoice { key: "off", label: "Off", figure: |_, _| {} }];
-        for (query, expected) in [("Sampling", "Sampling"), ("Anti-aliasing", "Anti-aliasing"), ("msaa", "Anti-aliasing")] {
+        let choices = [
+            PictureChoice {
+                key: "on",
+                label: "Anti-aliasing",
+                figure: |_, _| {},
+            },
+            PictureChoice {
+                key: "off",
+                label: "Off",
+                figure: |_, _| {},
+            },
+        ];
+        for (query, expected) in [
+            ("Sampling", "Sampling"),
+            ("Anti-aliasing", "Anti-aliasing"),
+            ("msaa", "Anti-aliasing"),
+        ] {
             let ctx = crate::test_support::context();
             for _ in 0..4 {
                 crate::test_support::raw_frame(&ctx, Default::default(), |ui| {
                     let _search = begin(ui, query, "prefs");
                     begin_page(ui, PAGE_GRAPHICS, "Graphics");
-                    assert_eq!(crate::settings_picture_choices(ui, "shared", "Sampling", &choices, 0, true), None);
+                    assert_eq!(
+                        crate::settings_picture_choices(ui, "shared", "Sampling", &choices, 0, true),
+                        None
+                    );
                     store_nav(ui);
                 });
             }
@@ -1107,12 +1257,25 @@ mod tests {
             assert_eq!(hits.len(), 1, "{query} has one target");
             assert_eq!(hits[0].label, expected);
             assert_eq!(hits[0].page, PAGE_GRAPHICS);
-            set_reveal(&ctx, Some(Reveal { page: PAGE_GRAPHICS, label: expected.into(), until: f64::MAX, prefix: "prefs".into() }));
+            set_reveal(
+                &ctx,
+                Some(Reveal {
+                    page: PAGE_GRAPHICS,
+                    label: expected.into(),
+                    until: f64::MAX,
+                    prefix: "prefs".into(),
+                }),
+            );
             crate::test_support::raw_frame(&ctx, Default::default(), |ui| {
                 let _search = begin(ui, "", "prefs");
                 begin_page(ui, PAGE_GRAPHICS, "Graphics");
                 crate::settings_picture_choices(ui, "shared", "Sampling", &choices, 0, true);
-                let rect = solidcraft_ui_registry::rect_of(if expected == "Sampling" { "dialog:row:Sampling" } else { "prefs:shared:on" }).unwrap();
+                let rect = solidcraft_ui_registry::rect_of(if expected == "Sampling" {
+                    "dialog:row:Sampling"
+                } else {
+                    "prefs:shared:on"
+                })
+                .unwrap();
                 assert_eq!(solidcraft_ui_registry::handle_at("prefs:revealed"), Some(rect.center()));
             });
         }

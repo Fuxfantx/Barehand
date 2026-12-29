@@ -25,7 +25,13 @@ const fn icon_primary(rgb: [u8; 3]) -> Color32 {
 /// text's colour and its leader the dimension lines' (option 1 on #18989), so its slot is the text's.
 const fn sheet_lines(lines: SheetLines) -> [Color32; 5] {
     let [hidden, centre, line, text] = lines.all();
-    [icon_primary(hidden), icon_primary(centre), icon_primary(line), icon_primary(text), icon_primary(text)]
+    [
+        icon_primary(hidden),
+        icon_primary(centre),
+        icon_primary(line),
+        icon_primary(text),
+        icon_primary(text),
+    ]
 }
 impl Tokens {
     pub const fn light() -> Tokens {
@@ -340,8 +346,16 @@ impl Tokens {
             ],
             analysis: AnalysisColors::DEFAULT,
             kernel_kinds: KernelKindColors::DEFAULT,
-            icons: IconColors { highlight: Color32::WHITE, agent: Color32::from_rgb(168, 85, 247), marker_halo: Color32::from_black_alpha(150) },
-            logo: [Color32::from_rgb(96, 158, 236), Color32::from_rgb(58, 136, 238), Color32::from_rgb(55, 108, 197)],
+            icons: IconColors {
+                highlight: Color32::WHITE,
+                agent: Color32::from_rgb(168, 85, 247),
+                marker_halo: Color32::from_black_alpha(150),
+            },
+            logo: [
+                Color32::from_rgb(96, 158, 236),
+                Color32::from_rgb(58, 136, 238),
+                Color32::from_rgb(55, 108, 197),
+            ],
         }
     }
     pub const fn dark() -> Tokens {
@@ -543,7 +557,11 @@ impl Tokens {
         t.analysis.hatch = true;
         // Keep validation badges separate from red errors under both red-green
         // simulations, while retaining their explicit Valid / Not valid labels.
-        t.form_success_fill = if dark { Color32::from_rgb(44, 57, 67) } else { Color32::from_rgb(227, 227, 246) };
+        t.form_success_fill = if dark {
+            Color32::from_rgb(44, 57, 67)
+        } else {
+            Color32::from_rgb(227, 227, 246)
+        };
         if !dark {
             t.form_success = Color32::from_rgb(39, 88, 78);
         }
@@ -552,9 +570,21 @@ impl Tokens {
         // A deeper red keeps conflicting sketch geometry (#7244) apart from the orange
         // construction and centerline lines and the crimson lost links for a red-green loss.
         t.sketch_conflict = Color32::from_rgb(195, 35, 30);
-        t.surface_accent = if dark { Color32::from_rgb(200, 135, 55) } else { Color32::from_rgb(164, 80, 0) };
-        t.mesh_accent = if dark { Color32::from_rgb(190, 175, 70) } else { Color32::from_rgb(130, 103, 0) };
-        t.form_accent = if dark { Color32::from_rgb(165, 135, 220) } else { Color32::from_rgb(115, 73, 205) };
+        t.surface_accent = if dark {
+            Color32::from_rgb(200, 135, 55)
+        } else {
+            Color32::from_rgb(164, 80, 0)
+        };
+        t.mesh_accent = if dark {
+            Color32::from_rgb(190, 175, 70)
+        } else {
+            Color32::from_rgb(130, 103, 0)
+        };
+        t.form_accent = if dark {
+            Color32::from_rgb(165, 135, 220)
+        } else {
+            Color32::from_rgb(115, 73, 205)
+        };
         if dark {
             t.bend_up = Color32::from_rgb(110, 165, 255);
             t.bend_down = Color32::from_rgb(240, 180, 70);
@@ -574,9 +604,21 @@ impl Tokens {
     pub(super) const fn blue_yellow(self, dark: bool) -> Tokens {
         let mut t = self;
         t.analysis.hatch = true;
-        t.surface_accent = if dark { Color32::from_rgb(210, 120, 95) } else { Color32::from_rgb(164, 65, 50) };
-        t.mesh_accent = if dark { Color32::from_rgb(200, 175, 135) } else { Color32::from_rgb(130, 103, 65) };
-        t.form_accent = if dark { Color32::from_rgb(150, 140, 210) } else { Color32::from_rgb(115, 73, 170) };
+        t.surface_accent = if dark {
+            Color32::from_rgb(210, 120, 95)
+        } else {
+            Color32::from_rgb(164, 65, 50)
+        };
+        t.mesh_accent = if dark {
+            Color32::from_rgb(200, 175, 135)
+        } else {
+            Color32::from_rgb(130, 103, 65)
+        };
+        t.form_accent = if dark {
+            Color32::from_rgb(150, 140, 210)
+        } else {
+            Color32::from_rgb(115, 73, 170)
+        };
         // Green and blue status lights merge for tritan vision; use rose for working.
         t.agent_busy = Color32::from_rgb(232, 150, 190);
         t.preview_sketch = Color32::from_rgb(125, 180, 105);
@@ -584,7 +626,11 @@ impl Tokens {
         t.construction_geom = icon_primary(strokes::CONSTRUCTION_BLUE_YELLOW[dark as usize]);
         // Conflicting sketch geometry (#7244) apart from the lost links and the construction and
         // centerline lines for a blue-yellow loss: darker on the light view, lighter on the dark.
-        t.sketch_conflict = if dark { Color32::from_rgb(255, 170, 160) } else { Color32::from_rgb(165, 15, 30) };
+        t.sketch_conflict = if dark {
+            Color32::from_rgb(255, 170, 160)
+        } else {
+            Color32::from_rgb(165, 15, 30)
+        };
         if dark {
             t.sketch_locked = Color32::from_rgb(140, 225, 110);
             t.box_crossing = Color32::from_rgb(240, 110, 170);

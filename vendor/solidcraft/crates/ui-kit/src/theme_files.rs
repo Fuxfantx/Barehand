@@ -98,7 +98,10 @@ pub struct ThemeFile {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub accent_off: bool,
     /// Levels newer than [`REQUIREMENTS_LEVEL`] disable options and overlays.
-    #[serde(default = "default_requirements_level", skip_serializing_if = "is_default_requirements_level")]
+    #[serde(
+        default = "default_requirements_level",
+        skip_serializing_if = "is_default_requirements_level"
+    )]
     pub requires: u64,
 }
 
@@ -267,7 +270,14 @@ pub struct OptionNotice {
 
 /// Maximum imported radius, in logical UI points; widgets clamp to their own bounds.
 const MAX_RADIUS: u8 = 32;
-const RADIUS_KEYS: [&str; 6] = ["radius_sm", "radius_md", "radius_lg", "radius_xl", "control_radius", "sketch_mode_radius"];
+const RADIUS_KEYS: [&str; 6] = [
+    "radius_sm",
+    "radius_md",
+    "radius_lg",
+    "radius_xl",
+    "control_radius",
+    "sketch_mode_radius",
+];
 
 fn radius_slot<'a>(t: &'a mut Tokens, key: &str) -> Option<&'a mut u8> {
     match key {
@@ -297,13 +307,23 @@ impl ThemeFile {
     /// Read option tables from a stored or directly supplied theme with the import parser.
     /// Base tables are deliberately left alone; only completely valid declarations replace these.
     pub fn set_option_tables(&mut self, source: &Value) -> Result<(), String> {
-        let options = if self.needs_newer() { Vec::new() } else { parse_options(source.get("options"))? };
+        let options = if self.needs_newer() {
+            Vec::new()
+        } else {
+            parse_options(source.get("options"))?
+        };
         if self.requires < 2 && options.iter().any(|option| option.effect.is_some()) {
             return Err("option effects require `requires` of at least 2".into());
         }
-        let overlays = if self.needs_newer() { Vec::new() } else { parse_overlays(source.get("overlays"), &options)? };
+        let overlays = if self.needs_newer() {
+            Vec::new()
+        } else {
+            parse_overlays(source.get("overlays"), &options)?
+        };
         self.accent_off |= !self.needs_newer() && accent_opt_out(source.get("options"));
-        if (self.accent_off || options.iter().any(|o| matches!(o.kind, OptionKind::Accent(_)))) && self.requires <= REQUIREMENTS_LEVEL {
+        if (self.accent_off || options.iter().any(|o| matches!(o.kind, OptionKind::Accent(_))))
+            && self.requires <= REQUIREMENTS_LEVEL
+        {
             self.requires = self.requires.max(3);
         }
         self.options = options;
@@ -333,16 +353,22 @@ pub fn parse_borders(values: &BTreeMap<String, Value>) -> Result<solidcraft_them
     }
     let mut borders = Borders::default();
     for (key, value) in values {
-        let obj = value.as_object().ok_or_else(|| format!("`borders.{key}` must be an object"))?;
+        let obj = value
+            .as_object()
+            .ok_or_else(|| format!("`borders.{key}` must be an object"))?;
         if key == "bevel" {
-            if obj.keys().any(|k| !matches!(k.as_str(), "width" | "highlight" | "light" | "shadow" | "dark_shadow")) {
+            if obj
+                .keys()
+                .any(|k| !matches!(k.as_str(), "width" | "highlight" | "light" | "shadow" | "dark_shadow"))
+            {
                 return Err("`borders.bevel` has an unknown setting".into());
             }
             let width = obj
                 .get("width")
                 .and_then(Value::as_f64)
                 .filter(|v| v.is_finite() && *v > 0.0 && *v <= 2.0)
-                .ok_or("`borders.bevel.width` must be a finite number greater than 0 and at most 2")? as f32;
+                .ok_or("`borders.bevel.width` must be a finite number greater than 0 and at most 2")?
+                as f32;
             let color = |name: &str| {
                 obj.get(name)
                     .and_then(Value::as_str)
@@ -358,7 +384,12 @@ pub fn parse_borders(values: &BTreeMap<String, Value>) -> Result<solidcraft_them
             });
             continue;
         }
-        if obj.keys().any(|k| k != "color" && k != "width" && !(key == "primary_inset" && k == "gap") && !(key == "secondary" && k == "pattern")) {
+        if obj.keys().any(|k| {
+            k != "color"
+                && k != "width"
+                && !(key == "primary_inset" && k == "gap")
+                && !(key == "secondary" && k == "pattern")
+        }) {
             return Err(format!("`borders.{key}` has an unknown setting"));
         }
         let number = |name: &str, max: f64| -> Result<f32, String> {
@@ -389,7 +420,12 @@ pub fn parse_borders(values: &BTreeMap<String, Value>) -> Result<solidcraft_them
             "tertiary" => borders.tertiary = Some(stroke),
             "container" => borders.container = Some(stroke),
             "control" => borders.control = Some(stroke),
-            "primary_inset" => borders.primary_inset = Some(InsetBorder { stroke, gap: number("gap", 12.0)? }),
+            "primary_inset" => {
+                borders.primary_inset = Some(InsetBorder {
+                    stroke,
+                    gap: number("gap", 12.0)?,
+                })
+            }
             _ => return Err(format!("`borders.{key}` is not a border role")),
         }
     }
@@ -409,12 +445,17 @@ pub fn parse_icon_palette(values: &BTreeMap<String, Value>) -> Result<Option<Pal
     }
     let mut palette = Palette::default();
     for (name, value) in values {
-        let ramp = if name == "solid" { Some(0) } else { accent_names.iter().position(|a| *a == name).map(|a| a + 1) };
+        let ramp = if name == "solid" {
+            Some(0)
+        } else {
+            accent_names.iter().position(|a| *a == name).map(|a| a + 1)
+        };
         let role = role_names.iter().position(|r| *r == name && *r != "gap");
         if ramp.is_none() && role.is_none() {
             return Err(format!("`icon_palette.{name}` is not an SVG role or semantic ramp"));
         }
-        let colors = colors_of(value, if ramp.is_some() { 3 } else { 1 }).map_err(|e| format!("`icon_palette.{name}` {e}"))?;
+        let colors =
+            colors_of(value, if ramp.is_some() { 3 } else { 1 }).map_err(|e| format!("`icon_palette.{name}` {e}"))?;
         if colors.iter().any(|c| c.a() != 255) {
             return Err(format!("`icon_palette.{name}` must use opaque colours"));
         }
@@ -439,7 +480,10 @@ pub fn export_icon_palette(palette: Option<Palette>) -> BTreeMap<String, Value> 
             out.insert((*name).into(), json!(solidcraft_color::hex::format(rgb)));
         }
     }
-    for (name, ramp) in std::iter::once("solid").chain(data.accent_names.iter().copied()).zip(palette.accents) {
+    for (name, ramp) in std::iter::once("solid")
+        .chain(data.accent_names.iter().copied())
+        .zip(palette.accents)
+    {
         if let Some(colors) = ramp {
             out.insert(name.into(), json!(colors.map(solidcraft_color::hex::format)));
         }
@@ -539,8 +583,12 @@ theme_keys! {
 const LEGACY_AXES: [&str; 2] = ["gizmo", "triad"];
 /// Colour names older theme files use for the navigator colours: read as the new name, which a
 /// file's own new key wins over. A save writes only the new names.
-const RENAMED_COLORS: [(&str, &str); 4] =
-    [("cube_face", "navigator_face"), ("cube_border", "navigator_border"), ("cube_text", "navigator_text"), ("cube_hover", "navigator_hover")];
+const RENAMED_COLORS: [(&str, &str); 4] = [
+    ("cube_face", "navigator_face"),
+    ("cube_border", "navigator_border"),
+    ("cube_text", "navigator_text"),
+    ("cube_hover", "navigator_hover"),
+];
 
 /// `#rrggbb` or `#rrggbbaa` (alpha not premultiplied).
 pub fn parse_color(s: &str) -> Option<Color32> {
@@ -550,7 +598,11 @@ pub fn parse_color(s: &str) -> Option<Color32> {
 
 fn format_color(c: Color32) -> String {
     let [r, g, b, a] = c.to_srgba_unmultiplied();
-    if a == 255 { solidcraft_color::hex::format([r, g, b]) } else { solidcraft_color::hex::format_alpha([r, g, b], a) }
+    if a == 255 {
+        solidcraft_color::hex::format([r, g, b])
+    } else {
+        solidcraft_color::hex::format_alpha([r, g, b], a)
+    }
 }
 
 /// The colours a value gives for a slot of `len` colours, or why not.
@@ -561,7 +613,13 @@ pub fn colors_of(v: &Value, len: usize) -> Result<Vec<Color32>, String> {
         _ if len == 1 => return Err("must be a colour such as \"#282828\"".into()),
         _ => return Err(format!("must be a list of {len} colours")),
     };
-    list.into_iter().map(|c| c.as_str().and_then(parse_color).ok_or_else(|| format!("`{c}` is not a colour such as \"#282828\""))).collect()
+    list.into_iter()
+        .map(|c| {
+            c.as_str()
+                .and_then(parse_color)
+                .ok_or_else(|| format!("`{c}` is not a colour such as \"#282828\""))
+        })
+        .collect()
 }
 
 // The application mark now has three faces and no outline. Older theme exports and
@@ -622,10 +680,16 @@ fn read_value(v: &Value, unknown: UnknownTabs) -> Result<ThemeFile, String> {
     };
     let layer = parse_layer(v)?;
     let tabs = parse_tabs(v.get("tabs"), unknown)?;
-    let options = if requires > REQUIREMENTS_LEVEL { Vec::new() } else { parse_options(v.get("options"))? };
+    let options = if requires > REQUIREMENTS_LEVEL {
+        Vec::new()
+    } else {
+        parse_options(v.get("options"))?
+    };
     let accent_off = requires <= REQUIREMENTS_LEVEL && accent_opt_out(v.get("options"));
     // An accent entry is understood from level 3: an older app disables the options instead of misreading them.
-    let requires_final = if requires <= REQUIREMENTS_LEVEL && (accent_off || options.iter().any(|o| matches!(o.kind, OptionKind::Accent(_)))) {
+    let requires_final = if requires <= REQUIREMENTS_LEVEL
+        && (accent_off || options.iter().any(|o| matches!(o.kind, OptionKind::Accent(_))))
+    {
         requires.max(3)
     } else {
         requires
@@ -633,7 +697,11 @@ fn read_value(v: &Value, unknown: UnknownTabs) -> Result<ThemeFile, String> {
     if requires < 2 && options.iter().any(|option| option.effect.is_some()) {
         return Err("option effects require `requires` of at least 2".into());
     }
-    let overlays = if requires > REQUIREMENTS_LEVEL { Vec::new() } else { parse_overlays(v.get("overlays"), &options)? };
+    let overlays = if requires > REQUIREMENTS_LEVEL {
+        Vec::new()
+    } else {
+        parse_overlays(v.get("overlays"), &options)?
+    };
     Ok(ThemeFile {
         id: slug(name),
         name: name.to_string(),
@@ -665,7 +733,9 @@ fn parse_tabs(v: Option<&Value>, unknown: UnknownTabs) -> Result<BTreeMap<String
         if !hosts && unknown == UnknownTabs::Refuse {
             return Err(format!("`tabs.{tab}` is not a ribbon tab"));
         }
-        let surfaces = surfaces.as_object().ok_or_else(|| format!("`tabs.{tab}` must be an object"))?;
+        let surfaces = surfaces
+            .as_object()
+            .ok_or_else(|| format!("`tabs.{tab}` must be an object"))?;
         let mut values = BTreeMap::new();
         for (key, value) in surfaces {
             if !matches!(key.as_str(), "panel" | "viewport_top" | "viewport_bottom") {
@@ -752,13 +822,20 @@ fn parse_layer(v: &Value) -> Result<ThemeLayer, String> {
         Some(_) => return Err("`icon_palette` must be an object of SVG roles and ramps".into()),
     };
     parse_icon_palette(&icon_palette)?;
-    Ok(ThemeLayer { colors: src.into_iter().collect(), radii, borders, icon_palette })
+    Ok(ThemeLayer {
+        colors: src.into_iter().collect(),
+        radii,
+        borders,
+        icon_palette,
+    })
 }
 
 fn valid_option_id(id: &str) -> bool {
     (1..=32).contains(&id.len())
         && id.bytes().next().is_some_and(|b| b.is_ascii_lowercase())
-        && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
 }
 
 fn option_number(v: &Value, key: &str) -> Result<f32, String> {
@@ -771,13 +848,20 @@ fn option_number(v: &Value, key: &str) -> Result<f32, String> {
 
 fn option_text(v: Option<&Value>, key: &str, max: usize) -> Result<OptionText, String> {
     let Some(v) = v else { return Ok(BTreeMap::new()) };
-    let obj = v.as_object().ok_or_else(|| format!("`{key}` must be a map of language codes to strings"))?;
+    let obj = v
+        .as_object()
+        .ok_or_else(|| format!("`{key}` must be a map of language codes to strings"))?;
     if obj.len() > 64 {
         return Err(format!("`{key}` has more than 64 languages"));
     }
     obj.iter()
         .map(|(language, value)| {
-            if language.is_empty() || language.len() > 32 || !language.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+            if language.is_empty()
+                || language.len() > 32
+                || !language
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            {
                 return Err(format!("`{key}` has an invalid language code"));
             }
             let text = value
@@ -790,22 +874,36 @@ fn option_text(v: Option<&Value>, key: &str, max: usize) -> Result<OptionText, S
 }
 
 fn parse_option(v: &Value) -> Result<OptionDef, String> {
-    let id = v.get("id").and_then(Value::as_str).filter(|id| valid_option_id(id)).ok_or("`id` must match [a-z][a-z0-9_]{0,31}")?;
-    let kind = v.get("type").and_then(Value::as_str).ok_or("`type` must be bool, choice or range")?;
+    let id = v
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|id| valid_option_id(id))
+        .ok_or("`id` must match [a-z][a-z0-9_]{0,31}")?;
+    let kind = v
+        .get("type")
+        .and_then(Value::as_str)
+        .ok_or("`type` must be bool, choice or range")?;
     if id == crate::theme_accent::ACCENT && kind == "accent" {
         return parse_accent_option(v);
     }
     let reserved = STANDARD_OPTIONS.contains(&id);
     let effect = match v.get("effect") {
         None => None,
-        Some(Value::String(effect)) if effect == "surface_brightness" && !reserved => Some(OptionEffect::SurfaceBrightness),
+        Some(Value::String(effect)) if effect == "surface_brightness" && !reserved => {
+            Some(OptionEffect::SurfaceBrightness)
+        }
         Some(_) => return Err("`effect` must be surface_brightness on a custom range option".into()),
     };
     let kind = if id == "tab_colours" || (!reserved && kind == "bool") {
         if kind != "bool" {
             return Err(format!("`{id}.type` must be bool"));
         }
-        OptionKind::Bool { default: v.get("default").and_then(Value::as_bool).ok_or("`default` must be bool")? }
+        OptionKind::Bool {
+            default: v
+                .get("default")
+                .and_then(Value::as_bool)
+                .ok_or("`default` must be bool")?,
+        }
     } else if reserved || kind == "range" {
         if kind != "range" {
             return Err(format!("`{id}.type` must be range"));
@@ -816,8 +914,16 @@ fn parse_option(v: &Value) -> Result<OptionDef, String> {
             "tab_fade_ms" => (0.0, 600.0, Some("ms")),
             _ => (0.0, 0.0, None),
         };
-        let min = if reserved && v.get("min").is_none() { floor } else { option_number(v, "min")? };
-        let max = if reserved && v.get("max").is_none() { ceiling } else { option_number(v, "max")? };
+        let min = if reserved && v.get("min").is_none() {
+            floor
+        } else {
+            option_number(v, "min")?
+        };
+        let max = if reserved && v.get("max").is_none() {
+            ceiling
+        } else {
+            option_number(v, "max")?
+        };
         if min > max {
             return Err("`min` must not exceed `max`".into());
         }
@@ -834,7 +940,11 @@ fn parse_option(v: &Value) -> Result<OptionDef, String> {
         if step <= 0.0 {
             return Err("`step` must be greater than zero".into());
         }
-        let default = if id == "opacity" && v.get("default").is_none() { 100.0 } else { option_number(v, "default")? };
+        let default = if id == "opacity" && v.get("default").is_none() {
+            100.0
+        } else {
+            option_number(v, "default")?
+        };
         let default = if reserved {
             default.clamp(min, max)
         } else {
@@ -847,24 +957,54 @@ fn parse_option(v: &Value) -> Result<OptionDef, String> {
             standard_unit.map(str::to_string)
         } else {
             v.get("unit")
-                .map(|v| v.as_str().filter(|s| s.chars().count() <= 4).map(str::to_string).ok_or("`unit` must be a string of at most 4 characters"))
+                .map(|v| {
+                    v.as_str()
+                        .filter(|s| s.chars().count() <= 4)
+                        .map(str::to_string)
+                        .ok_or("`unit` must be a string of at most 4 characters")
+                })
                 .transpose()?
         };
-        OptionKind::Range { default, min, max, step, unit }
+        OptionKind::Range {
+            default,
+            min,
+            max,
+            step,
+            unit,
+        }
     } else if kind == "choice" {
-        let values = v.get("values").and_then(Value::as_array).filter(|v| (2..=12).contains(&v.len())).ok_or("`values` must have 2 to 12 choices")?;
+        let values = v
+            .get("values")
+            .and_then(Value::as_array)
+            .filter(|v| (2..=12).contains(&v.len()))
+            .ok_or("`values` must have 2 to 12 choices")?;
         let mut ids = std::collections::BTreeSet::new();
         let mut choices = Vec::new();
         for value in values {
-            let id = value.get("id").and_then(Value::as_str).filter(|id| valid_option_id(id)).ok_or("`values.id` must match [a-z][a-z0-9_]{0,31}")?;
+            let id = value
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|id| valid_option_id(id))
+                .ok_or("`values.id` must match [a-z][a-z0-9_]{0,31}")?;
             if !ids.insert(id) {
                 return Err(format!("`values.id` duplicates {id}"));
             }
-            let label = option_text(Some(value.get("label").ok_or("`values.label` is required")?), "values.label", 40)?;
+            let label = option_text(
+                Some(value.get("label").ok_or("`values.label` is required")?),
+                "values.label",
+                40,
+            )?;
             choices.push(ChoiceValue { id: id.into(), label });
         }
-        let default = v.get("default").and_then(Value::as_str).filter(|id| ids.contains(id)).ok_or("`default` must name an id in `values`")?;
-        OptionKind::Choice { default: default.into(), values: choices }
+        let default = v
+            .get("default")
+            .and_then(Value::as_str)
+            .filter(|id| ids.contains(id))
+            .ok_or("`default` must name an id in `values`")?;
+        OptionKind::Choice {
+            default: default.into(),
+            values: choices,
+        }
     } else {
         return Err("`type` must be bool, choice or range".into());
     };
@@ -889,12 +1029,26 @@ fn parse_option(v: &Value) -> Result<OptionDef, String> {
     }
     let parent = v
         .get("parent")
-        .map(|v| v.as_str().filter(|id| valid_option_id(id)).map(str::to_string).ok_or("`parent` must be an option id"))
+        .map(|v| {
+            v.as_str()
+                .filter(|id| valid_option_id(id))
+                .map(str::to_string)
+                .ok_or("`parent` must be an option id")
+        })
         .transpose()?;
-    let advanced = v.get("advanced").map(|v| v.as_bool().ok_or("`advanced` must be bool")).transpose()?.unwrap_or(false);
+    let advanced = v
+        .get("advanced")
+        .map(|v| v.as_bool().ok_or("`advanced` must be bool"))
+        .transpose()?
+        .unwrap_or(false);
     let section = v
         .get("section")
-        .map(|v| v.as_str().filter(|s| s.chars().count() <= 24).map(str::to_string).ok_or("`section` must be a string of at most 24 characters"))
+        .map(|v| {
+            v.as_str()
+                .filter(|s| s.chars().count() <= 24)
+                .map(str::to_string)
+                .ok_or("`section` must be a string of at most 24 characters")
+        })
         .transpose()?;
     Ok(OptionDef {
         id: id.into(),
@@ -910,18 +1064,33 @@ fn parse_option(v: &Value) -> Result<OptionDef, String> {
 
 /// `{"id": "accent", "type": "accent", ...}`: the keys it may carry and a checked declaration.
 fn parse_accent_option(v: &Value) -> Result<OptionDef, String> {
-    const KEYS: [&str; 13] =
-        ["id", "type", "label", "help", "section", "advanced", "swatches", "custom", "default", "reach", "recipe", "pin", "floors"];
-    if let Some(key) = v.as_object().and_then(|o| o.keys().find(|k| !KEYS.contains(&k.as_str()))) {
+    const KEYS: [&str; 13] = [
+        "id", "type", "label", "help", "section", "advanced", "swatches", "custom", "default", "reach", "recipe",
+        "pin", "floors",
+    ];
+    if let Some(key) = v
+        .as_object()
+        .and_then(|o| o.keys().find(|k| !KEYS.contains(&k.as_str())))
+    {
         return Err(format!("`accent` has an unknown field {key}"));
     }
-    let spec: crate::theme_accent::AccentSpec = serde_json::from_value(v.clone()).map_err(|e| format!("`accent`: {e}"))?;
+    let spec: crate::theme_accent::AccentSpec =
+        serde_json::from_value(v.clone()).map_err(|e| format!("`accent`: {e}"))?;
     spec.validate()?;
     let section = v
         .get("section")
-        .map(|v| v.as_str().filter(|s| s.chars().count() <= 24).map(str::to_string).ok_or("`section` must be a string of at most 24 characters"))
+        .map(|v| {
+            v.as_str()
+                .filter(|s| s.chars().count() <= 24)
+                .map(str::to_string)
+                .ok_or("`section` must be a string of at most 24 characters")
+        })
         .transpose()?;
-    let advanced = v.get("advanced").map(|v| v.as_bool().ok_or("`advanced` must be bool")).transpose()?.unwrap_or(false);
+    let advanced = v
+        .get("advanced")
+        .map(|v| v.as_bool().ok_or("`advanced` must be bool"))
+        .transpose()?
+        .unwrap_or(false);
     Ok(OptionDef {
         id: crate::theme_accent::ACCENT.into(),
         effect: None,
@@ -936,22 +1105,33 @@ fn parse_accent_option(v: &Value) -> Result<OptionDef, String> {
 
 /// Whether one options entry (or a list of them) is `{"id": "accent", "type": "none"}`.
 fn is_accent_none(entry: &Value) -> bool {
-    entry.get("id").and_then(Value::as_str) == Some("accent") && entry.get("type").and_then(Value::as_str) == Some("none")
+    entry.get("id").and_then(Value::as_str) == Some("accent")
+        && entry.get("type").and_then(Value::as_str) == Some("none")
 }
 
 fn accent_opt_out(v: Option<&Value>) -> bool {
-    v.and_then(Value::as_array).is_some_and(|entries| entries.iter().any(is_accent_none))
+    v.and_then(Value::as_array)
+        .is_some_and(|entries| entries.iter().any(is_accent_none))
 }
 
 fn parse_options(v: Option<&Value>) -> Result<Vec<OptionDef>, String> {
     let Some(v) = v else { return Ok(Vec::new()) };
-    let values = v.as_array().filter(|v| v.len() <= MAX_OPTIONS).ok_or("`options` must be an array of at most 16 entries")?;
+    let values = v
+        .as_array()
+        .filter(|v| v.len() <= MAX_OPTIONS)
+        .ok_or("`options` must be an array of at most 16 entries")?;
     let mut options = Vec::new();
     let mut ids = std::collections::BTreeSet::new();
     for (position, value) in values.iter().enumerate() {
         if is_accent_none(value) {
-            if value.as_object().is_some_and(|o| o.keys().any(|k| !matches!(k.as_str(), "id" | "type"))) {
-                return Err(format!("`options[{}]`: an accent of type none has no other fields", position + 1));
+            if value
+                .as_object()
+                .is_some_and(|o| o.keys().any(|k| !matches!(k.as_str(), "id" | "type")))
+            {
+                return Err(format!(
+                    "`options[{}]`: an accent of type none has no other fields",
+                    position + 1
+                ));
             }
             continue;
         }
@@ -959,7 +1139,11 @@ fn parse_options(v: Option<&Value>) -> Result<Vec<OptionDef>, String> {
         if !ids.insert(option.id.clone()) {
             return Err(format!("`options.id` duplicates {}", option.id));
         }
-        if option.effect.is_some() && options.iter().any(|previous: &OptionDef| previous.effect == option.effect) {
+        if option.effect.is_some()
+            && options
+                .iter()
+                .any(|previous: &OptionDef| previous.effect == option.effect)
+        {
             return Err("`options.effect` may declare surface_brightness only once".into());
         }
         options.push(option);
@@ -967,7 +1151,10 @@ fn parse_options(v: Option<&Value>) -> Result<Vec<OptionDef>, String> {
     let mut parents = std::collections::BTreeSet::new();
     for option in &options {
         if let Some(parent) = &option.parent {
-            if !options.iter().any(|o| &o.id == parent && matches!(o.kind, OptionKind::Bool { .. })) {
+            if !options
+                .iter()
+                .any(|o| &o.id == parent && matches!(o.kind, OptionKind::Bool { .. }))
+            {
                 return Err(format!("`options.{}.parent` must name a bool option", option.id));
             }
             if !parents.insert(parent) {
@@ -988,8 +1175,14 @@ fn parse_options(v: Option<&Value>) -> Result<Vec<OptionDef>, String> {
 
 fn parse_condition(v: &Value, options: &[OptionDef]) -> Result<Condition, String> {
     let obj = v.as_object().ok_or("`when` must be an object")?;
-    let opt = v.get("opt").and_then(Value::as_str).ok_or("`when.opt` must be an option id")?;
-    let option = options.iter().find(|o| o.id == opt).ok_or_else(|| format!("`when.opt` names unknown option {opt}"))?;
+    let opt = v
+        .get("opt")
+        .and_then(Value::as_str)
+        .ok_or("`when.opt` must be an option id")?;
+    let option = options
+        .iter()
+        .find(|o| o.id == opt)
+        .ok_or_else(|| format!("`when.opt` names unknown option {opt}"))?;
     if let Some(eq) = v.get("eq") {
         if obj.len() != 2 {
             return Err("`when.eq` cannot be combined with other comparisons".into());
@@ -997,7 +1190,10 @@ fn parse_condition(v: &Value, options: &[OptionDef]) -> Result<Condition, String
         let eq = match &option.kind {
             OptionKind::Bool { .. } => OptionValue::Bool(eq.as_bool().ok_or("`when.eq` must be bool")?),
             OptionKind::Choice { values, .. } => OptionValue::Choice(
-                eq.as_str().filter(|id| values.iter().any(|v| v.id == *id)).ok_or("`when.eq` must name a choice in `values`")?.into(),
+                eq.as_str()
+                    .filter(|id| values.iter().any(|v| v.id == *id))
+                    .ok_or("`when.eq` must name a choice in `values`")?
+                    .into(),
             ),
             OptionKind::Range { .. } => OptionValue::Num(option_number(v, "eq").map_err(|e| format!("`when`: {e}"))?),
             OptionKind::Accent(spec) => OptionValue::Num(
@@ -1015,7 +1211,11 @@ fn parse_condition(v: &Value, options: &[OptionDef]) -> Result<Condition, String
     if obj.keys().any(|k| !matches!(k.as_str(), "opt" | "gte" | "lte")) {
         return Err("`when` has an unknown comparison".into());
     }
-    let bound = |key| v.get(key).map(|_| option_number(v, key).map_err(|e| format!("`when`: {e}"))).transpose();
+    let bound = |key| {
+        v.get(key)
+            .map(|_| option_number(v, key).map_err(|e| format!("`when`: {e}")))
+            .transpose()
+    };
     let (gte, lte) = (bound("gte")?, bound("lte")?);
     if gte.is_none() && lte.is_none() {
         return Err("`when` needs eq, gte or lte".into());
@@ -1023,19 +1223,29 @@ fn parse_condition(v: &Value, options: &[OptionDef]) -> Result<Condition, String
     if matches!((gte, lte), (Some(a), Some(b)) if a > b) {
         return Err("`when.gte` must not exceed `when.lte`".into());
     }
-    Ok(Condition::Range { opt: opt.into(), gte, lte })
+    Ok(Condition::Range {
+        opt: opt.into(),
+        gte,
+        lte,
+    })
 }
 
 fn parse_overlays(v: Option<&Value>, options: &[OptionDef]) -> Result<Vec<Overlay>, String> {
     let Some(v) = v else { return Ok(Vec::new()) };
-    let values = v.as_array().filter(|v| v.len() <= MAX_OVERLAYS).ok_or("`overlays` must be an array of at most 32 entries")?;
+    let values = v
+        .as_array()
+        .filter(|v| v.len() <= MAX_OVERLAYS)
+        .ok_or("`overlays` must be an array of at most 32 entries")?;
     values
         .iter()
         .enumerate()
         .map(|(position, value)| {
             let parse = || {
                 let when = parse_condition(value.get("when").ok_or("`when` is required")?, options)?;
-                Ok(Overlay { when, values: parse_layer(value)? })
+                Ok(Overlay {
+                    when,
+                    values: parse_layer(value)?,
+                })
             };
             parse().map_err(|e: String| format!("`overlays[{}]`: {e}", position + 1))
         })
@@ -1062,7 +1272,10 @@ fn usable_options(theme: &ThemeFile) -> Vec<OptionDef> {
     if theme.needs_newer() || theme.options.len() > MAX_OPTIONS {
         return Vec::new();
     }
-    let mut options: Vec<OptionDef> = serde_json::to_value(&theme.options).ok().and_then(|v| parse_options(Some(&v)).ok()).unwrap_or_default();
+    let mut options: Vec<OptionDef> = serde_json::to_value(&theme.options)
+        .ok()
+        .and_then(|v| parse_options(Some(&v)).ok())
+        .unwrap_or_default();
     if theme.requires < 2 && options.iter().any(|option| option.effect.is_some()) {
         return Vec::new();
     }
@@ -1091,7 +1304,12 @@ pub fn accent_spec(theme: &ThemeFile) -> Option<crate::theme_accent::AccentSpec>
 pub fn mode_file(id: &str) -> Option<&'static ThemeFile> {
     static FILES: OnceLock<[ThemeFile; 2]> = OnceLock::new();
     let files = FILES.get_or_init(|| {
-        let make = |id: &str, name: &str, base| ThemeFile { id: id.into(), name: name.into(), base, ..ThemeFile::default() };
+        let make = |id: &str, name: &str, base| ThemeFile {
+            id: id.into(),
+            name: name.into(),
+            base,
+            ..ThemeFile::default()
+        };
         [make("dark", "Dark", Base::Dark), make("light", "Light", Base::Light)]
     });
     files.iter().find(|f| f.id == id)
@@ -1101,7 +1319,9 @@ pub fn mode_file(id: &str) -> Option<&'static ThemeFile> {
 fn with_chosen_accent(theme: &ThemeFile, saved: &BTreeMap<String, OptionValue>, tokens: Tokens) -> Tokens {
     let Some(spec) = accent_spec(theme) else { return tokens };
     let (values, _) = effective_values(theme, saved);
-    let Some(value) = values.get(crate::theme_accent::ACCENT) else { return tokens };
+    let Some(value) = values.get(crate::theme_accent::ACCENT) else {
+        return tokens;
+    };
     crate::theme_accent::choose(&spec, value, &tokens, theme.base.is_dark()).tokens
 }
 
@@ -1119,19 +1339,27 @@ impl OptionDef {
 /// Values for every declared option. Missing values use defaults without a notice; invalid saved
 /// values use defaults and report why. Unknown ids are omitted (there is no definition/default).
 /// Range values are clamped, without rounding to `step`. Inactive children retain their values.
-pub fn effective_values(theme: &ThemeFile, saved: &BTreeMap<String, OptionValue>) -> (BTreeMap<String, OptionValue>, Vec<OptionNotice>) {
+pub fn effective_values(
+    theme: &ThemeFile,
+    saved: &BTreeMap<String, OptionValue>,
+) -> (BTreeMap<String, OptionValue>, Vec<OptionNotice>) {
     let options = usable_options(theme);
     let mut values: BTreeMap<_, _> = options.iter().map(|o| (o.id.clone(), o.default_value())).collect();
     let mut notices = Vec::new();
     for (id, saved) in saved {
         let Some(option) = options.iter().find(|o| &o.id == id) else {
-            notices.push(OptionNotice { id: id.clone(), kind: OptionNoticeKind::UnknownOption });
+            notices.push(OptionNotice {
+                id: id.clone(),
+                kind: OptionNoticeKind::UnknownOption,
+            });
             continue;
         };
         let mut notice = None;
         let value = match (&option.kind, saved) {
             (OptionKind::Bool { .. }, OptionValue::Bool(_)) => saved.clone(),
-            (OptionKind::Choice { values, .. }, OptionValue::Choice(id)) if values.iter().any(|v| &v.id == id) => saved.clone(),
+            (OptionKind::Choice { values, .. }, OptionValue::Choice(id)) if values.iter().any(|v| &v.id == id) => {
+                saved.clone()
+            }
             (OptionKind::Choice { .. }, OptionValue::Choice(_)) => {
                 notice = Some(OptionNoticeKind::UnknownChoice);
                 option.default_value()
@@ -1173,10 +1401,16 @@ pub fn ordered_options(theme: &ThemeFile) -> Vec<&OptionDef> {
     if theme.needs_newer() {
         return Vec::new();
     }
-    let options = theme.options.get(..theme.options.len().min(MAX_OPTIONS)).unwrap_or_default();
+    let options = theme
+        .options
+        .get(..theme.options.len().min(MAX_OPTIONS))
+        .unwrap_or_default();
     let mut ordered: Vec<&OptionDef> = Vec::new();
     // The accent leads the theme's own options: the theme's own entry, or the app's default.
-    if let Some(own) = options.iter().find(|o| o.id == crate::theme_accent::ACCENT && matches!(o.kind, OptionKind::Accent(_))) {
+    if let Some(own) = options
+        .iter()
+        .find(|o| o.id == crate::theme_accent::ACCENT && matches!(o.kind, OptionKind::Accent(_)))
+    {
         ordered.push(own);
     } else if wants_implicit_accent(theme) {
         ordered.push(crate::theme_accent::implicit_def());
@@ -1203,8 +1437,12 @@ pub fn ordered_options(theme: &ThemeFile) -> Vec<&OptionDef> {
 fn option_active(id: &str, options: &[OptionDef], values: &BTreeMap<String, OptionValue>) -> bool {
     let mut current = id;
     for _ in 0..=MAX_OPTIONS {
-        let Some(option) = options.iter().find(|o| o.id == current) else { return false };
-        let Some(parent) = option.parent.as_deref() else { return true };
+        let Some(option) = options.iter().find(|o| o.id == current) else {
+            return false;
+        };
+        let Some(parent) = option.parent.as_deref() else {
+            return true;
+        };
         if values.get(parent) != Some(&OptionValue::Bool(true)) {
             return false;
         }
@@ -1245,14 +1483,21 @@ pub fn resolve_for_tab(theme: &ThemeFile, saved: &BTreeMap<String, OptionValue>,
 }
 
 fn resolve_for_tab_plain(theme: &ThemeFile, saved: &BTreeMap<String, OptionValue>, tab: Option<&str>) -> Tokens {
-    let Some(Merged { file: merged, options, values }) = merge(theme, saved) else {
+    let Some(Merged {
+        file: merged,
+        options,
+        values,
+    }) = merge(theme, saved)
+    else {
         return resolve_base(theme);
     };
     let mut tokens = resolve_base(&merged);
     let mut tab_panel = false;
     if crate::theme_options::tab_settings(theme, &values).0
         && let Some(tab) = tab
-        && let Ok(tabs) = serde_json::to_value(&theme.tabs).map_err(|e| e.to_string()).and_then(|v| parse_tabs(Some(&v), UnknownTabs::Refuse))
+        && let Ok(tabs) = serde_json::to_value(&theme.tabs)
+            .map_err(|e| e.to_string())
+            .and_then(|v| parse_tabs(Some(&v), UnknownTabs::Refuse))
         && let Some(surfaces) = tabs.get(tab)
     {
         for (key, value) in surfaces {
@@ -1289,11 +1534,17 @@ struct Merged {
 /// Merge the overlays that match the saved values into the base tables, in file order; later tables replace earlier
 /// entries by key. `None`: the theme has no usable options or overlays, so its base tables are the whole theme.
 fn merge(theme: &ThemeFile, saved: &BTreeMap<String, OptionValue>) -> Option<Merged> {
-    if theme.needs_newer() || (theme.options.is_empty() && theme.overlays.is_empty()) || theme.overlays.len() > MAX_OVERLAYS {
+    if theme.needs_newer()
+        || (theme.options.is_empty() && theme.overlays.is_empty())
+        || theme.overlays.len() > MAX_OVERLAYS
+    {
         return None;
     }
     let options = usable_options(theme);
-    let overlays = serde_json::to_value(&theme.overlays).ok().and_then(|v| parse_overlays(Some(&v), &options).ok()).unwrap_or_default();
+    let overlays = serde_json::to_value(&theme.overlays)
+        .ok()
+        .and_then(|v| parse_overlays(Some(&v), &options).ok())
+        .unwrap_or_default();
     let (values, _) = effective_values(theme, saved);
     let mut merged = theme.clone();
     for overlay in overlays {
@@ -1314,7 +1565,11 @@ fn merge(theme: &ThemeFile, saved: &BTreeMap<String, OptionValue>) -> Option<Mer
         merged.borders.extend(overlay.values.borders);
         merged.icon_palette.extend(overlay.values.icon_palette);
     }
-    Some(Merged { file: merged, options, values })
+    Some(Merged {
+        file: merged,
+        options,
+        values,
+    })
 }
 
 /// The icon palette a theme sets for the icon renderer, after its matching overlays (as [`resolve_with`] resolves its
@@ -1327,11 +1582,21 @@ pub fn resolve_icon_palette(theme: &ThemeFile, saved: &BTreeMap<String, OptionVa
     let mut accent = None;
     let mut swatch_icons = false;
     if let Some(spec) = accent_spec(theme)
-        && let Some(value) = effective_values(theme, saved).0.get(crate::theme_accent::ACCENT).cloned()
+        && let Some(value) = effective_values(theme, saved)
+            .0
+            .get(crate::theme_accent::ACCENT)
+            .cloned()
     {
-        let chosen = crate::theme_accent::choose(&spec, &value, &resolve_for_tab_plain(theme, saved, None), theme.base.is_dark());
+        let chosen = crate::theme_accent::choose(
+            &spec,
+            &value,
+            &resolve_for_tab_plain(theme, saved, None),
+            theme.base.is_dark(),
+        );
         table.extend(chosen.icon_palette.clone());
-        accent = chosen.color.filter(|_| chosen.reach.has(solidcraft_theme::Reach::ICONS));
+        accent = chosen
+            .color
+            .filter(|_| chosen.reach.has(solidcraft_theme::Reach::ICONS));
         swatch_icons = !chosen.icon_palette.is_empty();
     }
     let palette = parse_icon_palette(&table).unwrap_or_default();
@@ -1346,7 +1611,11 @@ pub fn resolve_icon_palette(theme: &ThemeFile, saved: &BTreeMap<String, OptionVa
 
 /// A colour the saved preferences hold that this version cannot read is skipped safely.
 pub fn resolve_base(theme: &ThemeFile) -> Tokens {
-    let mut t = if theme.base.is_dark() { Tokens::dark() } else { Tokens::light() };
+    let mut t = if theme.base.is_dark() {
+        Tokens::dark()
+    } else {
+        Tokens::light()
+    };
     for k in LEGACY_AXES {
         if let Some(Ok(c)) = theme.colors.get(k).map(|v| colors_of(v, 3))
             && let [x, y, z] = c[..]
@@ -1380,7 +1649,9 @@ pub fn resolve_base(theme: &ThemeFile) -> Tokens {
     }
     // A surface's isoparms follow the theme's own body and edges unless it sets their colour:
     // halfway from the edge colour to the body's, about half the edges' contrast.
-    if !theme.colors.contains_key("isoparm") && (theme.colors.contains_key("body") || theme.colors.contains_key("body_edge")) {
+    if !theme.colors.contains_key("isoparm")
+        && (theme.colors.contains_key("body") || theme.colors.contains_key("body_edge"))
+    {
         t.isoparm = t.body_edge.lerp_to_gamma(t.body, 0.5);
     }
     // A file that sets no colours is its base palette, exactly.
@@ -1399,11 +1670,18 @@ pub fn export(name: &str, base: Base, t: &Tokens, icons: Option<Palette>) -> Val
     let mut colors = serde_json::Map::new();
     for k in keys() {
         if let Some(s) = slot(&mut t, k) {
-            let v = if let [c] = s { json!(format_color(*c)) } else { json!(s.iter().map(|c| format_color(*c)).collect::<Vec<_>>()) };
+            let v = if let [c] = s {
+                json!(format_color(*c))
+            } else {
+                json!(s.iter().map(|c| format_color(*c)).collect::<Vec<_>>())
+            };
             colors.insert(k.to_string(), v);
         }
     }
-    let radii: BTreeMap<_, _> = RADIUS_KEYS.into_iter().filter_map(|key| radius_slot(&mut t, key).map(|value| (key, *value))).collect();
+    let radii: BTreeMap<_, _> = RADIUS_KEYS
+        .into_iter()
+        .filter_map(|key| radius_slot(&mut t, key).map(|value| (key, *value)))
+        .collect();
     let mut borders = serde_json::Map::new();
     for (key, stroke) in [
         ("primary", t.borders.primary),
@@ -1413,7 +1691,10 @@ pub fn export(name: &str, base: Base, t: &Tokens, icons: Option<Palette>) -> Val
         ("control", t.borders.control),
     ] {
         if let Some(stroke) = stroke {
-            borders.insert(key.into(), json!({"width": stroke.width, "color": format_color(stroke.color)}));
+            borders.insert(
+                key.into(),
+                json!({"width": stroke.width, "color": format_color(stroke.color)}),
+            );
         }
     }
     if t.borders.secondary_dotted
@@ -1422,7 +1703,10 @@ pub fn export(name: &str, base: Base, t: &Tokens, icons: Option<Palette>) -> Val
         secondary.insert("pattern".into(), json!("dotted"));
     }
     if let Some(inset) = t.borders.primary_inset {
-        borders.insert("primary_inset".into(), json!({"width": inset.stroke.width, "color": format_color(inset.stroke.color), "gap": inset.gap}));
+        borders.insert(
+            "primary_inset".into(),
+            json!({"width": inset.stroke.width, "color": format_color(inset.stroke.color), "gap": inset.gap}),
+        );
     }
     if let Some(bevel) = t.borders.bevel {
         let shadow = format_color(bevel.shadow);
@@ -1461,11 +1745,19 @@ pub fn export_file(theme: &ThemeFile) -> Value {
         }
         let uses_accent = theme.accent_off || theme.options.iter().any(|o| matches!(o.kind, OptionKind::Accent(_)));
         if theme.accent_off {
-            let mut entries = obj.get("options").and_then(Value::as_array).cloned().unwrap_or_default();
+            let mut entries = obj
+                .get("options")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
             entries.push(json!({"id": "accent", "type": "none"}));
             obj.insert("options".into(), Value::Array(entries));
         }
-        let requires = if uses_accent { theme.requires.max(3) } else { theme.requires };
+        let requires = if uses_accent {
+            theme.requires.max(3)
+        } else {
+            theme.requires
+        };
         if !is_default_requirements_level(&requires) {
             obj.insert("requires".into(), json!(requires));
         }
@@ -1512,11 +1804,18 @@ pub fn read_builtin(sources: &[(&str, &str)]) -> Result<Vec<ThemeFile>, String> 
             return Err(format!("theme {id} exceeds the file size limit"));
         }
         let value: Value = serde_json::from_str(text).map_err(|e| format!("theme {id}: {e}"))?;
-        let order = value.get("order").and_then(Value::as_u64).ok_or_else(|| format!("theme {id}: order must be a nonnegative integer"))?;
+        let order = value
+            .get("order")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| format!("theme {id}: order must be a nonnegative integer"))?;
         if !orders.insert(order) {
             return Err(format!("theme {id}: duplicate order {order}"));
         }
-        if value.get("provenance").and_then(Value::as_str).is_none_or(|s| s.trim().is_empty()) {
+        if value
+            .get("provenance")
+            .and_then(Value::as_str)
+            .is_none_or(|s| s.trim().is_empty())
+        {
             return Err(format!("theme {id}: missing provenance"));
         }
         let theme = read_value(&value, UnknownTabs::LeaveOut).map_err(|e| format!("theme {id}: {e}"))?;
@@ -1532,7 +1831,11 @@ pub fn read_builtin(sources: &[(&str, &str)]) -> Result<Vec<ThemeFile>, String> 
 /// The theme a `theme` preference names: built in, or imported. `None` for dark, light, system
 /// or an unknown id.
 pub fn find<'a>(id: &str, custom: &'a [ThemeFile]) -> Option<&'a ThemeFile> {
-    builtin().iter().find(|t| t.id == id).or_else(|| custom.iter().find(|t| t.id == id)).or_else(|| plugin_theme(id))
+    builtin()
+        .iter()
+        .find(|t| t.id == id)
+        .or_else(|| custom.iter().find(|t| t.id == id))
+        .or_else(|| plugin_theme(id))
 }
 
 thread_local! {
@@ -1545,7 +1848,13 @@ thread_local! {
 }
 
 fn plugin_theme(id: &str) -> Option<&'static ThemeFile> {
-    PLUGIN_THEMES.with(|offered| offered.borrow().iter().find(|(key, _, _)| key == id).map(|(_, _, theme)| *theme))
+    PLUGIN_THEMES.with(|offered| {
+        offered
+            .borrow()
+            .iter()
+            .find(|(key, _, _)| key == id)
+            .map(|(_, _, theme)| *theme)
+    })
 }
 
 /// Replaces the offer with `offers`, `(id, theme file text)`; a file that does not read is left out and named.
@@ -1553,15 +1862,23 @@ pub fn set_plugin_themes(offers: Vec<(String, String)>) -> Vec<String> {
     let mut errors = Vec::new();
     let mut kept = Vec::new();
     for (id, text) in offers {
-        let interned =
-            INTERNED.with(|interned| interned.borrow().iter().find(|(key, old, _)| *key == id && *old == text).map(|(_, _, theme)| *theme));
+        let interned = INTERNED.with(|interned| {
+            interned
+                .borrow()
+                .iter()
+                .find(|(key, old, _)| *key == id && *old == text)
+                .map(|(_, _, theme)| *theme)
+        });
         if let Some(theme) = interned {
             kept.push((id, text, theme));
             continue;
         }
         match parse(&text) {
             Ok(theme) => {
-                let leaked: &'static ThemeFile = Box::leak(Box::new(ThemeFile { id: id.clone(), ..theme }));
+                let leaked: &'static ThemeFile = Box::leak(Box::new(ThemeFile {
+                    id: id.clone(),
+                    ..theme
+                }));
                 INTERNED.with(|interned| interned.borrow_mut().push((id.clone(), text.clone(), leaked)));
                 kept.push((id, text, leaked));
             }
@@ -1574,7 +1891,13 @@ pub fn set_plugin_themes(offers: Vec<(String, String)>) -> Vec<String> {
 
 /// The plugin themes on offer, `(id, name)`, in the order they were set.
 pub fn plugin_theme_choices() -> Vec<(String, String)> {
-    PLUGIN_THEMES.with(|offered| offered.borrow().iter().map(|(key, _, theme)| (key.clone(), theme.name.clone())).collect())
+    PLUGIN_THEMES.with(|offered| {
+        offered
+            .borrow()
+            .iter()
+            .map(|(key, _, theme)| (key.clone(), theme.name.clone()))
+            .collect()
+    })
 }
 
 /// Retired built-in cards now select a contrast value on their light/dark family.
@@ -1587,14 +1910,20 @@ pub const GRUVBOX_ALIASES: [(&str, &str, &str); 4] = [
 ];
 
 pub fn legacy_gruvbox(id: &str) -> Option<(&'static str, &'static str)> {
-    GRUVBOX_ALIASES.iter().find(|(old, _, _)| *old == id).map(|(_, family, contrast)| (*family, *contrast))
+    GRUVBOX_ALIASES
+        .iter()
+        .find(|(old, _, _)| *old == id)
+        .map(|(_, family, contrast)| (*family, *contrast))
 }
 
 /// Add an imported theme to `custom`, replacing one with the same id (importing a file again
 /// updates it). Its id never takes a built-in one's or the modes' (dark, light, system).
 /// Returns the id it is kept under.
 pub fn add(custom: &mut Vec<ThemeFile>, mut theme: ThemeFile) -> Result<String, String> {
-    if ["dark", "light", "system"].contains(&theme.id.as_str()) || builtin().iter().any(|t| t.id == theme.id) || legacy_gruvbox(&theme.id).is_some() {
+    if ["dark", "light", "system"].contains(&theme.id.as_str())
+        || builtin().iter().any(|t| t.id == theme.id)
+        || legacy_gruvbox(&theme.id).is_some()
+    {
         theme.id = format!("custom-{}", theme.id);
     }
     let id = theme.id.clone();
@@ -1604,7 +1933,9 @@ pub fn add(custom: &mut Vec<ThemeFile>, mut theme: ThemeFile) -> Result<String, 
                 *old = theme;
             }
         }
-        None if custom.len() >= MAX_CUSTOM => return Err(format!("at most {MAX_CUSTOM} imported themes; remove one first")),
+        None if custom.len() >= MAX_CUSTOM => {
+            return Err(format!("at most {MAX_CUSTOM} imported themes; remove one first"));
+        }
         None => custom.push(theme),
     }
     Ok(id)
@@ -1653,7 +1984,9 @@ pub enum FollowChange {
 pub fn follow_path(path: &str) -> Result<String, String> {
     let path = path.trim();
     if path.len() > MAX_FOLLOW_PATH || path.chars().any(char::is_control) {
-        return Err(format!("a followed theme file's path is at most {MAX_FOLLOW_PATH} bytes without control characters"));
+        return Err(format!(
+            "a followed theme file's path is at most {MAX_FOLLOW_PATH} bytes without control characters"
+        ));
     }
     Ok(path.to_string())
 }
@@ -1681,7 +2014,12 @@ impl Follow {
     /// read it only when its modified time or size changed. An empty path stops following.
     pub fn poll(&mut self, path: &str, now: f64, force: bool) -> FollowChange {
         if path != self.path {
-            *self = Follow { launch: self.launch.take(), focused: self.focused, path: path.to_string(), ..Default::default() };
+            *self = Follow {
+                launch: self.launch.take(),
+                focused: self.focused,
+                path: path.to_string(),
+                ..Default::default()
+            };
         }
         if path.is_empty() {
             return FollowChange::None;
@@ -1729,7 +2067,10 @@ impl Follow {
             .and_then(|f| f.take(MAX_BYTES as u64 + 1).read_to_string(&mut text))
             .map_err(|e| format!("can't read {}: {e}", self.path))?;
         let theme = parse(&text)?;
-        Ok(Some(ThemeFile { id: format!("file-{}", theme.id), ..theme }))
+        Ok(Some(ThemeFile {
+            id: format!("file-{}", theme.id),
+            ..theme
+        }))
     }
 }
 
@@ -1759,7 +2100,10 @@ pub mod fixtures {
     }
 
     pub fn radius_values(mut tokens: Tokens) -> Vec<u8> {
-        RADIUS_KEYS.iter().map(|key| *radius_slot(&mut tokens, key).unwrap()).collect()
+        RADIUS_KEYS
+            .iter()
+            .map(|key| *radius_slot(&mut tokens, key).unwrap())
+            .collect()
     }
 }
 
@@ -1779,7 +2123,10 @@ mod tests {
             assert!(t.card_fill.a() > 0 && t.card_fill.a() < 255);
         }
         let mut file = json!({"format":FORMAT,"name":"Cards","base":"dark","colors":{"card_fill":"#12345680"}});
-        assert_eq!(resolve(&from_value(&file).unwrap()).card_fill, parse_color("#12345680").unwrap());
+        assert_eq!(
+            resolve(&from_value(&file).unwrap()).card_fill,
+            parse_color("#12345680").unwrap()
+        );
         file["colors"]["card_fill"] = json!("#nothex");
         assert!(from_value(&file).is_err());
     }
@@ -1790,23 +2137,65 @@ mod tests {
             (json!([{"id":"Bad","type":"bool","default":true}]), "id"),
             (json!([{"id":"a","type":"script","default":true}]), "type"),
             (json!([{"id":"a","type":"bool","default":1}]), "default"),
-            (json!([{"id":"a","type":"bool","default":true},{"id":"a","type":"bool","default":false}]), "id"),
+            (
+                json!([{"id":"a","type":"bool","default":true},{"id":"a","type":"bool","default":false}]),
+                "id",
+            ),
             (json!([{"id":"opacity","type":"bool","default":true}]), "type"),
             (json!([{"id":"tab_colours","type":"range","default":1}]), "type"),
-            (json!([{"id":"a","type":"choice","default":"missing","values":[{"id":"x","label":{}},{"id":"y","label":{}}]}]), "default"),
-            (json!([{"id":"a","type":"choice","default":"x","values":[{"id":"x","label":{}},{"id":"x","label":{}}]}]), "values.id"),
-            (json!([{"id":"a","type":"choice","default":"x","values":[{"id":"x","label":{}}]}]), "values"),
-            (json!([{"id":"a","type":"range","default":1,"min":2,"max":1,"step":1}]), "min"),
-            (json!([{"id":"a","type":"range","default":3,"min":0,"max":2,"step":1}]), "default"),
-            (json!([{"id":"a","type":"range","default":1,"min":0,"max":2,"step":0}]), "step"),
-            (json!([{"id":"a","type":"range","default":1,"min":0,"max":2,"step":-1}]), "step"),
-            (json!([{"id":"a","type":"range","default":1,"min":0,"max":2,"step":1,"unit":"points"}]), "unit"),
-            (json!([{"id":"a","type":"bool","default":true,"label":{"en":"x".repeat(41)}}]), "label"),
-            (json!([{"id":"a","type":"bool","default":true,"help":{"en":"x".repeat(161)}}]), "help"),
-            (json!([{"id":"a","type":"bool","default":true,"section":"x".repeat(25)}]), "section"),
+            (
+                json!([{"id":"a","type":"choice","default":"missing","values":[{"id":"x","label":{}},{"id":"y","label":{}}]}]),
+                "default",
+            ),
+            (
+                json!([{"id":"a","type":"choice","default":"x","values":[{"id":"x","label":{}},{"id":"x","label":{}}]}]),
+                "values.id",
+            ),
+            (
+                json!([{"id":"a","type":"choice","default":"x","values":[{"id":"x","label":{}}]}]),
+                "values",
+            ),
+            (
+                json!([{"id":"a","type":"range","default":1,"min":2,"max":1,"step":1}]),
+                "min",
+            ),
+            (
+                json!([{"id":"a","type":"range","default":3,"min":0,"max":2,"step":1}]),
+                "default",
+            ),
+            (
+                json!([{"id":"a","type":"range","default":1,"min":0,"max":2,"step":0}]),
+                "step",
+            ),
+            (
+                json!([{"id":"a","type":"range","default":1,"min":0,"max":2,"step":-1}]),
+                "step",
+            ),
+            (
+                json!([{"id":"a","type":"range","default":1,"min":0,"max":2,"step":1,"unit":"points"}]),
+                "unit",
+            ),
+            (
+                json!([{"id":"a","type":"bool","default":true,"label":{"en":"x".repeat(41)}}]),
+                "label",
+            ),
+            (
+                json!([{"id":"a","type":"bool","default":true,"help":{"en":"x".repeat(161)}}]),
+                "help",
+            ),
+            (
+                json!([{"id":"a","type":"bool","default":true,"section":"x".repeat(25)}]),
+                "section",
+            ),
             (json!([{"id":"a".repeat(33),"type":"bool","default":true}]), "id"),
-            (json!([{"id":"a","type":"bool","default":true,"parent":"missing"}]), "parent"),
-            (json!([{"id":"a","type":"bool","default":true,"advanced":"yes"}]), "advanced"),
+            (
+                json!([{"id":"a","type":"bool","default":true,"parent":"missing"}]),
+                "parent",
+            ),
+            (
+                json!([{"id":"a","type":"bool","default":true,"advanced":"yes"}]),
+                "advanced",
+            ),
             (json!([{"id":"opacity","type":"range","default":80,"min":39}]), "min"),
             (json!([{"id":"blur","type":"range","default":10,"max":61}]), "max"),
         ];
@@ -1816,12 +2205,22 @@ mod tests {
         }
         cases.push((json!(too_many), "options"));
         let mut too_many_choices = sample_options();
-        too_many_choices[1]["values"] = json!((0..13).map(|i| json!({"id":format!("v{i}"),"label":{}})).collect::<Vec<_>>());
+        too_many_choices[1]["values"] = json!(
+            (0..13)
+                .map(|i| json!({"id":format!("v{i}"),"label":{}}))
+                .collect::<Vec<_>>()
+        );
         cases.push((too_many_choices, "values"));
         for key in ["min", "max", "step", "default"] {
             // JSON cannot encode NaN/infinity; null, strings and finite f64 values overflowing
             // f32 must still name the precise field. Actual non-finite Rust values are below.
-            for value in [Value::Null, json!("NaN"), json!("Infinity"), json!(1e100), json!(-1e100)] {
+            for value in [
+                Value::Null,
+                json!("NaN"),
+                json!("Infinity"),
+                json!(1e100),
+                json!(-1e100),
+            ] {
                 let mut options = sample_options();
                 options[2][key] = value;
                 cases.push((options, key));
@@ -1843,16 +2242,28 @@ mod tests {
     fn option_parents_must_be_unique_bool_parents_without_cycles() {
         let mut options = sample_options();
         options[1]["parent"] = json!("amount");
-        assert!(from_value(&option_theme(options, json!([]))).unwrap_err().contains("parent"));
+        assert!(
+            from_value(&option_theme(options, json!([])))
+                .unwrap_err()
+                .contains("parent")
+        );
         let mut options = sample_options();
         options[2]["parent"] = json!("enabled");
-        assert!(from_value(&option_theme(options, json!([]))).unwrap_err().contains("parent"));
+        assert!(
+            from_value(&option_theme(options, json!([])))
+                .unwrap_err()
+                .contains("parent")
+        );
         for options in [
             json!([{"id":"a","type":"bool","default":true,"parent":"a"}]),
             json!([{"id":"a","type":"bool","default":true,"parent":"b"},{"id":"b","type":"bool","default":true,"parent":"a"}]),
             json!([{"id":"tab_fade_ms","type":"range","default":100}]),
         ] {
-            assert!(from_value(&option_theme(options, json!([]))).unwrap_err().contains("parent"));
+            assert!(
+                from_value(&option_theme(options, json!([])))
+                    .unwrap_err()
+                    .contains("parent")
+            );
         }
     }
 
@@ -1862,13 +2273,19 @@ mod tests {
         options[0]["label"] = json!({"en":"é".repeat(40)});
         options[0]["help"] = json!({"en":"é".repeat(160)});
         options[0]["section"] = json!("é".repeat(24));
-        options[1]["values"] = json!((0..12).map(|i| json!({"id":format!("v{i}"),"label":{"en":"é".repeat(40)}})).collect::<Vec<_>>());
+        options[1]["values"] = json!(
+            (0..12)
+                .map(|i| json!({"id":format!("v{i}"),"label":{"en":"é".repeat(40)}}))
+                .collect::<Vec<_>>()
+        );
         options[1]["default"] = json!("v11");
         options[2]["unit"] = json!("é".repeat(4));
         for i in options.len()..MAX_OPTIONS {
             options.push(json!({"id":format!("o{i}"),"type":"bool","default":false}));
         }
-        let overlays = (0..MAX_OVERLAYS).map(|i| json!({"when":{"opt":"enabled","eq":true},"radii":{"radius_sm":i}})).collect::<Vec<_>>();
+        let overlays = (0..MAX_OVERLAYS)
+            .map(|i| json!({"when":{"opt":"enabled","eq":true},"radii":{"radius_sm":i}}))
+            .collect::<Vec<_>>();
         let theme = from_value(&option_theme(json!(options), json!(overlays))).unwrap();
         assert_eq!((theme.options.len(), theme.overlays.len()), (MAX_OPTIONS, MAX_OVERLAYS));
         assert_eq!(resolve(&theme).radius_sm, 31);
@@ -1881,12 +2298,26 @@ mod tests {
         let defaults = effective_values(&theme, &BTreeMap::new());
         assert!(defaults.1.is_empty());
         for (saved, expected, kind) in [
-            (OptionValue::Choice("typo".into()), OptionValue::Choice("warm".into()), OptionNoticeKind::UnknownChoice),
-            (OptionValue::Bool(false), OptionValue::Choice("warm".into()), OptionNoticeKind::WrongType),
+            (
+                OptionValue::Choice("typo".into()),
+                OptionValue::Choice("warm".into()),
+                OptionNoticeKind::UnknownChoice,
+            ),
+            (
+                OptionValue::Bool(false),
+                OptionValue::Choice("warm".into()),
+                OptionNoticeKind::WrongType,
+            ),
         ] {
             let (values, notices) = effective_values(&theme, &BTreeMap::from([("style".into(), saved)]));
             assert_eq!(values["style"], expected);
-            assert_eq!(notices, [OptionNotice { id: "style".into(), kind }]);
+            assert_eq!(
+                notices,
+                [OptionNotice {
+                    id: "style".into(),
+                    kind
+                }]
+            );
         }
         for (n, expected, kind) in [
             (-1.0, 0.0, OptionNoticeKind::Clamped),
@@ -1897,7 +2328,13 @@ mod tests {
         ] {
             let (values, notices) = effective_values(&theme, &BTreeMap::from([("amount".into(), OptionValue::Num(n))]));
             assert_eq!(values["amount"], OptionValue::Num(expected));
-            assert_eq!(notices, [OptionNotice { id: "amount".into(), kind }]);
+            assert_eq!(
+                notices,
+                [OptionNotice {
+                    id: "amount".into(),
+                    kind
+                }]
+            );
         }
         let (values, notices) = effective_values(
             &theme,
@@ -1919,7 +2356,11 @@ mod tests {
         // Every theme also has the accent option, at its default.
         let mut expected = saved.clone();
         expected.insert("accent".into(), OptionValue::Num(0.0));
-        assert_eq!(effective_values(&theme, &saved), (expected, Vec::new()), "step is a UI increment, not quantization");
+        assert_eq!(
+            effective_values(&theme, &saved),
+            (expected, Vec::new()),
+            "step is a UI increment, not quantization"
+        );
     }
 
     #[test]
@@ -1935,10 +2376,26 @@ mod tests {
             (json!({"opt":"amount"}), json!({}), "when"),
             (json!({"opt":"amount","eq":2,"gte":0}), json!({}), "eq"),
             (json!({"opt":"amount","gt":2}), json!({}), "when"),
-            (json!({"opt":"enabled","eq":true}), json!({"colors":{"panle":"#000000"}}), "panle"),
-            (json!({"opt":"enabled","eq":true}), json!({"radii":{"radius_sm":33}}), "radii.radius_sm"),
-            (json!({"opt":"enabled","eq":true}), json!({"borders":{"primary":{"width":5,"color":"#ffffff"}}}), "borders.primary.width"),
-            (json!({"opt":"enabled","eq":true}), json!({"icon_palette":{"ink":"#ffffff80"}}), "icon_palette.ink"),
+            (
+                json!({"opt":"enabled","eq":true}),
+                json!({"colors":{"panle":"#000000"}}),
+                "panle",
+            ),
+            (
+                json!({"opt":"enabled","eq":true}),
+                json!({"radii":{"radius_sm":33}}),
+                "radii.radius_sm",
+            ),
+            (
+                json!({"opt":"enabled","eq":true}),
+                json!({"borders":{"primary":{"width":5,"color":"#ffffff"}}}),
+                "borders.primary.width",
+            ),
+            (
+                json!({"opt":"enabled","eq":true}),
+                json!({"icon_palette":{"ink":"#ffffff80"}}),
+                "icon_palette.ink",
+            ),
         ];
         for key in ["eq", "gte", "lte"] {
             cases.push((json!({"opt":"amount",key:1e100}), json!({}), key));
@@ -1955,7 +2412,11 @@ mod tests {
             assert!(error.contains("overlays[2]") && error.contains(key), "{key}: {error}");
         }
         let overlays = vec![json!({"when":{"opt":"enabled","eq":true}}); 33];
-        assert!(from_value(&option_theme(sample_options(), json!(overlays))).unwrap_err().contains("overlays"));
+        assert!(
+            from_value(&option_theme(sample_options(), json!(overlays)))
+                .unwrap_err()
+                .contains("overlays")
+        );
     }
 
     #[test]
@@ -1967,7 +2428,10 @@ mod tests {
             ]),
         ))
         .unwrap();
-        let mut saved = BTreeMap::from([("enabled".into(), OptionValue::Bool(false)), ("style".into(), OptionValue::Choice("cool".into()))]);
+        let mut saved = BTreeMap::from([
+            ("enabled".into(), OptionValue::Bool(false)),
+            ("style".into(), OptionValue::Choice("cool".into())),
+        ]);
         let effective = effective_values(&theme, &saved).0;
         assert_eq!(effective["style"], OptionValue::Choice("cool".into()));
         assert_eq!(resolve_with(&theme, &effective), resolve_base(&theme));
@@ -1988,21 +2452,39 @@ mod tests {
         let exported = export_file(&theme);
         assert_eq!(from_value(&exported).unwrap(), theme);
         assert_eq!(parse(&exported.to_string()).unwrap(), theme);
-        assert_eq!(serde_json::from_value::<ThemeFile>(serde_json::to_value(&theme).unwrap()).unwrap(), theme);
+        assert_eq!(
+            serde_json::from_value::<ThemeFile>(serde_json::to_value(&theme).unwrap()).unwrap(),
+            theme
+        );
         let old = from_value(&json!({"format":FORMAT,"name":"Old","base":"light"})).unwrap();
         assert_eq!(from_value(&export_file(&old)).unwrap(), old);
         for value in [
             export_file(&old),
             serde_json::to_value(&old).unwrap(),
-            export("Snapshot", theme.base, &resolve(&theme), resolve_icon_palette(&theme, &BTreeMap::new())),
+            export(
+                "Snapshot",
+                theme.base,
+                &resolve(&theme),
+                resolve_icon_palette(&theme, &BTreeMap::new()),
+            ),
         ] {
             for key in ["options", "overlays", "requires"] {
                 assert!(value.get(key).is_none(), "{key}: {value}");
             }
         }
-        let snapshot = export("Snapshot", theme.base, &resolve(&theme), resolve_icon_palette(&theme, &BTreeMap::new()));
+        let snapshot = export(
+            "Snapshot",
+            theme.base,
+            &resolve(&theme),
+            resolve_icon_palette(&theme, &BTreeMap::new()),
+        );
         assert_eq!(
-            snapshot.as_object().unwrap().keys().map(String::as_str).collect::<Vec<_>>(),
+            snapshot
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
             ["base", "borders", "colors", "format", "icon_palette", "name", "radii"]
         );
         assert_eq!(resolve(&from_value(&snapshot).unwrap()), resolve(&theme));
@@ -2031,11 +2513,15 @@ mod tests {
     #[test]
     fn theme_options_opacity_only_changes_floating_fill_roles_and_full_is_exact() {
         for base in ["light", "dark"] {
-            let mut source = json!({"format":FORMAT,"name":"Opacity","base":base,"options":[{"id":"opacity","type":"range"}]});
+            let mut source =
+                json!({"format":FORMAT,"name":"Opacity","base":base,"options":[{"id":"opacity","type":"range"}]});
             let file = from_value(&source).unwrap();
             let original = resolve_base(&file);
             assert_eq!(resolve(&file), original, "omitted default is 100");
-            assert_eq!(resolve_with(&file, &BTreeMap::from([("opacity".into(), OptionValue::Num(100.0))])), original);
+            assert_eq!(
+                resolve_with(&file, &BTreeMap::from([("opacity".into(), OptionValue::Num(100.0))])),
+                original
+            );
             let faded = resolve_with(&file, &BTreeMap::from([("opacity".into(), OptionValue::Num(60.0))]));
             let mut only_fills = original;
             only_fills.panel = faded.panel;
@@ -2047,11 +2533,20 @@ mod tests {
             only_fills.dialog_footer = faded.dialog_footer;
             only_fills.overlay = faded.overlay;
             only_fills.nav_tip = faded.nav_tip;
-            assert_eq!(faded, only_fills, "every other token (including text/icons/borders) stays exact");
-            assert!(faded.panel.a() < original.panel.a(), "the effect must actually change a panel");
+            assert_eq!(
+                faded, only_fills,
+                "every other token (including text/icons/borders) stays exact"
+            );
+            assert!(
+                faded.panel.a() < original.panel.a(),
+                "the effect must actually change a panel"
+            );
             source["options"] = json!([]);
             let without = from_value(&source).unwrap();
-            assert_eq!(resolve_with(&without, &BTreeMap::from([("opacity".into(), OptionValue::Num(40.0))])), resolve_base(&without));
+            assert_eq!(
+                resolve_with(&without, &BTreeMap::from([("opacity".into(), OptionValue::Num(40.0))])),
+                resolve_base(&without)
+            );
         }
     }
 
@@ -2077,7 +2572,10 @@ mod tests {
                 for background in [Color32::BLACK, Color32::WHITE, full.viewport_top, full.viewport_bottom] {
                     let ground = composite(fill, background);
                     for ink in [faded.text, faded.form_ink, faded.dialog_label] {
-                        assert!(contrast_ratio(composite(ink, ground), ground) >= 4.5, "{base} {role} {ink:?} on {background:?}: {fill:?}");
+                        assert!(
+                            contrast_ratio(composite(ink, ground), ground) >= 4.5,
+                            "{base} {role} {ink:?} on {background:?}: {fill:?}"
+                        );
                     }
                 }
             }
@@ -2085,9 +2583,16 @@ mod tests {
                 let ground = composite(faded.nav_tip, background);
                 assert!(contrast_ratio(composite(faded.nav_tip_ink, ground), ground) >= 4.5);
             }
-            assert!(faded.panel.a() > (f32::from(full.panel.a()) * 0.4).round() as u8, "raise the floor when requested alpha is unreadable");
+            assert!(
+                faded.panel.a() > (f32::from(full.panel.a()) * 0.4).round() as u8,
+                "raise the floor when requested alpha is unreadable"
+            );
             assert!(faded.panel.a() < 255, "do not make all options effectively opaque");
-            assert_eq!(resolve_with(&file, &BTreeMap::from([("opacity".into(), OptionValue::Num(-10.0))])), faded, "theme API still clamps");
+            assert_eq!(
+                resolve_with(&file, &BTreeMap::from([("opacity".into(), OptionValue::Num(-10.0))])),
+                faded,
+                "theme API still clamps"
+            );
             assert_eq!(
                 resolve_with(&file, &BTreeMap::from([("opacity".into(), OptionValue::Num(f32::NAN))])),
                 faded,
@@ -2108,7 +2613,11 @@ mod tests {
         assert!(faded.panel.a() < full.panel.a());
         assert_eq!(faded.text, full.text);
         // Premultiplied Color32 storage can quantize unmultiplied channels by one byte.
-        assert!(faded.panel.to_srgba_unmultiplied()[..3].iter().all(|c| c.abs_diff(17) <= 1));
+        assert!(
+            faded.panel.to_srgba_unmultiplied()[..3]
+                .iter()
+                .all(|c| c.abs_diff(17) <= 1)
+        );
     }
 
     #[test]
@@ -2122,13 +2631,29 @@ mod tests {
         .unwrap();
         for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
             let original = theme.clone();
-            theme.options[2].kind = OptionKind::Range { default: invalid, min: 0.0, max: 10.0, step: 1.0, unit: None };
+            theme.options[2].kind = OptionKind::Range {
+                default: invalid,
+                min: 0.0,
+                max: 10.0,
+                step: 1.0,
+                unit: None,
+            };
             assert_eq!(resolve(&theme), resolve_base(&theme));
             theme = original.clone();
-            theme.options[2].kind = OptionKind::Range { default: 5.0, min: invalid, max: 10.0, step: 1.0, unit: None };
+            theme.options[2].kind = OptionKind::Range {
+                default: 5.0,
+                min: invalid,
+                max: 10.0,
+                step: 1.0,
+                unit: None,
+            };
             assert_eq!(resolve(&theme), resolve_base(&theme));
             theme = original.clone();
-            theme.overlays[0].when = Condition::Range { opt: "amount".into(), gte: Some(invalid), lte: None };
+            theme.overlays[0].when = Condition::Range {
+                opt: "amount".into(),
+                gte: Some(invalid),
+                lte: None,
+            };
             assert_eq!(resolve(&theme), resolve_base(&theme));
             theme = original;
         }
@@ -2140,19 +2665,53 @@ mod tests {
     #[test]
     fn navigation_board_colours_are_themeable_and_roundtrip_on_both_bases() {
         for (base, tokens, colours) in [
-            ("light", Tokens::light(), ["#e9edf2", "#dce2ea", "#8895a7", "#eef1f5", "#1b2430", "#ffffff", "#ffffff"]),
-            ("dark", Tokens::dark(), ["#3a4150", "#464e60", "#7c879a", "#262b35", "#eef1f5", "#1b2430", "#2f343e"]),
+            (
+                "light",
+                Tokens::light(),
+                [
+                    "#e9edf2", "#dce2ea", "#8895a7", "#eef1f5", "#1b2430", "#ffffff", "#ffffff",
+                ],
+            ),
+            (
+                "dark",
+                Tokens::dark(),
+                [
+                    "#3a4150", "#464e60", "#7c879a", "#262b35", "#eef1f5", "#1b2430", "#2f343e",
+                ],
+            ),
         ] {
-            for (actual, hex) in
-                [tokens.nav_hover, tokens.nav_press, tokens.nav_dim, tokens.nav_viewport, tokens.nav_tip, tokens.nav_tip_ink, tokens.nav_field]
-                    .into_iter()
-                    .zip(colours)
+            for (actual, hex) in [
+                tokens.nav_hover,
+                tokens.nav_press,
+                tokens.nav_dim,
+                tokens.nav_viewport,
+                tokens.nav_tip,
+                tokens.nav_tip_ink,
+                tokens.nav_field,
+            ]
+            .into_iter()
+            .zip(colours)
             {
                 assert_eq!(actual, parse_color(hex).unwrap(), "{base}: {hex}");
             }
             let old = from_value(&json!({"format":FORMAT,"name":"Old","base":base})).unwrap();
-            assert_eq!(resolve(&old), tokens, "old themes retain the base's new navigation roles");
-            assert_eq!(resolve(&from_value(&export("Board", old.base, &tokens, resolve_icon_palette(&old, &BTreeMap::new()))).unwrap()), tokens);
+            assert_eq!(
+                resolve(&old),
+                tokens,
+                "old themes retain the base's new navigation roles"
+            );
+            assert_eq!(
+                resolve(
+                    &from_value(&export(
+                        "Board",
+                        old.base,
+                        &tokens,
+                        resolve_icon_palette(&old, &BTreeMap::new())
+                    ))
+                    .unwrap()
+                ),
+                tokens
+            );
             let custom = from_value(&json!({"format":FORMAT,"name":"Custom","base":base,
                 "colors":{"nav_press":"#123456","nav_tip":"#abcdef","nav_tip_key_border":"#01020380"}}))
             .unwrap();
@@ -2161,7 +2720,15 @@ mod tests {
             assert_eq!(custom_tokens.nav_tip, parse_color("#abcdef").unwrap());
             assert_eq!(custom_tokens.nav_tip_key_border, parse_color("#01020380").unwrap());
             assert_eq!(
-                resolve(&from_value(&export("Custom", custom.base, &custom_tokens, resolve_icon_palette(&custom, &BTreeMap::new()))).unwrap()),
+                resolve(
+                    &from_value(&export(
+                        "Custom",
+                        custom.base,
+                        &custom_tokens,
+                        resolve_icon_palette(&custom, &BTreeMap::new())
+                    ))
+                    .unwrap()
+                ),
                 custom_tokens
             );
         }
@@ -2180,7 +2747,13 @@ mod tests {
             let old = from_value(&json!({"format":FORMAT,"name":"Old","base":base})).unwrap();
             assert_eq!(resolve(&old).borders, Borders::LEGACY);
             let legacy = egui::Stroke::new(2.5, Color32::RED);
-            for role in [BorderRole::Primary, BorderRole::Secondary, BorderRole::Tertiary, BorderRole::Container, BorderRole::Control] {
+            for role in [
+                BorderRole::Primary,
+                BorderRole::Secondary,
+                BorderRole::Tertiary,
+                BorderRole::Container,
+                BorderRole::Control,
+            ] {
                 assert_eq!(resolve(&old).borders.stroke(role, legacy), legacy);
             }
             let file = from_value(&json!({"format":FORMAT,"name":"New","base":base,"borders":settings})).unwrap();
@@ -2188,15 +2761,36 @@ mod tests {
             assert_eq!(t.primary_border(Color32::BLACK).width, 4.0);
             assert!(t.borders.secondary_dotted);
             assert_eq!(t.tertiary_border(Color32::WHITE).width, 0.0);
-            assert_eq!(t.control_border_stroke(Color32::WHITE).color, Color32::from_rgb(0x12, 0x34, 0x56));
-            assert_eq!(resolve(&from_value(&export("New", file.base, &t, resolve_icon_palette(&file, &BTreeMap::new()))).unwrap()), t);
-            assert_eq!(serde_json::from_value::<ThemeFile>(serde_json::to_value(&file).unwrap()).unwrap(), file);
+            assert_eq!(
+                t.control_border_stroke(Color32::WHITE).color,
+                Color32::from_rgb(0x12, 0x34, 0x56)
+            );
+            assert_eq!(
+                resolve(
+                    &from_value(&export(
+                        "New",
+                        file.base,
+                        &t,
+                        resolve_icon_palette(&file, &BTreeMap::new())
+                    ))
+                    .unwrap()
+                ),
+                t
+            );
+            assert_eq!(
+                serde_json::from_value::<ThemeFile>(serde_json::to_value(&file).unwrap()).unwrap(),
+                file
+            );
         }
-        let saved: ThemeFile = serde_json::from_value(json!({"id":"old","name":"Old","base":"dark","colors":{}})).unwrap();
+        let saved: ThemeFile =
+            serde_json::from_value(json!({"id":"old","name":"Old","base":"dark","colors":{}})).unwrap();
         assert!(saved.borders.is_empty());
         let partial =
             from_value(&json!({"format":FORMAT,"name":"Partial","base":"dark","borders":{"secondary":{"width":2,"color":"#ffffff"}}})).unwrap();
-        assert_eq!(resolve(&partial).primary_border(Color32::RED), egui::Stroke::new(1.0, Color32::RED));
+        assert_eq!(
+            resolve(&partial).primary_border(Color32::RED),
+            egui::Stroke::new(1.0, Color32::RED)
+        );
     }
 
     #[test]
@@ -2207,7 +2801,10 @@ mod tests {
         assert_eq!(export_file(&theme)["requires"], 2);
         assert_eq!(serde_json::to_value(&theme).unwrap()["requires"], 2);
         assert_eq!(parse(&export_file(&theme).to_string()).unwrap(), theme);
-        assert_eq!(serde_json::from_value::<ThemeFile>(serde_json::to_value(&theme).unwrap()).unwrap(), theme);
+        assert_eq!(
+            serde_json::from_value::<ThemeFile>(serde_json::to_value(&theme).unwrap()).unwrap(),
+            theme
+        );
         for (min, max) in [(60, 120), (60, 100), (100, 120), (80, 110)] {
             let mut valid = source.clone();
             valid["options"][0]["min"] = json!(min);
@@ -2247,7 +2844,13 @@ mod tests {
             cases.push(invalid);
         }
         for key in ["default", "min", "max", "step"] {
-            for value in [Value::Null, json!("NaN"), json!("Infinity"), json!(1e100), json!(-1e100)] {
+            for value in [
+                Value::Null,
+                json!("NaN"),
+                json!("Infinity"),
+                json!(1e100),
+                json!(-1e100),
+            ] {
                 let mut invalid = source.clone();
                 invalid["options"][0][key] = value;
                 cases.push(invalid);
@@ -2270,11 +2873,18 @@ mod tests {
                 invalid["requires"] = json!(level);
             }
             assert!(from_value(&invalid).unwrap_err().contains("requires"));
-            let mut legacy = ThemeFile { requires: level.unwrap_or(1), ..theme.clone() };
+            let mut legacy = ThemeFile {
+                requires: level.unwrap_or(1),
+                ..theme.clone()
+            };
             let before = legacy.clone();
             assert!(legacy.set_option_tables(&invalid).unwrap_err().contains("requires"));
             assert_eq!(legacy, before, "invalid updates are atomic");
-            assert_eq!(resolve(&legacy), resolve_base(&legacy), "restored legacy tables cannot enable effects");
+            assert_eq!(
+                resolve(&legacy),
+                resolve_base(&legacy),
+                "restored legacy tables cannot enable effects"
+            );
         }
         for invalid in cases {
             assert!(parse(&invalid.to_string()).is_err(), "{invalid}");
@@ -2283,20 +2893,35 @@ mod tests {
             assert_eq!(restored, theme, "invalid updates are atomic");
         }
         for number in ["NaN", "Infinity", "-Infinity", "1e400"] {
-            let invalid = source.to_string().replace("\"default\":100", &format!("\"default\":{number}"));
+            let invalid = source
+                .to_string()
+                .replace("\"default\":100", &format!("\"default\":{number}"));
             assert!(parse(&invalid).is_err(), "{number}");
         }
         for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
             for field in ["default", "min", "max", "step"] {
                 let mut damaged = theme.clone();
-                let OptionKind::Range { default, min, max, step, .. } = &mut damaged.options[0].kind else { panic!("range fixture") };
+                let OptionKind::Range {
+                    default,
+                    min,
+                    max,
+                    step,
+                    ..
+                } = &mut damaged.options[0].kind
+                else {
+                    panic!("range fixture")
+                };
                 match field {
                     "default" => *default = invalid,
                     "min" => *min = invalid,
                     "max" => *max = invalid,
                     _ => *step = invalid,
                 }
-                assert_eq!(resolve(&damaged), resolve_base(&damaged), "non-finite {field} disables restored effects");
+                assert_eq!(
+                    resolve(&damaged),
+                    resolve_base(&damaged),
+                    "non-finite {field} disables restored effects"
+                );
             }
         }
     }
@@ -2310,8 +2935,17 @@ mod tests {
             let values = saved(OptionValue::Num(input));
             let (effective, notices) = effective_values(&theme, &values);
             assert_eq!(effective["exposure"], OptionValue::Num(expected));
-            assert_eq!(notices, [OptionNotice { id: "exposure".into(), kind: OptionNoticeKind::Clamped }]);
-            assert_eq!(resolve_with(&theme, &values), resolve_with(&theme, &saved(OptionValue::Num(expected))));
+            assert_eq!(
+                notices,
+                [OptionNotice {
+                    id: "exposure".into(),
+                    kind: OptionNoticeKind::Clamped
+                }]
+            );
+            assert_eq!(
+                resolve_with(&theme, &values),
+                resolve_with(&theme, &saved(OptionValue::Num(expected)))
+            );
         }
         for (input, kind) in [
             (OptionValue::Num(f32::NAN), OptionNoticeKind::NonFinite),
@@ -2323,7 +2957,13 @@ mod tests {
             let values = saved(input);
             let (effective, notices) = effective_values(&theme, &values);
             assert_eq!(effective["exposure"], OptionValue::Num(100.0));
-            assert_eq!(notices, [OptionNotice { id: "exposure".into(), kind }]);
+            assert_eq!(
+                notices,
+                [OptionNotice {
+                    id: "exposure".into(),
+                    kind
+                }]
+            );
             assert_eq!(resolve_with(&theme, &values), resolve(&theme));
         }
         for (percent, channel) in [(60.0, 60), (60.5, 61), (100.0, 100), (120.0, 120)] {
@@ -2335,10 +2975,19 @@ mod tests {
         implicit["options"][0].as_object_mut().unwrap().remove("effect");
         implicit["options"][0]["id"] = json!("brightness");
         let implicit = from_value(&implicit).unwrap();
-        assert_eq!(resolve_with(&implicit, &BTreeMap::from([("brightness".into(), OptionValue::Num(60.0))])), resolve_base(&implicit));
+        assert_eq!(
+            resolve_with(
+                &implicit,
+                &BTreeMap::from([("brightness".into(), OptionValue::Num(60.0))])
+            ),
+            resolve_base(&implicit)
+        );
         let mut gated = source;
         gated["options"][0]["parent"] = json!("enabled");
-        gated["options"].as_array_mut().unwrap().push(json!({"id":"enabled","type":"bool","default":false}));
+        gated["options"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id":"enabled","type":"bool","default":false}));
         let gated = from_value(&gated).unwrap();
         let mut values = saved(OptionValue::Num(60.0));
         assert_eq!(effective_values(&gated, &values).0["exposure"], OptionValue::Num(60.0));
@@ -2349,8 +2998,10 @@ mod tests {
 
     #[test]
     fn builtin_metadata_rejects_missing_invalid_and_duplicate_order() {
-        let text =
-            |order: Value| json!({"format": FORMAT, "name": "Synthetic", "base": "dark", "provenance": "Original", "order": order}).to_string();
+        let text = |order: Value| {
+            json!({"format": FORMAT, "name": "Synthetic", "base": "dark", "provenance": "Original", "order": order})
+                .to_string()
+        };
         let good = text(json!(10));
         assert!(read_builtin(&[("a", &good)]).is_ok());
         let earlier = text(json!(5));
@@ -2378,19 +3029,35 @@ mod tests {
         let read = read_builtin(&[("tinted", &good.to_string())]).unwrap();
         assert_eq!(read.len(), 1);
         assert!(read[0].tabs.is_empty(), "no tab of the host's is named");
-        assert_eq!(resolve_for_tab(&read[0], &BTreeMap::new(), Some("SKETCH")), resolve(&read[0]));
-        assert!(from_value(&good).unwrap_err().contains("`tabs`"), "a user's file is refused as before");
+        assert_eq!(
+            resolve_for_tab(&read[0], &BTreeMap::new(), Some("SKETCH")),
+            resolve(&read[0])
+        );
+        assert!(
+            from_value(&good).unwrap_err().contains("`tabs`"),
+            "a user's file is refused as before"
+        );
         let mut saved = ThemeFile::default();
-        assert!(saved.set_tabs(&good).is_err(), "a saved theme's tabs are read as before");
+        assert!(
+            saved.set_tabs(&good).is_err(),
+            "a saved theme's tabs are read as before"
+        );
         let bad = theme(json!({"panle": "#102030"}));
-        assert!(read_builtin(&[("tinted", &bad.to_string())]).unwrap_err().contains("`tabs.SKETCH.panle` is not a tab surface"));
+        assert!(
+            read_builtin(&[("tinted", &bad.to_string())])
+                .unwrap_err()
+                .contains("`tabs.SKETCH.panle` is not a tab surface")
+        );
     }
 
     #[test]
     fn a_short_file_sets_only_its_colours() {
         let t = parse(r##"{"format":"solidcraft-theme/1","name":"My Theme!","base":"light","colors":{"panel":"#102030","axis_z":"#0000ff80"}}"##)
             .unwrap();
-        assert_eq!((t.id.as_str(), t.name.as_str(), t.base), ("my-theme", "My Theme!", Base::Light));
+        assert_eq!(
+            (t.id.as_str(), t.name.as_str(), t.base),
+            ("my-theme", "My Theme!", Base::Light)
+        );
         let p = resolve(&t);
         assert_eq!(p.panel, Color32::from_rgb(0x10, 0x20, 0x30));
         assert_eq!(p.axis_z, Color32::from_rgba_unmultiplied(0, 0, 255, 0x80));
@@ -2402,34 +3069,64 @@ mod tests {
     #[test]
     fn older_triad_and_gizmo_keys_colour_every_axis() {
         let file = |colors: &str| {
-            resolve(&parse(&format!(r#"{{"format":"solidcraft-theme/1","name":"Old","base":"dark","colors":{{{colors}}}}}"#)).unwrap())
+            resolve(
+                &parse(&format!(
+                    r#"{{"format":"solidcraft-theme/1","name":"Old","base":"dark","colors":{{{colors}}}}}"#
+                ))
+                .unwrap(),
+            )
         };
-        let (r, g, b, w) =
-            (Color32::from_rgb(0xfb, 0x49, 0x34), Color32::from_rgb(0xb8, 0xbb, 0x26), Color32::from_rgb(0x83, 0xa5, 0x98), Color32::WHITE);
+        let (r, g, b, w) = (
+            Color32::from_rgb(0xfb, 0x49, 0x34),
+            Color32::from_rgb(0xb8, 0xbb, 0x26),
+            Color32::from_rgb(0x83, 0xa5, 0x98),
+            Color32::WHITE,
+        );
         let triad = r##""triad":["#fb4934","#b8bb26","#83a598"]"##;
         let gizmo = r##""gizmo":["#ffffff","#ffffff","#ffffff"]"##;
         assert_eq!(file(triad).axes(), [r, g, b]);
         assert_eq!(file(gizmo).axes(), [w, w, w]);
-        assert_eq!(file(&format!("{gizmo},{triad}")).axes(), [r, g, b], "the triad over the gizmo");
-        assert_eq!(file(&format!(r##"{triad},"axis_y":"#ffffff""##)).axes(), [r, w, b], "a file's own axis key wins");
-        assert!(!keys().iter().any(|k| LEGACY_AXES.contains(k)), "an export writes axis_x, axis_y and axis_z only");
-        let e = parse(r##"{"format":"solidcraft-theme/1","name":"x","base":"dark","colors":{"gizmo":["#000000"]}}"##).unwrap_err();
+        assert_eq!(
+            file(&format!("{gizmo},{triad}")).axes(),
+            [r, g, b],
+            "the triad over the gizmo"
+        );
+        assert_eq!(
+            file(&format!(r##"{triad},"axis_y":"#ffffff""##)).axes(),
+            [r, w, b],
+            "a file's own axis key wins"
+        );
+        assert!(
+            !keys().iter().any(|k| LEGACY_AXES.contains(k)),
+            "an export writes axis_x, axis_y and axis_z only"
+        );
+        let e = parse(r##"{"format":"solidcraft-theme/1","name":"x","base":"dark","colors":{"gizmo":["#000000"]}}"##)
+            .unwrap_err();
         assert!(e.contains("`gizmo` must be a list of 3 colours"), "{e}");
     }
 
     #[test]
     fn older_navigator_colour_keys_read_as_the_new_names() {
         let file = |colors: &str| {
-            resolve(&parse(&format!(r#"{{"format":"solidcraft-theme/1","name":"Old","base":"dark","colors":{{{colors}}}}}"#)).unwrap())
+            resolve(
+                &parse(&format!(
+                    r#"{{"format":"solidcraft-theme/1","name":"Old","base":"dark","colors":{{{colors}}}}}"#
+                ))
+                .unwrap(),
+            )
         };
-        let old = file(r##""cube_face":"#102030","cube_border":"#112233","cube_text":"#223344","cube_hover":"#334455""##);
+        let old =
+            file(r##""cube_face":"#102030","cube_border":"#112233","cube_text":"#223344","cube_hover":"#334455""##);
         assert_eq!(old.navigator_face, Color32::from_rgb(0x10, 0x20, 0x30));
         assert_eq!(old.navigator_border, Color32::from_rgb(0x11, 0x22, 0x33));
         assert_eq!(old.navigator_text, Color32::from_rgb(0x22, 0x33, 0x44));
         assert_eq!(old.navigator_hover, Color32::from_rgb(0x33, 0x44, 0x55));
         let both = file(r##""cube_face":"#102030","navigator_face":"#ffffff""##);
         assert_eq!(both.navigator_face, Color32::WHITE, "a file's own new key wins");
-        assert!(!keys().iter().any(|k| RENAMED_COLORS.iter().any(|(old, _)| old == k)), "an export writes the new names only");
+        assert!(
+            !keys().iter().any(|k| RENAMED_COLORS.iter().any(|(old, _)| old == k)),
+            "an export writes the new names only"
+        );
     }
 
     #[test]
@@ -2444,9 +3141,24 @@ mod tests {
         let imported = from_value(&file).unwrap();
         assert_eq!(resolve(&imported).panel, Color32::from_rgb(0x10, 0x20, 0x30));
         let resolved = resolve(&imported);
-        assert_eq!(resolved.logo, [parse_color("#102030").unwrap(), parse_color("#405060").unwrap(), parse_color("#708090").unwrap()]);
         assert_eq!(
-            export("Current", Base::Dark, &resolved, resolve_icon_palette(&imported, &BTreeMap::new()))["colors"]["logo"].as_array().unwrap().len(),
+            resolved.logo,
+            [
+                parse_color("#102030").unwrap(),
+                parse_color("#405060").unwrap(),
+                parse_color("#708090").unwrap()
+            ]
+        );
+        assert_eq!(
+            export(
+                "Current",
+                Base::Dark,
+                &resolved,
+                resolve_icon_palette(&imported, &BTreeMap::new())
+            )["colors"]["logo"]
+                .as_array()
+                .unwrap()
+                .len(),
             3
         );
         assert_eq!(imported.colors.len(), keys().len());
@@ -2458,17 +3170,34 @@ mod tests {
         let ok = r#""format":"solidcraft-theme/1","name":"x","base":"dark""#;
         for (text, want) in [
             ("[]".to_string(), "format"),
-            (r#"{"format":"solidcraft-theme/2","name":"x","base":"dark"}"#.into(), "format"),
-            (r#"{"format":"solidcraft-theme/1","name":" ","base":"dark"}"#.into(), "name"),
-            (r#"{"format":"solidcraft-theme/1","name":"x","base":"blue"}"#.into(), "base"),
+            (
+                r#"{"format":"solidcraft-theme/2","name":"x","base":"dark"}"#.into(),
+                "format",
+            ),
+            (
+                r#"{"format":"solidcraft-theme/1","name":" ","base":"dark"}"#.into(),
+                "name",
+            ),
+            (
+                r#"{"format":"solidcraft-theme/1","name":"x","base":"blue"}"#.into(),
+                "base",
+            ),
             (format!(r#"{{{ok},"colors":[]}}"#), "colors"),
-            (format!(r##"{{{ok},"colors":{{"panle":"#000000","text":"red","triad":["#000000"],"icons.axes":"#000000"}}}}"##), "panle"),
+            (
+                format!(
+                    r##"{{{ok},"colors":{{"panle":"#000000","text":"red","triad":["#000000"],"icons.axes":"#000000"}}}}"##
+                ),
+                "panle",
+            ),
             ("x".repeat(MAX_BYTES + 1), "KiB"),
         ] {
             let e = parse(&text).unwrap_err();
             assert!(e.contains(want), "{text:.80}: {e}");
         }
-        let e = parse(&format!(r##"{{{ok},"colors":{{"panle":"#000000","text":"red","triad":["#000000"]}}}}"##)).unwrap_err();
+        let e = parse(&format!(
+            r##"{{{ok},"colors":{{"panle":"#000000","text":"red","triad":["#000000"]}}}}"##
+        ))
+        .unwrap_err();
         for k in ["panle", "text", "triad"] {
             assert!(e.contains(k), "{e}");
         }
@@ -2482,7 +3211,11 @@ mod tests {
     #[test]
     fn isoparms_follow_a_themes_body_and_edges_unless_it_sets_them() {
         for base in [Base::Dark, Base::Light] {
-            let defaults = if base.is_dark() { Tokens::dark() } else { Tokens::light() };
+            let defaults = if base.is_dark() {
+                Tokens::dark()
+            } else {
+                Tokens::light()
+            };
             let bare = from_value(&json!({"format": FORMAT, "name": "Bare", "base": base})).unwrap();
             assert_eq!(resolve(&bare).isoparm, defaults.isoparm);
             let edged =
@@ -2502,11 +3235,17 @@ mod tests {
             let file = export("Round trip", base, &palette, None);
             let t = from_value(&file).unwrap();
             assert_eq!(t.colors.len(), keys().len());
-            let other = ThemeFile { base: if base.is_dark() { Base::Light } else { Base::Dark }, ..t.clone() };
+            let other = ThemeFile {
+                base: if base.is_dark() { Base::Light } else { Base::Dark },
+                ..t.clone()
+            };
             for back in [resolve(&t), resolve(&other)] {
                 let (mut a, mut b) = (palette, back);
                 for k in keys() {
-                    let (Some(x), Some(y)) = (slot(&mut a, k).map(|s| s.to_vec()), slot(&mut b, k).map(|s| s.to_vec())) else { continue };
+                    let (Some(x), Some(y)) = (slot(&mut a, k).map(|s| s.to_vec()), slot(&mut b, k).map(|s| s.to_vec()))
+                    else {
+                        continue;
+                    };
                     for (x, y) in x.iter().zip(&y) {
                         let close = x.to_array().iter().zip(y.to_array()).all(|(p, q)| p.abs_diff(q) <= 1);
                         assert!(close, "{k}: {x:?} vs {y:?}");
@@ -2521,14 +3260,26 @@ mod tests {
         for base in [Base::Dark, Base::Light] {
             let file = json!({"format": FORMAT, "name": "Old", "base": base});
             let parsed = from_value(&file).unwrap();
-            let defaults = if base.is_dark() { Tokens::dark() } else { Tokens::light() };
+            let defaults = if base.is_dark() {
+                Tokens::dark()
+            } else {
+                Tokens::light()
+            };
             assert_eq!(resolve(&parsed), defaults);
             // Preferences serialize ThemeFile directly, without the export format wrapper.
             let stored = json!({"id": "old", "name": "Old", "base": base, "colors": {}});
             let old: ThemeFile = serde_json::from_value(stored).unwrap();
             assert_eq!(resolve(&old), defaults);
-            let partial = from_value(&json!({"format": FORMAT, "name": "Partial", "base": base, "radii": {"control_radius": 0}})).unwrap();
-            assert_eq!(resolve(&partial), Tokens { control_radius: 0, ..defaults });
+            let partial =
+                from_value(&json!({"format": FORMAT, "name": "Partial", "base": base, "radii": {"control_radius": 0}}))
+                    .unwrap();
+            assert_eq!(
+                resolve(&partial),
+                Tokens {
+                    control_radius: 0,
+                    ..defaults
+                }
+            );
         }
     }
 
@@ -2550,14 +3301,37 @@ mod tests {
 
     #[test]
     fn invalid_radii_are_refused_and_hand_edited_preferences_resolve_safely() {
-        for value in [json!(-1), json!(33), json!(256), json!(1.5), json!("4"), json!(null), json!(true), json!([4]), json!({})] {
-            let error = from_value(&json!({"format": FORMAT, "name": "Bad", "base": "dark", "radii": {"control_radius": value}})).unwrap_err();
+        for value in [
+            json!(-1),
+            json!(33),
+            json!(256),
+            json!(1.5),
+            json!("4"),
+            json!(null),
+            json!(true),
+            json!([4]),
+            json!({}),
+        ] {
+            let error = from_value(
+                &json!({"format": FORMAT, "name": "Bad", "base": "dark", "radii": {"control_radius": value}}),
+            )
+            .unwrap_err();
             assert!(error.contains("radii.control_radius"), "{error}");
         }
-        assert!(from_value(&json!({"format": FORMAT, "name": "Bad", "base": "dark", "radii": []})).unwrap_err().contains("radii"));
-        let error = from_value(&json!({"format": FORMAT, "name": "Bad", "base": "dark", "radii": {"typo": 4, "radius_sm": -1}})).unwrap_err();
+        assert!(
+            from_value(&json!({"format": FORMAT, "name": "Bad", "base": "dark", "radii": []}))
+                .unwrap_err()
+                .contains("radii")
+        );
+        let error = from_value(
+            &json!({"format": FORMAT, "name": "Bad", "base": "dark", "radii": {"typo": 4, "radius_sm": -1}}),
+        )
+        .unwrap_err();
         assert!(error.contains("radii.typo") && error.contains("radii.radius_sm"));
-        let hand_edited = ThemeFile { radii: BTreeMap::from([("radius_sm".into(), 255), ("typo".into(), 6)]), ..Default::default() };
+        let hand_edited = ThemeFile {
+            radii: BTreeMap::from([("radius_sm".into(), 255), ("typo".into(), 6)]),
+            ..Default::default()
+        };
         assert_eq!(resolve(&hand_edited), Tokens::dark());
     }
 
@@ -2568,7 +3342,13 @@ mod tests {
         let file = dir.join("live.json");
         let path = file.to_string_lossy().to_string();
         let write = |panel: &str, extra: &str| {
-            std::fs::write(&file, format!(r##"{{"format":"{FORMAT}","name":"Live","base":"dark","colors":{{"panel":"{panel}"{extra}}}}}"##)).unwrap();
+            std::fs::write(
+                &file,
+                format!(
+                    r##"{{"format":"{FORMAT}","name":"Live","base":"dark","colors":{{"panel":"{panel}"{extra}}}}}"##
+                ),
+            )
+            .unwrap();
         };
         let panel = |f: &Follow| f.theme().map(|t| resolve(t).panel);
 
@@ -2582,7 +3362,11 @@ mod tests {
         write("#102030", "");
         assert_eq!(follow.poll(&path, 0.0, false), FollowChange::Loaded("Live".into()));
         assert_eq!(panel(&follow), Some(Color32::from_rgb(0x10, 0x20, 0x30)));
-        assert_eq!(follow.poll(&path, 0.5, false), FollowChange::None, "polled at most every second");
+        assert_eq!(
+            follow.poll(&path, 0.5, false),
+            FollowChange::None,
+            "polled at most every second"
+        );
         assert_eq!(follow.poll(&path, 1.5, false), FollowChange::None, "unchanged");
 
         // Rewritten (another size, so even a coarse modified time sees it): reloaded.
@@ -2594,7 +3378,11 @@ mod tests {
         // Half written, broken, missing or too big: the last good theme stays, the reason once.
         std::fs::write(&file, r#"{"format":"solidcraft-theme/1","name":"Li"#).unwrap();
         assert!(matches!(follow.poll(&path, 4.0, false), FollowChange::Failed(e) if e.contains("not a theme file")));
-        assert_eq!(follow.poll(&path, 5.0, true), FollowChange::None, "the same reason is reported once");
+        assert_eq!(
+            follow.poll(&path, 5.0, true),
+            FollowChange::None,
+            "the same reason is reported once"
+        );
         assert_eq!(panel(&follow), Some(Color32::from_rgb(0x40, 0x50, 0x60)));
         std::fs::write(&file, vec![b' '; MAX_BYTES + 1]).unwrap();
         assert!(matches!(follow.poll(&path, 6.0, false), FollowChange::Failed(e) if e.contains("KiB")));
@@ -2602,12 +3390,17 @@ mod tests {
         assert!(matches!(follow.poll(&path, 7.0, false), FollowChange::Failed(e) if e.contains("can't read")));
         assert_eq!(panel(&follow), Some(Color32::from_rgb(0x40, 0x50, 0x60)));
         assert!(follow.error().is_some());
-        assert!(matches!(follow.poll(&dir.to_string_lossy(), 8.0, false), FollowChange::Failed(e) if e.contains("not a file")));
+        assert!(
+            matches!(follow.poll(&dir.to_string_lossy(), 8.0, false), FollowChange::Failed(e) if e.contains("not a file"))
+        );
 
         // Written again completely: back on, the error gone.
         write("#708090", "");
         assert_eq!(follow.poll(&path, 9.0, false), FollowChange::Loaded("Live".into()));
-        assert_eq!((panel(&follow), follow.error()), (Some(Color32::from_rgb(0x70, 0x80, 0x90)), None));
+        assert_eq!(
+            (panel(&follow), follow.error()),
+            (Some(Color32::from_rgb(0x70, 0x80, 0x90)), None)
+        );
 
         // The launch flag's path wins over the preference's; an empty path stops following.
         follow.launch = Some(path.clone());
@@ -2623,7 +3416,8 @@ mod tests {
     #[test]
     fn a_plugin_theme_turned_off_and_on_again_is_not_leaked_again() {
         let id = "plugin:tints/night".to_owned();
-        let text = r##"{"format":"solidcraft-theme/1","name":"Night","base":"dark","colors":{"accent":"#44d62c"}}"##.to_owned();
+        let text = r##"{"format":"solidcraft-theme/1","name":"Night","base":"dark","colors":{"accent":"#44d62c"}}"##
+            .to_owned();
         assert!(set_plugin_themes(vec![(id.clone(), text.clone())]).is_empty());
         let custom: Vec<ThemeFile> = Vec::new();
         let first = find(&id, &custom).unwrap();

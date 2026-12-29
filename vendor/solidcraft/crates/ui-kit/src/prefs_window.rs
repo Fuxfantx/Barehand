@@ -131,7 +131,9 @@ impl<H> State<H> {
     /// Keeps the outline of the row a search result revealed on screen until the test is done.
     #[cfg(any(test, feature = "test-support"))]
     pub fn keep_reveal_visible(&mut self) -> bool {
-        let Some(reveal) = self.reveal.as_mut() else { return false };
+        let Some(reveal) = self.reveal.as_mut() else {
+            return false;
+        };
         reveal.until = f64::INFINITY;
         true
     }
@@ -195,7 +197,10 @@ pub fn hold<S: Host>(host: &mut S) {
 /// Whether Apply has anything to do: something changed since the window opened or since the last
 /// Apply. False while the window holds no snapshot.
 pub fn apply_pending<S: Host>(host: &S) -> bool {
-    host.window_ref().snapshot.as_ref().is_some_and(|snapshot| !host.matches(snapshot))
+    host.window_ref()
+        .snapshot
+        .as_ref()
+        .is_some_and(|snapshot| !host.matches(snapshot))
 }
 
 /// Do what `button` does, from the footer or from a command. Returns a draft or Apply error.
@@ -252,7 +257,13 @@ pub fn close<S: Host>(host: &mut S, revert: bool) {
 
 /// Draw the window if it is open. `edited` runs after the pages drew and before the pressed
 /// button acts, for what the host does when a setting changed. Returns the button pressed.
-pub fn show<S: Host>(ctx: &egui::Context, host: &mut S, pages: &[Page<S>], options: &Options<'_, S>, edited: impl FnOnce(&mut S)) -> Option<Button> {
+pub fn show<S: Host>(
+    ctx: &egui::Context,
+    host: &mut S,
+    pages: &[Page<S>],
+    options: &Options<'_, S>,
+    edited: impl FnOnce(&mut S),
+) -> Option<Button> {
     if !host.window_ref().open {
         let window = host.window();
         window.clear_search();
@@ -273,7 +284,8 @@ pub fn show<S: Host>(ctx: &egui::Context, host: &mut S, pages: &[Page<S>], optio
     let now = ctx.input(|i| i.time) * 1000.0;
     if let Some(reveal) = host.window().reveal.as_mut() {
         if reveal.until.is_nan()
-            && let Some(drawn) = settings_search::current_reveal(ctx).filter(|d| d.page == reveal.page && d.label == reveal.label)
+            && let Some(drawn) =
+                settings_search::current_reveal(ctx).filter(|d| d.page == reveal.page && d.label == reveal.label)
         {
             reveal.until = drawn.until;
         }
@@ -299,13 +311,24 @@ pub fn show<S: Host>(ctx: &egui::Context, host: &mut S, pages: &[Page<S>], optio
         .fields()
         .actions(labels.ok, labels.cancel, Some(labels.apply))
         .apply_enabled(pending && host.window_ref().restore_error.is_none());
-    let window = if host.keys_captured() { window.keep_open_on_escape() } else { window };
+    let window = if host.keys_captured() {
+        window.keep_open_on_escape()
+    } else {
+        window
+    };
     let body = |ui: &mut Ui, host: &mut S| page_body(ui, host, pages, options);
     let list: Vec<crate::WindowPage<'_, S>> = pages
         .iter()
         .map(|page| {
             let page = page.host();
-            crate::WindowPage { icon: page.icon, label: page.label, group: page.group, handle: page.handle, scroll: page.scroll, draw: &body }
+            crate::WindowPage {
+                icon: page.icon,
+                label: page.label,
+                group: page.group,
+                handle: page.handle,
+                scroll: page.scroll,
+                draw: &body,
+            }
         })
         .collect();
     let header = |ui: &mut Ui, host: &mut S| search_header(ui, host, options);
@@ -319,13 +342,20 @@ pub fn show<S: Host>(ctx: &egui::Context, host: &mut S, pages: &[Page<S>], optio
     let hooks = crate::panel::PageListHooks {
         header: &header,
         on_select: &on_select,
-        sidebar_footer: options.sidebar_footer.as_ref().map(|(height, footer)| (*height, footer as &dyn Fn(&mut Ui, &mut S))),
+        sidebar_footer: options
+            .sidebar_footer
+            .as_ref()
+            .map(|(height, footer)| (*height, footer as &dyn Fn(&mut Ui, &mut S))),
     };
     let mut selected = host.window_ref().section;
     let mut defaults = false;
     let (closed, action) = window.show_pages_with_header(ctx, &mut selected, &list, host, &hooks, |ui| {
-        let button = crate::button(ui, solidcraft_ui_text::tr_by_id("prefs.restore_page_defaults"), crate::Button::Normal)
-            .backing_on_hover_text(labels.restore_defaults_hint);
+        let button = crate::button(
+            ui,
+            solidcraft_ui_text::tr_by_id("prefs.restore_page_defaults"),
+            crate::Button::Normal,
+        )
+        .backing_on_hover_text(labels.restore_defaults_hint);
         solidcraft_ui_registry::publish_target(&format!("{}:defaults", options.prefix), button.rect);
         defaults = button.clicked();
     });
@@ -366,10 +396,18 @@ pub fn show<S: Host>(ctx: &egui::Context, host: &mut S, pages: &[Page<S>], optio
 
 /// A page's place in the list, as search results name it: "Group > Page".
 fn page_path<S>(pages: &[Page<S>], index: usize) -> String {
-    let Some(page) = pages.get(index) else { return String::new() };
-    let group = pages.get(..=index).and_then(|pages| pages.iter().rev().find_map(|page| page.host().group));
+    let Some(page) = pages.get(index) else {
+        return String::new();
+    };
+    let group = pages
+        .get(..=index)
+        .and_then(|pages| pages.iter().rev().find_map(|page| page.host().group));
     match group {
-        Some(group) => format!("{} > {}", solidcraft_ui_text::tr_by_id(group), solidcraft_ui_text::tr_by_id(page.host().label)),
+        Some(group) => format!(
+            "{} > {}",
+            solidcraft_ui_text::tr_by_id(group),
+            solidcraft_ui_text::tr_by_id(page.host().label)
+        ),
         None => solidcraft_ui_text::tr_by_id(page.host().label).to_owned(),
     }
 }
@@ -377,7 +415,13 @@ fn page_path<S>(pages: &[Page<S>], index: usize) -> String {
 fn search_header<S: Host>(ui: &mut Ui, host: &mut S, options: &Options<'_, S>) {
     let id = search_id(options.id);
     let typed = drive_search(ui, host, id, options.prefix);
-    let field = crate::preferences_search_field(ui, id, &mut host.window().filter, solidcraft_ui_text::tr_by_id("prefs.search"), options.prefix);
+    let field = crate::preferences_search_field(
+        ui,
+        id,
+        &mut host.window().filter,
+        solidcraft_ui_text::tr_by_id("prefs.search"),
+        options.prefix,
+    );
     if typed {
         place_search_cursor(ui.ctx(), id, host.window_ref().filter.chars().count());
     }
@@ -429,12 +473,25 @@ fn drive_search<S: Host>(ui: &mut Ui, host: &mut S, id: egui::Id, prefix: &str) 
     }
     let (nav_query, cursor, hits) = settings_search::nav(&ctx);
     let fresh = nav_query == query;
-    let cursor = if fresh { cursor.min(hits.len().saturating_sub(1)) } else { 0 };
-    if ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown)) && fresh && !hits.is_empty() {
+    let cursor = if fresh {
+        cursor.min(hits.len().saturating_sub(1))
+    } else {
+        0
+    };
+    if ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown))
+        && fresh
+        && !hits.is_empty()
+    {
         settings_search::set_cursor(&ctx, (cursor + 1).min(hits.len() - 1));
-    } else if ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp)) && fresh && !hits.is_empty() {
+    } else if ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp))
+        && fresh
+        && !hits.is_empty()
+    {
         settings_search::set_cursor(&ctx, cursor.saturating_sub(1));
-    } else if fresh && !hits.is_empty() && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Enter)) {
+    } else if fresh
+        && !hits.is_empty()
+        && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
+    {
         if let Some(hit) = hits.get(cursor) {
             open_result(host, hit.page, &hit.label, prefix);
             ctx.memory_mut(|memory| memory.surrender_focus(id));
@@ -442,7 +499,9 @@ fn drive_search<S: Host>(ui: &mut Ui, host: &mut S, id: egui::Id, prefix: &str) 
     } else {
         settings_search::set_cursor(&ctx, cursor);
     }
-    if !host.window_ref().filter.trim().is_empty() && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+    if !host.window_ref().filter.trim().is_empty()
+        && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+    {
         host.window().filter.clear();
         ctx.memory_mut(|memory| memory.surrender_focus(id));
     }
@@ -450,7 +509,9 @@ fn drive_search<S: Host>(ui: &mut Ui, host: &mut S, id: egui::Id, prefix: &str) 
 }
 
 fn place_search_cursor(ctx: &egui::Context, id: egui::Id, chars: usize) {
-    let Some(mut state) = egui::TextEdit::load_state(ctx, id) else { return };
+    let Some(mut state) = egui::TextEdit::load_state(ctx, id) else {
+        return;
+    };
     let cursor = egui::text::CCursor::new(chars);
     state.cursor.set_char_range(Some(egui::text::CCursorRange::one(cursor)));
     state.store(ctx, id);
@@ -516,7 +577,11 @@ fn page_body<S: Host>(ui: &mut Ui, host: &mut S, pages: &[Page<S>], options: &Op
         }
         if settings_search::hits(ui) == 0 {
             let t = Tokens::get();
-            ui.label(egui::RichText::new(solidcraft_ui_text::tr_by_id("prefs.search_empty")).size(t.font_body).color(t.form_dim));
+            ui.label(
+                egui::RichText::new(solidcraft_ui_text::tr_by_id("prefs.search_empty"))
+                    .size(t.font_body)
+                    .color(t.form_dim),
+            );
         }
     } else {
         let section = host.window_ref().section;

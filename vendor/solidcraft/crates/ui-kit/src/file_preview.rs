@@ -11,7 +11,10 @@ use std::f32::consts::FRAC_PI_6;
 use std::sync::Arc;
 
 use egui::epaint::{ColorMode, PathShape, PathStroke};
-use egui::{Color32, ColorImage, Context, Id, Mesh, Pos2, Rect, Shape, TextureHandle, TextureId, TextureOptions, Ui, Vec2, pos2, vec2};
+use egui::{
+    Color32, ColorImage, Context, Id, Mesh, Pos2, Rect, Shape, TextureHandle, TextureId, TextureOptions, Ui, Vec2,
+    pos2, vec2,
+};
 
 use solidcraft_theme::Tokens;
 
@@ -75,14 +78,19 @@ struct ShadowArt {
 impl PreviewTextures {
     /// Upload `image` as textures named after `name`.
     pub fn load(ctx: &Context, name: &str, image: PreviewImage) -> Self {
-        let upload = |suffix: &str, image: ColorImage| ctx.load_texture(format!("{name}:{suffix}"), image, TextureOptions::LINEAR);
+        let upload = |suffix: &str, image: ColorImage| {
+            ctx.load_texture(format!("{name}:{suffix}"), image, TextureOptions::LINEAR)
+        };
         let large = shrink(&image.picture, LARGE_WIDTH);
         let small = shrink(&large, SMALL_WIDTH);
         let shadow = image.shadow.and_then(|shadow| {
             let [tight_blur, wide_blur] = [1, 6].map(|radius| blurred(&shadow.mask, shadow.size, radius));
             let (tight, size) = tight_blur?;
             let (wide, _) = wide_blur?;
-            let cell = vec2(shadow.area.width() / shadow.size[0] as f32, shadow.area.height() / shadow.size[1] as f32);
+            let cell = vec2(
+                shadow.area.width() / shadow.size[0] as f32,
+                shadow.area.height() / shadow.size[1] as f32,
+            );
             let grown = shadow.area.expand2(cell * BLUR_ROOM as f32);
             let covered = covered(&shadow.mask, shadow.size)?;
             let ground = covered.center();
@@ -94,7 +102,11 @@ impl PreviewTextures {
                 footprint: covered.width() * shadow.area.width(),
             })
         });
-        PreviewTextures { large: upload("picture", large), small: upload("small", small), shadow }
+        PreviewTextures {
+            large: upload("picture", large),
+            small: upload("small", small),
+            shadow,
+        }
     }
 
     pub fn art(&self) -> PreviewArt {
@@ -181,7 +193,11 @@ fn blurred(mask: &[u8], [width, height]: [usize; 2], radius: usize) -> Option<(V
 
 /// The box around the covered cells, in parts of the mask.
 fn covered(mask: &[u8], [width, height]: [usize; 2]) -> Option<Rect> {
-    let covered = mask.iter().enumerate().filter(|(_, v)| **v > 0).map(|(i, _)| (i % width.max(1), i / width.max(1)));
+    let covered = mask
+        .iter()
+        .enumerate()
+        .filter(|(_, v)| **v > 0)
+        .map(|(i, _)| (i % width.max(1), i / width.max(1)));
     let (mut lo, mut hi) = ((usize::MAX, usize::MAX), (0, 0));
     for (x, y) in covered {
         lo = (lo.0.min(x), lo.1.min(y));
@@ -214,10 +230,21 @@ impl Lift {
             self.height += self.speed * h;
             if !up && self.height < 0.0 {
                 self.height = 0.0;
-                self.speed = if self.speed.abs() > 1.2 { -self.speed * 0.22 } else { 0.0 };
+                self.speed = if self.speed.abs() > 1.2 {
+                    -self.speed * 0.22
+                } else {
+                    0.0
+                };
             }
         }
-        if (self.height - target).abs() < 0.002 && self.speed.abs() < 0.02 { Lift { height: target, speed: 0.0 } } else { self }
+        if (self.height - target).abs() < 0.002 && self.speed.abs() < 0.02 {
+            Lift {
+                height: target,
+                speed: 0.0,
+            }
+        } else {
+            self
+        }
     }
 }
 
@@ -273,7 +300,12 @@ pub fn file_preview(ui: &Ui, id: Id, rect: Rect, art: Option<PreviewArt>, hovere
     }
     let t = Tokens::view();
     let painter = ui.painter().with_clip_rect(ui.clip_rect().intersect(rect));
-    painter.add(backdrop(rect, f32::from(t.radius_md), t.viewport_top, t.viewport_bottom));
+    painter.add(backdrop(
+        rect,
+        f32::from(t.radius_md),
+        t.viewport_top,
+        t.viewport_bottom,
+    ));
     // The largest 4:3 frame inside the slot, centred.
     let scale = (rect.width() / FRAME.x).min(rect.height() / FRAME.y);
     let frame = Rect::from_center_size(rect.center(), FRAME * scale);
@@ -284,7 +316,11 @@ pub fn file_preview(ui: &Ui, id: Id, rect: Rect, art: Option<PreviewArt>, hovere
     // The point of the ground under the model, which the glow and the shadow gather round.
     let ground = shadow.map_or(frame.center(), |s| in_picture(s.ground));
     let footprint = shadow.map_or(0.0, |s| s.footprint * drawn.width());
-    let glow = Glow { at: ground, reach: (GLOW_REACH * scale).max(footprint * GLOW_PAST_FOOTPRINT), strength: height.clamp(0.0, 1.0) };
+    let glow = Glow {
+        at: ground,
+        reach: (GLOW_REACH * scale).max(footprint * GLOW_PAST_FOOTPRINT),
+        strength: height.clamp(0.0, 1.0),
+    };
     grid(&painter, rect, glow, scale, small, &t);
 
     let Some(art) = art else { return };
@@ -295,16 +331,34 @@ pub fn file_preview(ui: &Ui, id: Id, rect: Rect, art: Option<PreviewArt>, hovere
         let around = |p: Pos2| ground + (in_picture(p) - ground) * spread;
         let area = Rect::from_min_max(around(s.area.min), around(s.area.max));
         // A darker ground needs a stronger shadow to show.
-        let strength = if t.viewport_bottom.intensity() < 0.5 { 0.55 } else { 0.34 };
+        let strength = if t.viewport_bottom.intensity() < 0.5 {
+            0.55
+        } else {
+            0.34
+        };
         for (texture, share) in [(s.tight, 0.55 - 0.4 * risen), (s.wide, 0.25 + 0.5 * risen)] {
-            painter.image(texture, area, whole, Color32::BLACK.gamma_multiply(strength * share * opacity));
+            painter.image(
+                texture,
+                area,
+                whole,
+                Color32::BLACK.gamma_multiply(strength * share * opacity),
+            );
         }
     }
     let rise = height * if small { 30.0 } else { 22.0 } * scale;
     let grown = 1.0 + height.max(0.0) * 0.018;
     let target = Rect::from_center_size(drawn.center() - vec2(0.0, rise), drawn.size() * grown);
-    let texture = if target.width() * ui.ctx().pixels_per_point() <= SMALL_WIDTH as f32 * 1.5 { art.small } else { art.large };
-    painter.image(texture, target, whole, Tokens::get().file_image_tint.gamma_multiply(opacity));
+    let texture = if target.width() * ui.ctx().pixels_per_point() <= SMALL_WIDTH as f32 * 1.5 {
+        art.small
+    } else {
+        art.large
+    };
+    painter.image(
+        texture,
+        target,
+        whole,
+        Tokens::get().file_image_tint.gamma_multiply(opacity),
+    );
 }
 
 /// The 3D view's gradient, with rounded corners.
@@ -315,7 +369,12 @@ fn backdrop(rect: Rect, radius: f32, top: Color32, bottom: Color32) -> Shape {
     mesh.colored_vertex(rect.center(), color(rect.center().y));
     let inner = rect.shrink(radius);
     // Each corner's arc, clockwise from the top left.
-    for (corner, from) in [(inner.left_top(), 2.0), (inner.right_top(), 3.0), (inner.right_bottom(), 0.0), (inner.left_bottom(), 1.0)] {
+    for (corner, from) in [
+        (inner.left_top(), 2.0),
+        (inner.right_top(), 3.0),
+        (inner.right_bottom(), 0.0),
+        (inner.left_bottom(), 1.0),
+    ] {
         for step in 0..=6 {
             let angle = (from + step as f32 / 6.0) * std::f32::consts::FRAC_PI_2;
             let at = corner + vec2(angle.cos(), angle.sin()) * radius;
@@ -347,7 +406,10 @@ fn grid(painter: &egui::Painter, rect: Rect, glow: Glow, scale: f32, small: bool
         return;
     }
     let lines = ((reach * 1.2 / cell).ceil() as i32).clamp(1, MOST_LINES);
-    let axes = [vec2(FRAC_PI_6.cos(), FRAC_PI_6.sin()), vec2(-FRAC_PI_6.cos(), FRAC_PI_6.sin())];
+    let axes = [
+        vec2(FRAC_PI_6.cos(), FRAC_PI_6.sin()),
+        vec2(-FRAC_PI_6.cos(), FRAC_PI_6.sin()),
+    ];
     let (minor, major, accent) = (t.grid, t.grid_major, t.accent);
     let width = (scale / 0.4).clamp(0.6, 1.5);
     for (along, across) in [(axes[1], axes[0]), (axes[0], axes[1])] {
@@ -357,7 +419,9 @@ fn grid(painter: &egui::Painter, rect: Rect, glow: Glow, scale: f32, small: bool
             let base = if strong { major } else { minor };
             let through = centre + across * (i as f32 * cell);
             const PIECES: i32 = 12;
-            let points: Vec<Pos2> = (-PIECES..=PIECES).map(|k| through + along * (k as f32 / PIECES as f32 * reach * 1.4)).collect();
+            let points: Vec<Pos2> = (-PIECES..=PIECES)
+                .map(|k| through + along * (k as f32 / PIECES as f32 * reach * 1.4))
+                .collect();
             let color = move |_: Rect, p: Pos2| {
                 let far = (p - centre).length() / reach;
                 let fade = (1.0 - far * far).clamp(0.0, 1.0);
@@ -368,9 +432,17 @@ fn grid(painter: &egui::Painter, rect: Rect, glow: Glow, scale: f32, small: bool
                 // A lit line fades less, so the glow still shows towards the slot's edges.
                 base.lerp_to_gamma(accent, lit).gamma_multiply(fade.max(lit))
             };
-            let stroke =
-                PathStroke { width: width * if strong { 1.0 } else { 0.7 }, color: ColorMode::UV(Arc::new(color)), kind: egui::StrokeKind::Middle };
-            painter.add(Shape::Path(PathShape { points, closed: false, fill: Color32::TRANSPARENT, stroke }));
+            let stroke = PathStroke {
+                width: width * if strong { 1.0 } else { 0.7 },
+                color: ColorMode::UV(Arc::new(color)),
+                kind: egui::StrokeKind::Middle,
+            };
+            painter.add(Shape::Path(PathShape {
+                points,
+                closed: false,
+                fill: Color32::TRANSPARENT,
+                stroke,
+            }));
         }
     }
 }

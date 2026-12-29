@@ -2,7 +2,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use solidcraft_panel_layout::*;
 
-use super::host::{ContentSlot, LocalScope, Motion, NativeHostAdapter, PanelContext, PanelHost, PanelLocalServices, PanelPresentation};
+use super::host::{
+    ContentSlot, LocalScope, Motion, NativeHostAdapter, PanelContext, PanelHost, PanelLocalServices, PanelPresentation,
+};
 use super::interaction::{HostProposalSnapshot, PreparedHostLayout, prepare_host_layout_with_snapshot};
 use super::layout::{HostContentMetrics, HostIdentityReservations, HostLayout};
 use super::workspace::runtime_scope;
@@ -10,9 +12,14 @@ use super::workspace::runtime_scope;
 /// A floating rectangle changes geometry, not the controller's presentation
 /// host. Keep its keyboard/overlay ownership while retaining ordinary reparent
 /// guards for changed groups, dock edges, native hosts and workspaces.
-fn same_presentation_host(before: Option<(&SectionId, &SectionLocation)>, after: Option<(&SectionId, &SectionLocation)>) -> bool {
+fn same_presentation_host(
+    before: Option<(&SectionId, &SectionLocation)>,
+    after: Option<(&SectionId, &SectionLocation)>,
+) -> bool {
     match (before, after) {
-        (Some((before_id, SectionLocation::Floating { .. })), Some((after_id, SectionLocation::Floating { .. }))) => before_id == after_id,
+        (Some((before_id, SectionLocation::Floating { .. })), Some((after_id, SectionLocation::Floating { .. }))) => {
+            before_id == after_id
+        }
         _ => before == after,
     }
 }
@@ -79,9 +86,11 @@ impl RuntimeEnvironment {
         Ok(match policy {
             Ownership::Application => ContentOwner::Application,
             Ownership::Workspace => ContentOwner::Workspace(self.workspace.clone()),
-            Ownership::Document => {
-                ContentOwner::Document(self.document.clone().ok_or_else(|| error(Rule::Availability, "document-bound panel needs a document"))?)
-            }
+            Ownership::Document => ContentOwner::Document(
+                self.document
+                    .clone()
+                    .ok_or_else(|| error(Rule::Availability, "document-bound panel needs a document"))?,
+            ),
             Ownership::Window => ContentOwner::Window(self.window.clone()),
         })
     }
@@ -96,7 +105,12 @@ pub trait PanelModels {
 /// Explicit content commands have their own typed owner. They are separate from
 /// layout actions and are never implicitly sent when a panel is hidden/reparented.
 pub trait ContentCommandSink {
-    fn execute(&mut self, owner: &ContentOwner, command: &str, input: serde_json::Value) -> PanelResult<serde_json::Value>;
+    fn execute(
+        &mut self,
+        owner: &ContentOwner,
+        command: &str,
+        input: serde_json::Value,
+    ) -> PanelResult<serde_json::Value>;
 }
 
 pub struct ContentServices<'a> {
@@ -115,7 +129,13 @@ pub struct ControllerState {
 }
 impl Default for ControllerState {
     fn default() -> Self {
-        Self { requested_open: false, available: Availability::Available, presented: false, activated: false, destroyed: false }
+        Self {
+            requested_open: false,
+            available: Availability::Available,
+            presented: false,
+            activated: false,
+            destroyed: false,
+        }
     }
 }
 
@@ -139,15 +159,28 @@ pub trait PanelController {
     /// provider can answer candidate widths without borrowing live controllers,
     /// rendering hidden bodies or calling mutable services. The default reports
     /// registration's preferred outer height honestly, not an intrinsic extent.
-    fn measure(&self, _owner: &ContentOwner, _models: &dyn PanelModels, spec: &PanelSpec) -> PanelResult<std::sync::Arc<dyn HostContentMetrics>> {
-        Ok(std::sync::Arc::new(PreferredPanelMetrics { height: spec.default_size.height, policy: spec.side_height_policy }))
+    fn measure(
+        &self,
+        _owner: &ContentOwner,
+        _models: &dyn PanelModels,
+        spec: &PanelSpec,
+    ) -> PanelResult<std::sync::Arc<dyn HostContentMetrics>> {
+        Ok(std::sync::Arc::new(PreferredPanelMetrics {
+            height: spec.default_size.height,
+            policy: spec.side_height_policy,
+        }))
     }
     /// Read the live measurement source through this same controller. Immutable
     /// providers cannot report later source changes through their old revision.
     /// A cheap override must include every model/style/policy input to measure;
     /// the safe default captures a new bounded provider for comparison only.
     /// Neither path may render, tick services or publish owner state.
-    fn measurement_revision(&self, owner: &ContentOwner, models: &dyn PanelModels, spec: &PanelSpec) -> PanelResult<u64> {
+    fn measurement_revision(
+        &self,
+        owner: &ContentOwner,
+        models: &dyn PanelModels,
+        spec: &PanelSpec,
+    ) -> PanelResult<u64> {
         Ok(self.measure(owner, models, spec)?.revision())
     }
     /// MUST be side-effect-free. Failure rejects the whole layout transaction.
@@ -156,9 +189,20 @@ pub trait PanelController {
     fn prepare_lifecycle(&self, event: &LifecycleEvent) -> PanelResult<()>;
     /// Infallible application of an already prepared lifecycle transition.
     fn lifecycle(&mut self, event: &LifecycleEvent);
-    fn render(&mut self, slot: ContentSlot, ui: &mut egui::Ui, context: &PanelContext, services: &mut ContentServices<'_>) -> PanelResult<()>;
+    fn render(
+        &mut self,
+        slot: ContentSlot,
+        ui: &mut egui::Ui,
+        context: &PanelContext,
+        services: &mut ContentServices<'_>,
+    ) -> PanelResult<()>;
     /// Safe fallback for existing content; adapters can supply compact controls.
-    fn render_inline(&mut self, ui: &mut egui::Ui, context: &PanelContext, services: &mut ContentServices<'_>) -> PanelResult<()> {
+    fn render_inline(
+        &mut self,
+        ui: &mut egui::Ui,
+        context: &PanelContext,
+        services: &mut ContentServices<'_>,
+    ) -> PanelResult<()> {
         self.render(ContentSlot::Body, ui, context, services)
     }
     /// Validate a binding without mutating its owner. Implementations may add
@@ -172,12 +216,23 @@ pub trait PanelController {
             .find(|binding| binding.id == *action)
             .ok_or_else(|| error(Rule::Capability, "content action has no controller binding"))?;
         if !binding.enabled {
-            return Err(error(Rule::Availability, binding.disabled_reason.as_deref().unwrap_or("content action unavailable")));
+            return Err(error(
+                Rule::Availability,
+                binding
+                    .disabled_reason
+                    .as_deref()
+                    .unwrap_or("content action unavailable"),
+            ));
         }
         Ok(())
     }
     /// Apply/Finish/Cancel/Stop stay explicit content actions, never layout mutations.
-    fn action(&mut self, owner: &ContentOwner, action: &ControlId, services: &mut ContentServices<'_>) -> PanelResult<()>;
+    fn action(
+        &mut self,
+        owner: &ContentOwner,
+        action: &ControlId,
+        services: &mut ContentServices<'_>,
+    ) -> PanelResult<()>;
 }
 
 #[derive(Debug)]
@@ -187,7 +242,11 @@ struct PreferredPanelMetrics {
 }
 impl HostContentMetrics for PreferredPanelMetrics {
     fn measure(&self, request: &ContentMeasureRequest) -> PanelResult<SideContentMeasure> {
-        Ok(SideContentMeasure { request: request.clone(), needed_height: self.height.max(request.chrome_height), policy: self.policy })
+        Ok(SideContentMeasure {
+            request: request.clone(),
+            needed_height: self.height.max(request.chrome_height),
+            policy: self.policy,
+        })
     }
     fn revision(&self) -> u64 {
         u64::from(self.height.to_bits()) * 2 + u64::from(self.policy == SideHeightPolicy::Fill)
@@ -201,7 +260,10 @@ struct CapturedPanelMetrics {
 }
 impl HostContentMetrics for CapturedPanelMetrics {
     fn measure(&self, request: &ContentMeasureRequest) -> PanelResult<SideContentMeasure> {
-        self.panels.get(&request.instance).ok_or_else(|| error(Rule::Availability, "content metrics unavailable"))?.measure(request)
+        self.panels
+            .get(&request.instance)
+            .ok_or_else(|| error(Rule::Availability, "content metrics unavailable"))?
+            .measure(request)
     }
     fn revision(&self) -> u64 {
         use std::hash::{Hash, Hasher};
@@ -267,7 +329,13 @@ impl RuntimeHostProposal {
         self.candidate.prepared().layout()
     }
     pub fn validate_preparation_context(&self, context: &LayoutPreparationContext) -> PanelResult<()> {
-        if self.reference.geometry_policy.identity_reservations.preparation_context()? != *context {
+        if self
+            .reference
+            .geometry_policy
+            .identity_reservations
+            .preparation_context()?
+            != *context
+        {
             return Err(error(Rule::Revision, "host proposal preparation context changed"));
         }
         Ok(())
@@ -275,14 +343,25 @@ impl RuntimeHostProposal {
     pub fn validate_captured(&self, runtime: &PanelRuntime, models: &dyn PanelModels) -> PanelResult<()> {
         self.validate(runtime, &self.source_reference, models)
     }
-    pub fn validate(&self, runtime: &PanelRuntime, reference: &HostLayout, models: &dyn PanelModels) -> PanelResult<()> {
+    pub fn validate(
+        &self,
+        runtime: &PanelRuntime,
+        reference: &HostLayout,
+        models: &dyn PanelModels,
+    ) -> PanelResult<()> {
         if &self.source_reference != reference {
             return Err(error(Rule::Revision, "host proposal source environment changed"));
         }
-        self.candidate.validate_current(runtime.layout(), &runtime_scope(runtime), &self.reference)?;
+        self.candidate
+            .validate_current(runtime.layout(), &runtime_scope(runtime), &self.reference)?;
         let snapshot = self.candidate.proposal_snapshot();
-        if self.cohort.availability != snapshot.availability || !std::sync::Arc::ptr_eq(&self.cohort.metrics, &snapshot.metrics) {
-            return Err(error(Rule::Revision, "runtime cohort differs from admitted host snapshot"));
+        if self.cohort.availability != snapshot.availability
+            || !std::sync::Arc::ptr_eq(&self.cohort.metrics, &snapshot.metrics)
+        {
+            return Err(error(
+                Rule::Revision,
+                "runtime cohort differs from admitted host snapshot",
+            ));
         }
         runtime.validate_cohort(self.layout(), &self.cohort, models)
     }
@@ -346,8 +425,14 @@ impl ActionSink for RuntimeActionSink<'_, '_> {
     fn project_in_context(&self, action: LayoutAction, context: &LayoutPreparationContext) -> PanelResult<Layout> {
         self.runtime.layout.project_with_context(action, context)
     }
-    fn dispatch_in_context(&mut self, action: LayoutAction, context: &LayoutPreparationContext) -> PanelResult<LayoutReply> {
-        let reply = self.runtime.dispatch_in_context(action, context, self.native, self.services)?;
+    fn dispatch_in_context(
+        &mut self,
+        action: LayoutAction,
+        context: &LayoutPreparationContext,
+    ) -> PanelResult<LayoutReply> {
+        let reply = self
+            .runtime
+            .dispatch_in_context(action, context, self.native, self.services)?;
         Ok(normalize_native_reply(reply, &self.native.capabilities()))
     }
     fn project(&self, action: LayoutAction) -> PanelResult<Layout> {
@@ -393,7 +478,10 @@ impl PanelRuntime {
     pub fn register_panel(&mut self, spec: PanelSpec, binding: ControllerBinding) -> PanelResult<()> {
         self.require_live()?;
         if self.bindings.contains_key(&spec.kind) || self.bindings.len() >= MAX_INSTANCES {
-            return Err(error(Rule::CollectionLimit, "panel controller registration unavailable"));
+            return Err(error(
+                Rule::CollectionLimit,
+                "panel controller registration unavailable",
+            ));
         }
         let kind = spec.kind.clone();
         self.layout.register_panel(spec)?;
@@ -410,7 +498,15 @@ impl PanelRuntime {
     pub fn capture_metrics(&self, models: &dyn PanelModels) -> PanelResult<std::sync::Arc<dyn HostContentMetrics>> {
         // Current-frame collection never creates/discards a controller. The
         // explicit context reconciliation must retain owners before painting.
-        Ok(self.capture_cohort_with(self.layout.layout(), self.environment.clone(), BTreeMap::new(), BTreeMap::new(), models)?.metrics)
+        Ok(self
+            .capture_cohort_with(
+                self.layout.layout(),
+                self.environment.clone(),
+                BTreeMap::new(),
+                BTreeMap::new(),
+                models,
+            )?
+            .metrics)
     }
     fn capture_cohort(&self, layout: &Layout, models: &dyn PanelModels) -> PanelResult<RuntimeCohort> {
         self.require_live()?;
@@ -447,7 +543,10 @@ impl PanelRuntime {
             let metrics = match providers.get(&key) {
                 Some(metrics) => metrics.clone(),
                 None => {
-                    let metrics = retained.controller.measure(&key.owner, models, self.layout.registry().get(&instance.kind)?)?;
+                    let metrics =
+                        retained
+                            .controller
+                            .measure(&key.owner, models, self.layout.registry().get(&instance.kind)?)?;
                     providers.insert(key.clone(), metrics.clone());
                     metrics
                 }
@@ -455,7 +554,10 @@ impl PanelRuntime {
             key.hash(&mut signature);
             panels.insert(instance.id.clone(), metrics);
         }
-        let metrics = std::sync::Arc::new(CapturedPanelMetrics { panels, revision: signature.finish() });
+        let metrics = std::sync::Arc::new(CapturedPanelMetrics {
+            panels,
+            revision: signature.finish(),
+        });
         let metric_revision = metrics.revision();
         Ok(RuntimeCohort {
             base_environment: self.environment.clone(),
@@ -481,12 +583,19 @@ impl PanelRuntime {
                 Ok(key) => match self.controllers.get(&key).or_else(|| staged.get(&key)) {
                     Some(retained) => {
                         let state = retained.controller.availability(&key.owner, models);
-                        if matches!(&state, Availability::Unavailable { reason } if reason.is_empty() || reason.len() > 256) {
+                        if matches!(&state, Availability::Unavailable { reason } if reason.is_empty() || reason.len() > 256)
+                        {
                             return Err(error(Rule::Availability, "controller availability reason bound"));
                         }
-                        if self.update_errors.iter().any(|e| e.controller.as_ref() == Some(&key)) { retained.availability.clone() } else { state }
+                        if self.update_errors.iter().any(|e| e.controller.as_ref() == Some(&key)) {
+                            retained.availability.clone()
+                        } else {
+                            state
+                        }
                     }
-                    None => Availability::Unavailable { reason: "content controller unavailable".into() },
+                    None => Availability::Unavailable {
+                        reason: "content controller unavailable".into(),
+                    },
                 },
                 Err(reason) => Availability::Unavailable { reason: reason.detail },
             };
@@ -513,15 +622,30 @@ impl PanelRuntime {
                 .get(&key)
                 .or_else(|| cohort.staged.get(&key))
                 .ok_or_else(|| error(Rule::Revision, "measured controller is no longer retained"))?;
-            let original = cohort.providers.get(&key).ok_or_else(|| error(Rule::Revision, "controller metric source snapshot missing"))?;
-            let live = retained.controller.measurement_revision(&key.owner, models, self.layout.registry().get(&instance.kind)?)?;
+            let original = cohort
+                .providers
+                .get(&key)
+                .ok_or_else(|| error(Rule::Revision, "controller metric source snapshot missing"))?;
+            let live = retained.controller.measurement_revision(
+                &key.owner,
+                models,
+                self.layout.registry().get(&instance.kind)?,
+            )?;
             if live != original.revision() {
-                return Err(error(Rule::Revision, "controller measurement source changed after capture"));
+                return Err(error(
+                    Rule::Revision,
+                    "controller measurement source changed after capture",
+                ));
             }
         }
         Ok(())
     }
-    pub fn prepare_host_proposal(&self, reference: HostLayout, action: LayoutAction, models: &dyn PanelModels) -> PanelResult<RuntimeHostProposal> {
+    pub fn prepare_host_proposal(
+        &self,
+        reference: HostLayout,
+        action: LayoutAction,
+        models: &dyn PanelModels,
+    ) -> PanelResult<RuntimeHostProposal> {
         self.prepare_host_proposal_with(reference, action, models, None, None)
     }
     pub fn prepare_host_proposal_in_context(
@@ -544,7 +668,11 @@ impl PanelRuntime {
         previous.validate(self, &reference, models)?;
         let context = match context {
             Some(context) => context.clone(),
-            None => previous.reference.geometry_policy.identity_reservations.preparation_context()?,
+            None => previous
+                .reference
+                .geometry_policy
+                .identity_reservations
+                .preparation_context()?,
         };
         self.prepare_host_proposal_with(reference, action, models, Some(previous.cohort), Some(&context))
     }
@@ -571,20 +699,24 @@ impl PanelRuntime {
             reference.geometry_policy.identity_reservations = reservations;
         }
         let mut cohort = None;
-        let candidate = prepare_host_layout_with_snapshot(&self.layout, &runtime_scope(self), &reference, action, |layout| {
-            let captured = if let Some(previous) = previous {
-                let mut environment = self.environment.clone();
-                environment.workspace = layout.workspace.clone();
-                environment.validate()?;
-                let staged = self.stage_controllers_with(layout, &environment, previous.staged)?;
-                self.capture_cohort_with(layout, environment, staged, previous.providers, models)?
-            } else {
-                self.capture_cohort(layout, models)?
-            };
-            let snapshot = HostProposalSnapshot { availability: captured.availability.clone(), metrics: captured.metrics.clone() };
-            cohort = Some(captured);
-            Ok(snapshot)
-        })?;
+        let candidate =
+            prepare_host_layout_with_snapshot(&self.layout, &runtime_scope(self), &reference, action, |layout| {
+                let captured = if let Some(previous) = previous {
+                    let mut environment = self.environment.clone();
+                    environment.workspace = layout.workspace.clone();
+                    environment.validate()?;
+                    let staged = self.stage_controllers_with(layout, &environment, previous.staged)?;
+                    self.capture_cohort_with(layout, environment, staged, previous.providers, models)?
+                } else {
+                    self.capture_cohort(layout, models)?
+                };
+                let snapshot = HostProposalSnapshot {
+                    availability: captured.availability.clone(),
+                    metrics: captured.metrics.clone(),
+                };
+                cohort = Some(captured);
+                Ok(snapshot)
+            })?;
         Ok(RuntimeHostProposal {
             candidate,
             reference,
@@ -615,7 +747,12 @@ impl PanelRuntime {
         }
         cohort.metrics = snapshot.metrics.clone();
         cohort.metric_revision = snapshot.metrics.revision();
-        Ok(RuntimeHostProposal { candidate, source_reference: reference.clone(), reference, cohort })
+        Ok(RuntimeHostProposal {
+            candidate,
+            source_reference: reference.clone(),
+            reference,
+            cohort,
+        })
     }
     pub fn commit_host_proposal(
         &mut self,
@@ -624,7 +761,12 @@ impl PanelRuntime {
         services: &mut ContentServices<'_>,
     ) -> PanelResult<LayoutReply> {
         proposal.validate_captured(self, services.models)?;
-        let RuntimeHostProposal { candidate, reference, cohort, .. } = proposal;
+        let RuntimeHostProposal {
+            candidate,
+            reference,
+            cohort,
+            ..
+        } = proposal;
         let action = candidate.action().clone();
         let prepared = candidate.into_prepared(&self.layout, &runtime_scope(self), &reference)?;
         self.commit_layout(Some(action), prepared, native, services, Some(cohort))
@@ -645,7 +787,12 @@ impl PanelRuntime {
         self.controllers.get(key).map(|c| &c.state)
     }
     pub fn presentation(&self, key: &ControllerKey) -> PanelResult<PanelPresentation> {
-        let value = self.controllers.get(key).ok_or_else(|| error(Rule::MissingTarget, "controller not retained"))?.controller.presentation();
+        let value = self
+            .controllers
+            .get(key)
+            .ok_or_else(|| error(Rule::MissingTarget, "controller not retained"))?
+            .controller
+            .presentation();
         value.validate()?;
         Ok(value)
     }
@@ -663,12 +810,18 @@ impl PanelRuntime {
         self.key_in(instance, &self.environment)
     }
     fn key_in(&self, instance: &PanelInstance, environment: &RuntimeEnvironment) -> PanelResult<ControllerKey> {
-        let binding = self.bindings.get(&instance.kind).ok_or_else(|| error(Rule::Availability, "no content binding available"))?;
+        let binding = self
+            .bindings
+            .get(&instance.kind)
+            .ok_or_else(|| error(Rule::Availability, "no content binding available"))?;
         let owner = environment.owner(binding.ownership)?;
         if self.destroyed_owners.contains(&owner) {
             return Err(error(Rule::Availability, "content owner destroyed"));
         }
-        Ok(ControllerKey { instance: instance.id.clone(), owner })
+        Ok(ControllerKey {
+            instance: instance.id.clone(),
+            owner,
+        })
     }
     fn scope(&self) -> LocalScope {
         LocalScope {
@@ -680,11 +833,18 @@ impl PanelRuntime {
 
     /// Changes active context without dropping editors/conversations of inactive
     /// documents. Their independent service updates keep running under their owner.
-    pub fn set_environment(&mut self, environment: RuntimeEnvironment, local: &mut dyn PanelLocalServices) -> PanelResult<()> {
+    pub fn set_environment(
+        &mut self,
+        environment: RuntimeEnvironment,
+        local: &mut dyn PanelLocalServices,
+    ) -> PanelResult<()> {
         self.require_live()?;
         environment.validate()?;
         if environment.workspace != self.layout.layout().workspace {
-            return Err(error(Rule::Placement, "apply the saved workspace layout through LayoutAction::Replace"));
+            return Err(error(
+                Rule::Placement,
+                "apply the saved workspace layout through LayoutAction::Replace",
+            ));
         }
         if self.environment == environment {
             return Ok(());
@@ -714,7 +874,11 @@ impl PanelRuntime {
     /// Re-read owner/context availability without ticking background work or
     /// evaluating a model. App boundaries use this after Session changes later
     /// in the same egui frame; incoming controllers are staged and retained.
-    pub fn reconcile_context(&mut self, environment: RuntimeEnvironment, services: &mut ContentServices<'_>) -> PanelResult<()> {
+    pub fn reconcile_context(
+        &mut self,
+        environment: RuntimeEnvironment,
+        services: &mut ContentServices<'_>,
+    ) -> PanelResult<()> {
         self.require_live()?;
         self.set_environment(environment, services.local)?;
         let staged = self.stage_controllers(self.layout.layout(), &self.environment)?;
@@ -724,13 +888,21 @@ impl PanelRuntime {
         for instance in &self.layout.layout().instances {
             let state = match self.key(instance) {
                 Ok(key) => {
-                    let retained = self.controllers.get(&key).ok_or_else(|| error(Rule::Availability, "content controller unavailable"))?;
+                    let retained = self
+                        .controllers
+                        .get(&key)
+                        .ok_or_else(|| error(Rule::Availability, "content controller unavailable"))?;
                     let available = retained.controller.availability(&key.owner, services.models);
-                    if matches!(&available, Availability::Unavailable { reason } if reason.is_empty() || reason.len() > 256) {
+                    if matches!(&available, Availability::Unavailable { reason } if reason.is_empty() || reason.len() > 256)
+                    {
                         return Err(error(Rule::Availability, "controller availability reason bound"));
                     }
                     // A boundary refresh is not a successful background tick.
-                    let state = if self.update_errors.iter().any(|failure| failure.controller.as_ref() == Some(&key)) {
+                    let state = if self
+                        .update_errors
+                        .iter()
+                        .any(|failure| failure.controller.as_ref() == Some(&key))
+                    {
                         retained.availability.clone()
                     } else {
                         available
@@ -760,12 +932,18 @@ impl PanelRuntime {
                 local.release(&retained.scope, &key.instance);
                 retained.state.presented = false;
                 retained.state.activated = false;
-                retained.controller.lifecycle(&LifecycleEvent::State(retained.state.clone()));
+                retained
+                    .controller
+                    .lifecycle(&LifecycleEvent::State(retained.state.clone()));
             }
         }
     }
 
-    fn stage_controllers(&self, layout: &Layout, environment: &RuntimeEnvironment) -> PanelResult<BTreeMap<ControllerKey, RetainedController>> {
+    fn stage_controllers(
+        &self,
+        layout: &Layout,
+        environment: &RuntimeEnvironment,
+    ) -> PanelResult<BTreeMap<ControllerKey, RetainedController>> {
         self.stage_controllers_with(layout, environment, BTreeMap::new())
     }
     fn stage_controllers_with(
@@ -778,7 +956,10 @@ impl PanelRuntime {
         for key in self.controllers.keys().chain(staged.keys()) {
             *owner_counts.entry(key.owner.clone()).or_default() += 1;
         }
-        let mut document_owners = owner_counts.keys().filter(|owner| matches!(owner, ContentOwner::Document(_))).count();
+        let mut document_owners = owner_counts
+            .keys()
+            .filter(|owner| matches!(owner, ContentOwner::Document(_)))
+            .count();
         let mut other_owners = owner_counts.len() - document_owners;
         for p in &layout.instances {
             let key = match self.key_in(p, environment) {
@@ -799,17 +980,26 @@ impl PanelRuntime {
                     document_owners += 1;
                 } else {
                     if other_owners >= MAX_RETAINED_OTHER_OWNERS {
-                        return Err(error(Rule::CollectionLimit, "retained application/workspace/window owner cap"));
+                        return Err(error(
+                            Rule::CollectionLimit,
+                            "retained application/workspace/window owner cap",
+                        ));
                     }
                     other_owners += 1;
                 }
             }
             let count = owner_counts.entry(key.owner.clone()).or_default();
             if *count >= MAX_RETAINED_CONTROLLERS_PER_OWNER {
-                return Err(error(Rule::CollectionLimit, "retained controller cap for content owner"));
+                return Err(error(
+                    Rule::CollectionLimit,
+                    "retained controller cap for content owner",
+                ));
             }
             *count += 1;
-            let binding = self.bindings.get(&p.kind).ok_or_else(|| error(Rule::Availability, "binding disappeared"))?;
+            let binding = self
+                .bindings
+                .get(&p.kind)
+                .ok_or_else(|| error(Rule::Availability, "binding disappeared"))?;
             let controller = (binding.create)(p, &key.owner)?;
             staged.insert(
                 key,
@@ -862,7 +1052,10 @@ impl PanelRuntime {
         self.update_errors.clear();
         match self.stage_controllers(self.layout.layout(), &self.environment) {
             Ok(staged) => self.controllers.extend(staged),
-            Err(reason) => self.update_errors.push(RuntimeUpdateError { controller: None, error: error(reason.rule, reason.detail) }),
+            Err(reason) => self.update_errors.push(RuntimeUpdateError {
+                controller: None,
+                error: error(reason.rule, reason.detail),
+            }),
         }
         for (key, retained) in &mut self.controllers {
             let update = retained.controller.update(&key.owner, services);
@@ -870,7 +1063,10 @@ impl PanelRuntime {
             let invalid = matches!(&availability, Availability::Unavailable { reason } if reason.is_empty() || reason.len() > 256);
             let failed = update.is_err() || invalid;
             if let Err(reason) = update {
-                self.update_errors.push(RuntimeUpdateError { controller: Some(key.clone()), error: error(reason.rule, reason.detail) });
+                self.update_errors.push(RuntimeUpdateError {
+                    controller: Some(key.clone()),
+                    error: error(reason.rule, reason.detail),
+                });
             }
             if invalid {
                 self.update_errors.push(RuntimeUpdateError {
@@ -880,7 +1076,11 @@ impl PanelRuntime {
             }
             if failed {
                 retained.availability = Availability::Unavailable {
-                    reason: if invalid { "invalid availability report".into() } else { "content service update failed".into() },
+                    reason: if invalid {
+                        "invalid availability report".into()
+                    } else {
+                        "content service update failed".into()
+                    },
                 };
             } else {
                 retained.availability = availability;
@@ -888,25 +1088,35 @@ impl PanelRuntime {
         }
         let mut availability = AvailabilityMap::new();
         for p in &self.layout.layout().instances {
-            let state = match self.key(p) {
-                Ok(key) => self
-                    .controllers
-                    .get(&key)
-                    .map(|c| c.availability.clone())
-                    .unwrap_or(Availability::Unavailable { reason: "content controller unavailable".into() }),
-                Err(reason) => Availability::Unavailable { reason: reason.detail },
-            };
+            let state =
+                match self.key(p) {
+                    Ok(key) => self.controllers.get(&key).map(|c| c.availability.clone()).unwrap_or(
+                        Availability::Unavailable {
+                            reason: "content controller unavailable".into(),
+                        },
+                    ),
+                    Err(reason) => Availability::Unavailable { reason: reason.detail },
+                };
             availability.insert(p.id.clone(), state);
         }
         if let Err(reason) = self.layout.set_availability(availability) {
-            self.update_errors.push(RuntimeUpdateError { controller: None, error: reason });
+            self.update_errors.push(RuntimeUpdateError {
+                controller: None,
+                error: reason,
+            });
         }
         self.sync_states(None, services.local);
         // At most two errors per retained controller, plus staging/reconciliation.
         if self.update_errors.is_empty() {
             Ok(())
         } else {
-            Err(error(Rule::Lifecycle, format!("{} panel service failures; inspect update_errors", self.update_errors.len())))
+            Err(error(
+                Rule::Lifecycle,
+                format!(
+                    "{} panel service failures; inspect update_errors",
+                    self.update_errors.len()
+                ),
+            ))
         }
     }
 
@@ -928,15 +1138,26 @@ impl PanelRuntime {
             && mutations.iter().any(|m| matches!(m, Mutation::HeaderAction { .. }))
         {
             if !standalone_header_action(&action) {
-                return Err(error(Rule::Capability, "header actions cannot be mixed with layout mutations"));
+                return Err(error(
+                    Rule::Capability,
+                    "header actions cannot be mixed with layout mutations",
+                ));
             }
             let prepared = self.layout.prepare(action.clone())?;
             if let [Mutation::HeaderAction { instance, action }] = mutations.as_slice() {
                 let key = self.key(self.layout.layout().instance(instance)?)?;
-                let retained = self.controllers.get(&key).ok_or_else(|| error(Rule::Availability, "header action controller unavailable"))?;
-                retained.controller.availability(&key.owner, services.models).require()?;
+                let retained = self
+                    .controllers
+                    .get(&key)
+                    .ok_or_else(|| error(Rule::Availability, "header action controller unavailable"))?;
+                retained
+                    .controller
+                    .availability(&key.owner, services.models)
+                    .require()?;
                 retained.availability.require()?;
-                retained.controller.prepare_action(&key.owner, action, services.models)?;
+                retained
+                    .controller
+                    .prepare_action(&key.owner, action, services.models)?;
                 self.content_action(instance, action, services)?;
             }
             return self.layout.commit(prepared);
@@ -960,7 +1181,9 @@ impl PanelRuntime {
         self.require_live()?;
         let owners = self.layout.project_with_context(action.clone(), context)?;
         let cohort = self.capture_cohort(&owners, services.models)?;
-        let prepared = self.layout.prepare_with_context(action.clone(), &cohort.availability, context)?;
+        let prepared = self
+            .layout
+            .prepare_with_context(action.clone(), &cohort.availability, context)?;
         self.commit_layout(Some(action), prepared, native, services, Some(cohort))
     }
 
@@ -1011,16 +1234,31 @@ impl PanelRuntime {
             None => self.capture_cohort(prepared.layout(), services.models)?,
         };
         self.validate_cohort(prepared.layout(), &cohort, services.models)?;
-        let RuntimeCohort { environment, mut staged, availability, .. } = cohort;
+        let RuntimeCohort {
+            environment,
+            mut staged,
+            availability,
+            ..
+        } = cohort;
         // A batch may replace an earlier private snapshot. Only controllers in
         // its final owner cohort are published; discarded stages never ticked.
-        let proposed_keys: BTreeSet<_> = prepared.layout().instances.iter().filter_map(|p| self.key_in(p, &environment).ok()).collect();
+        let proposed_keys: BTreeSet<_> = prepared
+            .layout()
+            .instances
+            .iter()
+            .filter_map(|p| self.key_in(p, &environment).ok())
+            .collect();
         staged.retain(|key, _| proposed_keys.contains(key));
         let capabilities = native.capabilities();
         if capabilities.max_native_hosts > MAX_SECTIONS {
             return Err(error(Rule::Capability, "native adapter reports invalid capacity"));
         }
-        if prepared.effects().iter().any(|e| matches!(e, HostEffect::CreateNative { .. })) && !capabilities.native_windows {
+        if prepared
+            .effects()
+            .iter()
+            .any(|e| matches!(e, HostEffect::CreateNative { .. }))
+            && !capabilities.native_windows
+        {
             return Err(error(Rule::Capability, "native adapter is unavailable"));
         }
         prepared.set_availability(availability.clone())?;
@@ -1035,7 +1273,8 @@ impl PanelRuntime {
         for (key, retained) in self.controllers.iter().chain(staged.iter()) {
             let before = self.layout.layout().instances.iter().find(|p| p.id == key.instance);
             let after = prepared.layout().instances.iter().find(|p| p.id == key.instance);
-            let affected = !matches!(&key.owner, ContentOwner::Workspace(workspace) if *workspace != self.environment.workspace);
+            let affected =
+                !matches!(&key.owner, ContentOwner::Workspace(workspace) if *workspace != self.environment.workspace);
             if explicit_destroy.contains(&key.instance) {
                 retained.controller.prepare_lifecycle(&LifecycleEvent::DestroyOwner)?;
                 events.push((key.clone(), LifecycleEvent::DestroyOwner));
@@ -1050,8 +1289,17 @@ impl PanelRuntime {
                 retained.controller.prepare_lifecycle(&LifecycleEvent::Reopen)?;
                 events.push((key.clone(), LifecycleEvent::Reopen));
             }
-            let old = self.layout.layout().containing(&key.instance).ok().map(|s| (&s.id, &s.location));
-            let new = prepared.layout().containing(&key.instance).ok().map(|s| (&s.id, &s.location));
+            let old = self
+                .layout
+                .layout()
+                .containing(&key.instance)
+                .ok()
+                .map(|s| (&s.id, &s.location));
+            let new = prepared
+                .layout()
+                .containing(&key.instance)
+                .ok()
+                .map(|s| (&s.id, &s.location));
             let same_controller = after.is_some_and(|p| self.key_in(p, &environment).is_ok_and(|k| k == *key))
                 && before.is_some_and(|p| self.key(p).is_ok_and(|k| k == *key));
             if same_controller
@@ -1073,8 +1321,13 @@ impl PanelRuntime {
             .collect();
         // A fallible owner action is its own command. Mixing it with structural
         // changes could otherwise commit half a content/layout transaction.
-        if !header_actions.is_empty() && !matches!(&action, Some(LayoutAction::Apply { mutations, .. }) if mutations.len() == 1) {
-            return Err(error(Rule::Capability, "header actions cannot be mixed with layout mutations"));
+        if !header_actions.is_empty()
+            && !matches!(&action, Some(LayoutAction::Apply { mutations, .. }) if mutations.len() == 1)
+        {
+            return Err(error(
+                Rule::Capability,
+                "header actions cannot be mixed with layout mutations",
+            ));
         }
         for (instance, action) in &header_actions {
             let key = self.key_in(prepared.layout().instance(instance)?, &environment)?;
@@ -1084,7 +1337,9 @@ impl PanelRuntime {
                 .or_else(|| staged.get(&key))
                 .ok_or_else(|| error(Rule::Availability, "header action controller unavailable"))?;
             retained.availability.require()?;
-            retained.controller.prepare_action(&key.owner, action, services.models)?;
+            retained
+                .controller
+                .prepare_action(&key.owner, action, services.models)?;
         }
         // Effects are available from the same candidate, before irreversible work.
         native.prepare(prepared.effects())?;
@@ -1099,7 +1354,13 @@ impl PanelRuntime {
             }
         }
         self.environment = environment;
-        let current_keys: BTreeSet<_> = self.layout.layout().instances.iter().filter_map(|p| self.key(p).ok()).collect();
+        let current_keys: BTreeSet<_> = self
+            .layout
+            .layout()
+            .instances
+            .iter()
+            .filter_map(|p| self.key(p).ok())
+            .collect();
         for (key, retained) in &mut self.controllers {
             if current_keys.contains(key)
                 && let Some(state) = availability.get(&key.instance)
@@ -1109,7 +1370,10 @@ impl PanelRuntime {
         }
         for (key, event) in events {
             if let Some(retained) = self.controllers.get_mut(&key) {
-                if matches!(event, LifecycleEvent::Close | LifecycleEvent::Reparent | LifecycleEvent::DestroyOwner) {
+                if matches!(
+                    event,
+                    LifecycleEvent::Close | LifecycleEvent::Reparent | LifecycleEvent::DestroyOwner
+                ) {
                     services.local.release(&retained.scope, &key.instance);
                 }
                 retained.controller.lifecycle(&event);
@@ -1134,17 +1398,38 @@ impl PanelRuntime {
         self.sync_presented_states(resolved, &PresentationCohort::All, local);
     }
 
-    fn sync_presented_states(&mut self, resolved: Option<&ResolvedLayout>, cohort: &PresentationCohort, local: &mut dyn PanelLocalServices) {
-        let active_keys: BTreeSet<_> = self.layout.layout().instances.iter().filter_map(|p| self.key(p).ok()).collect();
+    fn sync_presented_states(
+        &mut self,
+        resolved: Option<&ResolvedLayout>,
+        cohort: &PresentationCohort,
+        local: &mut dyn PanelLocalServices,
+    ) {
+        let active_keys: BTreeSet<_> = self
+            .layout
+            .layout()
+            .instances
+            .iter()
+            .filter_map(|p| self.key(p).ok())
+            .collect();
         let scope = self.scope();
-        let availability: AvailabilityMap = self.layout.layout().instances.iter().map(|p| (p.id.clone(), self.layout.availability(&p.id))).collect();
+        let availability: AvailabilityMap = self
+            .layout
+            .layout()
+            .instances
+            .iter()
+            .map(|p| (p.id.clone(), self.layout.availability(&p.id)))
+            .collect();
         let mut pending = Vec::new();
         for (key, retained) in &self.controllers {
             let instance = self.layout.layout().instance(&key.instance).ok();
             let current = active_keys.contains(key);
             let available = retained.availability.clone();
             let requested_open = current && instance.is_some_and(|p| p.requested_open);
-            let section = if current { self.layout.layout().containing(&key.instance).ok() } else { None };
+            let section = if current {
+                self.layout.layout().containing(&key.instance).ok()
+            } else {
+                None
+            };
             let section_id = section.map(|s| s.id.clone());
             let host = section.and_then(|s| match &s.location {
                 SectionLocation::Window { host, .. } => Some(host.clone()),
@@ -1153,14 +1438,29 @@ impl PanelRuntime {
             if !cohort.includes(host.as_ref(), retained.native_host.as_ref()) {
                 continue;
             }
-            let selected = section.is_some_and(|s| !s.collapsed && presented_tab(s, &availability) == Some(&key.instance));
+            let selected =
+                section.is_some_and(|s| !s.collapsed && presented_tab(s, &availability) == Some(&key.instance));
             let geometry_presented = match resolved {
-                Some(r) => r.panels.iter().any(|p| p.instance == key.instance && !p.painted.is_empty()),
-                None => retained.state.presented && retained.section == section_id && retained.native_host == host && selected,
+                Some(r) => r
+                    .panels
+                    .iter()
+                    .any(|p| p.instance == key.instance && !p.painted.is_empty()),
+                None => {
+                    retained.state.presented
+                        && retained.section == section_id
+                        && retained.native_host == host
+                        && selected
+                }
             };
             let presented = current && requested_open && available == Availability::Available && geometry_presented;
             let activated = presented && selected;
-            let state = ControllerState { requested_open, available, presented, activated, destroyed: false };
+            let state = ControllerState {
+                requested_open,
+                available,
+                presented,
+                activated,
+                destroyed: false,
+            };
             pending.push((key.clone(), state, section_id, host, current));
         }
         for (key, state, section, host, current) in pending {
@@ -1169,7 +1469,9 @@ impl PanelRuntime {
                 if let Some(host) = &host {
                     target_scope.viewport = ViewportId(host.0.clone());
                 }
-                if retained.state.presented && !state.presented || current && (retained.scope != target_scope || retained.native_host != host) {
+                if retained.state.presented && !state.presented
+                    || current && (retained.scope != target_scope || retained.native_host != host)
+                {
                     local.release(&retained.scope, &key.instance);
                 }
                 if state != retained.state {
@@ -1185,13 +1487,23 @@ impl PanelRuntime {
         }
     }
 
-    pub fn mount(&mut self, resolved: &ResolvedLayout, host: &mut dyn PanelHost, services: &mut ContentServices<'_>) -> PanelResult<()> {
+    pub fn mount(
+        &mut self,
+        resolved: &ResolvedLayout,
+        host: &mut dyn PanelHost,
+        services: &mut ContentServices<'_>,
+    ) -> PanelResult<()> {
         self.mount_frame(resolved, host, services, &PresentationCohort::All, true)
     }
 
     /// Mount exactly once with every currently presented in-app section,
     /// including an empty set when hidden. Native peers are not deactivated.
-    pub fn mount_in_app(&mut self, resolved: &ResolvedLayout, host: &mut dyn PanelHost, services: &mut ContentServices<'_>) -> PanelResult<()> {
+    pub fn mount_in_app(
+        &mut self,
+        resolved: &ResolvedLayout,
+        host: &mut dyn PanelHost,
+        services: &mut ContentServices<'_>,
+    ) -> PanelResult<()> {
         self.mount_frame(resolved, host, services, &PresentationCohort::InApp, true)
     }
 
@@ -1208,7 +1520,13 @@ impl PanelRuntime {
         if !resolved.rails.is_empty() {
             return Err(error(Rule::Placement, "native cohort cannot mount root rails"));
         }
-        self.mount_frame(resolved, host, services, &PresentationCohort::Native(native_host.clone()), true)
+        self.mount_frame(
+            resolved,
+            host,
+            services,
+            &PresentationCohort::Native(native_host.clone()),
+            true,
+        )
     }
 
     pub(super) fn repaint_in_app(
@@ -1222,7 +1540,11 @@ impl PanelRuntime {
 
     /// After a kit Area sizing pass, reconcile actual visibility without
     /// invoking any content renderer twice or deactivating native peers.
-    pub(super) fn reconcile_in_app_presentation(&mut self, resolved: &ResolvedLayout, local: &mut dyn PanelLocalServices) {
+    pub(super) fn reconcile_in_app_presentation(
+        &mut self,
+        resolved: &ResolvedLayout,
+        local: &mut dyn PanelLocalServices,
+    ) {
         self.sync_presented_states(Some(resolved), &PresentationCohort::InApp, local);
     }
 
@@ -1264,8 +1586,14 @@ impl PanelRuntime {
             {
                 return Err(error(Rule::Placement, "resolved host differs from live layout"));
             }
-            let availability: AvailabilityMap = section.tabs.iter().map(|id| (id.clone(), self.layout.availability(id))).collect();
-            if presented_tab(section, &availability) != Some(&geometry.instance) || section.collapsed && geometry.body.is_some() {
+            let availability: AvailabilityMap = section
+                .tabs
+                .iter()
+                .map(|id| (id.clone(), self.layout.availability(id)))
+                .collect();
+            if presented_tab(section, &availability) != Some(&geometry.instance)
+                || section.collapsed && geometry.body.is_some()
+            {
                 return Err(error(Rule::Placement, "cannot mount inactive or collapsed tab content"));
             }
             let (min, max) = tab_bounds(self.layout.layout(), self.layout.registry(), section)?;
@@ -1276,7 +1604,11 @@ impl PanelRuntime {
                 return Err(error(Rule::Availability, "cannot mount unavailable content"));
             }
             let key = self.key(self.layout.layout().instance(&geometry.instance)?)?;
-            self.controllers.get(&key).ok_or_else(|| error(Rule::Availability, "content controller unavailable"))?.availability.require()?;
+            self.controllers
+                .get(&key)
+                .ok_or_else(|| error(Rule::Availability, "content controller unavailable"))?
+                .availability
+                .require()?;
         }
         if reconcile {
             self.sync_presented_states(Some(resolved), cohort, services.local);
@@ -1288,7 +1620,10 @@ impl PanelRuntime {
             }
             let instance = self.layout.layout().instance(&geometry.instance)?;
             let key = self.key(instance)?;
-            let retained = self.controllers.get_mut(&key).ok_or_else(|| error(Rule::MissingTarget, "call update before mount"))?;
+            let retained = self
+                .controllers
+                .get_mut(&key)
+                .ok_or_else(|| error(Rule::MissingTarget, "call update before mount"))?;
             let (flow, size_class) = responsive(geometry.zone, geometry.outer.size, retained.flow)?;
             let context = PanelContext {
                 instance: geometry.instance.clone(),
@@ -1308,25 +1643,48 @@ impl PanelRuntime {
             };
             let presentation = retained.controller.presentation();
             presentation.validate()?;
-            host.mount(geometry, &presentation, &context, retained.controller.as_mut(), services)?;
+            host.mount(
+                geometry,
+                &presentation,
+                &context,
+                retained.controller.as_mut(),
+                services,
+            )?;
             retained.flow = Some(flow);
         }
         Ok(())
     }
 
-    pub fn content_action(&mut self, instance: &InstanceId, action: &ControlId, services: &mut ContentServices<'_>) -> PanelResult<()> {
+    pub fn content_action(
+        &mut self,
+        instance: &InstanceId,
+        action: &ControlId,
+        services: &mut ContentServices<'_>,
+    ) -> PanelResult<()> {
         self.require_live()?;
         valid_id(&action.0)?;
         self.layout.availability(instance).require()?;
         let key = self.key(self.layout.layout().instance(instance)?)?;
-        let retained = self.controllers.get_mut(&key).ok_or_else(|| error(Rule::MissingTarget, "controller not retained"))?;
+        let retained = self
+            .controllers
+            .get_mut(&key)
+            .ok_or_else(|| error(Rule::MissingTarget, "controller not retained"))?;
         retained.availability.require()?;
         let presentation = retained.controller.presentation();
         presentation.validate()?;
-        let command =
-            presentation.actions.iter().find(|a| a.id == *action).ok_or_else(|| error(Rule::MissingTarget, "content action not advertised"))?;
+        let command = presentation
+            .actions
+            .iter()
+            .find(|a| a.id == *action)
+            .ok_or_else(|| error(Rule::MissingTarget, "content action not advertised"))?;
         if !command.enabled {
-            return Err(error(Rule::Availability, command.disabled_reason.as_deref().unwrap_or("content action unavailable")));
+            return Err(error(
+                Rule::Availability,
+                command
+                    .disabled_reason
+                    .as_deref()
+                    .unwrap_or("content action unavailable"),
+            ));
         }
         retained.controller.action(&key.owner, action, services)
     }
@@ -1394,7 +1752,11 @@ impl PanelRuntime {
 
     /// Release the exact native resources belonging to this runtime only after
     /// every controller and native adapter has accepted teardown.
-    pub fn shutdown_with_native(&mut self, native: &mut dyn NativeHostAdapter, local: &mut dyn PanelLocalServices) -> PanelResult<()> {
+    pub fn shutdown_with_native(
+        &mut self,
+        native: &mut dyn NativeHostAdapter,
+        local: &mut dyn PanelLocalServices,
+    ) -> PanelResult<()> {
         if self.destroyed {
             return Ok(());
         }

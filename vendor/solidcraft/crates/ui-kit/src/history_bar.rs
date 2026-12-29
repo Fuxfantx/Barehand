@@ -198,7 +198,9 @@ pub fn strip(
         // egui uses bar_width for the hit target even before hover. Keep it below the buttons.
         let scroll_style = &mut ui.spacing_mut().scroll;
         scroll_style.bar_width = scroll_style.floating_width;
-        let area = egui::ScrollArea::horizontal().id_salt(scroll).auto_shrink([false, false]);
+        let area = egui::ScrollArea::horizontal()
+            .id_salt(scroll)
+            .auto_shrink([false, false]);
         area.show(ui, |ui| out = lay_out(ui, *bar, bar_rect, contents));
     });
     out
@@ -243,7 +245,21 @@ fn lay_out(ui: &mut egui::Ui, bar: Bar, rect: Rect, contents: &mut dyn Contents)
     if bar.marker >= bar.steps && strip.marker_rect.is_none() {
         strip.marker_rect = Some(end_marker);
     }
-    let Strip { ui, painter: p, x: end, xs, folded, heads, tails, marker_rect, mut drag, hovered, edit, mut actions, .. } = strip;
+    let Strip {
+        ui,
+        painter: p,
+        x: end,
+        xs,
+        folded,
+        heads,
+        tails,
+        marker_rect,
+        mut drag,
+        hovered,
+        edit,
+        mut actions,
+        ..
+    } = strip;
     let marker = bar.marker;
     let drop_end = end_marker.center().x;
     // Between chips, only the four-point gap grabs the marker. The painted circle may
@@ -274,7 +290,11 @@ fn lay_out(ui: &mut egui::Ui, bar: Bar, rect: Rect, contents: &mut dyn Contents)
     // Drag feedback, and the drop. The marker moves left and right, so it keeps its arrows;
     // dragged steps show the closed hand.
     if let Some(active) = &drag {
-        ui.ctx().set_cursor_icon(if matches!(active, Drag::Marker) { egui::CursorIcon::ResizeHorizontal } else { egui::CursorIcon::Grabbing });
+        ui.ctx().set_cursor_icon(if matches!(active, Drag::Marker) {
+            egui::CursorIcon::ResizeHorizontal
+        } else {
+            egui::CursorIcon::Grabbing
+        });
     }
     // A drag held near an end of the strip scrolls it that way, faster the nearer the end
     // (#28536).
@@ -286,24 +306,39 @@ fn lay_out(ui: &mut egui::Ui, bar: Bar, rect: Rect, contents: &mut dyn Contents)
     }
     // At the marker's slot, which side of the marker the pointer is on: before it, a dropped
     // step stays in the model; after it, the step is rolled back.
-    let before_marker = |slot: usize, x: f32| slot < marker || (slot == marker && marker_rect.is_none_or(|mr| x < mr.center().x));
+    let before_marker =
+        |slot: usize, x: f32| slot < marker || (slot == marker && marker_rect.is_none_or(|mr| x < mr.center().x));
     // The marker dropped where it already is needs no bar: the marker shows the spot.
     if let (Some(dg), Some(pp)) = (drag.as_ref(), pointer)
         && let (local, stop) = slot_at(&xs, &folded, &heads, &tails, drop_end, pp.x)
         && !(matches!(dg, Drag::Marker) && local == marker)
     {
-        let sx = bar_x(local, stop, pp.x, marker_rect.filter(|_| local == marker), &heads, &tails);
+        let sx = bar_x(
+            local,
+            stop,
+            pp.x,
+            marker_rect.filter(|_| local == marker),
+            &heads,
+            &tails,
+        );
         // Kept inside the strip so the slot before the first step stays visible.
         let sx = sx.max(origin + t.space_2);
         crate::history_drop_bar(
             &p,
             Rect::from_min_max(pos2(sx, rect.top() + 3.0), pos2(sx, rect.bottom() - 3.0)),
             false,
-            if matches!(dg, Drag::Marker) { bar.accent.color } else { bar.drag_accent.color },
+            if matches!(dg, Drag::Marker) {
+                bar.accent.color
+            } else {
+                bar.drag_accent.color
+            },
         );
         // The model follows the dragged marker, one roll per slot it crosses (#24323).
         if matches!(dg, Drag::Marker) && sought != Some(local) && !ui.input(|i| i.pointer.any_released()) {
-            actions.push(Action::Seek { slot: local, before: before_marker(local, pp.x) });
+            actions.push(Action::Seek {
+                slot: local,
+                before: before_marker(local, pp.x),
+            });
             sought = Some(local);
         }
     }
@@ -351,7 +386,8 @@ fn marker_at(rect: Rect, x: f32) -> Rect {
 /// past an open chip whose first slot it is, the drop is inside the chip's tray, after the marker
 /// before it, so the bar shows it there; so is one in a tray whose last slot it is (#24332).
 fn bar_x(slot: usize, stop: f32, x: f32, marker: Option<Rect>, heads: &[Head], tails: &[Tail]) -> f32 {
-    let inside = heads.iter().any(|h| h.slot == slot && h.chip.0 <= x) || tails.iter().any(|t| t.slot == slot && x <= t.right);
+    let inside =
+        heads.iter().any(|h| h.slot == slot && h.chip.0 <= x) || tails.iter().any(|t| t.slot == slot && x <= t.right);
     match marker {
         Some(mr) if !inside => {
             if x < mr.center().x {
@@ -372,20 +408,33 @@ fn bar_x(slot: usize, stop: f32, x: f32, marker: Option<Rect>, heads: &[Head], t
 /// right edge, the drop is inside the innermost tray there (an app may take that as a drop at the
 /// end of what the chip holds, #24332).
 fn slot_at(xs: &[f32], folded: &[(Rect, usize)], heads: &[Head], tails: &[Tail], end: f32, x: f32) -> (usize, f32) {
-    if let Some((_, slot)) = folded.iter().find(|(rect, _)| (rect.left()..=rect.right()).contains(&x)) {
+    if let Some((_, slot)) = folded
+        .iter()
+        .find(|(rect, _)| (rect.left()..=rect.right()).contains(&x))
+    {
         return (*slot, xs.get(*slot).copied().unwrap_or(end));
     }
     if let Some(head) = heads.iter().find(|h| h.chip.0 <= x && x <= h.chip.1) {
         return (head.slot, head.inside);
     }
     // In a tray's right edge, past its last chip: inside the innermost tray there.
-    if let Some(tail) = tails.iter().filter(|t| t.inside <= x && x <= t.right).min_by(|a, b| a.right.total_cmp(&b.right)) {
+    if let Some(tail) = tails
+        .iter()
+        .filter(|t| t.inside <= x && x <= t.right)
+        .min_by(|a, b| a.right.total_cmp(&b.right))
+    {
         return (tail.slot, tail.inside);
     }
     // A tray's own stop for its last slot counts only left of its right edge; right of it, the
     // slot is after the tray.
     let inner = tails.iter().filter(|t| x <= t.right).map(|t| (t.slot, t.inside));
-    let stops = xs.iter().copied().chain(std::iter::once(end)).enumerate().chain(heads.iter().map(|h| (h.slot, h.inside))).chain(inner);
+    let stops = xs
+        .iter()
+        .copied()
+        .chain(std::iter::once(end))
+        .enumerate()
+        .chain(heads.iter().map(|h| (h.slot, h.inside)))
+        .chain(inner);
     let mut best = (0usize, end, f32::INFINITY);
     for (i, sx) in stops {
         let d = (sx - x).abs();
@@ -447,7 +496,9 @@ impl Strip<'_, '_> {
         self.x += 32.0;
         match step.handle {
             Some(name) => solidcraft_ui_registry::publish_shared_handle(name, br.center()),
-            None => solidcraft_ui_registry::publish_handle(&format!("{}{}", self.bar.handles.step, step.label), br.center()),
+            None => {
+                solidcraft_ui_registry::publish_handle(&format!("{}{}", self.bar.handles.step, step.label), br.center())
+            }
         }
         let dragged = self.drag == Some(Drag::Step(step.id));
         // Out of view and not dragged, the chip is left out unless it has the focus or a popup is
@@ -467,7 +518,11 @@ impl Strip<'_, '_> {
         self.quiet = None;
         let ui = &mut *self.ui;
         let chip_id = ui.scope_id().with(("feat", step.id));
-        let sense = if self.bar.reorder { Sense::click_and_drag() } else { Sense::click() };
+        let sense = if self.bar.reorder {
+            Sense::click_and_drag()
+        } else {
+            Sense::click()
+        };
         let resp = ui.interact(br, chip_id, sense);
         if resp.hovered() {
             self.hovered = Some(step.id);
@@ -489,20 +544,30 @@ impl Strip<'_, '_> {
         .paint(&self.painter, br, HistoryStyle::Bottom);
         if self.bar.floating && step.state.last_done {
             let t = Tokens::get();
-            self.painter.circle_filled(pos2(br.center().x, br.bottom() + t.space_3), t.space_2, self.bar.accent.color);
+            self.painter.circle_filled(
+                pos2(br.center().x, br.bottom() + t.space_3),
+                t.space_2,
+                self.bar.accent.color,
+            );
         }
         if self.bar.reorder && resp.drag_started() {
             self.drag = Some(Drag::Step(step.id));
         }
         let resp = resp.backing_on_hover_ui(|ui| (step.tip)().show(ui));
         if resp.clicked() {
-            self.actions.push(Action::Select { step: step.id, modifiers: ui.input(|i| i.modifiers) });
+            self.actions.push(Action::Select {
+                step: step.id,
+                modifiers: ui.input(|i| i.modifiers),
+            });
         }
         if resp.double_clicked() {
             self.edit = Some(step.id);
         }
         if resp.secondary_clicked() {
-            self.actions.push(Action::Menu { step: step.id, at: resp.interact_pointer_pos().unwrap_or(br.center()) });
+            self.actions.push(Action::Menu {
+                step: step.id,
+                at: resp.interact_pointer_pos().unwrap_or(br.center()),
+            });
         }
         br
     }
@@ -513,7 +578,14 @@ impl Strip<'_, '_> {
     /// before it. An `open` one starts a tray `depth` deep, ended by [`Strip::end_tray`]; a drop
     /// left of it lands before the tray, and one on it or after it at its first slot, inside.
     /// Returns its rect.
-    pub fn chip(&mut self, start: usize, end: usize, open: bool, depth: usize, draw: impl FnOnce(&mut egui::Ui, &Painter, Pos2) -> f32) -> Rect {
+    pub fn chip(
+        &mut self,
+        start: usize,
+        end: usize,
+        open: bool,
+        depth: usize,
+        draw: impl FnOnce(&mut egui::Ui, &Painter, Pos2) -> f32,
+    ) -> Rect {
         self.quiet = None;
         let marker = self.bar.marker;
         if start < end {
@@ -522,18 +594,28 @@ impl Strip<'_, '_> {
                 self.marker_rect = Some(space);
             }
             if !open {
-                self.xs.extend(std::iter::repeat_n(space.center().x, end.saturating_sub(start)));
+                self.xs
+                    .extend(std::iter::repeat_n(space.center().x, end.saturating_sub(start)));
             }
         }
         if open {
-            self.trays.push((self.x, self.painter.add(egui::Shape::Noop), depth, (start < end).then_some(end)));
+            self.trays.push((
+                self.x,
+                self.painter.add(egui::Shape::Noop),
+                depth,
+                (start < end).then_some(end),
+            ));
             self.x += crate::HISTORY_TRAY_PAD;
         }
         let at = pos2(self.x, self.rect.top() + 6.0);
         let width = draw(self.ui, &self.painter, at);
         if open && start < end {
             // The centre of the gap after the chip, where its first step's marker would be.
-            self.heads.push(Head { slot: start, chip: (at.x, at.x + width), inside: at.x + width + 2.0 });
+            self.heads.push(Head {
+                slot: start,
+                chip: (at.x, at.x + width),
+                inside: at.x + width + 2.0,
+            });
         }
         self.x += width + 4.0;
         if !open && start < end {
@@ -559,7 +641,10 @@ impl Strip<'_, '_> {
         // The gap after the tray's last chip, where its last step's marker would be.
         let inside = self.x - 2.0;
         let right = self.x - 4.0 + crate::HISTORY_TRAY_PAD;
-        self.painter.set(tray, crate::history_tray(left, right, self.rect.top() + 6.0, depth, self.bar.accent));
+        self.painter.set(
+            tray,
+            crate::history_tray(left, right, self.rect.top() + 6.0, depth, self.bar.accent),
+        );
         self.x = right + 4.0;
         if let Some(slot) = end {
             self.tails.push(Tail { slot, inside, right });

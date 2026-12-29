@@ -3,8 +3,9 @@
 //! each label is; [`crate::nav_bar`] draws the result.
 use crate::navigation_bar::{self, Labels, MenuDisplay, NavigationBar, Position, Slot};
 use crate::{
-    NAV_BORDER, NAV_BOTTOM, NAV_CHEVRON, NAV_EDGE, NAV_GAP, NAV_LABEL_GAP, NAV_LABEL_PADDING, NAV_MENU_GAP, NAV_MENU_LEFT, NAV_MENU_RIGHT,
-    NAV_PADDING, NAV_SEPARATOR, NAV_STAGE_HEIGHT, NAV_STAGE_INSET, NavigationEdge, NavigationKind, NavigationMetrics,
+    NAV_BORDER, NAV_BOTTOM, NAV_CHEVRON, NAV_EDGE, NAV_GAP, NAV_LABEL_GAP, NAV_LABEL_PADDING, NAV_MENU_GAP,
+    NAV_MENU_LEFT, NAV_MENU_RIGHT, NAV_PADDING, NAV_SEPARATOR, NAV_STAGE_HEIGHT, NAV_STAGE_INSET, NavigationEdge,
+    NavigationKind, NavigationMetrics,
 };
 use egui::{Rect, pos2, vec2};
 
@@ -23,22 +24,45 @@ pub struct BarLayout {
 /// The bar `prefs` on `content`, with the stored slots `shown` keeps (those the canvas allows)
 /// and each slot's label or menu value `label_width` wide. Drop menu values, then labels, before
 /// moving a suffix into More. All rectangles use logical UI points.
-pub fn measure(content: Rect, prefs: &NavigationBar, shown: impl Fn(&Slot) -> bool, label_width: impl Fn(&Slot) -> f32) -> BarLayout {
+pub fn measure(
+    content: Rect,
+    prefs: &NavigationBar,
+    shown: impl Fn(&Slot) -> bool,
+    label_width: impl Fn(&Slot) -> f32,
+) -> BarLayout {
     measure_row(content, prefs, shown, label_width, false)
 }
 
-fn measure_row(content: Rect, prefs: &NavigationBar, shown: impl Fn(&Slot) -> bool, label_width: impl Fn(&Slot) -> f32, editing: bool) -> BarLayout {
+fn measure_row(
+    content: Rect,
+    prefs: &NavigationBar,
+    shown: impl Fn(&Slot) -> bool,
+    label_width: impl Fn(&Slot) -> f32,
+    editing: bool,
+) -> BarLayout {
     let metrics = NavigationMetrics::for_size(prefs.size);
     let button = prefs.size.points();
     let inset = NAV_BORDER + NAV_PADDING;
-    let mut result = BarLayout { rect: Rect::NOTHING, slots: Vec::new(), overflow: Vec::new(), more: Rect::NOTHING, labels: false, values: true };
+    let mut result = BarLayout {
+        rect: Rect::NOTHING,
+        slots: Vec::new(),
+        overflow: Vec::new(),
+        more: Rect::NOTHING,
+        labels: false,
+        values: true,
+    };
     let height = metrics.height();
     let available = content.width() - 2.0 * NAV_EDGE;
     if !content.is_finite() || available < button + 2.0 * inset || content.height() < height + NAV_BOTTOM {
         return result;
     }
-    let slots: Vec<_> =
-        prefs.slots.iter().take(navigation_bar::MAX_SLOTS).filter_map(|id| navigation_bar::find(id)).filter(|slot| shown(slot)).collect();
+    let slots: Vec<_> = prefs
+        .slots
+        .iter()
+        .take(navigation_bar::MAX_SLOTS)
+        .filter_map(|id| navigation_bar::find(id))
+        .filter(|slot| shown(slot))
+        .collect();
     if slots.is_empty() {
         return result;
     }
@@ -52,7 +76,11 @@ fn measure_row(content: Rect, prefs: &NavigationBar, shown: impl Fn(&Slot) -> bo
                 + NAV_MENU_RIGHT
                 + NAV_CHEVRON
                 + NAV_MENU_GAP
-                + if values && prefs.menu_display(slot.id) == MenuDisplay::IconAndValue { label_width(slot).max(0.0) + NAV_MENU_GAP } else { 0.0 }
+                + if values && prefs.menu_display(slot.id) == MenuDisplay::IconAndValue {
+                    label_width(slot).max(0.0) + NAV_MENU_GAP
+                } else {
+                    0.0
+                }
         } else if labels && !navigation_bar::strong(slot.id) {
             (metrics.icon + NAV_LABEL_GAP + label_width(slot).max(0.0) + 2.0 * NAV_LABEL_PADDING).max(metrics.button)
         } else {
@@ -60,7 +88,9 @@ fn measure_row(content: Rect, prefs: &NavigationBar, shown: impl Fn(&Slot) -> bo
         }
     };
     let total = |labels, values| {
-        slots.iter().map(|slot| width(slot, labels, values)).sum::<f32>() + NAV_GAP * slots.len().saturating_sub(1) as f32 + 2.0 * inset
+        slots.iter().map(|slot| width(slot, labels, values)).sum::<f32>()
+            + NAV_GAP * slots.len().saturating_sub(1) as f32
+            + 2.0 * inset
     };
     result.labels = prefs.labels == Labels::Labels;
     if total(result.labels, true) > available {
@@ -75,7 +105,11 @@ fn measure_row(content: Rect, prefs: &NavigationBar, shown: impl Fn(&Slot) -> bo
         // A strong slot (`Catalogue::strong`) never folds into More: room is kept for it first,
         // and the others fold from the end. With no room even for that, it folds like the rest.
         let base = metrics.button + 2.0 * inset;
-        let reserved = slots.iter().filter(|slot| navigation_bar::strong(slot.id)).map(|slot| width(slot, false, false) + NAV_GAP).sum::<f32>();
+        let reserved = slots
+            .iter()
+            .filter(|slot| navigation_bar::strong(slot.id))
+            .map(|slot| width(slot, false, false) + NAV_GAP)
+            .sum::<f32>();
         let keep = base + reserved <= available;
         let strong = |slot: &Slot| keep && navigation_bar::strong(slot.id);
         row_width = if keep { base + reserved } else { base };
@@ -99,8 +133,15 @@ fn measure_row(content: Rect, prefs: &NavigationBar, shown: impl Fn(&Slot) -> bo
                 others <= fits
             })
             .collect();
-        row = slots.iter().zip(&on_row).filter(|(_, on)| **on).map(|(slot, _)| *slot).collect();
-        result.overflow.extend(slots.iter().zip(&on_row).filter(|(_, on)| !**on).map(|(slot, _)| *slot));
+        row = slots
+            .iter()
+            .zip(&on_row)
+            .filter(|(_, on)| **on)
+            .map(|(slot, _)| *slot)
+            .collect();
+        result
+            .overflow
+            .extend(slots.iter().zip(&on_row).filter(|(_, on)| !**on).map(|(slot, _)| *slot));
     }
     let left = match prefs.position {
         Position::Centre => content.center().x - row_width / 2.0,
@@ -116,7 +157,10 @@ fn measure_row(content: Rect, prefs: &NavigationBar, shown: impl Fn(&Slot) -> bo
     let mut x = left + inset;
     for slot in &row {
         let w = width(slot, result.labels, result.values);
-        result.slots.push((*slot, Rect::from_min_size(pos2(x, result.rect.top() + inset), vec2(w, metrics.button))));
+        result.slots.push((
+            *slot,
+            Rect::from_min_size(pos2(x, result.rect.top() + inset), vec2(w, metrics.button)),
+        ));
         x += w + NAV_GAP;
     }
     if !result.overflow.is_empty() {
@@ -132,7 +176,10 @@ pub fn editor_layout(stage: Rect, prefs: &NavigationBar, label_width: impl Fn(&S
     let mut bar = measure_row(virtual_canvas, prefs, |_| true, label_width, true);
     if !bar.rect.is_positive() {
         let metrics = NavigationMetrics::for_size(prefs.size);
-        bar.rect = Rect::from_min_size(stage.min, vec2(metrics.button + 2.0 * (NAV_PADDING + NAV_BORDER), metrics.height()));
+        bar.rect = Rect::from_min_size(
+            stage.min,
+            vec2(metrics.button + 2.0 * (NAV_PADDING + NAV_BORDER), metrics.height()),
+        );
     }
     let x = match prefs.position {
         Position::Left => stage.left() + NAV_BORDER + NAV_STAGE_INSET,

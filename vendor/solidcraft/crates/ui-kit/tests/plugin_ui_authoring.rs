@@ -20,8 +20,20 @@ fn declared(name: &str) -> bool {
 fn the_generated_builders_make_a_tree_the_vocabulary_takes() {
     let tree = Column::new("drill")
         .child(Label::new("title").text("Peck drilling").role("heading").into_json())
-        .child(Checkbox::new("peck").label("Peck").value(Bind("/peck")).on_change("set-peck").into_json())
-        .child(Button::new("post").label("Post").tone("primary").on_press("post").into_json())
+        .child(
+            Checkbox::new("peck")
+                .label("Peck")
+                .value(Bind("/peck"))
+                .on_change("set-peck")
+                .into_json(),
+        )
+        .child(
+            Button::new("post")
+                .label("Post")
+                .tone("primary")
+                .on_press("post")
+                .into_json(),
+        )
         .into_json();
     assert_eq!(check(&tree, &declared), Ok(()));
 }

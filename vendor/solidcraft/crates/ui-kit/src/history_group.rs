@@ -26,10 +26,23 @@ const TRAY_EDGE: f32 = 0.6;
 pub fn history_tray(left: f32, right: f32, chip_top: f32, depth: usize, accent: TabAccent) -> egui::Shape {
     let t = Tokens::get();
     let inset = (HISTORY_TRAY_PAD - depth as f32).max(1.0);
-    let rect = Rect::from_min_max(pos2(left, chip_top - inset), pos2(right.max(left), chip_top + CHIP_SIDE + inset));
-    let fill = if depth.is_multiple_of(2) { accent.soft } else { t.timeline };
+    let rect = Rect::from_min_max(
+        pos2(left, chip_top - inset),
+        pos2(right.max(left), chip_top + CHIP_SIDE + inset),
+    );
+    let fill = if depth.is_multiple_of(2) {
+        accent.soft
+    } else {
+        t.timeline
+    };
     let edge = Stroke::new(1.0, accent.color.gamma_multiply(TRAY_EDGE));
-    egui::Shape::Rect(egui::epaint::RectShape::new(rect, f32::from(t.radius_sm) + inset, fill, edge, egui::StrokeKind::Inside))
+    egui::Shape::Rect(egui::epaint::RectShape::new(
+        rect,
+        f32::from(t.radius_sm) + inset,
+        fill,
+        edge,
+        egui::StrokeKind::Inside,
+    ))
 }
 
 /// The arrow between two steps of the History bar's path, from `at` (its left middle). Returns
@@ -37,7 +50,12 @@ pub fn history_tray(left: f32, right: f32, chip_top: f32, depth: usize, accent: 
 pub fn history_crumb_arrow(p: &Painter, at: Pos2) -> f32 {
     let t = Tokens::get();
     let side = t.form_section_icon_size;
-    icons::paint_ink(p, Rect::from_center_size(pos2(at.x + side / 2.0, at.y), vec2(side, side)), "chevron_right", t.form_dim);
+    icons::paint_ink(
+        p,
+        Rect::from_center_size(pos2(at.x + side / 2.0, at.y), vec2(side, side)),
+        "chevron_right",
+        t.form_dim,
+    );
     at.x + side
 }
 
@@ -78,7 +96,15 @@ impl HistoryGroupChip<'_> {
     /// The chip's width; its height is that of a feature chip.
     pub fn width(&self, p: &Painter) -> f32 {
         let t = Tokens::get();
-        CHIP_SIDE + t.space_3 + self.name_width(p) + self.count_text(p).size().x + t.space_6 + 1.0 + t.space_3 + GROUP_ARROW_WELL + t.space_4
+        CHIP_SIDE
+            + t.space_3
+            + self.name_width(p)
+            + self.count_text(p).size().x
+            + t.space_6
+            + 1.0
+            + t.space_3
+            + GROUP_ARROW_WELL
+            + t.space_4
     }
 
     pub fn size(&self, p: &Painter) -> egui::Vec2 {
@@ -88,7 +114,10 @@ impl HistoryGroupChip<'_> {
     /// The arrow's well in a chip drawn at `rect`.
     pub fn well(rect: Rect) -> Rect {
         let t = Tokens::get();
-        Rect::from_center_size(pos2(rect.right() - t.space_4 - GROUP_ARROW_WELL / 2.0, rect.center().y), vec2(GROUP_ARROW_WELL, GROUP_ARROW_WELL))
+        Rect::from_center_size(
+            pos2(rect.right() - t.space_4 - GROUP_ARROW_WELL / 2.0, rect.center().y),
+            vec2(GROUP_ARROW_WELL, GROUP_ARROW_WELL),
+        )
     }
 
     /// Whether `pointer` is on the arrow: from the rule to the chip's end.
@@ -115,21 +144,37 @@ impl HistoryGroupChip<'_> {
         } else {
             (t.timeline_item, t.border)
         };
-        p.rect(rect, t.radius_sm, fill, Stroke::new(1.0, edge), egui::StrokeKind::Inside);
+        p.rect(
+            rect,
+            t.radius_sm,
+            fill,
+            Stroke::new(1.0, edge),
+            egui::StrokeKind::Inside,
+        );
         let square = Rect::from_min_size(rect.min, vec2(CHIP_SIDE, CHIP_SIDE));
         icons::paint_icon(&p, square.shrink(t.space_4), self.icon, f32::from(t.icon.a()) / 255.0);
         let mut x = square.right() - t.space_4 + t.space_3;
         if !self.name.is_empty() {
             let galley = p.layout_no_wrap(self.name.to_owned(), egui::FontId::proportional(t.font_small), t.text);
             let clip = Rect::from_min_max(pos2(x, rect.top()), pos2(x + NAME_MAX, rect.bottom()));
-            p.with_clip_rect(clip.intersect(p.clip_rect())).galley(pos2(x, rect.center().y - galley.size().y / 2.0), galley, t.text);
+            p.with_clip_rect(clip.intersect(p.clip_rect())).galley(
+                pos2(x, rect.center().y - galley.size().y / 2.0),
+                galley,
+                t.text,
+            );
             x += self.name_width(&p);
         }
         let count = self.count_text(&p);
         p.galley(pos2(x, rect.center().y - count.size().y / 2.0), count, t.text);
         let well = Self::well(rect);
         let rule = well.left() - t.space_3;
-        p.line_segment([pos2(rule, rect.top() + t.space_6), pos2(rule, rect.bottom() - t.space_6)], Stroke::new(1.0, edge));
+        p.line_segment(
+            [
+                pos2(rule, rect.top() + t.space_6),
+                pos2(rule, rect.bottom() - t.space_6),
+            ],
+            Stroke::new(1.0, edge),
+        );
         let ink = match (self.open, on_arrow) {
             (true, true) => {
                 p.rect_filled(well, t.radius_sm, self.accent.color);
@@ -146,7 +191,12 @@ impl HistoryGroupChip<'_> {
         if self.error || self.warning {
             let side = t.space_10;
             let at = square.right_top() - vec2(side, 0.0);
-            icons::paint_icon(&p, Rect::from_min_size(at, vec2(side, side)), if self.error { "error" } else { "warning" }, 1.0);
+            icons::paint_icon(
+                &p,
+                Rect::from_min_size(at, vec2(side, side)),
+                if self.error { "error" } else { "warning" },
+                1.0,
+            );
         }
     }
 }

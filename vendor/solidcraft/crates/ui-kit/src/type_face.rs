@@ -32,13 +32,22 @@ fn bold_family() -> FontFamily {
 
 /// The interface families, regular first: Proportional, then medium, semibold and bold.
 pub fn sans_families() -> [FontFamily; 4] {
-    [FontFamily::Proportional, medium_family(), semibold_family(), bold_family()]
+    [
+        FontFamily::Proportional,
+        medium_family(),
+        semibold_family(),
+        bold_family(),
+    ]
 }
 
 /// `fonts` with each weight family it lacks bound to its Proportional list, so the kit's weights
 /// draw with whatever regular faces the definitions have. A family already bound is kept.
 pub fn with_weight_families(mut fonts: FontDefinitions) -> FontDefinitions {
-    let regular = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
+    let regular = fonts
+        .families
+        .get(&FontFamily::Proportional)
+        .cloned()
+        .unwrap_or_default();
     for family in [medium_family(), semibold_family(), bold_family()] {
         fonts.families.entry(family).or_insert_with(|| regular.clone());
     }
@@ -161,7 +170,12 @@ pub fn has_cjk(text: &str) -> bool {
 pub fn painted_cjk(ctx: &egui::Context) -> bool {
     let mut layers: Vec<egui::LayerId> = ctx.memory(|m| m.layer_ids().collect());
     layers.push(egui::LayerId::background());
-    ctx.graphics(|g| layers.iter().filter_map(|l| g.get(*l)).any(|list| list.all_entries().any(|c| shape_has_cjk(&c.shape))))
+    ctx.graphics(|g| {
+        layers
+            .iter()
+            .filter_map(|l| g.get(*l))
+            .any(|list| list.all_entries().any(|c| shape_has_cjk(&c.shape)))
+    })
 }
 
 fn shape_has_cjk(shape: &egui::Shape) -> bool {
@@ -362,9 +376,18 @@ mod tests {
         let ink = egui::Color32::from_rgb(10, 20, 30);
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
             for (text, expected) in [
-                (egui::RichText::new("Medium").color(ink).size(16.0).medium(), medium(16.0)),
-                (egui::RichText::new("Semibold").color(ink).size(16.0).semibold(), semibold(16.0)),
-                (egui::RichText::new("Bold").color(ink).size(16.0).bold_face(), bold(16.0)),
+                (
+                    egui::RichText::new("Medium").color(ink).size(16.0).medium(),
+                    medium(16.0),
+                ),
+                (
+                    egui::RichText::new("Semibold").color(ink).size(16.0).semibold(),
+                    semibold(16.0),
+                ),
+                (
+                    egui::RichText::new("Bold").color(ink).size(16.0).bold_face(),
+                    bold(16.0),
+                ),
             ] {
                 ui.label(text.clone());
                 let galley = egui::WidgetText::from(text).into_galley(ui, None, f32::INFINITY, egui::TextStyle::Body);
@@ -376,10 +399,18 @@ mod tests {
         let defaults = egui::FontDefinitions::default();
         let installed = ctx.fonts(|f| f.definitions().families.clone());
         for family in sans_families() {
-            assert_eq!(installed[&family], defaults.families[&egui::FontFamily::Proportional], "{family:?} draws with egui's faces");
+            assert_eq!(
+                installed[&family],
+                defaults.families[&egui::FontFamily::Proportional],
+                "{family:?} draws with egui's faces"
+            );
         }
         let width = |font: egui::FontId| ctx.fonts_mut(|f| f.layout_no_wrap("Chamfer".into(), font, ink).size().x);
-        assert_eq!(width(semibold(16.0)), width(egui::FontId::proportional(16.0)), "no host face: every weight is egui's regular face");
+        assert_eq!(
+            width(semibold(16.0)),
+            width(egui::FontId::proportional(16.0)),
+            "no host face: every weight is egui's regular face"
+        );
         assert!(ctx.fonts_mut(|f| f.has_glyphs(&bold(14.0), "Chamfer")));
     }
 
@@ -392,18 +423,37 @@ mod tests {
         install_weight_families(&ctx);
         let mut name = None;
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-            let status = crate::StatusHeader { icon: "", text: "Fully constrained", complete: true, fraction: 1.0 };
+            let status = crate::StatusHeader {
+                icon: "",
+                text: "Fully constrained",
+                complete: true,
+                fraction: 1.0,
+            };
             crate::status_header(ui, "type_face", "Bracket", status);
-            name = painted_text(&ctx).into_iter().find(|(text, _)| text == "Bracket").map(|(_, font)| font);
+            name = painted_text(&ctx)
+                .into_iter()
+                .find(|(text, _)| text == "Bracket")
+                .map(|(_, font)| font);
         });
         output.textures_delta.clear();
-        let Some(font) = name else { panic!("the name is painted") };
+        let Some(font) = name else {
+            panic!("the name is painted")
+        };
         assert_eq!(font.family, semibold(1.0).family, "the name is set in semibold");
-        assert!(ctx.fonts_mut(|f| f.has_glyphs(&font, "Bracket")), "a face draws the semibold name");
+        assert!(
+            ctx.fonts_mut(|f| f.has_glyphs(&font, "Bracket")),
+            "a face draws the semibold name"
+        );
         let bare = egui::Context::default();
         bare.run_ui(egui::RawInput::default(), |_| {}).textures_delta.clear();
-        assert!(!bare.fonts(|f| f.definitions().families.contains_key(&font.family)), "a bare context has no semibold family");
-        assert!(!bare.fonts_mut(|f| f.has_glyphs(&font, "Bracket")), "without the binding no face draws the name");
+        assert!(
+            !bare.fonts(|f| f.definitions().families.contains_key(&font.family)),
+            "a bare context has no semibold family"
+        );
+        assert!(
+            !bare.fonts_mut(|f| f.has_glyphs(&font, "Bracket")),
+            "without the binding no face draws the name"
+        );
     }
 
     fn painted_text(ctx: &egui::Context) -> Vec<(String, FontId)> {
@@ -427,10 +477,15 @@ mod tests {
     #[test]
     fn weight_families_keep_what_the_host_bound() {
         let mut fonts = egui::FontDefinitions::default();
-        fonts.families.insert(semibold(1.0).family, vec!["host-semibold".to_owned()]);
+        fonts
+            .families
+            .insert(semibold(1.0).family, vec!["host-semibold".to_owned()]);
         let bound = with_weight_families(fonts);
         assert_eq!(bound.families[&semibold(1.0).family], ["host-semibold"]);
-        assert_eq!(bound.families[&medium(1.0).family], bound.families[&egui::FontFamily::Proportional]);
+        assert_eq!(
+            bound.families[&medium(1.0).family],
+            bound.families[&egui::FontFamily::Proportional]
+        );
     }
 
     #[test]

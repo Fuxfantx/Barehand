@@ -9,8 +9,10 @@ use std::collections::HashMap;
 /// The kit's own test catalogs: the messages its tests read, with the same English a host
 /// gives them, plus the German the first-letter test needs. Catalogs are host data; the kit's
 /// tests never rely on SolidCraft's.
-static ENGLISH: solidcraft_ui_text::Catalog = solidcraft_ui_text::Catalog::new("en", "English", include_str!("test_support/catalog.json"));
-static GERMAN: solidcraft_ui_text::Catalog = solidcraft_ui_text::Catalog::new("de", "Deutsch", include_str!("test_support/catalog.de.json"));
+static ENGLISH: solidcraft_ui_text::Catalog =
+    solidcraft_ui_text::Catalog::new("en", "English", include_str!("test_support/catalog.json"));
+static GERMAN: solidcraft_ui_text::Catalog =
+    solidcraft_ui_text::Catalog::new("de", "Deutsch", include_str!("test_support/catalog.de.json"));
 static CATALOGS: [&solidcraft_ui_text::Catalog; 2] = [&ENGLISH, &GERMAN];
 
 /// Install the kit's test catalog (once per process) and read the system language as English.
@@ -36,11 +38,25 @@ pub fn raw_frame(ctx: &egui::Context, input: RawInput, add: impl FnMut(&mut Ui))
 }
 
 pub fn pointer(pos: egui::Pos2, pressed: bool) -> Vec<Event> {
-    vec![Event::PointerMoved(pos), Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() }]
+    vec![
+        Event::PointerMoved(pos),
+        Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        },
+    ]
 }
 
 pub fn key(key: egui::Key) -> Vec<Event> {
-    vec![Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }]
+    vec![Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Default::default(),
+    }]
 }
 
 /// Top-level text shapes only, in their original paint order.
@@ -116,7 +132,9 @@ pub fn raster(
     let mut pixels = image::RgbaImage::new(width, height);
     let cross = |a: egui::Vec2, b: egui::Vec2| a.x * b.y - a.y * b.x;
     for clipped in ctx.tessellate(shapes, ppp) {
-        let egui::epaint::Primitive::Mesh(mesh) = clipped.primitive else { continue };
+        let egui::epaint::Primitive::Mesh(mesh) = clipped.primitive else {
+            continue;
+        };
         let clip = clipped.clip_rect.intersect(bounds);
         for triangle in mesh.indices.as_chunks::<3>().0 {
             let [a, mut b, mut c] = triangle.map(|i| mesh.vertices[i as usize]);
@@ -140,12 +158,20 @@ pub fn raster(
                     if !clip.contains(at) {
                         continue;
                     }
-                    let weights = [cross(b.pos - at, c.pos - at) / area, cross(c.pos - at, a.pos - at) / area, cross(a.pos - at, b.pos - at) / area];
+                    let weights = [
+                        cross(b.pos - at, c.pos - at) / area,
+                        cross(c.pos - at, a.pos - at) / area,
+                        cross(a.pos - at, b.pos - at) / area,
+                    ];
                     // Half-open triangles avoid double blending their shared edge.
-                    if weights.iter().zip([(b.pos, c.pos), (c.pos, a.pos), (a.pos, b.pos)]).any(|(weight, (a, b))| {
-                        let edge = b - a;
-                        *weight < 0.0 || (*weight == 0.0 && !(edge.y > 0.0 || (edge.y == 0.0 && edge.x < 0.0)))
-                    }) {
+                    if weights
+                        .iter()
+                        .zip([(b.pos, c.pos), (c.pos, a.pos), (a.pos, b.pos)])
+                        .any(|(weight, (a, b))| {
+                            let edge = b - a;
+                            *weight < 0.0 || (*weight == 0.0 && !(edge.y > 0.0 || (edge.y == 0.0 && edge.x < 0.0)))
+                        })
+                    {
                         continue;
                     }
                     let vertices = [a, b, c];
@@ -160,7 +186,8 @@ pub fn raster(
                     if let Some(texture) = textures.get(&mesh.texture_id) {
                         let tx = (uv.x * texture.size[0] as f32).floor().max(0.0) as usize;
                         let ty = (uv.y * texture.size[1] as f32).floor().max(0.0) as usize;
-                        let texel = texture.pixels[ty.min(texture.size[1] - 1) * texture.size[0] + tx.min(texture.size[0] - 1)];
+                        let texel =
+                            texture.pixels[ty.min(texture.size[1] - 1) * texture.size[0] + tx.min(texture.size[0] - 1)];
                         for (dest, channel) in color.iter_mut().zip(texel.to_array()) {
                             *dest *= f32::from(channel) / 255.0;
                         }
@@ -198,7 +225,9 @@ fn preserve_stroke_coordinates(shape: &mut Shape, offset: egui::Vec2) {
     };
     if let ColorMode::UV(color) = &stroke.color {
         let color = color.clone();
-        stroke.color = ColorMode::UV(std::sync::Arc::new(move |bounds, point| color(bounds.translate(-offset), point - offset)));
+        stroke.color = ColorMode::UV(std::sync::Arc::new(move |bounds, point| {
+            color(bounds.translate(-offset), point - offset)
+        }));
     }
 }
 
@@ -210,7 +239,8 @@ pub fn textures_update(textures: &mut HashMap<egui::TextureId, egui::ColorImage>
                 let existing = textures.get_mut(id).expect("partial texture has a base");
                 for row in 0..image.height() {
                     let offset = (y + row) * existing.width() + x;
-                    existing.pixels[offset..offset + image.width()].copy_from_slice(&image.pixels[row * image.width()..(row + 1) * image.width()]);
+                    existing.pixels[offset..offset + image.width()]
+                        .copy_from_slice(&image.pixels[row * image.width()..(row + 1) * image.width()]);
                 }
             } else {
                 textures.insert(*id, image.as_ref().clone());
@@ -227,11 +257,19 @@ pub struct HostMarker {
 }
 
 /// A host's window background ([`container::Background`]) that marks where the backing goes.
-pub fn host_marker(painter: &egui::Painter, frame: egui::Frame, content: egui::Rect, ordinary: egui::Shape) -> egui::Shape {
+pub fn host_marker(
+    painter: &egui::Painter,
+    frame: egui::Frame,
+    content: egui::Rect,
+    ordinary: egui::Shape,
+) -> egui::Shape {
     egui::Shape::Vec(vec![
         egui::Shape::Callback(egui::PaintCallback {
             rect: frame.widget_rect(content),
-            callback: std::sync::Arc::new(HostMarker { frame, opacity: painter.opacity() }),
+            callback: std::sync::Arc::new(HostMarker {
+                frame,
+                opacity: painter.opacity(),
+            }),
         }),
         ordinary,
     ])
@@ -239,7 +277,14 @@ pub fn host_marker(painter: &egui::Painter, frame: egui::Frame, content: egui::R
 
 #[test]
 fn render_results_shared_divider_clamps_hostile_positions_and_uses_bounded_chrome() {
-    for (input, expected) in [(f32::NAN, 0.5), (f32::INFINITY, 0.5), (f32::NEG_INFINITY, 0.5), (-1e30, 0.05), (0.25, 0.25), (1e30, 0.95)] {
+    for (input, expected) in [
+        (f32::NAN, 0.5),
+        (f32::INFINITY, 0.5),
+        (f32::NEG_INFINITY, 0.5),
+        (-1e30, 0.05),
+        (0.25, 0.25),
+        (1e30, 0.95),
+    ] {
         assert_eq!(comparison_position(input), expected);
     }
     let ctx = context();
@@ -288,5 +333,7 @@ pub fn frame_output(ctx: &egui::Context, events: Vec<egui::Event>, add: impl FnM
 
 /// The cursor the frame asks the platform for: the pointer is at `pos` for the whole frame.
 pub fn frame_cursor(ctx: &egui::Context, pos: egui::Pos2, add: impl FnMut(&mut Ui)) -> egui::CursorIcon {
-    draw_frame(ctx, vec![egui::Event::PointerMoved(pos)], add).platform_output.cursor_icon
+    draw_frame(ctx, vec![egui::Event::PointerMoved(pos)], add)
+        .platform_output
+        .cursor_icon
 }

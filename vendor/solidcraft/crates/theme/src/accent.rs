@@ -47,16 +47,30 @@ pub struct AccentRecipe {
 
 impl Default for AccentRecipe {
     fn default() -> Self {
-        AccentRecipe { soft: None, edge_lift: 0.10, dark_on_accent: None, reach: Reach::ALL, text_floor: 4.5 }
+        AccentRecipe {
+            soft: None,
+            edge_lift: 0.10,
+            dark_on_accent: None,
+            reach: Reach::ALL,
+            text_floor: 4.5,
+        }
     }
 }
 
 fn to_linear(c: f32) -> f32 {
-    if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
 }
 
 fn to_gamma(c: f32) -> f32 {
-    if c <= 0.003_130_8 { c * 12.92 } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 }
+    if c <= 0.003_130_8 {
+        c * 12.92
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    }
 }
 
 /// sRGB (0..1 linear, unclamped) of an OKLCH colour.
@@ -116,7 +130,11 @@ pub fn to_oklch(color: Color32) -> (f32, f32, f32) {
 pub fn keep_off_error(hue: f32) -> f32 {
     let hue = hue.rem_euclid(360.0);
     let away = (hue - ERROR_HUE + 540.0).rem_euclid(360.0) - 180.0;
-    if away.abs() >= ERROR_KEEP_OUT { hue } else { (ERROR_HUE + if away < 0.0 { -ERROR_KEEP_OUT } else { ERROR_KEEP_OUT }).rem_euclid(360.0) }
+    if away.abs() >= ERROR_KEEP_OUT {
+        hue
+    } else {
+        (ERROR_HUE + if away < 0.0 { -ERROR_KEEP_OUT } else { ERROR_KEEP_OUT }).rem_euclid(360.0)
+    }
 }
 
 /// The accent for `hue` (degrees) at `vividness` (0..=100, percent of the most chroma the gamut
@@ -125,14 +143,20 @@ pub fn keep_off_error(hue: f32) -> f32 {
 /// when none does, the best one in the band does.
 pub fn solve(hue: f32, vividness: f32, band: (f32, f32), surface: Color32, floor: f64) -> Color32 {
     let (low, high) = (band.0.min(band.1).clamp(0.0, 1.0), band.0.max(band.1).clamp(0.0, 1.0));
-    let hue = if vividness > 20.0 { keep_off_error(hue) } else { hue.rem_euclid(360.0) };
+    let hue = if vividness > 20.0 {
+        keep_off_error(hue)
+    } else {
+        hue.rem_euclid(360.0)
+    };
     let share = (vividness / 100.0).clamp(0.0, 1.0);
     let surface = surface.to_opaque();
     let make = |l: f32| oklch(l, share * max_chroma(l, hue) * 0.9, hue);
     let middle = (low + high) / 2.0;
     let steps = 24;
     let mut best = (f64::MIN, make(middle));
-    let mut order: Vec<f32> = (0..=steps).map(|i| low + (high - low) * i as f32 / steps as f32).collect();
+    let mut order: Vec<f32> = (0..=steps)
+        .map(|i| low + (high - low) * i as f32 / steps as f32)
+        .collect();
     order.sort_by(|a, b| (a - middle).abs().total_cmp(&(b - middle).abs()));
     for l in order {
         let color = make(l);
@@ -151,7 +175,14 @@ pub fn solve(hue: f32, vividness: f32, band: (f32, f32), surface: Color32, floor
 pub fn describe(color: Color32) -> (f32, f32) {
     let (l, c, h) = to_oklch(color);
     let top = max_chroma(l, h) * 0.9;
-    (h, if top > 0.0 { (c / top * 100.0).clamp(0.0, 100.0) } else { 0.0 })
+    (
+        h,
+        if top > 0.0 {
+            (c / top * 100.0).clamp(0.0, 100.0)
+        } else {
+            0.0
+        },
+    )
 }
 
 #[cfg(test)]
@@ -160,7 +191,12 @@ mod tests {
 
     #[test]
     fn oklch_round_trips_through_srgb() {
-        for rgb in [[0x3b, 0x82, 0xf6], [0x9e, 0xaf, 0xbd], [0x22, 0xc5, 0x5e], [0x80, 0x80, 0x80]] {
+        for rgb in [
+            [0x3b, 0x82, 0xf6],
+            [0x9e, 0xaf, 0xbd],
+            [0x22, 0xc5, 0x5e],
+            [0x80, 0x80, 0x80],
+        ] {
             let c = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
             let (l, ch, h) = to_oklch(c);
             let back = oklch(l, ch, h);
@@ -173,12 +209,18 @@ mod tests {
     /// Every hue at every vividness reads as a mark (3:1) on a dark and a light surface, inside the default bands.
     #[test]
     fn the_solver_reads_on_dark_and_light_surfaces_at_every_corner() {
-        for (surface, band) in [(Color32::from_rgb(0x2b, 0x2d, 0x2f), (0.66, 0.84)), (Color32::from_rgb(0xf4, 0xf4, 0xf2), (0.42, 0.60))] {
+        for (surface, band) in [
+            (Color32::from_rgb(0x2b, 0x2d, 0x2f), (0.66, 0.84)),
+            (Color32::from_rgb(0xf4, 0xf4, 0xf2), (0.42, 0.60)),
+        ] {
             for hue in (0..360).step_by(5) {
                 for vividness in [0.0, 25.0, 50.0, 75.0, 100.0] {
                     let c = solve(hue as f32, vividness, band, surface, 3.0);
                     let ratio = crate::contrast_ratio(c, surface);
-                    assert!(ratio >= 3.0, "hue {hue} vividness {vividness} on {surface:?}: {ratio:.2}:1");
+                    assert!(
+                        ratio >= 3.0,
+                        "hue {hue} vividness {vividness} on {surface:?}: {ratio:.2}:1"
+                    );
                 }
             }
         }
@@ -196,7 +238,13 @@ mod tests {
     #[test]
     fn lightness_stays_in_the_band_and_chroma_in_the_gamut() {
         for hue in (0..360).step_by(15) {
-            let c = solve(hue as f32, 100.0, (0.66, 0.84), Color32::from_rgb(0x20, 0x20, 0x20), 3.0);
+            let c = solve(
+                hue as f32,
+                100.0,
+                (0.66, 0.84),
+                Color32::from_rgb(0x20, 0x20, 0x20),
+                3.0,
+            );
             let (l, ..) = to_oklch(c);
             assert!((0.65..=0.85).contains(&l), "hue {hue}: lightness {l}");
         }

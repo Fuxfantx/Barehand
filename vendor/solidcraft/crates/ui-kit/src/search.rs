@@ -61,11 +61,20 @@ impl CommandSearch {
         let (hint, cap) = ctx.fonts_mut(|fonts| {
             (
                 fonts
-                    .layout_no_wrap(solidcraft_ui_text::tr_label("Search commands").to_owned(), FontId::proportional(t.font_button), t.form_dim)
+                    .layout_no_wrap(
+                        solidcraft_ui_text::tr_label("Search commands").to_owned(),
+                        FontId::proportional(t.font_button),
+                        t.form_dim,
+                    )
                     .size()
                     .x,
                 key.map_or(0.0, |key| {
-                    fonts.layout_no_wrap(key.to_owned(), FontId::monospace(t.font_small), t.form_dim).size().x + spacing.key_gap + spacing.key_padding
+                    fonts
+                        .layout_no_wrap(key.to_owned(), FontId::monospace(t.font_small), t.form_dim)
+                        .size()
+                        .x
+                        + spacing.key_gap
+                        + spacing.key_padding
                 }),
             )
         });
@@ -80,8 +89,11 @@ impl CommandSearch {
     pub fn field_radius(progress: f32, floating: bool) -> f32 {
         let t = Tokens::get();
         // Preserve the original ribbon inset and rounding in both layouts.
-        let closed =
-            if floating { t.radius_lg.saturating_sub(t.space_4 as u8).max(t.radius_sm / 2) } else { t.radius_md.saturating_sub(t.space_2 as u8 / 2) };
+        let closed = if floating {
+            t.radius_lg.saturating_sub(t.space_4 as u8).max(t.radius_sm / 2)
+        } else {
+            t.radius_md.saturating_sub(t.space_2 as u8 / 2)
+        };
         egui::lerp(f32::from(closed)..=f32::from(t.radius_xl), progress)
     }
 
@@ -101,7 +113,11 @@ impl CommandSearch {
         limit: usize,
     ) -> Response {
         let t = Tokens::get();
-        let SearchFieldGeometry { height, radius, progress } = geometry;
+        let SearchFieldGeometry {
+            height,
+            radius,
+            progress,
+        } = geometry;
         let spacing = FieldSpacing::at(progress);
         let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
         let focused = open && (focus || ui.memory(|m| m.has_focus(egui::Id::unique("sc_sbox_text"))));
@@ -123,15 +139,30 @@ impl CommandSearch {
             r,
             radius,
             t.input_fill(),
-            if focused || invalid { Stroke::new(1.0, ink) } else { t.control_border_stroke(ink) },
+            if focused || invalid {
+                Stroke::new(1.0, ink)
+            } else {
+                t.control_border_stroke(ink)
+            },
             egui::StrokeKind::Inside,
         );
         if let Some(bevel) = t.borders.bevel {
-            bevel.paint(ui.painter(), r.shrink(if focused || invalid { 1.0 } else { 0.0 }), radius, true, ui.is_enabled());
+            bevel.paint(
+                ui.painter(),
+                r.shrink(if focused || invalid { 1.0 } else { 0.0 }),
+                radius,
+                true,
+                ui.is_enabled(),
+            );
         }
         // Closed with less room than its hint takes (a narrow bar): just the magnifier.
         if !open && progress == 0.0 && r.width() + 0.5 < Self::closed_width(ui.ctx(), key) {
-            icons::paint_icon(ui.painter(), Rect::from_center_size(r.center(), vec2(t.space_16, t.space_16)), "zoom", 1.0);
+            icons::paint_icon(
+                ui.painter(),
+                Rect::from_center_size(r.center(), vec2(t.space_16, t.space_16)),
+                "zoom",
+                1.0,
+            );
             solidcraft_ui_registry::publish_target("ribbon:search", r);
             solidcraft_ui_registry::publish_target("shortcut:search", r);
             solidcraft_ui_registry::publish_target("palette:search", r);
@@ -141,15 +172,27 @@ impl CommandSearch {
         }
         icons::paint_icon(
             ui.painter(),
-            Rect::from_center_size(r.left_center() + vec2((spacing.left + t.space_16 / 2.0).min(r.width() / 2.0), 0.0), vec2(t.space_16, t.space_16)),
+            Rect::from_center_size(
+                r.left_center() + vec2((spacing.left + t.space_16 / 2.0).min(r.width() / 2.0), 0.0),
+                vec2(t.space_16, t.space_16),
+            ),
             "zoom",
             1.0,
         );
         let cap = if open { Some("Esc") } else { key };
-        let key_width = cap
-            .map_or(0.0, |cap| Self::key_with_padding(ui, r.right_center() - vec2(spacing.right, 0.0), cap, spacing.key_padding) + spacing.key_gap);
+        let key_width = cap.map_or(0.0, |cap| {
+            Self::key_with_padding(
+                ui,
+                r.right_center() - vec2(spacing.right, 0.0),
+                cap,
+                spacing.key_padding,
+            ) + spacing.key_gap
+        });
         let editor_left = (r.left() + spacing.left + t.space_16 + spacing.icon_gap).min(r.right());
-        let editor = Rect::from_min_max(pos2(editor_left, r.top()), pos2((r.right() - spacing.right - key_width).max(editor_left), r.bottom()));
+        let editor = Rect::from_min_max(
+            pos2(editor_left, r.top()),
+            pos2((r.right() - spacing.right - key_width).max(editor_left), r.bottom()),
+        );
         let mono = value.contains('{');
         let response = ui
             .scope_builder(egui::UiBuilder::new().max_rect(editor), |ui| {
@@ -167,7 +210,11 @@ impl CommandSearch {
                         .interactive(open)
                         .frame(egui::Frame::NONE)
                         .hint_text(solidcraft_ui_text::tr_label("Search commands"))
-                        .font(if mono { FontId::monospace(t.font_label) } else { FontId::proportional(t.font_button) }),
+                        .font(if mono {
+                            FontId::monospace(t.font_label)
+                        } else {
+                            FontId::proportional(t.font_button)
+                        }),
                 )
             })
             .inner;
@@ -189,7 +236,9 @@ impl CommandSearch {
 
     fn key_with_padding(ui: &Ui, right: egui::Pos2, label: &str, padding: f32) -> f32 {
         let t = Tokens::get();
-        let galley = ui.painter().layout_no_wrap(label.to_owned(), FontId::monospace(t.font_small), t.form_dim);
+        let galley = ui
+            .painter()
+            .layout_no_wrap(label.to_owned(), FontId::monospace(t.font_small), t.form_dim);
         // One point above and below the glyph: a chip, not a box, even inside the short
         // closed ribbon field (#22642).
         let size = galley.size() + vec2(padding, t.space_2);
@@ -208,7 +257,11 @@ impl CommandSearch {
         let t = Tokens::get();
         crate::Container::show_backing(
             ui,
-            egui::Frame::NONE.fill(t.control_fill).stroke(t.container_border(t.dialog_rule)).corner_radius(t.control_radius).inner_margin(t.space_8),
+            egui::Frame::NONE
+                .fill(t.control_fill)
+                .stroke(t.container_border(t.dialog_rule))
+                .corner_radius(t.control_radius)
+                .inner_margin(t.space_8),
             |ui| {
                 super::text(ui, text, super::Text::MonoNote("command_parameters"));
             },
@@ -224,17 +277,24 @@ impl CommandSearch {
         let origin = ui.cursor().min;
         let clip = Rect::from_min_size(origin, vec2(width, known * progress));
         let background = ui.painter().add(egui::Shape::Noop);
-        let mut child =
-            ui.new_child(egui::UiBuilder::new().id_salt("search_sheet").max_rect(Rect::from_min_size(origin, vec2(width, ui.available_height()))));
+        let mut child = ui.new_child(
+            egui::UiBuilder::new()
+                .id_salt("search_sheet")
+                .max_rect(Rect::from_min_size(origin, vec2(width, ui.available_height()))),
+        );
         child.set_clip_rect(ui.clip_rect().intersect(clip));
         child.spacing_mut().item_spacing.y = 0.0;
-        egui::Frame::NONE.inner_margin(egui::Margin { left: t.space_6 as i8, right: t.space_6 as i8, top: t.space_4 as i8, bottom: 0 }).show(
-            &mut child,
-            |ui| {
+        egui::Frame::NONE
+            .inner_margin(egui::Margin {
+                left: t.space_6 as i8,
+                right: t.space_6 as i8,
+                top: t.space_4 as i8,
+                bottom: 0,
+            })
+            .show(&mut child, |ui| {
                 ui.set_width((width - t.space_12).max(0.0));
                 add(ui);
-            },
-        );
+            });
         child.add_space(t.space_6);
         Self::footer(&mut child, command);
         let natural = child.min_rect().height();
@@ -247,7 +307,8 @@ impl CommandSearch {
         super::Container::set_backing(ui.painter(), background, frame, sheet.shrink(frame.stroke.width));
         // The edge-to-edge footer shares the card silhouette; keep the outer rule
         // above its fill, as an overflow-clipped footer would in the board.
-        ui.painter().rect_stroke(sheet, t.radius_xl, frame.stroke, egui::StrokeKind::Inside);
+        ui.painter()
+            .rect_stroke(sheet, t.radius_xl, frame.stroke, egui::StrokeKind::Inside);
         super::Container::paint_inset(ui.painter(), sheet, frame);
         ui.allocate_rect(sheet, Sense::hover());
         solidcraft_ui_registry::publish_target("ribbon:search_popup", sheet);
@@ -260,16 +321,25 @@ impl CommandSearch {
         let start = ui.cursor().min;
         let width = ui.available_width();
         let background = ui.painter().add(egui::Shape::Noop);
-        egui::Frame::NONE.inner_margin(egui::Margin::symmetric(t.space_14 as i8, t.space_3 as i8)).show(ui, |ui| {
-            ui.set_width((width - t.space_14 * 2.0).max(0.0));
-            super::text(
-                ui,
-                solidcraft_ui_text::tr_by_id(if command { "search.command_keys" } else { "search.keys" }),
-                super::Text::Note("search_keys"),
-            );
-        });
+        egui::Frame::NONE
+            .inner_margin(egui::Margin::symmetric(t.space_14 as i8, t.space_3 as i8))
+            .show(ui, |ui| {
+                ui.set_width((width - t.space_14 * 2.0).max(0.0));
+                super::text(
+                    ui,
+                    solidcraft_ui_text::tr_by_id(if command { "search.command_keys" } else { "search.keys" }),
+                    super::Text::Note("search_keys"),
+                );
+            });
         let r = Rect::from_min_max(start, pos2(start.x + width, ui.min_rect().bottom()));
-        let frame = egui::Frame::NONE.fill(t.dialog_footer).corner_radius(egui::CornerRadius { nw: 0, ne: 0, sw: t.radius_xl, se: t.radius_xl });
+        let frame = egui::Frame::NONE
+            .fill(t.dialog_footer)
+            .corner_radius(egui::CornerRadius {
+                nw: 0,
+                ne: 0,
+                sw: t.radius_xl,
+                se: t.radius_xl,
+            });
         super::Container::set_backing(ui.painter(), background, frame, r);
         t.secondary_hline(ui.painter(), r.x_range(), r.top(), t.dialog_rule);
         solidcraft_ui_registry::publish_rect("ribbon:search_footer", r);
@@ -293,8 +363,13 @@ impl super::MenuItem<'_> {
             pos2(r.left() + t.space_8 + (t.space_24 + t.space_2) / 2.0, r.center().y),
             vec2(t.space_24 + t.space_2, t.space_24 + t.space_2),
         );
-        painter.rect_filled(tile, CommandSearch::inner_radius(), if hot { t.accent_soft } else { t.dialog_footer });
-        self.icon.paint_plain(&painter, tile.shrink(t.space_6), if self.enabled { 1.0 } else { 0.4 });
+        painter.rect_filled(
+            tile,
+            CommandSearch::inner_radius(),
+            if hot { t.accent_soft } else { t.dialog_footer },
+        );
+        self.icon
+            .paint_plain(&painter, tile.shrink(t.space_6), if self.enabled { 1.0 } else { 0.4 });
         let right = r.right() - t.space_8;
         let key_width = if self.shortcut.is_empty() {
             0.0
@@ -304,7 +379,8 @@ impl super::MenuItem<'_> {
                 SearchBadge::Valid => t.form_success,
                 SearchBadge::Invalid => t.form_error,
             };
-            let galley = painter.layout_no_wrap(self.shortcut.to_owned(), crate::type_face::semibold(t.font_small), ink);
+            let galley =
+                painter.layout_no_wrap(self.shortcut.to_owned(), crate::type_face::semibold(t.font_small), ink);
             let size = galley.size() + vec2(t.space_16, t.space_4);
             let rect = Rect::from_min_size(pos2(right - size.x, r.center().y - size.y / 2.0), size);
             painter.rect_filled(
@@ -323,7 +399,10 @@ impl super::MenuItem<'_> {
         };
         let left = tile.right() + t.space_10;
         let label = self.label;
-        let normal = egui::TextFormat::simple(FontId::proportional(t.font_label), if self.enabled { t.form_ink } else { t.form_dim });
+        let normal = egui::TextFormat::simple(
+            FontId::proportional(t.font_label),
+            if self.enabled { t.form_ink } else { t.form_dim },
+        );
         let mut job = egui::text::LayoutJob::default();
         // Match by character boundaries, including case mappings that change UTF-8 byte lengths.
         let q = query.trim().to_lowercase();
@@ -359,22 +438,43 @@ impl super::MenuItem<'_> {
         job.wrap.max_rows = 1;
         let galley = painter.layout_job(job);
         painter.galley(pos2(left, r.top() + t.space_3), galley, t.form_ink);
-        let path_rect = Rect::from_min_max(pos2(left, r.center().y), pos2((right - key_width).max(left), r.bottom() - t.space_2));
+        let path_rect = Rect::from_min_max(
+            pos2(left, r.center().y),
+            pos2((right - key_width).max(left), r.bottom() - t.space_2),
+        );
         if let Some((tab, group)) = path.split_once('›') {
             let tab = painter.layout_no_wrap(tab.trim().to_owned(), FontId::proportional(t.font_small), t.form_dim);
             let x = (left + tab.size().x + t.space_6).min(path_rect.right());
-            painter.with_clip_rect(path_rect).galley(pos2(left, path_rect.center().y - tab.size().y / 2.0), tab, t.form_dim);
-            crate::icons::glyphs::breadcrumb(&painter.with_clip_rect(path_rect), pos2(x, path_rect.center().y), t.form_dim);
+            painter.with_clip_rect(path_rect).galley(
+                pos2(left, path_rect.center().y - tab.size().y / 2.0),
+                tab,
+                t.form_dim,
+            );
+            crate::icons::glyphs::breadcrumb(
+                &painter.with_clip_rect(path_rect),
+                pos2(x, path_rect.center().y),
+                t.form_dim,
+            );
             super::text::paint_text(
                 ui,
-                Rect::from_min_max(pos2((x + t.space_6).min(path_rect.right()), path_rect.top()), path_rect.max),
+                Rect::from_min_max(
+                    pos2((x + t.space_6).min(path_rect.right()), path_rect.top()),
+                    path_rect.max,
+                ),
                 group.trim(),
                 FontId::proportional(t.font_small),
                 t.form_dim,
                 false,
             );
         } else {
-            super::text::paint_text(ui, path_rect, path, FontId::proportional(t.font_small), t.form_dim, false);
+            super::text::paint_text(
+                ui,
+                path_rect,
+                path,
+                FontId::proportional(t.font_small),
+                t.form_dim,
+                false,
+            );
         }
         response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, self.enabled, label));
         solidcraft_ui_registry::publish_target(&format!("menu:{}", self.id), r);
@@ -398,13 +498,29 @@ mod tests {
                 let ring = rect.expand(t.space_3);
                 let ring_radius = radius + t.space_3;
                 assert_eq!(ring_radius, radius + 3.0);
-                assert_eq!(rect.min + vec2(radius, radius), ring.min + vec2(ring_radius, ring_radius));
+                assert_eq!(
+                    rect.min + vec2(radius, radius),
+                    ring.min + vec2(ring_radius, ring_radius)
+                );
                 // Inspect the real paint shapes so a stale fill/ring radius cannot
                 // pass by merely keeping the geometry calculation correct.
                 let ctx = crate::test_support::context();
                 let mut query = String::new();
                 let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-                    CommandSearch::field(ui, &mut query, false, true, true, SearchFieldGeometry { height: 40.0, radius, progress }, Some("S"), 4096);
+                    CommandSearch::field(
+                        ui,
+                        &mut query,
+                        false,
+                        true,
+                        true,
+                        SearchFieldGeometry {
+                            height: 40.0,
+                            radius,
+                            progress,
+                        },
+                        Some("S"),
+                        4096,
+                    );
                 });
                 output.textures_delta.clear();
                 let shapes: Vec<_> = output
@@ -418,13 +534,19 @@ mod tests {
                 let fill = shapes.iter().find(|r| r.fill == t.control_fill).expect("field fill");
                 let ring = shapes.iter().find(|r| r.fill == t.accent_soft).expect("focus ring");
                 assert_eq!(fill.corner_radius, egui::CornerRadius::same(radius.round() as u8));
-                assert_eq!(ring.corner_radius, egui::CornerRadius::same((radius + t.space_3).round() as u8));
+                assert_eq!(
+                    ring.corner_radius,
+                    egui::CornerRadius::same((radius + t.space_3).round() as u8)
+                );
                 assert_eq!(ring.rect, fill.rect.expand(t.space_3));
             }
         }
         assert_eq!(t.radius_xl, 10);
         assert_eq!(CommandSearch::inner_radius(), 4);
-        assert_eq!(f32::from(CommandSearch::inner_radius()), f32::from(t.radius_xl) - t.space_6);
+        assert_eq!(
+            f32::from(CommandSearch::inner_radius()),
+            f32::from(t.radius_xl) - t.space_6
+        );
     }
 
     #[test]
@@ -434,14 +556,34 @@ mod tests {
         // cap stood `space_4` over its glyph, filling the short field like a box.
         let t = Tokens::get();
         let ctx = crate::test_support::context();
-        let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(600.0, 100.0))), ..Default::default() };
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(600.0, 100.0))),
+            ..Default::default()
+        };
         for (progress, open, cap) in [(0.0, false, "S"), (1.0, true, "Esc")] {
             let radius = CommandSearch::field_radius(progress, false);
             let mut query = String::new();
             let output = crate::test_support::raw_frame(&ctx, input.clone(), |ui| {
-                CommandSearch::field(ui, &mut query, false, false, open, SearchFieldGeometry { height: 40.0, radius, progress }, Some("S"), 4096);
+                CommandSearch::field(
+                    ui,
+                    &mut query,
+                    false,
+                    false,
+                    open,
+                    SearchFieldGeometry {
+                        height: 40.0,
+                        radius,
+                        progress,
+                    },
+                    Some("S"),
+                    4096,
+                );
             });
-            let text = ctx.fonts_mut(|fonts| fonts.layout_no_wrap(cap.to_owned(), FontId::monospace(t.font_small), t.form_dim).size());
+            let text = ctx.fonts_mut(|fonts| {
+                fonts
+                    .layout_no_wrap(cap.to_owned(), FontId::monospace(t.font_small), t.form_dim)
+                    .size()
+            });
             let pill = output
                 .shapes
                 .iter()
@@ -469,7 +611,10 @@ mod tests {
         // #23381: the glyph's row box was centred in the chip, but the font's capitals sit low
         // in their row box, so the glyph read low in the pill. Its ink must sit in the middle.
         let ctx = crate::test_support::context();
-        let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(600.0, 100.0))), ..Default::default() };
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(600.0, 100.0))),
+            ..Default::default()
+        };
         let output = crate::test_support::raw_frame(&ctx, input, |ui| {
             CommandSearch::key(ui, pos2(120.0, 60.0), "S");
         });
@@ -482,12 +627,24 @@ mod tests {
             })
             .expect("the cap's glyph");
         // The cap's box is centred on the given right-hand point; so must the glyph's ink be.
-        assert!((ink - 60.0).abs() <= 0.5, "the cap's ink centre {ink} is {} pt off the pill centre", ink - 60.0);
+        assert!(
+            (ink - 60.0).abs() <= 0.5,
+            "the cap's ink centre {ink} is {} pt off the pill centre",
+            ink - 60.0
+        );
     }
 
     #[test]
     fn square_theme_search_and_focus_ring_stay_square_through_expansion() {
-        let tokens = Tokens { radius_sm: 0, radius_md: 0, radius_lg: 0, radius_xl: 0, control_radius: 0, sketch_mode_radius: 0, ..Tokens::dark() };
+        let tokens = Tokens {
+            radius_sm: 0,
+            radius_md: 0,
+            radius_lg: 0,
+            radius_xl: 0,
+            control_radius: 0,
+            sketch_mode_radius: 0,
+            ..Tokens::dark()
+        };
         let _theme = solidcraft_theme::scoped_tokens(tokens);
         let mut radii = Vec::new();
         for floating in [false, true] {
@@ -496,7 +653,20 @@ mod tests {
                 let ctx = crate::test_support::context();
                 let mut query = String::new();
                 let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-                    CommandSearch::field(ui, &mut query, false, true, true, SearchFieldGeometry { height: 40.0, radius, progress }, Some("S"), 4096);
+                    CommandSearch::field(
+                        ui,
+                        &mut query,
+                        false,
+                        true,
+                        true,
+                        SearchFieldGeometry {
+                            height: 40.0,
+                            radius,
+                            progress,
+                        },
+                        Some("S"),
+                        4096,
+                    );
                 });
                 output.textures_delta.clear();
                 for shape in output.shapes {
@@ -508,7 +678,11 @@ mod tests {
                 }
             }
         }
-        assert_eq!(radii.len(), 12, "field and focus ring in both layouts at three expansion stages");
+        assert_eq!(
+            radii.len(),
+            12,
+            "field and focus ring in both layouts at three expansion stages"
+        );
         assert!(radii.iter().all(|radius| *radius == egui::CornerRadius::ZERO));
     }
 }

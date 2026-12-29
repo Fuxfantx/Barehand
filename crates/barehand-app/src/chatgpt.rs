@@ -68,10 +68,7 @@ impl Pkce {
             "barehand-pkce-fallback-verifier-0000000000000000000000".to_owned()
         });
         let challenge = base64::encode_urlsafe(&sha256(verifier.as_bytes()));
-        Self {
-            verifier,
-            challenge,
-        }
+        Self { verifier, challenge }
     }
 }
 
@@ -168,15 +165,9 @@ impl Tokens {
         let value: Value = serde_json::from_str(text.trim()).ok()?;
         Some(Self {
             access_token: value.get("access_token").and_then(Value::as_str)?.to_owned(),
-            refresh_token: value
-                .get("refresh_token")
-                .and_then(Value::as_str)
-                .map(str::to_owned),
+            refresh_token: value.get("refresh_token").and_then(Value::as_str).map(str::to_owned),
             expires_at: value.get("expires_at").and_then(Value::as_u64).unwrap_or(0),
-            account_id: value
-                .get("account_id")
-                .and_then(Value::as_str)
-                .map(str::to_owned),
+            account_id: value.get("account_id").and_then(Value::as_str).map(str::to_owned),
         })
     }
 
@@ -218,11 +209,7 @@ fn decode_urlsafe(input: &str) -> Result<Vec<u8>, String> {
     base64::decode(&padded)
 }
 
-fn post_form(
-    transport: &dyn Transport,
-    cancel: &CancelToken,
-    form: &str,
-) -> Result<(u16, String), String> {
+fn post_form(transport: &dyn Transport, cancel: &CancelToken, form: &str) -> Result<(u16, String), String> {
     let request = HttpRequest::post_json(TOKEN_URL, form.as_bytes().to_vec())
         .header("Accept", "application/json")
         .header("Content-Type", "application/x-www-form-urlencoded");
@@ -242,8 +229,8 @@ pub fn exchange_code(
         percent(REDIRECT_URI)
     );
     let (status, body) = post_form(transport, cancel, &form)?;
-    let value: Value = serde_json::from_str(&body)
-        .map_err(|error| format!("the sign-in reply was not JSON: {error}"))?;
+    let value: Value =
+        serde_json::from_str(&body).map_err(|error| format!("the sign-in reply was not JSON: {error}"))?;
     if !(200..300).contains(&status) {
         let message = value
             .get("error_description")
@@ -256,18 +243,14 @@ pub fn exchange_code(
 }
 
 /// Renew an access token.
-pub fn refresh(
-    transport: &dyn Transport,
-    cancel: &CancelToken,
-    refresh_token: &str,
-) -> Result<Tokens, String> {
+pub fn refresh(transport: &dyn Transport, cancel: &CancelToken, refresh_token: &str) -> Result<Tokens, String> {
     let form = format!(
         "grant_type=refresh_token&refresh_token={}&client_id={CLIENT_ID}",
         percent(refresh_token)
     );
     let (status, body) = post_form(transport, cancel, &form)?;
-    let value: Value = serde_json::from_str(&body)
-        .map_err(|error| format!("the refresh reply was not JSON: {error}"))?;
+    let value: Value =
+        serde_json::from_str(&body).map_err(|error| format!("the refresh reply was not JSON: {error}"))?;
     if !(200..300).contains(&status) {
         return Err(value
             .get("error_description")
@@ -276,8 +259,7 @@ pub fn refresh(
             .unwrap_or("the refresh failed")
             .to_owned());
     }
-    Tokens::from_json(&value, Some(refresh_token))
-        .ok_or_else(|| "the refresh reply had no access token".to_owned())
+    Tokens::from_json(&value, Some(refresh_token)).ok_or_else(|| "the refresh reply had no access token".to_owned())
 }
 
 fn percent(text: &str) -> String {
@@ -355,11 +337,7 @@ pub fn wait_for_callback(cancel: &CancelToken, expected_state: &str) -> Result<S
 }
 
 /// [`wait_for_callback`] with an explicit port, so tests can use a free one.
-pub fn wait_for_callback_on(
-    port: u16,
-    cancel: &CancelToken,
-    expected_state: &str,
-) -> Result<String, String> {
+pub fn wait_for_callback_on(port: u16, cancel: &CancelToken, expected_state: &str) -> Result<String, String> {
     let listener = bind_callback(port)?;
     callback_code(&listener, cancel, expected_state)
 }
@@ -375,11 +353,7 @@ pub fn bind_callback(port: u16) -> Result<TcpListener, String> {
 }
 
 /// Wait on an already bound listener for the authorization redirect.
-pub fn callback_code(
-    listener: &TcpListener,
-    cancel: &CancelToken,
-    expected_state: &str,
-) -> Result<String, String> {
+pub fn callback_code(listener: &TcpListener, cancel: &CancelToken, expected_state: &str) -> Result<String, String> {
     let started = std::time::Instant::now();
     loop {
         if cancel.is_cancelled() {
@@ -423,20 +397,17 @@ pub fn callback_code(
 /// SHA-256, kept local because the workspace has no crypto dependency.
 fn sha256(input: &[u8]) -> [u8; 32] {
     const K: [u32; 64] = [
-        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
-        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
-        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
-        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
-        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
-        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
-        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
-        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98,
+        0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786,
+        0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8,
+        0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13,
+        0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819,
+        0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a,
+        0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
         0xc67178f2,
     ];
     let mut h: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
-        0x5be0cd19,
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
     ];
     let mut message = input.to_vec();
     message.push(0x80);
@@ -450,12 +421,8 @@ fn sha256(input: &[u8]) -> [u8; 32] {
             w[index] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
         }
         for index in 16..64 {
-            let s0 = w[index - 15].rotate_right(7)
-                ^ w[index - 15].rotate_right(18)
-                ^ (w[index - 15] >> 3);
-            let s1 = w[index - 2].rotate_right(17)
-                ^ w[index - 2].rotate_right(19)
-                ^ (w[index - 2] >> 10);
+            let s0 = w[index - 15].rotate_right(7) ^ w[index - 15].rotate_right(18) ^ (w[index - 15] >> 3);
+            let s1 = w[index - 2].rotate_right(17) ^ w[index - 2].rotate_right(19) ^ (w[index - 2] >> 10);
             w[index] = w[index - 16]
                 .wrapping_add(s0)
                 .wrapping_add(w[index - 7])
@@ -512,7 +479,6 @@ pub type SharedTokens = Arc<std::sync::Mutex<Option<Tokens>>>;
 mod tests {
     use super::*;
     use crate::test_support::ScriptedTransport;
-
 
     fn cancel() -> CancelToken {
         CancelToken::new()
@@ -630,9 +596,7 @@ mod tests {
 
     #[test]
     fn the_account_id_comes_from_the_id_token_claims() {
-        let payload = base64::encode_urlsafe(
-            br#"{"https://api.openai.com/auth":{"chatgpt_account_id":"acct-1"}}"#,
-        );
+        let payload = base64::encode_urlsafe(br#"{"https://api.openai.com/auth":{"chatgpt_account_id":"acct-1"}}"#);
         let id_token = format!("header.{payload}.signature");
         assert_eq!(account_id_from_id_token(&id_token).as_deref(), Some("acct-1"));
         assert!(account_id_from_id_token("no-dots").is_none());
@@ -646,9 +610,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(50));
             let mut stream = std::net::TcpStream::connect(address).expect("connect");
             stream
-                .write_all(
-                    b"GET /auth/callback?code=cb-1&state=st-1 HTTP/1.1\r\nHost: localhost\r\n\r\n",
-                )
+                .write_all(b"GET /auth/callback?code=cb-1&state=st-1 HTTP/1.1\r\nHost: localhost\r\n\r\n")
                 .expect("write the callback");
         });
         let code = callback_code(&listener, &cancel(), "st-1").expect("the callback");

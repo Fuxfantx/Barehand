@@ -189,6 +189,7 @@ pub fn run() {
         }
         cli::CliAction::Delegate {
             transcript,
+            parent_id,
             model,
             effort,
         } => {
@@ -197,6 +198,7 @@ pub fn run() {
             let _ = install_cancel_handler(cancel.clone());
             let args = delegate::DelegateArgs {
                 transcript,
+                parent_id,
                 model,
                 effort,
             };

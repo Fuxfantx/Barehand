@@ -605,6 +605,8 @@ pub struct Config {
     /// Spacing density.
     #[serde(deserialize_with = "de_preference")]
     pub density: Density,
+    /// Show the current provider shortcut next to Settings in the sidebar.
+    pub show_sidebar_provider: bool,
     /// Maximum simultaneously running `barehand -d` instances. Non-headless instances do not count.
     pub headless_max_instances: u32,
     /// Power behavior while GUI or headless tasks are running.
@@ -680,6 +682,7 @@ impl Default for Config {
             font: FontChoice::System,
             font_size: 14.0,
             density: Density::Comfortable,
+            show_sidebar_provider: true,
             headless_max_instances: 8,
             leave_mode: LeaveMode::Off,
             request_max_retries: 4,

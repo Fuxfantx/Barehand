@@ -12,7 +12,11 @@ fn form_checkbox_hit_target_fits_an_overwide_scroll_body() {
         visible.set_width(305.0);
         ui.set_clip_rect(visible);
         let response = form_checkbox_with_help(ui, "Flip vertical", false, None);
-        assert!(visible.contains_rect(response.rect), "{visible:?} excludes {:?}", response.rect);
+        assert!(
+            visible.contains_rect(response.rect),
+            "{visible:?} excludes {:?}",
+            response.rect
+        );
         assert!((response.rect.width() - 305.0).abs() < 0.1);
     });
 }
@@ -32,26 +36,48 @@ fn suggestion_popup_uses_the_screen_width_for_long_names() {
     let anchor = egui::Rect::from_min_size(egui::pos2(1040.0, 50.0), egui::vec2(120.0, 28.0));
     let id = egui::Id::unique("long_parameter_popup");
     for _ in 0..3 {
-        raw_frame(&ctx, egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
-            popup_list(
-                ui.ctx(),
-                id,
-                anchor,
-                Some(0),
-                &[PopupOption { text: &name, detail: "10 mm", kind: "Parameter", color: t.form_ink }],
-                "Choose",
-            );
-        });
+        raw_frame(
+            &ctx,
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                popup_list(
+                    ui.ctx(),
+                    id,
+                    anchor,
+                    Some(0),
+                    &[PopupOption {
+                        text: &name,
+                        detail: "10 mm",
+                        kind: "Parameter",
+                        color: t.form_ink,
+                    }],
+                    "Choose",
+                );
+            },
+        );
     }
     let rect = registry::rect_of("dialog:suggestions").unwrap();
-    assert!(rect.width() > t.form_card_width * 2.5, "long name should outgrow the old fixed cap: {rect:?}");
-    assert!(rect.left() >= screen.left() && rect.right() <= screen.right() + 1.0, "popup remains on screen: {rect:?}");
+    assert!(
+        rect.width() > t.form_card_width * 2.5,
+        "long name should outgrow the old fixed cap: {rect:?}"
+    );
+    assert!(
+        rect.left() >= screen.left() && rect.right() <= screen.right() + 1.0,
+        "popup remains on screen: {rect:?}"
+    );
 }
 
 #[test]
 fn swatch_picker_filters_titles_and_selects_original_option_indices() {
     let ctx = context();
-    let texture = ctx.load_texture("synthetic", egui::ColorImage::filled([2, 2], egui::Color32::from_rgb(137, 61, 23)), Default::default());
+    let texture = ctx.load_texture(
+        "synthetic",
+        egui::ColorImage::filled([2, 2], egui::Color32::from_rgb(137, 61, 23)),
+        Default::default(),
+    );
     let titles = vec!["Oak".into(), "Walnut".into(), "White oak".into()];
     let textures = vec![Some(egui::load::SizedTexture::new(texture.id(), texture.size_vec2())); 3];
     let mut chosen = None;
@@ -61,7 +87,13 @@ fn swatch_picker_filters_titles_and_selects_original_option_indices() {
                 ui,
                 "finish",
                 &mut chosen,
-                SwatchPicker { titles: &titles, textures: &textures, choose: "Choose…", search_hint: "Search finishes", preview: false },
+                SwatchPicker {
+                    titles: &titles,
+                    textures: &textures,
+                    choose: "Choose…",
+                    search_hint: "Search finishes",
+                    preview: false,
+                },
             )
         });
     };
@@ -89,7 +121,11 @@ fn swatch_picker_filters_titles_and_selects_original_option_indices() {
 #[test]
 fn swatch_picker_preview_keeps_the_tiles_in_place_when_an_option_is_highlighted() {
     let ctx = context();
-    let texture = ctx.load_texture("synthetic", egui::ColorImage::filled([2, 2], egui::Color32::from_rgb(20, 90, 160)), Default::default());
+    let texture = ctx.load_texture(
+        "synthetic",
+        egui::ColorImage::filled([2, 2], egui::Color32::from_rgb(20, 90, 160)),
+        Default::default(),
+    );
     let titles = vec!["Elbow".into(), "Tee".into(), "Cap".into()];
     let textures = vec![Some(egui::load::SizedTexture::new(texture.id(), texture.size_vec2())); 3];
     let mut chosen = None;
@@ -99,7 +135,13 @@ fn swatch_picker_preview_keeps_the_tiles_in_place_when_an_option_is_highlighted(
                 ui,
                 "part",
                 &mut chosen,
-                SwatchPicker { titles: &titles, textures: &textures, choose: "Choose…", search_hint: "Search parts", preview: true },
+                SwatchPicker {
+                    titles: &titles,
+                    textures: &textures,
+                    choose: "Choose…",
+                    search_hint: "Search parts",
+                    preview: true,
+                },
             )
         });
     };
@@ -110,14 +152,23 @@ fn swatch_picker_preview_keeps_the_tiles_in_place_when_an_option_is_highlighted(
     frame(&ctx, vec![], &mut draw);
     let tile = || registry::rect_of("swatch:part:tile:0").unwrap();
     let before = tile();
-    let preview = registry::rect_of("swatch:part:preview").expect("the preview area is reserved with nothing highlighted");
+    let preview =
+        registry::rect_of("swatch:part:preview").expect("the preview area is reserved with nothing highlighted");
     let over = registry::handle_at("swatch:part:option:2").unwrap();
     for _ in 0..4 {
         frame(&ctx, vec![egui::Event::PointerMoved(over)], &mut draw);
-        assert_eq!(tile(), before, "tiles stay put as the highlighted option's picture appears");
+        assert_eq!(
+            tile(),
+            before,
+            "tiles stay put as the highlighted option's picture appears"
+        );
         assert_eq!(registry::rect_of("swatch:part:preview"), Some(preview));
     }
-    frame(&ctx, vec![egui::Event::PointerMoved(egui::pos2(-50.0, -50.0))], &mut draw);
+    frame(
+        &ctx,
+        vec![egui::Event::PointerMoved(egui::pos2(-50.0, -50.0))],
+        &mut draw,
+    );
     frame(&ctx, vec![], &mut draw);
     assert_eq!(tile(), before, "tiles stay put when the highlight goes away");
 }
@@ -128,10 +179,19 @@ fn swatch_picker_preview_keeps_the_tiles_in_place_when_an_option_is_highlighted(
 #[test]
 fn swatch_picker_search_shows_results_under_the_search_box_and_label_ends() {
     let ctx = context();
-    let texture = ctx.load_texture("synthetic", egui::ColorImage::filled([2, 2], egui::Color32::from_rgb(90, 90, 90)), Default::default());
-    let titles: Vec<String> = ["Coude 90° à coller d25", "Vanne à bille FIP VEEIV d25", "Vanne à bille FIP VEEIV d32", "Vanne à bille FIP VEEIV d40"]
-        .map(String::from)
-        .to_vec();
+    let texture = ctx.load_texture(
+        "synthetic",
+        egui::ColorImage::filled([2, 2], egui::Color32::from_rgb(90, 90, 90)),
+        Default::default(),
+    );
+    let titles: Vec<String> = [
+        "Coude 90° à coller d25",
+        "Vanne à bille FIP VEEIV d25",
+        "Vanne à bille FIP VEEIV d32",
+        "Vanne à bille FIP VEEIV d40",
+    ]
+    .map(String::from)
+    .to_vec();
     let textures = vec![Some(egui::load::SizedTexture::new(texture.id(), texture.size_vec2())); titles.len()];
     let mut chosen = None;
     let mut draw = |ui: &mut Ui| {
@@ -140,7 +200,13 @@ fn swatch_picker_search_shows_results_under_the_search_box_and_label_ends() {
                 ui,
                 "piece",
                 &mut chosen,
-                SwatchPicker { titles: &titles, textures: &textures, choose: "Choose…", search_hint: "Search", preview: true },
+                SwatchPicker {
+                    titles: &titles,
+                    textures: &textures,
+                    choose: "Choose…",
+                    search_hint: "Search",
+                    preview: true,
+                },
             )
         });
     };
@@ -149,17 +215,29 @@ fn swatch_picker_search_shows_results_under_the_search_box_and_label_ends() {
     frame(&ctx, pointer(trigger, true), &mut draw);
     frame(&ctx, pointer(trigger, false), &mut draw);
     frame(&ctx, vec![], &mut draw);
-    assert!(registry::rect_of("swatch:piece:preview").is_some(), "the large picture shows before a search");
+    assert!(
+        registry::rect_of("swatch:piece:preview").is_some(),
+        "the large picture shows before a search"
+    );
     let search = registry::rect_of("swatch:piece:search").unwrap();
     frame(&ctx, pointer(search.center(), true), &mut draw);
     frame(&ctx, pointer(search.center(), false), &mut draw);
     frame(&ctx, vec![egui::Event::Text("Vanne".into())], &mut draw);
     let output = frame_output(&ctx, vec![], &mut draw);
-    assert!(registry::rect_of("swatch:piece:preview").is_none(), "the large picture gives way while searching");
+    assert!(
+        registry::rect_of("swatch:piece:preview").is_none(),
+        "the large picture gives way while searching"
+    );
     let first = registry::rect_of("swatch:piece:tile:1").expect("the first match is drawn");
     let t = solidcraft_theme::Tokens::get();
-    assert!(first.top() - search.bottom() < t.control_height, "the first match {first:?} sits right under the search box {search:?}");
-    assert!(registry::rect_of("swatch:piece:tile:0").is_none(), "the elbow does not match");
+    assert!(
+        first.top() - search.bottom() < t.control_height,
+        "the first match {first:?} sits right under the search box {search:?}"
+    );
+    assert!(
+        registry::rect_of("swatch:piece:tile:0").is_none(),
+        "the elbow does not match"
+    );
     let texts: Vec<String> = output
         .shapes
         .iter()
@@ -169,13 +247,19 @@ fn swatch_picker_search_shows_results_under_the_search_box_and_label_ends() {
         })
         .collect();
     for size in ["d25", "d32", "d40"] {
-        assert!(texts.iter().any(|text| text.trim_end().ends_with(size)), "a label ends with {size}: {texts:?}");
+        assert!(
+            texts.iter().any(|text| text.trim_end().ends_with(size)),
+            "a label ends with {size}: {texts:?}"
+        );
     }
 }
 
 #[test]
 fn segmented_allocates_only_its_reserved_row() {
-    for layout in [egui::Layout::top_down(egui::Align::Min), egui::Layout::left_to_right(egui::Align::Center)] {
+    for layout in [
+        egui::Layout::top_down(egui::Align::Min),
+        egui::Layout::left_to_right(egui::Align::Center),
+    ] {
         for width in [160.0, 320.0, 640.0] {
             for enabled in [&[][..], &[true, false, true, false][..], &[false; 4][..]] {
                 let ctx = crate::test_support::context();
@@ -186,9 +270,25 @@ fn segmented_allocates_only_its_reserved_row() {
                     let mut actual = ui.new_child(builder());
                     expected.allocate_exact_size(egui::vec2(width, row_height()), egui::Sense::hover());
                     let mut selected = 0;
-                    assert!(!segmented(&mut actual, &mut selected, &["A", "B", "C", "D"], Segments { enabled, ..Default::default() }));
-                    assert_eq!(actual.min_rect(), expected.min_rect(), "segments must not expand the parent bounds");
-                    assert_eq!(actual.cursor(), expected.cursor(), "segments must not advance the parent beyond the row");
+                    assert!(!segmented(
+                        &mut actual,
+                        &mut selected,
+                        &["A", "B", "C", "D"],
+                        Segments {
+                            enabled,
+                            ..Default::default()
+                        }
+                    ));
+                    assert_eq!(
+                        actual.min_rect(),
+                        expected.min_rect(),
+                        "segments must not expand the parent bounds"
+                    );
+                    assert_eq!(
+                        actual.cursor(),
+                        expected.cursor(),
+                        "segments must not advance the parent beyond the row"
+                    );
                     let next = egui::vec2(24.0, 20.0);
                     assert_eq!(
                         actual.allocate_exact_size(next, egui::Sense::hover()).0,
@@ -215,7 +315,15 @@ fn segmented_click_respects_parent_and_option_availability() {
                     ui.disable();
                 }
                 row(ui, "Availability", |ui| {
-                    changed |= segmented(ui, &mut selected, &["A", "B"], Segments { enabled, ..Default::default() });
+                    changed |= segmented(
+                        ui,
+                        &mut selected,
+                        &["A", "B"],
+                        Segments {
+                            enabled,
+                            ..Default::default()
+                        },
+                    );
                 });
             };
             frame(&ctx, vec![], &mut draw);
@@ -239,7 +347,10 @@ fn segmented_availability_keeps_unsupported_options_visible_and_inert() {
                 ui,
                 &mut selected,
                 &["World", "Colour", "Gradient", "Clear"],
-                Segments { enabled: &[false, true, false, true], ..Default::default() },
+                Segments {
+                    enabled: &[false, true, false, true],
+                    ..Default::default()
+                },
             );
         });
     };
@@ -257,7 +368,9 @@ fn segmented_click_changes_selection_and_keeps_all_choices_visible() {
     let ctx = crate::test_support::context();
     let mut selected = 0;
     let mut draw = |ui: &mut Ui| {
-        row(ui, "Continuity", |ui| segmented(ui, &mut selected, &["G1", "G2", "G3"], Default::default()));
+        row(ui, "Continuity", |ui| {
+            segmented(ui, &mut selected, &["G1", "G2", "G3"], Default::default())
+        });
     };
     frame(&ctx, vec![], &mut draw);
     let pos = registry::handle_at("dialog:Continuity:G2").unwrap();
@@ -311,14 +424,19 @@ fn segments_stay_segments_when_a_scrollbar_appears_and_disappears() {
         let mut selected = 0;
         frame(ctx, vec![], &mut |ui: &mut Ui| {
             ui.allocate_ui(egui::vec2(width, 60.0), |ui| {
-                row(ui, "Orbit around", |ui| segmented(ui, &mut selected, &options, Default::default()));
+                row(ui, "Orbit around", |ui| {
+                    segmented(ui, &mut selected, &options, Default::default())
+                });
             });
         });
         registry::rect_of("dialog:segments:Orbit around").is_some()
     };
     // The width where the segments just fit, found without any memory of an earlier frame being
     // anything but the generous start (so it is the width less one scrollbar).
-    let strict = (200..1200).map(|w| w as f32).find(|&w| form(&fresh(), w) && form(&fresh(), w + scrollbar + 1.0)).expect("a width fits");
+    let strict = (200..1200)
+        .map(|w| w as f32)
+        .find(|&w| form(&fresh(), w) && form(&fresh(), w + scrollbar + 1.0))
+        .expect("a width fits");
     // From wherever it starts, with and without the scrollbar's width taken off, the form holds.
     for start in [strict + scrollbar, strict + scrollbar + 3.0] {
         let ctx = fresh();
@@ -328,7 +446,10 @@ fn segments_stay_segments_when_a_scrollbar_appears_and_disappears() {
     }
     // Really too narrow (more than the scrollbar short), it is the dropdown, and it comes back when widened.
     let ctx = fresh();
-    assert!(!form(&ctx, strict - 3.0 * scrollbar) && !form(&ctx, strict - 3.0 * scrollbar), "far too narrow: the dropdown");
+    assert!(
+        !form(&ctx, strict - 3.0 * scrollbar) && !form(&ctx, strict - 3.0 * scrollbar),
+        "far too narrow: the dropdown"
+    );
     assert!(form(&ctx, strict + scrollbar + 3.0), "wide again: segments");
 }
 
@@ -362,14 +483,21 @@ fn beveled_segments_share_fill_corners_at_internal_joins() {
             })
             .expect("selected segment fill");
         for edge in [fill.rect.left(), fill.rect.right()] {
-            let internal = if edge == fill.rect.left() { selected > 0 } else { selected < 2 };
+            let internal = if edge == fill.rect.left() {
+                selected > 0
+            } else {
+                selected < 2
+            };
             if internal {
                 // A rounded bevel used to curve away while selection filled the square
                 // internal corner. Its top band must now reach the segment join.
-                assert!(output.shapes.iter().any(|s| match &s.shape {
-                    Shape::LineSegment { points, .. } =>
-                        points.iter().any(|p| (p.y - fill.rect.top() - 0.25).abs() < 0.01 && (p.x - edge).abs() <= 0.26),
-                    _ => false,
+                assert!(output.shapes.iter().any(|s| {
+                    match &s.shape {
+                        Shape::LineSegment { points, .. } => points
+                            .iter()
+                            .any(|p| (p.y - fill.rect.top() - 0.25).abs() < 0.01 && (p.x - edge).abs() <= 0.26),
+                        _ => false,
+                    }
                 }));
             }
         }
@@ -382,16 +510,36 @@ fn stage_chips_reserve_the_selected_weight_for_complete_labels_in_all_five_catal
     let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 120.0));
     for language in ["en", "ja", "zh", "de", "ko"] {
         let locale = solidcraft_ui_text::Locale::for_language(language);
-        let labels: Vec<_> = ["render.stage_look", "render.stage_light", "render.stage_frame", "render.stage_output"]
-            .iter()
-            .map(|key| locale.text(key).to_string())
-            .collect();
+        let labels: Vec<_> = [
+            "render.stage_look",
+            "render.stage_light",
+            "render.stage_frame",
+            "render.stage_output",
+        ]
+        .iter()
+        .map(|key| locale.text(key).to_string())
+        .collect();
         for selected in 0..4 {
-            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(bounds), ..Default::default() }, |ui| {
-                StageBar::row(ui, bounds, false, |ui| StageBar::header(ui, selected, &labels.iter().map(String::as_str).collect::<Vec<_>>(), &[]));
-            });
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(bounds),
+                    ..Default::default()
+                },
+                |ui| {
+                    StageBar::row(ui, bounds, false, |ui| {
+                        StageBar::header(
+                            ui,
+                            selected,
+                            &labels.iter().map(String::as_str).collect::<Vec<_>>(),
+                            &[],
+                        )
+                    });
+                },
+            );
             output.textures_delta.clear();
-            let search = ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::unique("sc_ribbon_search"))).unwrap();
+            let search = ctx
+                .data(|d| d.get_temp::<egui::Rect>(egui::Id::unique("sc_ribbon_search")))
+                .unwrap();
             assert!((search.right() - (bounds.right() - solidcraft_theme::Tokens::get().space_6)).abs() < 1.0);
             for label in &labels {
                 assert!(
@@ -417,11 +565,24 @@ fn thumbnail_choice_states_share_geometry_and_publish_modified_and_running_indic
         for (selected, modified, progress) in [(false, false, None), (true, false, None), (true, true, Some(0.4))] {
             registry::clear_handles();
             frame(&ctx, vec![], |ui| {
-                let response = thumbnail_choice(ui, "shot", "Hero", ThumbnailChoice { selected, modified, progress, ..Default::default() });
+                let response = thumbnail_choice(
+                    ui,
+                    "shot",
+                    "Hero",
+                    ThumbnailChoice {
+                        selected,
+                        modified,
+                        progress,
+                        ..Default::default()
+                    },
+                );
                 dimensions.push(response.rect.size());
             });
             assert_eq!(registry::rect_of("dialog:list:shot:modified").is_some(), modified);
-            assert_eq!(registry::rect_of("dialog:list:shot:progress").is_some(), progress.is_some());
+            assert_eq!(
+                registry::rect_of("dialog:list:shot:progress").is_some(),
+                progress.is_some()
+            );
         }
         assert!(dimensions.iter().all(|size| *size == dimensions[0]));
         assert_eq!(dimensions[0].y, 38.0);
@@ -432,13 +593,39 @@ fn thumbnail_choice_states_share_geometry_and_publish_modified_and_running_indic
 #[test]
 fn thumbnail_choices_with_ready_images_preserve_names_and_full_chip_stride() {
     let ctx = crate::test_support::context();
-    let texture = ctx.load_texture("shot", egui::ColorImage::filled([104, 60], egui::Color32::GRAY), Default::default());
+    let texture = ctx.load_texture(
+        "shot",
+        egui::ColorImage::filled([104, 60], egui::Color32::GRAY),
+        Default::default(),
+    );
     frame(&ctx, vec![], |ui| {
         ui.horizontal(|ui| {
-            let first = thumbnail_choice(ui, "detail", "Detail", ThumbnailChoice { texture: Some(texture.id()), ..Default::default() });
-            let second = thumbnail_choice(ui, "front", "Front", ThumbnailChoice { texture: Some(texture.id()), ..Default::default() });
-            assert!(first.rect.right() <= second.rect.left(), "loaded images must not move the cursor back over the preceding name");
-            assert!(first.rect.width() > 52.0 + 24.0, "reserve the shot name beside the thumbnail");
+            let first = thumbnail_choice(
+                ui,
+                "detail",
+                "Detail",
+                ThumbnailChoice {
+                    texture: Some(texture.id()),
+                    ..Default::default()
+                },
+            );
+            let second = thumbnail_choice(
+                ui,
+                "front",
+                "Front",
+                ThumbnailChoice {
+                    texture: Some(texture.id()),
+                    ..Default::default()
+                },
+            );
+            assert!(
+                first.rect.right() <= second.rect.left(),
+                "loaded images must not move the cursor back over the preceding name"
+            );
+            assert!(
+                first.rect.width() > 52.0 + 24.0,
+                "reserve the shot name beside the thumbnail"
+            );
         });
     });
 }
@@ -471,8 +658,18 @@ fn save_shot_dashes_leave_rounded_corners_at_the_chip_radius() {
     }
     assert!(!points.is_empty());
     let border = rect.shrink(t.space_2);
-    for corner in [border.left_top(), border.right_top(), border.right_bottom(), border.left_bottom()] {
-        assert!(points.iter().all(|point| point.distance(corner) > f32::from(t.control_radius) / 4.0), "dashes must follow the rounded perimeter");
+    for corner in [
+        border.left_top(),
+        border.right_top(),
+        border.right_bottom(),
+        border.left_bottom(),
+    ] {
+        assert!(
+            points
+                .iter()
+                .all(|point| point.distance(corner) > f32::from(t.control_radius) / 4.0),
+            "dashes must follow the rounded perimeter"
+        );
     }
     output.textures_delta.clear();
 }
@@ -487,7 +684,10 @@ fn segmented_unavailable_choices_remain_visible_and_cannot_change_selection() {
                 ui,
                 &mut selected,
                 &["Draft", "Custom"],
-                Segments { disabled_reasons: &[Some("waiting for the quality contract"), None], ..Default::default() },
+                Segments {
+                    disabled_reasons: &[Some("waiting for the quality contract"), None],
+                    ..Default::default()
+                },
             )
         });
     };
@@ -502,7 +702,11 @@ fn segmented_unavailable_choices_remain_visible_and_cannot_change_selection() {
 #[test]
 fn output_radio_rows_keep_titles_summaries_and_disabled_choices_in_both_themes() {
     for dark in [false, true] {
-        let tokens = if dark { solidcraft_theme::Tokens::dark() } else { solidcraft_theme::Tokens::light() };
+        let tokens = if dark {
+            solidcraft_theme::Tokens::dark()
+        } else {
+            solidcraft_theme::Tokens::light()
+        };
         let _restore = solidcraft_theme::scoped_tokens(tokens);
         for language in ["en", "ja", "zh", "de", "ko"] {
             let locale = solidcraft_ui_text::Locale::for_language(language);
@@ -532,9 +736,15 @@ fn output_radio_rows_keep_titles_summaries_and_disabled_choices_in_both_themes()
             };
             let output = crate::test_support::raw_frame(&ctx, egui::RawInput::default(), &mut draw);
             let texts: Vec<_> = crate::test_support::text_shapes(&output).collect();
-            let title = texts.iter().find(|text| text.galley.text() == locale.text("render.size_full_hd")).unwrap();
+            let title = texts
+                .iter()
+                .find(|text| text.galley.text() == locale.text("render.size_full_hd"))
+                .unwrap();
             let summary = texts.iter().find(|text| text.galley.text() == "1920 × 1080").unwrap();
-            assert!(title.pos.x + title.galley.size().x <= summary.pos.x, "{language}: title must clear its summary");
+            assert!(
+                title.pos.x + title.galley.size().x <= summary.pos.x,
+                "{language}: title must clear its summary"
+            );
             frame(&ctx, vec![], &mut draw);
             let point = registry::handle_at("test:output:radio").unwrap();
             frame(&ctx, pointer(point, true), &mut draw);
@@ -546,7 +756,13 @@ fn output_radio_rows_keep_titles_summaries_and_disabled_choices_in_both_themes()
                 ui.add_enabled_ui(enabled, |ui| {
                     clicked |= settings_choice_row(
                         ui,
-                        &SettingsChoice { icon: None, key: "test:output:radio", title: "4K", summary: "3840 × 2160", detail: "Over budget" },
+                        &SettingsChoice {
+                            icon: None,
+                            key: "test:output:radio",
+                            title: "4K",
+                            summary: "3840 × 2160",
+                            detail: "Over budget",
+                        },
                         false,
                     )
                     .clicked();
@@ -566,12 +782,25 @@ fn output_radio_rows_keep_titles_summaries_and_disabled_choices_in_both_themes()
 #[test]
 fn a_checkbox_grid_gives_up_columns_for_labels_that_do_not_fit() {
     // Two columns in 300 px with an 8 px gap are 146 px each; 20 px go to the box and gap.
-    let fits = |labels: &[f32], available: f32, wanted: usize| super::fitting_columns(labels, 20.0, available, 8.0, wanted);
+    let fits =
+        |labels: &[f32], available: f32, wanted: usize| super::fitting_columns(labels, 20.0, available, 8.0, wanted);
     assert_eq!(fits(&[100.0, 120.0], 300.0, 2), 2, "short labels keep both columns");
-    assert_eq!(fits(&[100.0, 126.0], 300.0, 2), 2, "a label that exactly fits its column keeps it");
-    assert_eq!(fits(&[100.0, 127.0], 300.0, 2), 1, "a label a pixel too wide for a column takes the full row");
+    assert_eq!(
+        fits(&[100.0, 126.0], 300.0, 2),
+        2,
+        "a label that exactly fits its column keeps it"
+    );
+    assert_eq!(
+        fits(&[100.0, 127.0], 300.0, 2),
+        1,
+        "a label a pixel too wide for a column takes the full row"
+    );
     assert_eq!(fits(&[100.0, 240.0], 300.0, 2), 1, "a long German label");
-    assert_eq!(fits(&[100.0, 400.0], 300.0, 2), 1, "one column is the least, even when nothing fits");
+    assert_eq!(
+        fits(&[100.0, 400.0], 300.0, 2),
+        1,
+        "one column is the least, even when nothing fits"
+    );
     // Three columns step down to two before one.
     assert_eq!(fits(&[50.0, 70.0, 60.0], 300.0, 3), 3);
     assert_eq!(fits(&[50.0, 120.0, 60.0], 300.0, 3), 2);

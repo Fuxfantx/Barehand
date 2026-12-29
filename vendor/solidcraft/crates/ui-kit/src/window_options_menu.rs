@@ -85,7 +85,8 @@ struct State {
 
 /// Whether the window's shared command menu is visible.
 pub fn is_open(ctx: &egui::Context, anchor: Id) -> bool {
-    ctx.data(|data| data.get_temp::<State>(anchor.with("window_options"))).is_some_and(|state| state.open)
+    ctx.data(|data| data.get_temp::<State>(anchor.with("window_options")))
+        .is_some_and(|state| state.open)
 }
 
 fn entry(id: &str, label: &str, icon: &str) -> crate::Item {
@@ -109,28 +110,38 @@ fn definition(menu: &WindowMenu<'_>) -> Vec<crate::Item> {
     auto_hide.enabled = menu.ribbon;
     auto_hide.tip = (!menu.ribbon).then(|| text.auto_hide_unavailable.clone());
     auto_hide.indent = 1;
-    let top_modes = [("always", &text.always, TopBar::Always), ("edge", &text.edge, TopBar::Edge)]
-        .into_iter()
-        .map(|(id, label, mode)| {
-            let mut item = toggle(&format!("top_bar:{id}"), label, menu.top_bar == mode);
-            item.radio = true;
-            item
-        })
-        .collect();
-    let header_modes =
-        [("always", &text.always, CardHeaders::Always), ("hover", &text.on_hover, CardHeaders::Hover), ("hidden", &text.hidden, CardHeaders::Hidden)]
-            .into_iter()
-            .map(|(id, label, mode)| {
-                let mut item = toggle(&format!("headers:{id}"), label, menu.card_headers == mode);
-                item.radio = true;
-                item
-            })
-            .collect();
+    let top_modes = [
+        ("always", &text.always, TopBar::Always),
+        ("edge", &text.edge, TopBar::Edge),
+    ]
+    .into_iter()
+    .map(|(id, label, mode)| {
+        let mut item = toggle(&format!("top_bar:{id}"), label, menu.top_bar == mode);
+        item.radio = true;
+        item
+    })
+    .collect();
+    let header_modes = [
+        ("always", &text.always, CardHeaders::Always),
+        ("hover", &text.on_hover, CardHeaders::Hover),
+        ("hidden", &text.hidden, CardHeaders::Hidden),
+    ]
+    .into_iter()
+    .map(|(id, label, mode)| {
+        let mut item = toggle(&format!("headers:{id}"), label, menu.card_headers == mode);
+        item.radio = true;
+        item
+    })
+    .collect();
     let sizes = menu
         .interface_sizes
         .iter()
         .map(|percent| {
-            let mut item = toggle(&format!("size:{percent}"), &format!("{percent}%"), *percent == menu.interface_size);
+            let mut item = toggle(
+                &format!("size:{percent}"),
+                &format!("{percent}%"),
+                *percent == menu.interface_size,
+            );
             item.radio = true;
             item
         })
@@ -152,7 +163,11 @@ fn definition(menu: &WindowMenu<'_>) -> Vec<crate::Item> {
     size.aliases.push(size.id.clone());
     let mut display = crate::Item::submenu("window_options:display", &text.move_to_display, "display", displays);
     display.enabled = !menu.displays.is_empty();
-    display.shortcut = menu.displays.iter().find(|display| display.current).map_or(String::new(), |display| display.name.to_owned());
+    display.shortcut = menu
+        .displays
+        .iter()
+        .find(|display| display.current)
+        .map_or(String::new(), |display| display.name.to_owned());
     display.aliases.push(display.id.clone());
     vec![
         crate::Item::heading(menu.title),
@@ -213,7 +228,13 @@ pub fn show(ui: &mut Ui, anchor: Response, context_open: bool, menu: &WindowMenu
     }
     let mut picked = None;
     if state.open {
-        let out = Menu::popup(ctx, id, crate::MenuAnchor::Rect(anchor.rect), &definition(menu), just_opened);
+        let out = Menu::popup(
+            ctx,
+            id,
+            crate::MenuAnchor::Rect(anchor.rect),
+            &definition(menu),
+            just_opened,
+        );
         picked = out.picked.and_then(|item| choice(&item.id, menu));
         if out.close {
             state.open = false;

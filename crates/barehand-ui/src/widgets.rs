@@ -28,6 +28,40 @@ pub fn escape_owning_filter() -> egui::EventFilter {
     }
 }
 
+/// Shared by the pickers and sidebar. Reserve icon space inside the field, not by
+/// squeezing a themed text edit into a smaller, independently painted rectangle.
+pub const SEARCH_HEIGHT: f32 = 36.0;
+
+pub fn search_edit<'a>(
+    value: &'a mut String,
+    id: Id,
+    hint: &'static str,
+    palette: Palette,
+    inset: egui::Margin,
+) -> egui::TextEdit<'a> {
+    egui::TextEdit::singleline(value)
+        .id(id)
+        .hint_text(hint)
+        .font(FontId::new(13.0, crate::fonts::regular()))
+        .text_color(palette.ink)
+        .frame(
+            egui::Frame::new()
+                .fill(palette.fill)
+                .corner_radius(theme::INPUT_RADIUS)
+                .inner_margin(inset),
+        )
+        .align(egui::Align2::LEFT_CENTER)
+        .min_size(Vec2::new(0.0, SEARCH_HEIGHT))
+        .desired_width(f32::INFINITY)
+}
+
+pub fn picker_search(ui: &mut Ui, value: &mut String, id: Id, hint: &'static str, palette: Palette) -> Response {
+    ui.add_sized(
+        [ui.available_width(), SEARCH_HEIGHT],
+        search_edit(value, id, hint, palette, egui::Margin::symmetric(10, 0)),
+    )
+}
+
 /// Lay out text with an explicit line box. Passing `line_height: None` uses the font's own metrics.
 pub fn layout_text(
     ctx: &Context,
@@ -471,7 +505,13 @@ pub fn trailing_action(ui: &Ui, row: &Response, id: Id) -> Response {
     use egui::emath::GuiRounding as _;
     let axis = row.rect.center().y.round_to_pixels(ui.ctx().pixels_per_point());
     let rect = Rect::from_center_size(Pos2::new(row.rect.right() - 15.0, axis), Vec2::splat(24.0));
-    ui.interact(rect, id, egui::Sense::click())
+    // A draggable parent must not claim a drag that starts on its menu button.
+    let sense = if row.sense.senses_drag() {
+        egui::Sense::click_and_drag()
+    } else {
+        egui::Sense::click()
+    };
+    ui.interact(rect, id, sense)
         .on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
@@ -516,6 +556,14 @@ pub fn paint_button(ui: &Ui, rect: Rect, response: &Response, kind: ButtonKind, 
     ink
 }
 
+const BUTTON_LABEL_PADDING: f32 = 20.0;
+
+/// Natural width of a single-line action with the insets used by `paint_button_label`.
+pub fn button_label_width(ctx: &Context, label: &str, font: FontId) -> f32 {
+    let line = truncated_line(ctx, label, font, Color32::WHITE, f32::INFINITY);
+    line.size().x.ceil() + BUTTON_LABEL_PADDING
+}
+
 /// A semantic button label shares the icon/chip optical midline, not the font's leading box.
 pub fn paint_button_label(
     ui: &Ui,
@@ -527,10 +575,16 @@ pub fn paint_button_label(
     palette: Palette,
 ) {
     let color = paint_button(ui, rect, response, kind, palette);
-    let galley = truncated_line(ui.ctx(), label, font, Color32::WHITE, (rect.width() - 20.0).max(0.0));
+    let galley = truncated_line(
+        ui.ctx(),
+        label,
+        font,
+        Color32::WHITE,
+        (rect.width() - BUTTON_LABEL_PADDING).max(0.0),
+    );
     let x = rect.center().x - galley.size().x * 0.5;
     let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
-    painter.galley_with_override_text_color(text_band_centered_top(&galley, x, rect.center().y), galley, color);
+    painter.galley_with_override_text_color(ink_centered_top(&galley, x, rect.center().y), galley, color);
 }
 
 /// The shared focus outline for the Workbench's filled fields: a one-pixel accent stroke that
@@ -602,7 +656,7 @@ pub fn paint_selection_row(
     if focus > 0.0 {
         ui.painter().rect_stroke(
             rect.shrink(1.0),
-            radius,
+            theme::nested_radius(radius, 1.0),
             Stroke::new(1.0, palette.accent.gamma_multiply(focus)),
             StrokeKind::Inside,
         );
@@ -683,10 +737,12 @@ pub fn fold_body<R>(
         );
     }
     let measured = child.min_rect().height().max(0.0);
-    if measured > 0.0 {
+    // An empty body is a valid measurement. A live fold can reuse its id after
+    // the previous call's rows have gone away, even mid-transition.
+    if measured != stored {
         ctx.data_mut(|data| data.insert_temp(height_id, measured));
     }
-    let allocated = if fully_open { measured } else { visible };
+    let allocated = measured.min(visible);
     if allocated > 0.0 {
         ui.allocate_space(Vec2::new(width, allocated));
         if trim_trailing {

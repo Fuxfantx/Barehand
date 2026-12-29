@@ -12,7 +12,11 @@ const GROUP: NodeId = 5;
 const SETTINGS: NodeId = 6;
 
 fn group_menu() -> Vec<Item> {
-    vec![Item::action("ui.rename", "Rename", "rename"), Item::sep(), Item::action("ui.ungroup", "Ungroup", "folder").with(json!({ "group": 5 }))]
+    vec![
+        Item::action("ui.rename", "Rename", "rename"),
+        Item::sep(),
+        Item::action("ui.ungroup", "Ungroup", "folder").with(json!({ "group": 5 })),
+    ]
 }
 
 /// #27402: Right on an open row goes to its first item and Left on an item goes back to the row
@@ -25,13 +29,28 @@ fn right_goes_into_an_open_row_and_left_back_to_the_row_holding_the_item() {
     rig.host.borrow_mut().g_child = true;
     rig.frame(Vec::new());
     rig.click(rig.at("row:G"));
-    assert_eq!(rig.key(ArrowRight, Modifiers::NONE), vec![Event::Select { id: 9, how: How::Only }]);
-    assert_eq!(rig.key(ArrowLeft, Modifiers::NONE), vec![Event::Select { id: GROUP, how: How::Only }]);
-    assert_eq!(rig.key(ArrowLeft, Modifiers::NONE), vec![Event::Fold { id: GROUP, open: false }]);
+    assert_eq!(
+        rig.key(ArrowRight, Modifiers::NONE),
+        vec![Event::Select { id: 9, how: How::Only }]
+    );
+    assert_eq!(
+        rig.key(ArrowLeft, Modifiers::NONE),
+        vec![Event::Select {
+            id: GROUP,
+            how: How::Only
+        }]
+    );
+    assert_eq!(
+        rig.key(ArrowLeft, Modifiers::NONE),
+        vec![Event::Fold { id: GROUP, open: false }]
+    );
     // A closed row at the top has nowhere to go.
     rig.frame(Vec::new());
     assert_eq!(rig.key(ArrowLeft, Modifiers::NONE), Vec::new());
-    assert_eq!(rig.key(ArrowRight, Modifiers::NONE), vec![Event::Fold { id: GROUP, open: true }]);
+    assert_eq!(
+        rig.key(ArrowRight, Modifiers::NONE),
+        vec![Event::Fold { id: GROUP, open: true }]
+    );
     // A body's folder can't be selected, so Left stays on the body.
     rig.click(rig.at("row:A"));
     assert_eq!(rig.key(ArrowLeft, Modifiers::NONE), Vec::new());
@@ -46,7 +65,13 @@ fn left_and_right_in_one_frame_do_not_go_into_the_closing_row() {
     rig.host.borrow_mut().g_child = true;
     rig.frame(Vec::new());
     rig.click(rig.at("row:G"));
-    let press = |key| Input::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+    let press = |key| Input::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    };
     let events = rig.frame(vec![press(egui::Key::ArrowLeft), press(egui::Key::ArrowRight)]);
     assert_eq!(events, vec![Event::Fold { id: GROUP, open: false }]);
 }
@@ -66,7 +91,10 @@ fn the_keys_do_not_reach_a_match_that_is_not_drawn_yet() {
     rig.state.borrow_mut().set_query("a");
     rig.frame(Vec::new());
     // C is the last row drawn, so Down stays on it rather than reaching A.
-    assert_eq!(rig.key(egui::Key::ArrowDown, Modifiers::NONE), vec![Event::Select { id: 4, how: How::Only }]);
+    assert_eq!(
+        rig.key(egui::Key::ArrowDown, Modifiers::NONE),
+        vec![Event::Select { id: 4, how: How::Only }]
+    );
 }
 
 /// The fake host: a Bodies folder holding A, B and C (and `extra` more), a group G, and a
@@ -129,14 +157,25 @@ impl Host {
             Node {
                 id: 1,
                 key: "bodies",
-                row: Row { fold: Some(open), eye: Some(!self.hidden.contains(&1)), icon: "folder", label: "Bodies", ..Default::default() },
+                row: Row {
+                    fold: Some(open),
+                    eye: Some(!self.hidden.contains(&1)),
+                    icon: "folder",
+                    label: "Bodies",
+                    ..Default::default()
+                },
                 click_folds: true,
-                drops: Drops { before: false, into: true },
+                drops: Drops {
+                    before: false,
+                    into: true,
+                },
                 ..Default::default()
             },
         );
         if open {
-            let extra: Vec<(NodeId, String)> = (0..self.extra).map(|i| (100 + i as NodeId, format!("Body {i}"))).collect();
+            let extra: Vec<(NodeId, String)> = (0..self.extra)
+                .map(|i| (100 + i as NodeId, format!("Body {i}")))
+                .collect();
             let mut bodies: Vec<(NodeId, &str)> = BODIES.to_vec();
             bodies.extend(extra.iter().map(|(id, label)| (*id, label.as_str())));
             for (id, label) in bodies {
@@ -161,7 +200,10 @@ impl Host {
                         select: Selectable::Yes(0),
                         rename: self.rename,
                         drag: Some(0),
-                        drops: Drops { before: true, into: false },
+                        drops: Drops {
+                            before: true,
+                            into: false,
+                        },
                         ..Default::default()
                     },
                 );
@@ -175,24 +217,51 @@ impl Host {
                 id: GROUP,
                 accept: g_takes.is_some().then_some(&g_rule as &dyn Fn(&Dragged, Zone) -> bool),
                 key: "g",
-                row: Row { fold: Some(self.folds.is_open("g", true)), icon: "folder", label: "G", name: true, ..Default::default() },
+                row: Row {
+                    fold: Some(self.folds.is_open("g", true)),
+                    icon: "folder",
+                    label: "G",
+                    name: true,
+                    ..Default::default()
+                },
                 select: Selectable::Yes(1),
                 drag: Some(1),
-                drops: Drops { before: true, into: true },
+                drops: Drops {
+                    before: true,
+                    into: true,
+                },
                 menu: NodeMenu::Items(&group_menu),
                 ..Default::default()
             },
         );
         if self.g_child && self.folds.is_open("g", true) {
-            let row = Row { depth: 1, icon: "body", label: "In G", ..Default::default() };
-            self.emit(rows, Node { id: 9, key: "in_g", row, select: Selectable::Yes(0), ..Default::default() });
+            let row = Row {
+                depth: 1,
+                icon: "body",
+                label: "In G",
+                ..Default::default()
+            };
+            self.emit(
+                rows,
+                Node {
+                    id: 9,
+                    key: "in_g",
+                    row,
+                    select: Selectable::Yes(0),
+                    ..Default::default()
+                },
+            );
         }
         self.emit(
             rows,
             Node {
                 id: SETTINGS,
                 key: "settings",
-                row: Row { icon: "settings", label: "Settings", ..Default::default() },
+                row: Row {
+                    icon: "settings",
+                    label: "Settings",
+                    ..Default::default()
+                },
                 menu: NodeMenu::Host,
                 ..Default::default()
             },
@@ -277,7 +346,9 @@ impl Rig {
     fn frame_with(&self, events: Vec<Input>, modifiers: Modifiers) -> Vec<Event> {
         solidcraft_ui_registry::clear_handles();
         self.time.set(self.time.get() + 1.0 / 60.0);
-        let events = std::iter::once(Input::ModifiersChanged(modifiers)).chain(events).collect();
+        let events = std::iter::once(Input::ModifiersChanged(modifiers))
+            .chain(events)
+            .collect();
         let input = RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 600.0))),
             time: Some(self.time.get()),
@@ -302,14 +373,30 @@ impl Rig {
                 .scroll(self.scroll.get())
                 .active(self.active.get());
             if self.search.get() {
-                browser = browser.header(Header { title: "Objects", count: "6", collapsible: true, search: Some("Search") });
+                browser = browser.header(Header {
+                    title: "Objects",
+                    count: "6",
+                    collapsible: true,
+                    search: Some("Search"),
+                });
             }
-            out = ui.allocate_ui(vec2(280.0, self.height.get()), |ui| browser.show(ui, |rows| host.rows(rows))).inner;
+            out = ui
+                .allocate_ui(vec2(280.0, self.height.get()), |ui| {
+                    browser.show(ui, |rows| host.rows(rows))
+                })
+                .inner;
             self.enter_left.set(ui.input(|i| i.key_pressed(egui::Key::Enter)));
         });
         let mut events = out.events;
         if self.per_row.get() {
-            events.extend(self.host.borrow().outs.borrow().iter().flat_map(|(_, row)| row.events.clone()));
+            events.extend(
+                self.host
+                    .borrow()
+                    .outs
+                    .borrow()
+                    .iter()
+                    .flat_map(|(_, row)| row.events.clone()),
+            );
         }
         self.host.borrow_mut().apply(&events);
         *self.drawn.borrow_mut() = out.drawn;
@@ -319,7 +406,14 @@ impl Rig {
 
     /// Row `id`'s response in the last frame.
     fn out(&self, id: NodeId) -> RowOut {
-        self.host.borrow().outs.borrow().iter().find(|(row, _)| *row == id).map(|(_, out)| out.clone()).unwrap_or_default()
+        self.host
+            .borrow()
+            .outs
+            .borrow()
+            .iter()
+            .find(|(row, _)| *row == id)
+            .map(|(_, out)| out.clone())
+            .unwrap_or_default()
     }
 
     fn frame(&self, events: Vec<Input>) -> Vec<Event> {
@@ -333,7 +427,16 @@ impl Rig {
     }
 
     fn key(&self, key: egui::Key, modifiers: Modifiers) -> Vec<Event> {
-        self.frame_with(vec![Input::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }], modifiers)
+        self.frame_with(
+            vec![Input::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            }],
+            modifiers,
+        )
     }
 
     fn at(&self, name: &str) -> Pos2 {
@@ -341,7 +444,12 @@ impl Rig {
     }
 
     fn rect(&self, id: NodeId) -> Rect {
-        self.drawn.borrow().iter().find(|d| d.id == id).map(|d| d.rect).unwrap_or_else(|| panic!("row {id} is drawn"))
+        self.drawn
+            .borrow()
+            .iter()
+            .find(|d| d.id == id)
+            .map(|d| d.rect)
+            .unwrap_or_else(|| panic!("row {id} is drawn"))
     }
 
     fn labels(&self) -> Vec<String> {
@@ -349,7 +457,18 @@ impl Rig {
     }
 
     fn press(&self, at: Pos2, button: PointerButton, pressed: bool, modifiers: Modifiers) -> Vec<Event> {
-        self.frame_with(vec![Input::PointerMoved(at), Input::PointerButton { pos: at, button, pressed, modifiers }], modifiers)
+        self.frame_with(
+            vec![
+                Input::PointerMoved(at),
+                Input::PointerButton {
+                    pos: at,
+                    button,
+                    pressed,
+                    modifiers,
+                },
+            ],
+            modifiers,
+        )
     }
 
     /// A click well after the last one, so the two are never a double click.
@@ -396,11 +515,30 @@ fn a_click_selects_only_that_row_cmd_toggles_and_shift_takes_the_range() {
     let rig = Rig::new();
     let (a, b, c) = (rig.at("row:A"), rig.at("row:B"), rig.at("row:C"));
     assert_eq!(rig.click(a), vec![Event::Select { id: 2, how: How::Only }]);
-    assert_eq!(rig.click_mods(c, Modifiers::COMMAND), vec![Event::Select { id: 4, how: How::Toggle }]);
+    assert_eq!(
+        rig.click_mods(c, Modifiers::COMMAND),
+        vec![Event::Select {
+            id: 4,
+            how: How::Toggle
+        }]
+    );
     assert_eq!(rig.host.borrow().selected, vec![2, 4]);
     assert_eq!(rig.click(b), vec![Event::Select { id: 3, how: How::Only }]);
-    assert_eq!(rig.click_mods(a, Modifiers::SHIFT), vec![Event::Select { id: 2, how: How::Range(vec![2, 3]) }], "from the anchor, B");
-    assert_eq!(rig.click_mods(c, Modifiers::SHIFT | Modifiers::COMMAND), vec![Event::Select { id: 4, how: How::RangeAdd(vec![3, 4]) }]);
+    assert_eq!(
+        rig.click_mods(a, Modifiers::SHIFT),
+        vec![Event::Select {
+            id: 2,
+            how: How::Range(vec![2, 3])
+        }],
+        "from the anchor, B"
+    );
+    assert_eq!(
+        rig.click_mods(c, Modifiers::SHIFT | Modifiers::COMMAND),
+        vec![Event::Select {
+            id: 4,
+            how: How::RangeAdd(vec![3, 4])
+        }]
+    );
     assert_eq!(rig.host.borrow().selected, vec![2, 3, 4]);
     assert_eq!(rig.state.borrow().anchor(), Some(3), "a range keeps its anchor");
 }
@@ -408,11 +546,24 @@ fn a_click_selects_only_that_row_cmd_toggles_and_shift_takes_the_range() {
 #[test]
 fn a_range_never_mixes_kinds_and_rows_that_are_no_items_only_click() {
     let rig = Rig::new();
-    assert_eq!(rig.click(rig.at("row:A")), vec![Event::Select { id: 2, how: How::Only }]);
+    assert_eq!(
+        rig.click(rig.at("row:A")),
+        vec![Event::Select { id: 2, how: How::Only }]
+    );
     // G is another kind of row than the bodies: Shift on it starts over from it.
-    assert_eq!(rig.click_mods(rig.at("row:G"), Modifiers::SHIFT), vec![Event::Select { id: GROUP, how: How::Only }]);
+    assert_eq!(
+        rig.click_mods(rig.at("row:G"), Modifiers::SHIFT),
+        vec![Event::Select {
+            id: GROUP,
+            how: How::Only
+        }]
+    );
     assert_eq!(rig.state.borrow().anchor(), Some(GROUP));
-    assert_eq!(rig.click(rig.at("row:Settings")), vec![Event::Click(SETTINGS)], "no selection");
+    assert_eq!(
+        rig.click(rig.at("row:Settings")),
+        vec![Event::Click(SETTINGS)],
+        "no selection"
+    );
     assert_eq!(rig.host.borrow().selected, vec![GROUP], "the selection is unchanged");
 }
 
@@ -421,11 +572,21 @@ fn the_fold_arrow_folds_and_a_folder_label_click_folds_too() {
     let rig = Rig::new();
     // The click's frame drew the rows before the host had the event; the host's fold shows in the
     // rows it emits on the next frame.
-    assert_eq!(rig.click(rig.at("fold:Bodies")), vec![Event::Fold { id: 1, open: false }]);
-    assert_eq!(rig.labels(), ["Bodies", "A", "B", "C", "G", "Settings"], "drawn before the host folded it");
+    assert_eq!(
+        rig.click(rig.at("fold:Bodies")),
+        vec![Event::Fold { id: 1, open: false }]
+    );
+    assert_eq!(
+        rig.labels(),
+        ["Bodies", "A", "B", "C", "G", "Settings"],
+        "drawn before the host folded it"
+    );
     rig.frame(Vec::new());
     assert_eq!(rig.labels(), ["Bodies", "G", "Settings"], "the host folded it");
-    assert_eq!(rig.click(rig.at("row:Bodies")), vec![Event::Click(1), Event::Fold { id: 1, open: true }]);
+    assert_eq!(
+        rig.click(rig.at("row:Bodies")),
+        vec![Event::Click(1), Event::Fold { id: 1, open: true }]
+    );
     rig.frame(Vec::new());
     assert_eq!(rig.labels(), ["Bodies", "A", "B", "C", "G", "Settings"]);
 }
@@ -435,14 +596,21 @@ fn a_slower_second_click_on_a_name_opens_the_editor_and_a_double_click_opens_the
     let rig = Rig::new();
     let a = rig.at("row:A");
     assert_eq!(rig.click(a), vec![Event::Select { id: 2, how: How::Only }]);
-    assert_eq!(rig.click(a), Vec::new(), "the second click is held for the double-click delay");
+    assert_eq!(
+        rig.click(a),
+        Vec::new(),
+        "the second click is held for the double-click delay"
+    );
     assert_eq!(rig.state.borrow().renaming(), None);
     assert_eq!(rig.wait(0.4), Vec::new());
     assert_eq!(rig.state.borrow().renaming(), Some(2), "then it renames");
     rig.state.borrow_mut().cancel_rename();
 
     let b = rig.at("row:B");
-    assert_eq!(rig.double_click(b), vec![Event::Select { id: 3, how: How::Only }, Event::Open(3)]);
+    assert_eq!(
+        rig.double_click(b),
+        vec![Event::Select { id: 3, how: How::Only }, Event::Open(3)]
+    );
     assert_eq!(rig.wait(0.4), Vec::new());
     assert_eq!(rig.state.borrow().renaming(), None, "a double-click never renames");
 }
@@ -452,7 +620,13 @@ fn a_modified_click_or_a_click_on_another_row_never_renames() {
     let rig = Rig::new();
     let (a, b) = (rig.at("row:A"), rig.at("row:B"));
     rig.click(a);
-    assert_eq!(rig.click_mods(a, Modifiers::COMMAND), vec![Event::Select { id: 2, how: How::Toggle }]);
+    assert_eq!(
+        rig.click_mods(a, Modifiers::COMMAND),
+        vec![Event::Select {
+            id: 2,
+            how: How::Toggle
+        }]
+    );
     rig.click(b);
     rig.click(a);
     rig.wait(0.4);
@@ -465,17 +639,31 @@ fn the_inline_editor_commits_on_enter_cancels_on_escape_and_reopens_when_refused
     rig.state.borrow_mut().start_rename(2, "A");
     rig.frame(Vec::new());
     rig.frame(Vec::new());
-    assert!(solidcraft_ui_registry::handle_at("rename:A").is_some(), "the editor is in A's row");
+    assert!(
+        solidcraft_ui_registry::handle_at("rename:A").is_some(),
+        "the editor is in A's row"
+    );
     rig.frame(vec![Input::Text("Z".into())]);
     let events = rig.key(egui::Key::Enter, Modifiers::NONE);
-    assert!(matches!(events.as_slice(), [Event::Rename { id: 2, text }] if text.ends_with('Z')), "{events:?}");
+    assert!(
+        matches!(events.as_slice(), [Event::Rename { id: 2, text }] if text.ends_with('Z')),
+        "{events:?}"
+    );
     assert_eq!(rig.state.borrow().renaming(), None);
 
     rig.state.borrow_mut().refuse_rename(2, "Z", "That name is taken");
-    assert_eq!(rig.state.borrow().renaming(), Some(2), "a refused name keeps the editor");
+    assert_eq!(
+        rig.state.borrow().renaming(),
+        Some(2),
+        "a refused name keeps the editor"
+    );
     rig.frame(Vec::new());
     rig.frame(Vec::new());
-    assert_eq!(rig.key(egui::Key::Escape, Modifiers::NONE), Vec::new(), "Escape cancels: nothing is renamed");
+    assert_eq!(
+        rig.key(egui::Key::Escape, Modifiers::NONE),
+        Vec::new(),
+        "Escape cancels: nothing is renamed"
+    );
     assert_eq!(rig.state.borrow().renaming(), None);
 }
 
@@ -512,24 +700,60 @@ fn a_dragged_row_moves_before_a_row_or_into_one_by_the_host_rules() {
     // An unselected row drags alone.
     assert_eq!(
         rig.drag(c, a),
-        vec![Event::Move { ids: vec![4], target: 2, zone: Zone::Before, source: Source { scope: 7, presentation: 0 }, data: None }]
+        vec![Event::Move {
+            ids: vec![4],
+            target: 2,
+            zone: Zone::Before,
+            source: Source {
+                scope: 7,
+                presentation: 0
+            },
+            data: None
+        }]
     );
     // A selected row drags the selection of its kind.
     rig.click(a);
     rig.click_mods(b, Modifiers::COMMAND);
     assert_eq!(
         rig.drag(b, c),
-        vec![Event::Move { ids: vec![2, 3], target: 4, zone: Zone::Before, source: Source { scope: 7, presentation: 0 }, data: None }]
+        vec![Event::Move {
+            ids: vec![2, 3],
+            target: 4,
+            zone: Zone::Before,
+            source: Source {
+                scope: 7,
+                presentation: 0
+            },
+            data: None
+        }]
     );
     // G takes a drop before it in its top part, and inside it below that.
     let g = rig.rect(GROUP);
     assert_eq!(
         rig.drag(c, pos2(g.center().x, g.top() + 3.0)),
-        vec![Event::Move { ids: vec![4], target: GROUP, zone: Zone::Before, source: Source { scope: 7, presentation: 0 }, data: None }]
+        vec![Event::Move {
+            ids: vec![4],
+            target: GROUP,
+            zone: Zone::Before,
+            source: Source {
+                scope: 7,
+                presentation: 0
+            },
+            data: None
+        }]
     );
     assert_eq!(
         rig.drag(c, g.center()),
-        vec![Event::Move { ids: vec![4], target: GROUP, zone: Zone::Into, source: Source { scope: 7, presentation: 0 }, data: None }]
+        vec![Event::Move {
+            ids: vec![4],
+            target: GROUP,
+            zone: Zone::Into,
+            source: Source {
+                scope: 7,
+                presentation: 0
+            },
+            data: None
+        }]
     );
     rig.into_g.set(false);
     assert_eq!(rig.drag(c, g.center()), Vec::new(), "the host's rule refuses it");
@@ -542,14 +766,28 @@ fn another_kind_of_drag_passes_over_the_rows_untouched() {
     egui::DragAndDrop::set_payload(&rig.ctx, 9_u32);
     let g = rig.rect(GROUP).center();
     assert_eq!(rig.frame(vec![Input::PointerMoved(g)]), Vec::new());
-    assert!(egui::DragAndDrop::payload::<u32>(&rig.ctx).is_some(), "the payload is left for its own target");
+    assert!(
+        egui::DragAndDrop::payload::<u32>(&rig.ctx).is_some(),
+        "the payload is left for its own target"
+    );
     egui::DragAndDrop::clear_payload(&rig.ctx);
 }
 
 #[test]
 fn a_document_switch_cancels_only_its_own_drag() {
     let ctx = crate::test_support::context();
-    egui::DragAndDrop::set_payload(&ctx, Dragged { source: Source { scope: 7, presentation: 0 }, class: 0, ids: vec![2], data: None });
+    egui::DragAndDrop::set_payload(
+        &ctx,
+        Dragged {
+            source: Source {
+                scope: 7,
+                presentation: 0,
+            },
+            class: 0,
+            ids: vec![2],
+            data: None,
+        },
+    );
     cancel_drag(&ctx, 8);
     assert!(egui::DragAndDrop::payload::<Dragged>(&ctx).is_some());
     cancel_drag(&ctx, 7);
@@ -559,14 +797,27 @@ fn a_document_switch_cancels_only_its_own_drag() {
 #[test]
 fn a_row_menu_returns_the_chosen_item_and_a_host_menu_returns_where_it_opened() {
     let rig = Rig::new();
-    assert_eq!(rig.click_with(rig.at("row:G"), PointerButton::Secondary, Modifiers::NONE), Vec::new());
+    assert_eq!(
+        rig.click_with(rig.at("row:G"), PointerButton::Secondary, Modifiers::NONE),
+        Vec::new()
+    );
     rig.frame(Vec::new());
     assert_eq!(
         rig.click(rig.at("browser:menu:ui.ungroup")),
-        vec![Event::Action { id: GROUP, action: "ui.ungroup".into(), params: Some(json!({ "group": 5 })) }]
+        vec![Event::Action {
+            id: GROUP,
+            action: "ui.ungroup".into(),
+            params: Some(json!({ "group": 5 }))
+        }]
     );
     let settings = rig.at("row:Settings");
-    assert_eq!(rig.click_with(settings, PointerButton::Secondary, Modifiers::NONE), vec![Event::Menu { id: SETTINGS, at: settings }]);
+    assert_eq!(
+        rig.click_with(settings, PointerButton::Secondary, Modifiers::NONE),
+        vec![Event::Menu {
+            id: SETTINGS,
+            at: settings
+        }]
+    );
 }
 
 #[test]
@@ -615,7 +866,11 @@ fn rows_dragged_and_held_at_the_bottom_edge_scroll_them() {
     for _ in 0..30 {
         rig.frame(vec![Input::PointerMoved(edge)]);
     }
-    assert!(folder_top().is_none_or(|t| t < top - 40.0), "held at the bottom edge, the rows scrolled down: {:?} from {top}", folder_top());
+    assert!(
+        folder_top().is_none_or(|t| t < top - 40.0),
+        "held at the bottom edge, the rows scrolled down: {:?} from {top}",
+        folder_top()
+    );
     rig.press(edge, PointerButton::Primary, false, Modifiers::NONE);
 }
 
@@ -642,7 +897,10 @@ fn a_drag_brought_back_to_its_press_point_by_the_edge_still_scrolls() {
         rig.frame(vec![Input::PointerMoved(low)]);
     }
     let folder_top = rig.drawn.borrow().iter().find(|d| d.id == 1).map(|d| d.rect.top());
-    assert!(folder_top.is_none_or(|t| t < top - 40.0), "back at its press point by the edge, the drag still scrolls: {folder_top:?} from {top}");
+    assert!(
+        folder_top.is_none_or(|t| t < top - 40.0),
+        "back at its press point by the edge, the drag still scrolls: {folder_top:?} from {top}"
+    );
     rig.press(low, PointerButton::Primary, false, Modifiers::NONE);
 }
 
@@ -651,16 +909,31 @@ fn keyboard_and_search_are_off_by_default() {
     let rig = Rig::new();
     rig.click(rig.at("row:A"));
     assert_eq!(rig.key(egui::Key::ArrowDown, Modifiers::NONE), Vec::new());
-    assert!(solidcraft_ui_registry::handle_at("browser:search").is_none(), "no header, no search");
+    assert!(
+        solidcraft_ui_registry::handle_at("browser:search").is_none(),
+        "no header, no search"
+    );
 }
 
 #[test]
 fn with_the_keyboard_on_arrows_move_the_selection_and_enter_opens() {
     let rig = Rig::new();
     rig.keyboard.set(true);
-    assert_eq!(rig.click(rig.at("row:A")), vec![Event::Select { id: 2, how: How::Only }]);
-    assert_eq!(rig.key(egui::Key::ArrowDown, Modifiers::NONE), vec![Event::Select { id: 3, how: How::Only }]);
-    assert_eq!(rig.key(egui::Key::ArrowDown, Modifiers::SHIFT), vec![Event::Select { id: 4, how: How::Range(vec![3, 4]) }]);
+    assert_eq!(
+        rig.click(rig.at("row:A")),
+        vec![Event::Select { id: 2, how: How::Only }]
+    );
+    assert_eq!(
+        rig.key(egui::Key::ArrowDown, Modifiers::NONE),
+        vec![Event::Select { id: 3, how: How::Only }]
+    );
+    assert_eq!(
+        rig.key(egui::Key::ArrowDown, Modifiers::SHIFT),
+        vec![Event::Select {
+            id: 4,
+            how: How::Range(vec![3, 4])
+        }]
+    );
     assert_eq!(rig.key(egui::Key::Enter, Modifiers::NONE), vec![Event::Open(4)]);
     // A press outside the panel takes the keys back.
     rig.click(pos2(390.0, 590.0));
@@ -674,10 +947,20 @@ fn with_enter_left_to_the_window_enter_opens_no_row_and_the_arrows_still_move() 
     let rig = Rig::new();
     rig.keyboard.set(true);
     rig.enter_opens.set(false);
-    assert_eq!(rig.click(rig.at("row:A")), vec![Event::Select { id: 2, how: How::Only }]);
-    assert_eq!(rig.key(egui::Key::Enter, Modifiers::NONE), Vec::new(), "Enter does not open A");
+    assert_eq!(
+        rig.click(rig.at("row:A")),
+        vec![Event::Select { id: 2, how: How::Only }]
+    );
+    assert_eq!(
+        rig.key(egui::Key::Enter, Modifiers::NONE),
+        Vec::new(),
+        "Enter does not open A"
+    );
     assert!(rig.enter_left.get(), "Enter is still there for the window");
-    assert_eq!(rig.key(egui::Key::ArrowDown, Modifiers::NONE), vec![Event::Select { id: 3, how: How::Only }]);
+    assert_eq!(
+        rig.key(egui::Key::ArrowDown, Modifiers::NONE),
+        vec![Event::Select { id: 3, how: How::Only }]
+    );
     rig.enter_opens.set(true);
     assert_eq!(rig.key(egui::Key::Enter, Modifiers::NONE), vec![Event::Open(3)]);
     assert!(!rig.enter_left.get(), "the panel used Enter");
@@ -720,7 +1003,11 @@ fn fold_memory_keeps_rows_opened_or_closed_by_hand_whichever_way_they_start() {
 fn order_before_moves_the_dragged_entries_before_the_target_or_to_the_end() {
     assert_eq!(order_before(&[1, 2, 3, 4], &[4, 1], Some(&3)), vec![2, 4, 1, 3]);
     assert_eq!(order_before(&[1, 2, 3], &[1], None), vec![2, 3, 1]);
-    assert_eq!(order_before(&[1, 2, 3], &[2], Some(&9)), vec![1, 3, 2], "an unknown target is the end");
+    assert_eq!(
+        order_before(&[1, 2, 3], &[2], Some(&9)),
+        vec![1, 3, 2],
+        "an unknown target is the end"
+    );
 }
 
 #[test]
@@ -738,9 +1025,16 @@ fn a_host_renamed_row_asks_the_host_on_a_slow_click_and_on_request() {
     rig.host.borrow_mut().rename = Rename::Inline;
     rig.state.borrow_mut().request_rename(3);
     assert_eq!(rig.frame(Vec::new()), Vec::new());
-    assert_eq!(rig.state.borrow().renaming(), Some(3), "an inline row opens the kit's editor");
+    assert_eq!(
+        rig.state.borrow().renaming(),
+        Some(3),
+        "an inline row opens the kit's editor"
+    );
     let out = rig.out(3);
-    assert!(out.widget.is_some() && out.label_rect.is_some(), "a host editor has the row's id and name area");
+    assert!(
+        out.widget.is_some() && out.label_rect.is_some(),
+        "a host editor has the row's id and name area"
+    );
 }
 
 #[test]
@@ -748,10 +1042,17 @@ fn with_events_per_row_each_row_hands_back_its_own_and_the_frame_none() {
     let rig = Rig::new();
     rig.per_row.set(true);
     rig.frame(Vec::new());
-    assert_eq!(rig.click(rig.at("row:B")), vec![Event::Select { id: 3, how: How::Only }]);
+    assert_eq!(
+        rig.click(rig.at("row:B")),
+        vec![Event::Select { id: 3, how: How::Only }]
+    );
     let b = rig.out(3);
     assert!(b.clicked && b.hovered);
-    assert_eq!(b.events, vec![Event::Select { id: 3, how: How::Only }], "B's response holds B's click");
+    assert_eq!(
+        b.events,
+        vec![Event::Select { id: 3, how: How::Only }],
+        "B's response holds B's click"
+    );
     assert!(rig.out(2).events.is_empty());
     // While a drag hovers a row that would take it, its response says where it would land.
     let c = rig.at("row:C");
@@ -765,7 +1066,17 @@ fn with_events_per_row_each_row_hands_back_its_own_and_the_frame_none() {
     assert_eq!(rig.out(GROUP).drop_zone, Some(Zone::Into));
     assert_eq!(rig.out(3).drop_zone, None);
     let dropped = rig.press(g, PointerButton::Primary, false, Modifiers::NONE);
-    assert!(matches!(dropped.as_slice(), [Event::Move { target: GROUP, zone: Zone::Into, .. }]), "{dropped:?}");
+    assert!(
+        matches!(
+            dropped.as_slice(),
+            [Event::Move {
+                target: GROUP,
+                zone: Zone::Into,
+                ..
+            }]
+        ),
+        "{dropped:?}"
+    );
 }
 
 #[test]
@@ -774,21 +1085,64 @@ fn a_drag_carries_its_source_and_the_hosts_set_and_data_and_the_host_rule_decide
     rig.host.borrow_mut().hidden_in_drag = Some(99);
     let (a, c) = (rig.at("row:A"), rig.at("row:C"));
     let events = rig.drag(c, a);
-    let [Event::Move { ids, target: 2, zone: Zone::Before, source, data: Some(data) }] = events.as_slice() else { panic!("{events:?}") };
+    let [
+        Event::Move {
+            ids,
+            target: 2,
+            zone: Zone::Before,
+            source,
+            data: Some(data),
+        },
+    ] = events.as_slice()
+    else {
+        panic!("{events:?}")
+    };
     assert_eq!(ids, &vec![4, 99], "the host's set, with an item no row draws");
-    assert_eq!(*source, Source { scope: 7, presentation: 0 });
+    assert_eq!(
+        *source,
+        Source {
+            scope: 7,
+            presentation: 0
+        }
+    );
     assert_eq!(data.get::<&str>(), Some(&"C and a closed group's item"));
 
     // Another presentation of the same document: the host's rule takes it.
     rig.scope_rule.set(true);
     let g = rig.rect(GROUP).center();
-    let other = Dragged { source: Source { scope: 7, presentation: 3 }, class: 0, ids: vec![50], data: None };
+    let other = Dragged {
+        source: Source {
+            scope: 7,
+            presentation: 3,
+        },
+        class: 0,
+        ids: vec![50],
+        data: None,
+    };
     egui::DragAndDrop::set_payload(&rig.ctx, other.clone());
     rig.frame(vec![Input::PointerMoved(g)]);
     let events = rig.press(g, PointerButton::Primary, false, Modifiers::NONE);
-    assert_eq!(events, vec![Event::Move { ids: vec![50], target: GROUP, zone: Zone::Into, source: other.source, data: None }]);
+    assert_eq!(
+        events,
+        vec![Event::Move {
+            ids: vec![50],
+            target: GROUP,
+            zone: Zone::Into,
+            source: other.source,
+            data: None
+        }]
+    );
     // Another document: refused by the same rule.
-    egui::DragAndDrop::set_payload(&rig.ctx, Dragged { source: Source { scope: 8, presentation: 0 }, ..other });
+    egui::DragAndDrop::set_payload(
+        &rig.ctx,
+        Dragged {
+            source: Source {
+                scope: 8,
+                presentation: 0,
+            },
+            ..other
+        },
+    );
     rig.frame(vec![Input::PointerMoved(g)]);
     assert_eq!(rig.press(g, PointerButton::Primary, false, Modifiers::NONE), Vec::new());
 }
@@ -798,7 +1152,10 @@ fn without_a_scroll_area_the_rows_take_the_room_they_need() {
     let rig = Rig::new();
     rig.height.set(60.0);
     rig.frame(Vec::new());
-    assert!(!rig.labels().contains(&"Settings".to_owned()), "a scroll area clips the rows to its height");
+    assert!(
+        !rig.labels().contains(&"Settings".to_owned()),
+        "a scroll area clips the rows to its height"
+    );
     rig.scroll.set(false);
     rig.frame(Vec::new());
     assert_eq!(rig.labels(), ["Bodies", "A", "B", "C", "G", "Settings"]);
@@ -812,9 +1169,15 @@ fn an_inactive_presentation_draws_and_emits_nothing_and_ends_its_gestures() {
     let (a, b) = (rig.at("eye:A"), rig.at("eye:B"));
     rig.frame(vec![Input::PointerMoved(a)]);
     rig.press(a, PointerButton::Primary, true, Modifiers::NONE);
-    assert_eq!(rig.frame(vec![Input::PointerMoved(b)]).first(), Some(&Event::EyeGesture(Gesture::Begin)));
+    assert_eq!(
+        rig.frame(vec![Input::PointerMoved(b)]).first(),
+        Some(&Event::EyeGesture(Gesture::Begin))
+    );
     rig.active.set(false);
-    assert_eq!(rig.frame(vec![Input::PointerMoved(b)]), vec![Event::EyeGesture(Gesture::End)]);
+    assert_eq!(
+        rig.frame(vec![Input::PointerMoved(b)]),
+        vec![Event::EyeGesture(Gesture::End)]
+    );
     assert!(rig.labels().is_empty(), "nothing is drawn");
     assert!(rig.ctx.dragged_id().is_none());
     assert_eq!(rig.press(b, PointerButton::Primary, false, Modifiers::NONE), Vec::new());
@@ -841,12 +1204,32 @@ fn a_rows_own_drop_rule_decides_and_its_top_part_falls_back_to_inside() {
     rig.host.borrow_mut().g_takes = Some(Zone::Before);
     assert_eq!(rig.drag(c, g.center()), Vec::new());
     let events = rig.drag(c, pos2(g.center().x, g.top() + 3.0));
-    assert!(matches!(events.as_slice(), [Event::Move { target: GROUP, zone: Zone::Before, .. }]), "{events:?}");
+    assert!(
+        matches!(
+            events.as_slice(),
+            [Event::Move {
+                target: GROUP,
+                zone: Zone::Before,
+                ..
+            }]
+        ),
+        "{events:?}"
+    );
     // Its own rule overrides the panel's: inside only, even in its top part.
     rig.host.borrow_mut().g_takes = Some(Zone::Into);
     rig.into_g.set(false);
     let events = rig.drag(c, pos2(g.center().x, g.top() + 3.0));
-    assert!(matches!(events.as_slice(), [Event::Move { target: GROUP, zone: Zone::Into, .. }]), "{events:?}");
+    assert!(
+        matches!(
+            events.as_slice(),
+            [Event::Move {
+                target: GROUP,
+                zone: Zone::Into,
+                ..
+            }]
+        ),
+        "{events:?}"
+    );
 }
 
 #[test]
@@ -855,7 +1238,10 @@ fn a_rows_response_has_its_widget_response_and_whether_a_press_was_on_a_control(
     rig.click(rig.at("row:B"));
     let b = rig.out(3);
     assert!(b.response.as_ref().is_some_and(|r| b.rect == Some(r.rect)));
-    assert!(b.eye_rect.is_some_and(|eye| eye.contains(rig.at("eye:B"))), "the eye's area holds the eye");
+    assert!(
+        b.eye_rect.is_some_and(|eye| eye.contains(rig.at("eye:B"))),
+        "the eye's area holds the eye"
+    );
     assert!(!b.on_control);
     let eye = rig.at("eye:B");
     rig.frame(vec![Input::PointerMoved(eye)]);
@@ -871,7 +1257,13 @@ fn a_row_the_host_passes_over_keeps_its_place_in_a_range() {
     rig.frame(Vec::new());
     assert_eq!(rig.labels(), ["Bodies", "A", "C", "G", "Settings"], "B is not drawn");
     rig.click(rig.at("row:A"));
-    assert_eq!(rig.click_mods(rig.at("row:C"), Modifiers::SHIFT), vec![Event::Select { id: 4, how: How::Range(vec![2, 3, 4]) }]);
+    assert_eq!(
+        rig.click_mods(rig.at("row:C"), Modifiers::SHIFT),
+        vec![Event::Select {
+            id: 4,
+            how: How::Range(vec![2, 3, 4])
+        }]
+    );
 }
 
 #[test]
@@ -880,11 +1272,32 @@ fn the_gestures_of_a_presentation_not_drawn_end_from_the_context() {
     let (a, b) = (rig.at("eye:A"), rig.at("eye:B"));
     rig.frame(vec![Input::PointerMoved(a)]);
     rig.press(a, PointerButton::Primary, true, Modifiers::NONE);
-    assert_eq!(rig.frame(vec![Input::PointerMoved(b)]).first(), Some(&Event::EyeGesture(Gesture::Begin)));
-    let ended = end_gestures(&rig.ctx, &mut rig.state.borrow_mut(), Source { scope: 7, presentation: 0 });
+    assert_eq!(
+        rig.frame(vec![Input::PointerMoved(b)]).first(),
+        Some(&Event::EyeGesture(Gesture::Begin))
+    );
+    let ended = end_gestures(
+        &rig.ctx,
+        &mut rig.state.borrow_mut(),
+        Source {
+            scope: 7,
+            presentation: 0,
+        },
+    );
     assert_eq!(ended, vec![Event::EyeGesture(Gesture::End)]);
     assert!(rig.ctx.dragged_id().is_none());
-    assert!(end_gestures(&rig.ctx, &mut rig.state.borrow_mut(), Source { scope: 7, presentation: 0 }).is_empty(), "once");
+    assert!(
+        end_gestures(
+            &rig.ctx,
+            &mut rig.state.borrow_mut(),
+            Source {
+                scope: 7,
+                presentation: 0
+            }
+        )
+        .is_empty(),
+        "once"
+    );
 }
 
 /// A trailing badge follows its row's name and stays clear of the count, also when the name is
@@ -894,10 +1307,24 @@ fn a_badge_after_a_cut_off_name_stays_clear_of_the_count() {
     let ctx = egui::Context::default();
     for (label, cut) in [("Power", false), ("Basic components and connectors", true)] {
         solidcraft_ui_registry::clear_handles();
-        let input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 100.0))), ..Default::default() };
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 100.0))),
+            ..Default::default()
+        };
         let out = crate::test_support::raw_frame(&ctx, input, |ui| {
             ui.set_width(170.0);
-            tree_row(ui, ui.scope_id().with(label), &Row { label, name: true, compact: true, count: "48", badges: &["lock"], ..Default::default() });
+            tree_row(
+                ui,
+                ui.scope_id().with(label),
+                &Row {
+                    label,
+                    name: true,
+                    compact: true,
+                    count: "48",
+                    badges: &["lock"],
+                    ..Default::default()
+                },
+            );
         });
         let count = out
             .shapes
@@ -911,13 +1338,22 @@ fn a_badge_after_a_cut_off_name_stays_clear_of_the_count() {
             .shapes
             .iter()
             .find_map(|clipped| match &clipped.shape {
-                egui::Shape::Text(text) if text.galley.text() != "48" => Some((text.galley.elided, clipped.shape.visual_bounding_rect())),
+                egui::Shape::Text(text) if text.galley.text() != "48" => {
+                    Some((text.galley.elided, clipped.shape.visual_bounding_rect()))
+                }
                 _ => None,
             })
             .expect("the name is drawn");
         let badge = solidcraft_ui_registry::rect_of(&format!("row_badge:lock:{label}")).expect("the badge is drawn");
         assert_eq!(name.0, cut, "{label}: the name is cut off only when it does not fit");
-        assert!(badge.left() >= name.1.right(), "{label}: badge {badge:?} overlaps the name {:?}", name.1);
-        assert!(badge.right() <= count.left(), "{label}: badge {badge:?} overlaps the count {count:?}");
+        assert!(
+            badge.left() >= name.1.right(),
+            "{label}: badge {badge:?} overlaps the name {:?}",
+            name.1
+        );
+        assert!(
+            badge.right() <= count.left(),
+            "{label}: badge {badge:?} overlaps the count {count:?}"
+        );
     }
 }

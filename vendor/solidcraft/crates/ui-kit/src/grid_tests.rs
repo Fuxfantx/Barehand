@@ -21,7 +21,9 @@ impl Sheet {
     fn new(rows: usize) -> Self {
         Sheet {
             keys: (0..rows).map(|r| format!("r{r}")).collect(),
-            cells: (0..rows).map(|r| [format!("name{r}"), format!("{r} mm"), format!("note{r}")]).collect(),
+            cells: (0..rows)
+                .map(|r| [format!("name{r}"), format!("{r} mm"), format!("note{r}")])
+                .collect(),
             grows: false,
             value_required: false,
             drawn: 0,
@@ -56,7 +58,9 @@ impl Sheet {
 impl GridSource for Sheet {
     fn columns(&self) -> Vec<GridColumn> {
         vec![
-            GridColumn::new("name", "Name", 1.0, CellKind::Text).flex().min_content_width(self.min_width),
+            GridColumn::new("name", "Name", 1.0, CellKind::Text)
+                .flex()
+                .min_content_width(self.min_width),
             GridColumn::new("value", "Value", 1.0, CellKind::Text).flex(),
             GridColumn::new("note", "Note", 1.0, CellKind::ReadOnly).flex(),
         ]
@@ -71,7 +75,11 @@ impl GridSource for Sheet {
         Cow::Borrowed(&self.cells[row][col])
     }
     fn set_cell(&mut self, _row: usize, col: usize, text: &str) -> Result<(), String> {
-        if self.value_required && col == 1 && text.trim().is_empty() { Err("needs a value".into()) } else { Ok(()) }
+        if self.value_required && col == 1 && text.trim().is_empty() {
+            Err("needs a value".into())
+        } else {
+            Ok(())
+        }
     }
     fn add_row(&self) -> Option<Cow<'_, str>> {
         self.grows.then_some(Cow::Borrowed("Add row"))
@@ -81,10 +89,21 @@ impl GridSource for Sheet {
     }
 }
 
-const COMMAND: Modifiers = Modifiers { alt: false, ctrl: true, shift: false, mac_cmd: false, command: true };
+const COMMAND: Modifiers = Modifiers {
+    alt: false,
+    ctrl: true,
+    shift: false,
+    mac_cmd: false,
+    command: true,
+};
 
 /// One frame of the grid `g` over `sheet`, with `events` and `modifiers` held.
-fn run(ctx: &egui::Context, sheet: &mut Sheet, events: Vec<Event>, modifiers: Modifiers) -> (GridOutput, egui::FullOutput) {
+fn run(
+    ctx: &egui::Context,
+    sheet: &mut Sheet,
+    events: Vec<Event>,
+    modifiers: Modifiers,
+) -> (GridOutput, egui::FullOutput) {
     registry::clear_handles();
     sheet.drawn = 0;
     let mut out = GridOutput::default();
@@ -108,8 +127,20 @@ fn frame(ctx: &egui::Context, sheet: &mut Sheet, events: Vec<Event>) -> GridOutp
 
 fn key_with(key: Key, modifiers: Modifiers) -> Vec<Event> {
     vec![
-        Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers },
-        Event::Key { key, physical_key: None, pressed: false, repeat: false, modifiers },
+        Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        },
+        Event::Key {
+            key,
+            physical_key: None,
+            pressed: false,
+            repeat: false,
+            modifiers,
+        },
     ]
 }
 
@@ -122,14 +153,26 @@ fn press(ctx: &egui::Context, sheet: &mut Sheet, key: Key, modifiers: Modifiers)
 }
 
 fn centre(sheet_row: &str, column: &str) -> egui::Pos2 {
-    registry::rect_of(&format!("grid:g:{sheet_row}:{column}")).unwrap_or_else(|| panic!("no cell {sheet_row}:{column}")).center()
+    registry::rect_of(&format!("grid:g:{sheet_row}:{column}"))
+        .unwrap_or_else(|| panic!("no cell {sheet_row}:{column}"))
+        .center()
 }
 
 fn click(ctx: &egui::Context, sheet: &mut Sheet, at: egui::Pos2, modifiers: Modifiers) {
     let events = vec![
         Event::PointerMoved(at),
-        Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers },
-        Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers },
+        Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers,
+        },
+        Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers,
+        },
     ];
     run(ctx, sheet, events, modifiers);
     frame(ctx, sheet, vec![]);
@@ -184,7 +227,10 @@ fn arrows_tab_enter_home_and_end_move_the_cursor() {
     assert_eq!(at(&ctx), (3, 2), "Ctrl+End: the table's last cell");
     press(&ctx, &mut sheet, Key::ArrowUp, COMMAND);
     assert_eq!(at(&ctx), (0, 2), "Ctrl+Up: the column's top");
-    assert!(sheet.cells.iter().enumerate().all(|(r, c)| c[0] == format!("name{r}")), "moving changes nothing");
+    assert!(
+        sheet.cells.iter().enumerate().all(|(r, c)| c[0] == format!("name{r}")),
+        "moving changes nothing"
+    );
 }
 
 #[test]
@@ -192,7 +238,11 @@ fn shift_arrows_shift_click_and_drag_select_ranges() {
     let (ctx, mut sheet) = focused(5);
     press(&ctx, &mut sheet, Key::ArrowDown, Modifiers::SHIFT);
     press(&ctx, &mut sheet, Key::ArrowRight, Modifiers::SHIFT);
-    assert_eq!(selection(&ctx), (0, 1, 0, 1), "Shift+arrows grow the range from the anchor");
+    assert_eq!(
+        selection(&ctx),
+        (0, 1, 0, 1),
+        "Shift+arrows grow the range from the anchor"
+    );
     press(&ctx, &mut sheet, Key::ArrowDown, Modifiers::NONE);
     assert_eq!(selection(&ctx), (2, 2, 1, 1), "a plain arrow collapses it");
     click(&ctx, &mut sheet, centre("r4", "note"), Modifiers::SHIFT);
@@ -204,7 +254,12 @@ fn shift_arrows_shift_click_and_drag_select_ranges() {
         &mut sheet,
         vec![
             Event::PointerMoved(from),
-            Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE },
+            Event::PointerButton {
+                pos: from,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
         ],
         Modifiers::NONE,
     );
@@ -215,12 +270,20 @@ fn shift_arrows_shift_click_and_drag_select_ranges() {
     run(
         &ctx,
         &mut sheet,
-        vec![Event::PointerButton { pos: to, button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }],
+        vec![Event::PointerButton {
+            pos: to,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        }],
         Modifiers::NONE,
     );
     frame(&ctx, &mut sheet, vec![]);
     assert_eq!(selection(&ctx), (1, 3, 0, 1), "a drag selects the cells it crosses");
-    assert!(Grid::editing(&ctx, Grid::state_of("g")).is_none(), "a drag never opens an editor");
+    assert!(
+        Grid::editing(&ctx, Grid::state_of("g")).is_none(),
+        "a drag never opens an editor"
+    );
     press(&ctx, &mut sheet, Key::A, COMMAND);
     assert_eq!(selection(&ctx), (0, 4, 0, 2), "Ctrl+A selects everything");
 }
@@ -251,16 +314,33 @@ fn copy_writes_tsv_and_an_excel_block_pastes_back_as_one_gesture() {
     assert_eq!(text, "name0\t0 mm\tnote0\r\n\"has\ttab\"\t1 mm\tnote1");
     // Paste that text, as Excel hands it back (with its trailing CRLF), at row 2.
     click(&ctx, &mut sheet, centre("r2", "name"), Modifiers::NONE);
-    let (out, _) = run(&ctx, &mut sheet, vec![Event::Paste(format!("{text}\r\n"))], Modifiers::NONE);
+    let (out, _) = run(
+        &ctx,
+        &mut sheet,
+        vec![Event::Paste(format!("{text}\r\n"))],
+        Modifiers::NONE,
+    );
     assert_eq!(out.gesture, Some(Gesture::Paste));
-    let set = |row: &str, col: usize, text: &str| Edit::Set { row: RowRef::Existing(row.into()), col, text: text.into() };
+    let set = |row: &str, col: usize, text: &str| Edit::Set {
+        row: RowRef::Existing(row.into()),
+        col,
+        text: text.into(),
+    };
     assert_eq!(
         out.edits,
-        [set("r2", 0, "name0"), set("r2", 1, "0 mm"), set("r3", 0, "has\ttab"), set("r3", 1, "1 mm")],
+        [
+            set("r2", 0, "name0"),
+            set("r2", 1, "0 mm"),
+            set("r3", 0, "has\ttab"),
+            set("r3", 1, "1 mm")
+        ],
         "one list, read-only Note skipped"
     );
     sheet.apply(&out.edits);
-    assert_eq!((sheet.cell(3, 0), sheet.cell(3, 1), sheet.cell(3, 2)), ("has\ttab", "1 mm", "note3"));
+    assert_eq!(
+        (sheet.cell(3, 0), sheet.cell(3, 1), sheet.cell(3, 2)),
+        ("has\ttab", "1 mm", "note3")
+    );
     frame(&ctx, &mut sheet, vec![]);
     assert_eq!(selection(&ctx), (2, 3, 0, 2), "the pasted block becomes the range");
 }
@@ -277,11 +357,20 @@ fn a_paste_past_the_last_row_adds_rows_only_when_the_source_can() {
     frame(&ctx, &mut sheet, vec![]);
     let (out, _) = run(&ctx, &mut sheet, vec![Event::Paste(block)], Modifiers::NONE);
     assert!(out.notice.is_none());
-    let new: Vec<_> =
-        out.edits.iter().filter(|e| matches!(e.row(), RowRef::New(_))).map(|e| (e.row().clone(), e.col(), e.text().to_owned())).collect();
+    let new: Vec<_> = out
+        .edits
+        .iter()
+        .filter(|e| matches!(e.row(), RowRef::New(_)))
+        .map(|e| (e.row().clone(), e.col(), e.text().to_owned()))
+        .collect();
     assert_eq!(
         new,
-        [(RowRef::New(0), 0, "b".into()), (RowRef::New(0), 1, "2".into()), (RowRef::New(1), 0, "c".into()), (RowRef::New(1), 1, "3".into())]
+        [
+            (RowRef::New(0), 0, "b".into()),
+            (RowRef::New(0), 1, "2".into()),
+            (RowRef::New(1), 0, "c".into()),
+            (RowRef::New(1), 1, "3".into())
+        ]
     );
 }
 
@@ -312,7 +401,14 @@ fn ctrl_d_fills_the_top_row_down_as_one_gesture() {
     press(&ctx, &mut sheet, Key::ArrowLeft, Modifiers::NONE);
     sheet.cells[2][0] = "above".into();
     let out = press(&ctx, &mut sheet, Key::D, COMMAND);
-    assert_eq!(out.edits, [Edit::Set { row: RowRef::Existing("r3".into()), col: 0, text: "above".into() }]);
+    assert_eq!(
+        out.edits,
+        [Edit::Set {
+            row: RowRef::Existing("r3".into()),
+            col: 0,
+            text: "above".into()
+        }]
+    );
 }
 
 #[test]
@@ -321,16 +417,30 @@ fn typing_edits_enter_commits_and_moves_escape_cancels() {
     press(&ctx, &mut sheet, Key::ArrowRight, Modifiers::NONE);
     frame(&ctx, &mut sheet, vec![Event::Text("4".into())]);
     frame(&ctx, &mut sheet, vec![Event::Text("2 mm".into())]);
-    assert_eq!(Grid::editing(&ctx, Grid::state_of("g")), Some(("r0".into(), 1, "42 mm".into())), "typing replaced the cell");
+    assert_eq!(
+        Grid::editing(&ctx, Grid::state_of("g")),
+        Some(("r0".into(), 1, "42 mm".into())),
+        "typing replaced the cell"
+    );
     let out = press(&ctx, &mut sheet, Key::Enter, Modifiers::NONE);
-    assert_eq!(out.edits, [Edit::Set { row: RowRef::Existing("r0".into()), col: 1, text: "42 mm".into() }]);
+    assert_eq!(
+        out.edits,
+        [Edit::Set {
+            row: RowRef::Existing("r0".into()),
+            col: 1,
+            text: "42 mm".into()
+        }]
+    );
     assert!(out.by_key);
     assert_eq!(sheet.cell(0, 1), "42 mm");
     assert_eq!(selection(&ctx), (1, 1, 1, 1), "and moved down");
     // F2 opens with the text selected; Escape cancels and keeps the value.
     press(&ctx, &mut sheet, Key::F2, Modifiers::NONE);
     frame(&ctx, &mut sheet, vec![]);
-    assert_eq!(Grid::editing(&ctx, Grid::state_of("g")).map(|e| e.2), Some("1 mm".into()));
+    assert_eq!(
+        Grid::editing(&ctx, Grid::state_of("g")).map(|e| e.2),
+        Some("1 mm".into())
+    );
     frame(&ctx, &mut sheet, vec![Event::Text("x".into())]);
     let out = press(&ctx, &mut sheet, Key::Escape, Modifiers::NONE);
     assert!(out.edits.is_empty() && out.cancelled.is_some());
@@ -370,12 +480,24 @@ fn ctrl_enter_writes_one_value_to_every_selected_cell() {
     press(&ctx, &mut sheet, Key::ArrowLeft, Modifiers::SHIFT);
     press(&ctx, &mut sheet, Key::ArrowLeft, Modifiers::SHIFT);
     frame(&ctx, &mut sheet, vec![Event::Text("same".into())]);
-    assert_eq!(Grid::editing(&ctx, Grid::state_of("g")).map(|e| e.2), Some("same".into()));
+    assert_eq!(
+        Grid::editing(&ctx, Grid::state_of("g")).map(|e| e.2),
+        Some("same".into())
+    );
     assert_eq!(selection(&ctx), (0, 1, 0, 2), "typing keeps the range");
     let out = press(&ctx, &mut sheet, Key::Enter, COMMAND);
     assert_eq!(out.gesture, Some(Gesture::CommitAll));
-    assert_eq!(out.edits.len(), 4, "Name and Value of both rows, Note is read-only: {:?}", out.edits);
-    assert!((0..2).all(|r| sheet.cell(r, 0) == "same" && sheet.cell(r, 1) == "same" && sheet.cell(r, 2) == format!("note{r}")));
+    assert_eq!(
+        out.edits.len(),
+        4,
+        "Name and Value of both rows, Note is read-only: {:?}",
+        out.edits
+    );
+    assert!(
+        (0..2).all(|r| sheet.cell(r, 0) == "same"
+            && sheet.cell(r, 1) == "same"
+            && sheet.cell(r, 2) == format!("note{r}"))
+    );
 }
 
 #[test]
@@ -386,7 +508,19 @@ fn delete_clears_and_a_refused_cell_keeps_its_value_with_the_reason() {
     press(&ctx, &mut sheet, Key::ArrowRight, Modifiers::SHIFT);
     let out = press(&ctx, &mut sheet, Key::Delete, Modifiers::NONE);
     assert_eq!(out.gesture, Some(Gesture::Clear));
-    assert_eq!(out.edits, [Edit::Clear { row: RowRef::Existing("r0".into()), col: 0 }, Edit::Clear { row: RowRef::Existing("r1".into()), col: 0 }]);
+    assert_eq!(
+        out.edits,
+        [
+            Edit::Clear {
+                row: RowRef::Existing("r0".into()),
+                col: 0
+            },
+            Edit::Clear {
+                row: RowRef::Existing("r1".into()),
+                col: 0
+            }
+        ]
+    );
     assert_eq!(out.refused.as_deref(), Some("needs a value"));
     assert_eq!((sheet.cell(0, 0), sheet.cell(0, 1)), ("", "0 mm"));
     // A refused commit by Enter keeps the edit open.
@@ -395,10 +529,16 @@ fn delete_clears_and_a_refused_cell_keeps_its_value_with_the_reason() {
     press(&ctx, &mut sheet, Key::F2, Modifiers::NONE);
     // F2 selected the text: Delete in the box empties it.
     frame(&ctx, &mut sheet, key_with(Key::Delete, Modifiers::NONE));
-    assert_eq!(Grid::editing(&ctx, Grid::state_of("g")).map(|e| e.2), Some(String::new()));
+    assert_eq!(
+        Grid::editing(&ctx, Grid::state_of("g")).map(|e| e.2),
+        Some(String::new())
+    );
     let out = press(&ctx, &mut sheet, Key::Enter, Modifiers::NONE);
     assert_eq!(out.refused.as_deref(), Some("needs a value"));
-    assert!(Grid::editing(&ctx, Grid::state_of("g")).is_some(), "the edit stays open to correct");
+    assert!(
+        Grid::editing(&ctx, Grid::state_of("g")).is_some(),
+        "the edit stays open to correct"
+    );
 }
 
 #[test]
@@ -410,7 +550,10 @@ fn refuse_reopens_a_keyboard_commit_with_its_text() {
     // The app's command said no: nothing applied, the edit comes back.
     Grid::refuse(&ctx, Grid::state_of("g"), "there is already one");
     frame(&ctx, &mut sheet, vec![]);
-    assert_eq!(Grid::editing(&ctx, Grid::state_of("g")), Some(("r0".into(), 0, "taken".into())));
+    assert_eq!(
+        Grid::editing(&ctx, Grid::state_of("g")),
+        Some(("r0".into(), 0, "taken".into()))
+    );
     assert_eq!(sheet.cell(0, 0), "name0");
 }
 
@@ -446,7 +589,14 @@ fn editing_grid_cell_has_one_inside_focus_or_error_ring_without_corner_fragments
         assert_eq!(rings[0].rect, rect);
         assert_eq!(rings[0].stroke_kind, egui::StrokeKind::Inside);
         assert_eq!(rings[0].corner_radius, egui::CornerRadius::same(t.control_radius));
-        assert_eq!(rings[0].stroke, if error { egui::Stroke::new(1.0, t.form_error) } else { egui::Stroke::new(1.5, crate::selection_ink(&t)) });
+        assert_eq!(
+            rings[0].stroke,
+            if error {
+                egui::Stroke::new(1.0, t.form_error)
+            } else {
+                egui::Stroke::new(1.5, crate::selection_ink(&t))
+            }
+        );
     }
 }
 
@@ -461,7 +611,11 @@ fn only_the_visible_rows_of_ten_thousand_are_built() {
     }
     let per_frame = started.elapsed().as_secs_f64() * 100.0;
     let visible = (400.0 / table_row_height()).ceil() as usize + 1;
-    assert!(sheet.drawn <= visible * 3, "{} cells built for about {visible} visible rows", sheet.drawn);
+    assert!(
+        sheet.drawn <= visible * 3,
+        "{} cells built for about {visible} visible rows",
+        sheet.drawn
+    );
     assert!(registry::rect_of("dialog:table:g:r9999").is_none());
     eprintln!("10,000-row grid: {per_frame:.2} ms a frame");
 }
@@ -474,10 +628,18 @@ fn every_cell_reads_as_column_and_row_with_its_value() {
     frame(&ctx, &mut sheet, vec![]);
     let (_, full) = run(&ctx, &mut sheet, vec![], Modifiers::NONE);
     let tree = full.platform_output.accesskit_update.expect("accesskit is on");
-    let cell = tree.nodes.iter().map(|(_, n)| n).find(|n| n.label() == Some("Value, r1")).expect("a cell named by column and row");
+    let cell = tree
+        .nodes
+        .iter()
+        .map(|(_, n)| n)
+        .find(|n| n.label() == Some("Value, r1"))
+        .expect("a cell named by column and row");
     assert_eq!(cell.value(), Some("1 mm"));
     assert!(registry::rect_of("grid:g:r1:value").is_some(), "and a stable handle");
-    assert!(registry::rect_of("dialog:table:g:r1:cell:Value").is_some(), "the table's own handles stay");
+    assert!(
+        registry::rect_of("dialog:table:g:r1:cell:Value").is_some(),
+        "the table's own handles stay"
+    );
 }
 
 /// A grid says how much wider its columns are than what it shows: none when they fit, and the
@@ -493,7 +655,11 @@ fn overflow_is_how_much_wider_the_columns_are_than_the_grid() {
     let viewport = registry::rect_of("dialog:table:g:viewport").expect("the grid's viewport");
     let content = registry::count_of("dialog:table:g:content_width").expect("the grid's content width") as f32;
     assert!(overflow > 900.0 - 480.0, "{overflow}");
-    assert!((overflow - (content - viewport.width())).abs() < 1.0, "{overflow} against {content} - {}", viewport.width());
+    assert!(
+        (overflow - (content - viewport.width())).abs() < 1.0,
+        "{overflow} against {content} - {}",
+        viewport.width()
+    );
 }
 
 /// A favourite and its original row can share a table without sharing widget identity or edits.
@@ -533,12 +699,27 @@ fn sections_share_one_table_but_keep_independent_editors_for_repeated_row_keys()
     assert!(first_row.bottom() < second_row.top());
     for section in ["first", "second"] {
         let cell = registry::rect_of(&format!("dialog:table:sections:{section}:r0:cell:Value")).unwrap();
-        assert_eq!(cell.x_range(), registry::rect_of("dialog:column:sections:Value").unwrap().x_range());
-        assert_eq!(registry::rect_of(&format!("dialog:column:{section}:Value")), registry::rect_of("dialog:column:sections:Value"));
-        assert_eq!(registry::rect_of(&format!("dialog:table:{section}:r0:cell:Value")), Some(cell));
-        assert_eq!(registry::rect_of(&format!("dialog:table:{section}:r0")), registry::rect_of(&format!("dialog:table:sections:{section}:r0")));
+        assert_eq!(
+            cell.x_range(),
+            registry::rect_of("dialog:column:sections:Value").unwrap().x_range()
+        );
+        assert_eq!(
+            registry::rect_of(&format!("dialog:column:{section}:Value")),
+            registry::rect_of("dialog:column:sections:Value")
+        );
+        assert_eq!(
+            registry::rect_of(&format!("dialog:table:{section}:r0:cell:Value")),
+            Some(cell)
+        );
+        assert_eq!(
+            registry::rect_of(&format!("dialog:table:{section}:r0")),
+            registry::rect_of(&format!("dialog:table:sections:{section}:r0"))
+        );
     }
-    assert_eq!(registry::rect_of("dialog:table:second:add"), registry::rect_of("dialog:table:sections:add"));
+    assert_eq!(
+        registry::rect_of("dialog:table:second:add"),
+        registry::rect_of("dialog:table:sections:add")
+    );
     assert!(registry::handle_at("dialog:table:second:add").is_some());
     Grid::select(&ctx, Grid::state_of("second"), "r0", 0, 1);
     draw(vec![]);
@@ -560,7 +741,15 @@ struct PinSheet {
 impl PinSheet {
     fn new(count: usize) -> Self {
         PinSheet {
-            rows: (0..count).map(|i| (format!("PA{i}"), if i.is_multiple_of(2) { "Input" } else { "Output" }.into(), i.is_multiple_of(3))).collect(),
+            rows: (0..count)
+                .map(|i| {
+                    (
+                        format!("PA{i}"),
+                        if i.is_multiple_of(2) { "Input" } else { "Output" }.into(),
+                        i.is_multiple_of(3),
+                    )
+                })
+                .collect(),
             drawn: 0,
         }
     }
@@ -571,7 +760,12 @@ impl GridSource for PinSheet {
         vec![
             GridColumn::new("pin", "Pin", 0.5, CellKind::ReadOnly),
             GridColumn::new("name", "Name", 1.2, CellKind::Text).flex(),
-            GridColumn::new("dir", "Direction", 1.0, CellKind::Choice(vec!["Input".into(), "Output".into(), "Power".into()])),
+            GridColumn::new(
+                "dir",
+                "Direction",
+                1.0,
+                CellKind::Choice(vec!["Input".into(), "Output".into(), "Power".into()]),
+            ),
             GridColumn::new("inv", "Invert", 0.5, CellKind::Check),
         ]
     }
@@ -619,29 +813,33 @@ fn compact_grid_shows_more_rows_and_keeps_editors_and_choices_unclipped() {
             let mut regular = PinSheet::new(200);
             let mut compact = PinSheet::new(200);
             let mut now = 0.0_f64;
-            let mut run_one = |id: &str, density: TableDensity, sheet: &mut PinSheet, events: Vec<Event>, modifiers: Modifiers| {
-                registry::clear_handles();
-                sheet.drawn = 0;
-                now += 1.0;
-                let mut out = GridOutput::default();
-                let mut held = vec![Event::ModifiersChanged(modifiers)];
-                held.extend(events);
-                let input = egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(520.0, 360.0))),
-                    time: Some(now),
-                    events: held,
-                    focused: true,
-                    ..Default::default()
-                };
-                let full = crate::test_support::raw_frame(&ctx, input, |ui| {
-                    crate::scope(ui, |ui| {
-                        egui::ScrollArea::vertical().id_salt(("scroll", id)).max_height(360.0).show(ui, |ui| {
-                            out = Grid::new(id).density(density).show(ui, sheet);
+            let mut run_one =
+                |id: &str, density: TableDensity, sheet: &mut PinSheet, events: Vec<Event>, modifiers: Modifiers| {
+                    registry::clear_handles();
+                    sheet.drawn = 0;
+                    now += 1.0;
+                    let mut out = GridOutput::default();
+                    let mut held = vec![Event::ModifiersChanged(modifiers)];
+                    held.extend(events);
+                    let input = egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(520.0, 360.0))),
+                        time: Some(now),
+                        events: held,
+                        focused: true,
+                        ..Default::default()
+                    };
+                    let full = crate::test_support::raw_frame(&ctx, input, |ui| {
+                        crate::scope(ui, |ui| {
+                            egui::ScrollArea::vertical()
+                                .id_salt(("scroll", id))
+                                .max_height(360.0)
+                                .show(ui, |ui| {
+                                    out = Grid::new(id).density(density).show(ui, sheet);
+                                });
                         });
                     });
-                });
-                (out, full)
-            };
+                    (out, full)
+                };
             run_one("reg_pins", TableDensity::Regular, &mut regular, vec![], Modifiers::NONE);
             let regular_rows = regular.drawn / 4;
             let reg_r0 = registry::rect_of("dialog:table:reg_pins:p0").unwrap();
@@ -653,8 +851,14 @@ fn compact_grid_shows_more_rows_and_keeps_editors_and_choices_unclipped() {
             let cmp_r1 = registry::rect_of("dialog:table:cmp_pins:p1").unwrap();
             assert_eq!(cmp_r0.height(), crate::compact_table_row_height());
             assert_eq!(cmp_r0.bottom(), cmp_r1.top());
-            assert!(compact_rows > regular_rows, "dark={dark} ppp={ppp}: compact ({compact_rows}) must show more rows than regular ({regular_rows})");
-            assert!(registry::rect_of("dialog:table:cmp_pins:p199").is_none(), "off-screen rows stay virtualised");
+            assert!(
+                compact_rows > regular_rows,
+                "dark={dark} ppp={ppp}: compact ({compact_rows}) must show more rows than regular ({regular_rows})"
+            );
+            assert!(
+                registry::rect_of("dialog:table:cmp_pins:p199").is_none(),
+                "off-screen rows stay virtualised"
+            );
 
             // Jump to the last row with Ctrl+End: reveal_row scrolls it into view using compact height.
             let cell = registry::rect_of("grid:cmp_pins:p0:name").unwrap().center();
@@ -664,29 +868,81 @@ fn compact_grid_shows_more_rows_and_keeps_editors_and_choices_unclipped() {
                 &mut compact,
                 vec![
                     Event::PointerMoved(cell),
-                    Event::PointerButton { pos: cell, button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE },
-                    Event::PointerButton { pos: cell, button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE },
+                    Event::PointerButton {
+                        pos: cell,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: Modifiers::NONE,
+                    },
+                    Event::PointerButton {
+                        pos: cell,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: Modifiers::NONE,
+                    },
                 ],
                 Modifiers::NONE,
             );
             run_one("cmp_pins", TableDensity::Compact, &mut compact, vec![], Modifiers::NONE);
             assert_eq!(Grid::selection(&ctx, Grid::state_of("cmp_pins")), Some((0, 0, 1, 1)));
-            run_one("cmp_pins", TableDensity::Compact, &mut compact, key_with(Key::End, COMMAND), COMMAND);
+            run_one(
+                "cmp_pins",
+                TableDensity::Compact,
+                &mut compact,
+                key_with(Key::End, COMMAND),
+                COMMAND,
+            );
             for _ in 0..8 {
                 run_one("cmp_pins", TableDensity::Compact, &mut compact, vec![], Modifiers::NONE);
             }
-            assert_eq!(Grid::selection(&ctx, Grid::state_of("cmp_pins")), Some((199, 199, 3, 3)));
+            assert_eq!(
+                Grid::selection(&ctx, Grid::state_of("cmp_pins")),
+                Some((199, 199, 3, 3))
+            );
             let last = registry::rect_of("dialog:table:cmp_pins:p199").expect("Ctrl+End reveals row 199");
             assert_eq!(last.height(), crate::compact_table_row_height());
-            assert!(last.top() >= 0.0 && last.bottom() <= 360.0, "row 199 scrolled into the 360 pt viewport: {last:?}");
-            assert!(registry::rect_of("dialog:table:cmp_pins:p0").is_none(), "row 0 scrolled out of view");
+            assert!(
+                last.top() >= 0.0 && last.bottom() <= 360.0,
+                "row 199 scrolled into the 360 pt viewport: {last:?}"
+            );
+            assert!(
+                registry::rect_of("dialog:table:cmp_pins:p0").is_none(),
+                "row 0 scrolled out of view"
+            );
 
             // Move left to the Name column (col 1) on row 199, open inline editor, verify no vertical clipping and commit.
-            run_one("cmp_pins", TableDensity::Compact, &mut compact, key_with(Key::ArrowLeft, Modifiers::NONE), Modifiers::NONE);
-            run_one("cmp_pins", TableDensity::Compact, &mut compact, key_with(Key::ArrowLeft, Modifiers::NONE), Modifiers::NONE);
-            assert_eq!(Grid::selection(&ctx, Grid::state_of("cmp_pins")), Some((199, 199, 1, 1)));
-            run_one("cmp_pins", TableDensity::Compact, &mut compact, key_with(Key::F2, Modifiers::NONE), Modifiers::NONE);
-            let (_, edit_out) = run_one("cmp_pins", TableDensity::Compact, &mut compact, vec![Event::Text("MOSI".into())], Modifiers::NONE);
+            run_one(
+                "cmp_pins",
+                TableDensity::Compact,
+                &mut compact,
+                key_with(Key::ArrowLeft, Modifiers::NONE),
+                Modifiers::NONE,
+            );
+            run_one(
+                "cmp_pins",
+                TableDensity::Compact,
+                &mut compact,
+                key_with(Key::ArrowLeft, Modifiers::NONE),
+                Modifiers::NONE,
+            );
+            assert_eq!(
+                Grid::selection(&ctx, Grid::state_of("cmp_pins")),
+                Some((199, 199, 1, 1))
+            );
+            run_one(
+                "cmp_pins",
+                TableDensity::Compact,
+                &mut compact,
+                key_with(Key::F2, Modifiers::NONE),
+                Modifiers::NONE,
+            );
+            let (_, edit_out) = run_one(
+                "cmp_pins",
+                TableDensity::Compact,
+                &mut compact,
+                vec![Event::Text("MOSI".into())],
+                Modifiers::NONE,
+            );
             let edit_rect = registry::rect_of("grid:cmp_pins:p199:name").unwrap();
             assert!(edit_rect.height() <= crate::compact_table_row_height());
             let mosi = edit_out
@@ -703,8 +959,21 @@ fn compact_grid_shows_more_rows_and_keeps_editors_and_choices_unclipped() {
                 "dark={dark} ppp={ppp}: compact editor text clipped: {text_rect:?} vs {:?}",
                 mosi.0
             );
-            let (out, _) = run_one("cmp_pins", TableDensity::Compact, &mut compact, key_with(Key::Enter, Modifiers::NONE), Modifiers::NONE);
-            assert_eq!(out.edits, [Edit::Set { row: RowRef::Existing("p199".into()), col: 1, text: "MOSI".into() }]);
+            let (out, _) = run_one(
+                "cmp_pins",
+                TableDensity::Compact,
+                &mut compact,
+                key_with(Key::Enter, Modifiers::NONE),
+                Modifiers::NONE,
+            );
+            assert_eq!(
+                out.edits,
+                [Edit::Set {
+                    row: RowRef::Existing("p199".into()),
+                    col: 1,
+                    text: "MOSI".into()
+                }]
+            );
         }
     }
 }
@@ -714,8 +983,11 @@ fn embedded_grid_inherits_compact_density_from_its_outer_table() {
     let ctx = crate::test_support::context();
     let mut sheet = Sheet::new(4);
     registry::clear_handles();
-    let input =
-        egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(600.0, 400.0))), focused: true, ..Default::default() };
+    let input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(600.0, 400.0))),
+        focused: true,
+        ..Default::default()
+    };
     crate::test_support::raw_frame(&ctx, input, |ui| {
         crate::scope(ui, |ui| {
             let columns = sheet.columns();

@@ -6,7 +6,10 @@ use crate::{Availability, IconRef, NodeId, Text};
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum ActionRef {
-    Command { id: String, params: Option<serde_json::Value> },
+    Command {
+        id: String,
+        params: Option<serde_json::Value>,
+    },
     Ui(UiAction),
 }
 

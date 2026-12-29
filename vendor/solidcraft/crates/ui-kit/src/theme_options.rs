@@ -20,10 +20,26 @@ pub struct Provider {
 }
 
 pub const PROVIDERS: &[Provider] = &[
-    Provider { id: "blur", availability: || Availability::Available, apply: apply_runtime_setting },
-    Provider { id: "opacity", availability: || Availability::Available, apply: apply_opacity },
-    Provider { id: "tab_colours", availability: || Availability::Available, apply: apply_runtime_setting },
-    Provider { id: "tab_fade_ms", availability: || Availability::Available, apply: apply_runtime_setting },
+    Provider {
+        id: "blur",
+        availability: || Availability::Available,
+        apply: apply_runtime_setting,
+    },
+    Provider {
+        id: "opacity",
+        availability: || Availability::Available,
+        apply: apply_opacity,
+    },
+    Provider {
+        id: "tab_colours",
+        availability: || Availability::Available,
+        apply: apply_runtime_setting,
+    },
+    Provider {
+        id: "tab_fade_ms",
+        availability: || Availability::Available,
+        apply: apply_runtime_setting,
+    },
 ];
 
 /// Hardware/OS state is resolved per app, outside the theme token cache. An unavailable
@@ -31,23 +47,35 @@ pub const PROVIDERS: &[Provider] = &[
 pub fn availability(file: &ThemeFile, id: &str, providers: &[Provider], blur: Availability) -> Availability {
     let mut current = Some(id);
     for _ in 0..=crate::theme_files::MAX_OPTIONS {
-        let Some(id) = current else { return Availability::Available };
+        let Some(id) = current else {
+            return Availability::Available;
+        };
         if let Some(p) = provider(id, providers) {
-            let state = if id == "blur" && (p.availability)() == Availability::Available { blur } else { (p.availability)() };
+            let state = if id == "blur" && (p.availability)() == Availability::Available {
+                blur
+            } else {
+                (p.availability)()
+            };
             if state != Availability::Available {
                 return state;
             }
         } else if standard(id) {
             return Availability::Unsupported;
         }
-        current = file.options.iter().find(|o| o.id == id).and_then(|o| o.parent.as_deref());
+        current = file
+            .options
+            .iter()
+            .find(|o| o.id == id)
+            .and_then(|o| o.parent.as_deref());
     }
     Availability::Unsupported
 }
 
 pub fn blur_radius(file: &ThemeFile, values: &BTreeMap<String, OptionValue>, blur: Availability) -> f32 {
     let definitions = offered(file, PROVIDERS);
-    let Some(def) = definitions.iter().find(|o| o.id == "blur") else { return 0.0 };
+    let Some(def) = definitions.iter().find(|o| o.id == "blur") else {
+        return 0.0;
+    };
     if availability(file, "blur", PROVIDERS, blur) != Availability::Available {
         return 0.0;
     }
@@ -57,7 +85,10 @@ pub fn blur_radius(file: &ThemeFile, values: &BTreeMap<String, OptionValue>, blu
         if values.get(id) != Some(&OptionValue::Bool(true)) {
             return 0.0;
         }
-        parent = definitions.iter().find(|o| o.id == id).and_then(|o| o.parent.as_deref());
+        parent = definitions
+            .iter()
+            .find(|o| o.id == id)
+            .and_then(|o| o.parent.as_deref());
     }
     match values.get("blur") {
         Some(OptionValue::Num(n)) if n.is_finite() && (0.0..=60.0).contains(n) => *n,
@@ -75,7 +106,8 @@ pub fn declares_blur(file: &ThemeFile) -> bool {
 /// and inactive parents cannot enable them, even for a directly supplied theme.
 pub fn tab_settings(file: &ThemeFile, values: &BTreeMap<String, OptionValue>) -> (bool, f32) {
     let offered = offered(file, PROVIDERS);
-    let enabled = offered.iter().any(|o| o.id == "tab_colours") && values.get("tab_colours") == Some(&OptionValue::Bool(true));
+    let enabled =
+        offered.iter().any(|o| o.id == "tab_colours") && values.get("tab_colours") == Some(&OptionValue::Bool(true));
     let duration = if enabled && offered.iter().any(|o| o.id == "tab_fade_ms") {
         match values.get("tab_fade_ms") {
             Some(OptionValue::Num(n)) if n.is_finite() => n.clamp(0.0, 600.0),
@@ -111,7 +143,10 @@ pub fn offered<'a>(file: &'a ThemeFile, providers: &[Provider]) -> Vec<&'a Optio
                 if standard(&def.id) && provider(&def.id, providers).is_none() {
                     return false;
                 }
-                current = def.parent.as_ref().and_then(|id| ordered.iter().find(|o| &o.id == id).copied());
+                current = def
+                    .parent
+                    .as_ref()
+                    .and_then(|id| ordered.iter().find(|o| &o.id == id).copied());
             }
             false
         })

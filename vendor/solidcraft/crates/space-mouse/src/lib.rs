@@ -7,7 +7,14 @@
 //! which send translation and rotation in two reports and their buttons in a third, and homemade
 //! ones, which often send all six axes in one report, sometimes after their buttons. The
 //! descriptor says where each axis and button is.
-#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
+#![deny(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::unimplemented,
+    clippy::todo,
+    clippy::unreachable
+)]
 #![forbid(unsafe_code)]
 
 mod button_set;

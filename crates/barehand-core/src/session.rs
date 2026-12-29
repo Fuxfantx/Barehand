@@ -67,6 +67,9 @@ pub struct SessionMeta {
     /// Last activity, Unix seconds.
     #[serde(default)]
     pub updated: f64,
+    /// Last accepted user input, independent of completion, title and badge changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asked: Option<f64>,
     /// Whether a human opened this session in the GUI (headless transcripts are false).
     pub interactive: bool,
     /// Pinned to the top of its project.
@@ -96,6 +99,7 @@ impl Default for SessionMeta {
             project: None,
             created: now_rfc3339(),
             updated: now,
+            asked: None,
             interactive: true,
             pinned: false,
             archived: false,
@@ -108,12 +112,23 @@ impl Default for SessionMeta {
 }
 
 impl SessionMeta {
+    /// Legacy conversations use their saved activity until the next user message.
+    pub fn asked_at(&self) -> f64 {
+        self.asked.unwrap_or(self.updated)
+    }
+
+    /// Preserve the legacy fallback before recording non-message activity.
+    pub fn touch(&mut self, now: f64) {
+        self.asked.get_or_insert(self.updated);
+        self.updated = now;
+    }
+
     /// The on-disk listing and incremental sidebar updates must agree even on tied timestamps.
     pub fn list_order(&self, other: &Self) -> std::cmp::Ordering {
         other
             .pinned
             .cmp(&self.pinned)
-            .then_with(|| other.updated.total_cmp(&self.updated))
+            .then_with(|| other.asked_at().total_cmp(&self.asked_at()))
             .then_with(|| self.id.cmp(&other.id))
     }
 
@@ -1070,13 +1085,17 @@ pub fn checkpoint_transcript_bytes(files: &SessionFiles, bytes: &[u8]) -> Result
 /// The link is staged under a temporary name and renamed over the old checkpoint, so a failed
 /// link never removes the previous restore point and readers never see a gap with no link.
 pub fn checkpoint_saved_transcript(files: &SessionFiles) -> bool {
+    checkpoint_from(files, &files.transcript())
+}
+
+/// Link an already durable baseline, independently of edits to the working transcript.
+pub fn checkpoint_from(files: &SessionFiles, from: &Path) -> bool {
     let to = files.last_good_transcript();
-    let from = files.transcript();
     let temp = crate::paths::temp_sibling(&to);
-    if let Err(error) = std::fs::hard_link(&from, &temp)
+    if let Err(error) = std::fs::hard_link(from, &temp)
         && (error.kind() != std::io::ErrorKind::NotFound
             || std::fs::create_dir_all(files.state()).is_err()
-            || std::fs::hard_link(&from, &temp).is_err())
+            || std::fs::hard_link(from, &temp).is_err())
     {
         return false;
     }

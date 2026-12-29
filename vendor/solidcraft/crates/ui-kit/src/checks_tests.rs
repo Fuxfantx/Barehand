@@ -59,7 +59,10 @@ fn wrapped_checkbox_keeps_full_label_and_clicks_on_its_last_line() {
         let at = rect.left_bottom() + vec2(Tokens::get().space_24, -2.0);
         frame(&ctx, pointer(at, true), &mut draw);
         frame(&ctx, pointer(at, false), &mut draw);
-        assert_eq!(value, enabled, "a wrapped checkbox preserves native disabled and click behavior");
+        assert_eq!(
+            value, enabled,
+            "a wrapped checkbox preserves native disabled and click behavior"
+        );
     }
 }
 
@@ -139,7 +142,10 @@ fn grid_palette_inline_and_menu_share_every_box_state() {
                         }
                         let pixels = raster(&ctx, shapes, ppp, square, &HashMap::new());
                         if let Some(reference) = &reference {
-                            assert_eq!(pixels, *reference, "{variant}: {state}, on={on}, dark={dark}, ppp={ppp}");
+                            assert_eq!(
+                                pixels, *reference,
+                                "{variant}: {state}, on={on}, dark={dark}, ppp={ppp}"
+                            );
                         } else {
                             reference = Some(pixels);
                         }
@@ -180,7 +186,9 @@ fn checkbox_accessibility_preserves_label_checked_and_mixed_metadata() {
             for event in output.platform_output.events {
                 match event {
                     egui::output::OutputEvent::FocusGained(info) => before = Some(info),
-                    egui::output::OutputEvent::Clicked(info) | egui::output::OutputEvent::ValueChanged(info) => after = Some(info),
+                    egui::output::OutputEvent::Clicked(info) | egui::output::OutputEvent::ValueChanged(info) => {
+                        after = Some(info)
+                    }
                     _ => {}
                 }
             }

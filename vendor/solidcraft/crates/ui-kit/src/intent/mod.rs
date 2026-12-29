@@ -31,11 +31,18 @@ struct Presenter<'a> {
 
 impl Presenter<'_> {
     fn wants_focus(&self, node: &NodeId) -> bool {
-        self.focus_request.as_ref().is_some_and(|(instance, target)| instance == self.instance && target == node)
+        self.focus_request
+            .as_ref()
+            .is_some_and(|(instance, target)| instance == self.instance && target == node)
     }
 
     fn post(&self, node: &NodeId, act: Act, phase: Phase) {
-        if let Err(error) = self.sink.post(Intent { node: node.clone(), instance: self.instance.clone(), act, phase }) {
+        if let Err(error) = self.sink.post(Intent {
+            node: node.clone(),
+            instance: self.instance.clone(),
+            act,
+            phase,
+        }) {
             log::debug!("Desktop intent for {node}: {error}");
         }
     }

@@ -36,7 +36,11 @@ pub fn paint(
     let mut action = None;
     Container::show_central(ui, panel, frame, |ui| {
         ui.add_enabled_ui(enabled, |ui| {
-            let availability = section.tabs.iter().map(|id| (id.clone(), runtime.layout().availability(id))).collect();
+            let availability = section
+                .tabs
+                .iter()
+                .map(|id| (id.clone(), runtime.layout().availability(id)))
+                .collect();
             let Some(active) = presented_tab(section, &availability) else {
                 return runtime.mount_native(host, &ResolvedLayout::default(), &mut EmptyPanelHost, services);
             };
@@ -44,7 +48,10 @@ pub fn paint(
             let layout = runtime.layout();
             let spec = layout.registry().get(&layout.layout().instance(active)?.kind)?;
             let environment = runtime.environment();
-            let tabs = section.tabs.iter().filter(|id| availability.get(*id) == Some(&Availability::Available));
+            let tabs = section
+                .tabs
+                .iter()
+                .filter(|id| availability.get(*id) == Some(&Availability::Available));
             if section.tabs.len() > 1 || section.collapsed || !presentation.actions.is_empty() {
                 ui.horizontal_wrapped(|ui| {
                     if section.tabs.len() > 1 {
@@ -60,13 +67,23 @@ pub fn paint(
                     if section.collapsed {
                         let (id, bounds) = ui.allocate_space(size);
                         let label = solidcraft_ui_text::tr_by_id("ui.panel_host.expand");
-                        let response = ui_kit::panel_host_disclosure(ui, id, bounds, label, true, true, environment.motion == Motion::Reduced);
+                        let response = ui_kit::panel_host_disclosure(
+                            ui,
+                            id,
+                            bounds,
+                            label,
+                            true,
+                            true,
+                            environment.motion == Motion::Reduced,
+                        );
                         if response.clicked() {
                             action = Some(WindowAction::Expand(section.id.clone()));
                         }
                     }
                     for declared in &spec.header_actions {
-                        let Some(entry) = presentation.actions.iter().find(|entry| entry.id == declared.id) else { continue };
+                        let Some(entry) = presentation.actions.iter().find(|entry| entry.id == declared.id) else {
+                            continue;
+                        };
                         let (_, bounds) = ui.allocate_space(size);
                         let id = ui.make_persistent_id((active, &entry.id));
                         let response = ui_kit::panel_host_control(
@@ -88,7 +105,11 @@ pub fn paint(
                         );
                         if let Some(pressed) = entry.pressed {
                             ui.ctx().accesskit_node_builder(response.id, |node| {
-                                node.set_toggled(if pressed { egui::accesskit::Toggled::True } else { egui::accesskit::Toggled::False });
+                                node.set_toggled(if pressed {
+                                    egui::accesskit::Toggled::True
+                                } else {
+                                    egui::accesskit::Toggled::False
+                                });
                             });
                         }
                         if let Some(reason) = &entry.disabled_reason {
@@ -114,7 +135,15 @@ pub fn paint(
                 painted: vec![outer],
                 input: Vec::new(),
             };
-            runtime.mount_native(host, &ResolvedLayout { panels: vec![geometry], ..Default::default() }, &mut NativeContent { ui, content }, services)
+            runtime.mount_native(
+                host,
+                &ResolvedLayout {
+                    panels: vec![geometry],
+                    ..Default::default()
+                },
+                &mut NativeContent { ui, content },
+                services,
+            )
         })
         .inner
     })
@@ -125,7 +154,11 @@ pub fn paint(
 /// A panel window's height besides its body: the row of its actions, when the
 /// panel has any. The system draws the title bar outside the window's content.
 pub fn window_chrome(ctx: &egui::Context, actions: bool) -> f32 {
-    if actions { Tokens::get().form_close_size + ctx.global_style().spacing.item_spacing.y } else { 0.0 }
+    if actions {
+        Tokens::get().form_close_size + ctx.global_style().spacing.item_spacing.y
+    } else {
+        0.0
+    }
 }
 
 /// The window a drag shows before the panel opens in it: the panel's body as
@@ -158,9 +191,12 @@ impl PanelHost for NativeContent<'_> {
     ) -> PanelResult<()> {
         if let Some(body) = geometry.body {
             let rect = egui_rect(body);
-            let mut ui = self.ui.new_child(egui::UiBuilder::new().id_salt(&geometry.instance).max_rect(rect));
+            let mut ui = self
+                .ui
+                .new_child(egui::UiBuilder::new().id_salt(&geometry.instance).max_rect(rect));
             ui.set_clip_rect(ui.clip_rect().intersect(rect));
-            self.content.render(ContentSlot::Body, &mut ui, context, controller, services)?;
+            self.content
+                .render(ContentSlot::Body, &mut ui, context, controller, services)?;
         }
         Ok(())
     }

@@ -26,16 +26,25 @@ impl LogicalRect {
     pub fn validate(self) -> PanelResult<()> {
         self.origin.validate()?;
         self.size.validate()?;
-        if (self.origin.x + self.size.width).abs() > MAX_LOGICAL || (self.origin.y + self.size.height).abs() > MAX_LOGICAL {
+        if (self.origin.x + self.size.width).abs() > MAX_LOGICAL
+            || (self.origin.y + self.size.height).abs() > MAX_LOGICAL
+        {
             return Err(error(Rule::Bounds, "logical rectangle extent out of range"));
         }
         Ok(())
     }
     pub fn contains(self, p: Point) -> bool {
-        p.x >= self.origin.x && p.y >= self.origin.y && p.x <= self.origin.x + self.size.width && p.y <= self.origin.y + self.size.height
+        p.x >= self.origin.x
+            && p.y >= self.origin.y
+            && p.x <= self.origin.x + self.size.width
+            && p.y <= self.origin.y + self.size.height
     }
     pub fn contains_rect(self, other: Self) -> bool {
-        self.contains(other.origin) && self.contains(Point { x: other.origin.x + other.size.width, y: other.origin.y + other.size.height })
+        self.contains(other.origin)
+            && self.contains(Point {
+                x: other.origin.x + other.size.width,
+                y: other.origin.y + other.size.height,
+            })
     }
 }
 
@@ -210,7 +219,8 @@ pub struct ResolvedLayout {
 }
 impl ResolvedLayout {
     pub fn validate(&self) -> PanelResult<()> {
-        if self.panels.len() > MAX_SECTIONS || self.rails.len() > MAX_SECTIONS || self.unpresented.len() > MAX_SECTIONS {
+        if self.panels.len() > MAX_SECTIONS || self.rails.len() > MAX_SECTIONS || self.unpresented.len() > MAX_SECTIONS
+        {
             return Err(error(Rule::CollectionLimit, "resolved layout cap"));
         }
         let mut instances = std::collections::BTreeSet::new();
@@ -231,7 +241,10 @@ impl ResolvedLayout {
         for record in &self.unpresented {
             valid_id(&record.section.0)?;
             if !sections.insert(&record.section) {
-                return Err(error(Rule::ExactlyOnce, "section both presented/unpresented or duplicated"));
+                return Err(error(
+                    Rule::ExactlyOnce,
+                    "section both presented/unpresented or duplicated",
+                ));
             }
         }
         Ok(())
@@ -339,7 +352,11 @@ impl AllocationEnvironment {
             {
                 return Err(error(Rule::Bounds, "invalid intrinsic content measure"));
             }
-            if !measures.insert((&measure.request.instance, measure.request.width.to_bits(), measure.request.chrome_height.to_bits())) {
+            if !measures.insert((
+                &measure.request.instance,
+                measure.request.width.to_bits(),
+                measure.request.chrome_height.to_bits(),
+            )) {
                 return Err(error(Rule::DuplicateId, "duplicate content measure"));
             }
         }
@@ -378,14 +395,26 @@ struct AxisLimit {
 fn distribute(items: &[AxisLimit], available: f32) -> Vec<f32> {
     let mut sizes: Vec<_> = items.iter().map(|item| item.min).collect();
     let mut remaining = (f64::from(available) - sizes.iter().map(|v| f64::from(*v)).sum::<f64>()).max(0.0);
-    let tiers: std::collections::BTreeSet<_> = items.iter().filter(|item| item.preferred.is_some()).map(|item| item.priority).collect();
+    let tiers: std::collections::BTreeSet<_> = items
+        .iter()
+        .filter(|item| item.preferred.is_some())
+        .map(|item| item.priority)
+        .collect();
     for tier in tiers.iter().rev() {
         let requested: f64 = items
             .iter()
             .filter(|item| item.priority == *tier)
-            .map(|item| item.preferred.map_or(0.0, |wanted| f64::from(wanted.clamp(item.min, item.max)) - f64::from(item.min)))
+            .map(|item| {
+                item.preferred.map_or(0.0, |wanted| {
+                    f64::from(wanted.clamp(item.min, item.max)) - f64::from(item.min)
+                })
+            })
             .sum();
-        let factor = if requested > 0.0 { (remaining / requested).min(1.0) } else { 0.0 };
+        let factor = if requested > 0.0 {
+            (remaining / requested).min(1.0)
+        } else {
+            0.0
+        };
         for (item, size) in items.iter().zip(&mut sizes) {
             if item.priority == *tier
                 && let Some(wanted) = item.preferred
@@ -418,7 +447,8 @@ fn distribute(items: &[AxisLimit], available: f32) -> Vec<f32> {
         let mut consumed = 0.0;
         for (item, size) in items.iter().zip(&mut sizes) {
             if item.preferred.is_none() && item.max > *size && item.weight > 0.0 {
-                let increment = (remaining * f64::from(item.weight) / total).min(f64::from(item.max) - f64::from(*size));
+                let increment =
+                    (remaining * f64::from(item.weight) / total).min(f64::from(item.max) - f64::from(*size));
                 let mut next = (f64::from(*size) + increment) as f32;
                 // Round surplus inward: a collection of f32 round-ups must not
                 // advertise a capacity fit which actually crosses its boundary.
@@ -459,13 +489,20 @@ struct AllocationColumn<'a> {
     width: f32,
 }
 
-fn allocation_columns<'a>(layout: &'a Layout, registry: &PanelRegistry, env: &AllocationEnvironment) -> PanelResult<Vec<AllocationColumn<'a>>> {
+fn allocation_columns<'a>(
+    layout: &'a Layout,
+    registry: &PanelRegistry,
+    env: &AllocationEnvironment,
+) -> PanelResult<Vec<AllocationColumn<'a>>> {
     let mut columns = Vec::new();
     let mut limits = Vec::new();
     for zone in [Zone::Left, Zone::Right] {
         for column in layout.columns.iter().filter(|column| column.zone == zone) {
-            let members: Vec<_> =
-                layout.sections.iter().filter(|section| section.column.as_ref() == Some(&column.id) && presented(section, env).is_some()).collect();
+            let members: Vec<_> = layout
+                .sections
+                .iter()
+                .filter(|section| section.column.as_ref() == Some(&column.id) && presented(section, env).is_some())
+                .collect();
             if members.is_empty() {
                 continue;
             }
@@ -477,12 +514,25 @@ fn allocation_columns<'a>(layout: &'a Layout, registry: &PanelRegistry, env: &Al
                 .find(|(lo, hi)| (*lo..=*hi).contains(&column.width))
                 .ok_or_else(|| error(Rule::Bounds, "saved width outside column intervals"))?;
             let preferred = column.width.clamp(min, max);
-            limits.push(AxisLimit { min, max: preferred, weight: (preferred - min).max(0.001), preferred: None, priority: 0 });
-            columns.push(AllocationColumn { column, members, width: 0.0 });
+            limits.push(AxisLimit {
+                min,
+                max: preferred,
+                weight: (preferred - min).max(0.001),
+                preferred: None,
+                priority: 0,
+            });
+            columns.push(AllocationColumn {
+                column,
+                members,
+                width: 0.0,
+            });
         }
     }
     let gaps = env.gap * columns.len().saturating_sub(1) as f32;
-    for (column, width) in columns.iter_mut().zip(distribute(&limits, (env.capacity.size.width - gaps).max(0.0))) {
+    for (column, width) in columns
+        .iter_mut()
+        .zip(distribute(&limits, (env.capacity.size.width - gaps).max(0.0)))
+    {
         column.width = width;
     }
     Ok(columns)
@@ -511,16 +561,41 @@ pub fn allocation_measure_requests(
     Ok(requests)
 }
 
-fn section_height_limit(layout: &Layout, registry: &PanelRegistry, section: &Section, env: &AllocationEnvironment) -> PanelResult<AxisLimit> {
+fn section_height_limit(
+    layout: &Layout,
+    registry: &PanelRegistry,
+    section: &Section,
+    env: &AllocationEnvironment,
+) -> PanelResult<AxisLimit> {
     if section.collapsed {
-        return Ok(AxisLimit { min: env.header_height, max: env.header_height, weight: 0.0, preferred: None, priority: 0 });
+        return Ok(AxisLimit {
+            min: env.header_height,
+            max: env.header_height,
+            weight: 0.0,
+            preferred: None,
+            priority: 0,
+        });
     }
     let (min, max) = tab_bounds(layout, registry, section)?;
-    let free_width = section.size.width.min(env.capacity.size.width).clamp(min.width, max.width);
-    let free_height = section.size.height.min(env.capacity.size.height).clamp(min.height, max.height);
+    let free_width = section
+        .size
+        .width
+        .min(env.capacity.size.width)
+        .clamp(min.width, max.width);
+    let free_height = section
+        .size
+        .height
+        .min(env.capacity.size.height)
+        .clamp(min.height, max.height);
     let inline = (section.location.zone() == Zone::Bottom && section.size.height <= env.inline_max_height)
-        || (matches!(section.location.zone(), Zone::Floating | Zone::Window) && free_height <= env.inline_max_height && free_width >= free_height);
-    let chrome = if inline { env.header_height } else { env.header_height + env.footer_height };
+        || (matches!(section.location.zone(), Zone::Floating | Zone::Window)
+            && free_height <= env.inline_max_height
+            && free_width >= free_height);
+    let chrome = if inline {
+        env.header_height
+    } else {
+        env.header_height + env.footer_height
+    };
     let min = min.height.max(chrome);
     if min > max.height {
         return Err(error(Rule::IncompatibleTabs, "chrome exceeds composite height"));
@@ -529,12 +604,19 @@ fn section_height_limit(layout: &Layout, registry: &PanelRegistry, section: &Sec
         min,
         max: max.height,
         weight: section.weight,
-        preferred: if section.location.zone().side() { section.preferred_extent } else { None },
+        preferred: if section.location.zone().side() {
+            section.preferred_extent
+        } else {
+            None
+        },
         priority: section.extent_priority,
     })
 }
 
-fn measure_for<'a>(env: &'a AllocationEnvironment, request: &ContentMeasureRequest) -> PanelResult<&'a SideContentMeasure> {
+fn measure_for<'a>(
+    env: &'a AllocationEnvironment,
+    request: &ContentMeasureRequest,
+) -> PanelResult<&'a SideContentMeasure> {
     env.content
         .iter()
         .find(|measure| measure.request == *request)
@@ -566,13 +648,19 @@ pub fn effective_allocation_bounds(
 
 /// Closest feasible shared Bottom thickness using proposed presentation bounds.
 /// Both regimes delegate chrome/composite constraints to the same allocator.
-pub fn bottom_resize_height(layout: &Layout, registry: &PanelRegistry, env: &AllocationEnvironment, requested: f32) -> PanelResult<f32> {
+pub fn bottom_resize_height(
+    layout: &Layout,
+    registry: &PanelRegistry,
+    env: &AllocationEnvironment,
+    requested: f32,
+) -> PanelResult<f32> {
     validate(layout, registry)?;
     env.validate()?;
     if !requested.is_finite() {
         return Err(error(Rule::Bounds, "nonfinite Bottom thickness"));
     }
-    let (registered_min, registered_max) = bottom_height_bounds_of(layout, registry, |section| presented(section, env).is_some())?;
+    let (registered_min, registered_max) =
+        bottom_height_bounds_of(layout, registry, |section| presented(section, env).is_some())?;
     let expanded_min = f32::from_bits(env.inline_max_height.to_bits().saturating_add(1));
     // Each admitted height range splits into its inline and expanded part; a gap between ranges is a deadzone.
     let regions: Vec<(f32, f32)> = bottom_height_ranges(layout, registry, |section| presented(section, env).is_some())?
@@ -595,11 +683,9 @@ pub fn bottom_resize_height(layout: &Layout, registry: &PanelRegistry, env: &All
             }
         }
         let mut compatible = true;
-        for section in proposed
-            .sections
-            .iter()
-            .filter(|section| section.location.zone() == Zone::Bottom && !section.collapsed && presented(section, env).is_some())
-        {
+        for section in proposed.sections.iter().filter(|section| {
+            section.location.zone() == Zone::Bottom && !section.collapsed && presented(section, env).is_some()
+        }) {
             match effective_allocation_bounds(&proposed, registry, section, env) {
                 Ok((min, max)) => {
                     low = low.max(min.height);
@@ -616,7 +702,9 @@ pub fn bottom_resize_height(layout: &Layout, registry: &PanelRegistry, env: &All
             continue;
         }
         let next = requested.clamp(low, high);
-        if best.is_none_or(|old| (f64::from(next) - f64::from(requested)).abs() < (f64::from(old) - f64::from(requested)).abs()) {
+        if best.is_none_or(|old| {
+            (f64::from(next) - f64::from(requested)).abs() < (f64::from(old) - f64::from(requested)).abs()
+        }) {
             best = Some(next);
         }
     }
@@ -626,12 +714,19 @@ pub fn bottom_resize_height(layout: &Layout, registry: &PanelRegistry, env: &All
 /// Authoritative allocation for committed presentation and every proposal.
 /// Extent is independent of clipping. Right and Bottom anchor to that extent,
 /// so minima remain nonoverlapping even in an empty/tiny visible capacity.
-pub fn allocate_layout(layout: &Layout, registry: &PanelRegistry, env: &AllocationEnvironment) -> PanelResult<AllocatedGeometry> {
+pub fn allocate_layout(
+    layout: &Layout,
+    registry: &PanelRegistry,
+    env: &AllocationEnvironment,
+) -> PanelResult<AllocatedGeometry> {
     validate(layout, registry)?;
     env.validate()?;
     let columns = allocation_columns(layout, registry, env)?;
-    let bottoms: Vec<_> =
-        layout.sections.iter().filter(|section| section.location.zone() == Zone::Bottom && presented(section, env).is_some()).collect();
+    let bottoms: Vec<_> = layout
+        .sections
+        .iter()
+        .filter(|section| section.location.zone() == Zone::Bottom && presented(section, env).is_some())
+        .collect();
     let mut bottom_height = 0.0_f32;
     let mut bottom_limits = Vec::new();
     for section in &bottoms {
@@ -642,26 +737,48 @@ pub fn allocate_layout(layout: &Layout, registry: &PanelRegistry, env: &Allocati
             min: min.width,
             max: max.width,
             weight: section.weight,
-            preferred: if section.collapsed { None } else { section.preferred_extent },
+            preferred: if section.collapsed {
+                None
+            } else {
+                section.preferred_extent
+            },
             priority: section.extent_priority,
         });
     }
-    let bottom_gap = if bottoms.is_empty() || columns.is_empty() { 0.0 } else { env.gap };
+    let bottom_gap = if bottoms.is_empty() || columns.is_empty() {
+        0.0
+    } else {
+        env.gap
+    };
     let side_available = (env.capacity.size.height - bottom_height - bottom_gap).max(0.0);
-    let widths: Vec<_> = distribute(&bottom_limits, (env.capacity.size.width - env.gap * bottoms.len().saturating_sub(1) as f32).max(0.0));
-    let columns_width =
-        (columns.iter().map(|column| f64::from(column.width)).sum::<f64>() + f64::from(env.gap) * columns.len().saturating_sub(1) as f64) as f32;
-    let bottom_width =
-        (widths.iter().map(|width| f64::from(*width)).sum::<f64>() + f64::from(env.gap) * bottoms.len().saturating_sub(1) as f64) as f32;
-    let mut free_min = Size { width: 0.0, height: 0.0 };
+    let widths: Vec<_> = distribute(
+        &bottom_limits,
+        (env.capacity.size.width - env.gap * bottoms.len().saturating_sub(1) as f32).max(0.0),
+    );
+    let columns_width = (columns.iter().map(|column| f64::from(column.width)).sum::<f64>()
+        + f64::from(env.gap) * columns.len().saturating_sub(1) as f64) as f32;
+    let bottom_width = (widths.iter().map(|width| f64::from(*width)).sum::<f64>()
+        + f64::from(env.gap) * bottoms.len().saturating_sub(1) as f64) as f32;
+    let mut free_min = Size {
+        width: 0.0,
+        height: 0.0,
+    };
     for section in &layout.sections {
         if section.location.zone() == Zone::Floating && presented(section, env).is_some() {
             let (min, _) = tab_bounds(layout, registry, section)?;
             free_min.width = free_min.width.max(min.width);
-            free_min.height = free_min.height.max(section_height_limit(layout, registry, section, env)?.min);
+            free_min.height = free_min
+                .height
+                .max(section_height_limit(layout, registry, section, env)?.min);
         }
     }
-    let extent_width = env.capacity.size.width.max(columns_width).max(bottom_width).max(free_min.width);
+    let extent_width = env
+        .capacity
+        .size
+        .width
+        .max(columns_width)
+        .max(bottom_width)
+        .max(free_min.width);
     let origin_x = env.capacity.origin.x - env.scroll.x.min((extent_width - env.capacity.size.width).max(0.0));
     let mut column_x = Vec::new();
     let mut offsets = [0.0_f64; 2];
@@ -693,8 +810,11 @@ pub fn allocate_layout(layout: &Layout, registry: &PanelRegistry, env: &Allocati
             && limit.preferred.is_none()
             && let Some(instance) = presented(section, env)
         {
-            let request =
-                ContentMeasureRequest { instance: instance.clone(), width: column.width, chrome_height: env.header_height + env.footer_height };
+            let request = ContentMeasureRequest {
+                instance: instance.clone(),
+                width: column.width,
+                chrome_height: env.header_height + env.footer_height,
+            };
             let measure = measure_for(env, &request)?;
             // Without an explicit height, a sole panel follows content or fills the column.
             limit.weight = 1.0;
@@ -705,28 +825,62 @@ pub fn allocate_layout(layout: &Layout, registry: &PanelRegistry, env: &Allocati
         let gaps = env.gap * column.members.len().saturating_sub(1) as f32;
         // A height the user gave a panel counts as needed: a column sized taller than the
         // room below the navigator covers it instead of stopping short of the size.
-        let minimum = limits.iter().map(|limit| limit.preferred.map_or(limit.min, |wanted| wanted.clamp(limit.min, limit.max))).sum::<f32>() + gaps;
+        let minimum = limits
+            .iter()
+            .map(|limit| {
+                limit
+                    .preferred
+                    .map_or(limit.min, |wanted| wanted.clamp(limit.min, limit.max))
+            })
+            .sum::<f32>()
+            + gaps;
         let inset = env
             .keep_clear
             .filter(|keep| *x < keep.origin.x + keep.size.width && *x + column.width > keep.origin.x)
-            .map_or(0.0, |keep| (keep.origin.y + keep.size.height + env.gap - env.capacity.origin.y).max(0.0));
+            .map_or(0.0, |keep| {
+                (keep.origin.y + keep.size.height + env.gap - env.capacity.origin.y).max(0.0)
+            });
         // In a short window the panel needs the height more than the navigator its place.
-        let inset = if side_available - inset >= minimum.max(side_available * 2.0 / 3.0) { inset } else { 0.0 };
+        let inset = if side_available - inset >= minimum.max(side_available * 2.0 / 3.0) {
+            inset
+        } else {
+            0.0
+        };
         let sizes = distribute(&limits, (side_available - inset - gaps).max(0.0));
-        side_height = side_height.max(inset + (sizes.iter().map(|size| f64::from(*size)).sum::<f64>() + f64::from(gaps)) as f32);
+        side_height =
+            side_height.max(inset + (sizes.iter().map(|size| f64::from(*size)).sum::<f64>() + f64::from(gaps)) as f32);
         heights.push(sizes);
         insets.push(inset);
     }
-    let extent = Size { width: extent_width, height: env.capacity.size.height.max(side_height + bottom_height + bottom_gap).max(free_min.height) };
-    if !extent.width.is_finite() || !extent.height.is_finite() || extent.width > MAX_LOGICAL || extent.height > MAX_LOGICAL {
+    let extent = Size {
+        width: extent_width,
+        height: env
+            .capacity
+            .size
+            .height
+            .max(side_height + bottom_height + bottom_gap)
+            .max(free_min.height),
+    };
+    if !extent.width.is_finite()
+        || !extent.height.is_finite()
+        || extent.width > MAX_LOGICAL
+        || extent.height > MAX_LOGICAL
+    {
         return Err(error(Rule::Bounds, "panel scroll extent exceeds bound"));
     }
     let scroll = Point {
         x: env.scroll.x.min((extent.width - env.capacity.size.width).max(0.0)),
         y: env.scroll.y.min((extent.height - env.capacity.size.height).max(0.0)),
     };
-    let origin = Point { x: origin_x, y: env.capacity.origin.y - scroll.y };
-    let mut result = AllocatedGeometry { sections: Vec::new(), extent, scroll };
+    let origin = Point {
+        x: origin_x,
+        y: env.capacity.origin.y - scroll.y,
+    };
+    let mut result = AllocatedGeometry {
+        sections: Vec::new(),
+        extent,
+        scroll,
+    };
     for ((column, sizes), (x, inset)) in columns.iter().zip(heights).zip(column_x.into_iter().zip(insets)) {
         let mut y = f64::from(origin.y) + f64::from(inset);
         for (section, height) in column.members.iter().zip(sizes) {
@@ -746,7 +900,15 @@ pub fn allocate_layout(layout: &Layout, registry: &PanelRegistry, env: &Allocati
             f64::from(origin.x) + f64::from(extent.width) - cursor - f64::from(width)
         }) as f32;
         if let Some(instance) = presented(section, env) {
-            push_allocation(&mut result, section, instance, x, origin.y + extent.height - height, width, height)?;
+            push_allocation(
+                &mut result,
+                section,
+                instance,
+                x,
+                origin.y + extent.height - height,
+                width,
+                height,
+            )?;
         }
         cursor += f64::from(width) + f64::from(env.gap);
     }
@@ -755,20 +917,47 @@ pub fn allocate_layout(layout: &Layout, registry: &PanelRegistry, env: &Allocati
             && let Some(instance) = presented(section, env)
         {
             let (min, max) = tab_bounds(layout, registry, section)?;
-            let width = section.size.width.min(env.capacity.size.width).clamp(min.width, max.width);
+            let width = section
+                .size
+                .width
+                .min(env.capacity.size.width)
+                .clamp(min.width, max.width);
             let height_limit = section_height_limit(layout, registry, section, env)?;
-            let height = section.size.height.min(env.capacity.size.height).clamp(height_limit.min, height_limit.max);
-            let x = origin.x.clamp(env.capacity.origin.x, (env.capacity.origin.x + env.capacity.size.width - width).max(env.capacity.origin.x))
-                - scroll.x;
+            let height = section
+                .size
+                .height
+                .min(env.capacity.size.height)
+                .clamp(height_limit.min, height_limit.max);
+            let x = origin.x.clamp(
+                env.capacity.origin.x,
+                (env.capacity.origin.x + env.capacity.size.width - width).max(env.capacity.origin.x),
+            ) - scroll.x;
             let top = |height: f32| {
-                origin.y.clamp(env.capacity.origin.y, (env.capacity.origin.y + env.capacity.size.height - height).max(env.capacity.origin.y))
+                origin.y.clamp(
+                    env.capacity.origin.y,
+                    (env.capacity.origin.y + env.capacity.size.height - height).max(env.capacity.origin.y),
+                )
             };
-            let y = if section.collapsed && registry.get(&layout.instance(instance)?.kind)?.features.collapse_keeps_bottom {
-                let expanded = Section { collapsed: false, ..section.clone() };
+            let y = if section.collapsed
+                && registry
+                    .get(&layout.instance(instance)?.kind)?
+                    .features
+                    .collapse_keeps_bottom
+            {
+                let expanded = Section {
+                    collapsed: false,
+                    ..section.clone()
+                };
                 let limit = section_height_limit(layout, registry, &expanded, env)?;
-                let full = section.size.height.min(env.capacity.size.height).clamp(limit.min, limit.max);
-                (top(full) + full - height)
-                    .clamp(env.capacity.origin.y, (env.capacity.origin.y + env.capacity.size.height - height).max(env.capacity.origin.y))
+                let full = section
+                    .size
+                    .height
+                    .min(env.capacity.size.height)
+                    .clamp(limit.min, limit.max);
+                (top(full) + full - height).clamp(
+                    env.capacity.origin.y,
+                    (env.capacity.origin.y + env.capacity.size.height - height).max(env.capacity.origin.y),
+                )
             } else {
                 top(height)
             };
@@ -783,9 +972,15 @@ pub fn allocate_layout(layout: &Layout, registry: &PanelRegistry, env: &Allocati
 /// overlaps it without covering the navigator itself, and there is room below.
 fn keep_float_clear(env: &AllocationEnvironment, x: f32, y: f32, width: f32, height: f32) -> f32 {
     let Some(keep) = env.keep_clear else { return y };
-    let card = LogicalRect { origin: Point { x, y }, size: Size { width, height } };
+    let card = LogicalRect {
+        origin: Point { x, y },
+        size: Size { width, height },
+    };
     let on_navigator = env.navigator.is_some_and(|navigator| {
-        let centre = Point { x: navigator.origin.x + navigator.size.width / 2.0, y: navigator.origin.y + navigator.size.height / 2.0 };
+        let centre = Point {
+            x: navigator.origin.x + navigator.size.width / 2.0,
+            y: navigator.origin.y + navigator.size.height / 2.0,
+        };
         card.contains(centre)
     });
     if on_navigator || intersect_rect(card, keep).is_none() {
@@ -805,15 +1000,28 @@ fn push_allocation(
     width: f32,
     height: f32,
 ) -> PanelResult<()> {
-    let outer = LogicalRect { origin: Point { x, y }, size: Size { width, height } };
+    let outer = LogicalRect {
+        origin: Point { x, y },
+        size: Size { width, height },
+    };
     outer.validate()?;
-    result.sections.push(AllocatedSection { section: section.id.clone(), instance: instance.clone(), outer, collapsed: section.collapsed });
+    result.sections.push(AllocatedSection {
+        section: section.id.clone(),
+        instance: instance.clone(),
+        outer,
+        collapsed: section.collapsed,
+    });
     Ok(())
 }
 
 /// Synthetic/reference convenience adapter. Product hosts capture real intrinsic
 /// metrics through allocation_measure_requests, rather than using preferred size.
-pub fn resolve_geometry(service: &LayoutService, capacity: LogicalRect, direction: Direction, chrome: f32) -> PanelResult<ResolvedLayout> {
+pub fn resolve_geometry(
+    service: &LayoutService,
+    capacity: LogicalRect,
+    direction: Direction,
+    chrome: f32,
+) -> PanelResult<ResolvedLayout> {
     if !chrome.is_finite() || chrome <= 0.0 || chrome > 256.0 {
         return Err(error(Rule::Bounds, "invalid shared chrome height"));
     }
@@ -824,7 +1032,10 @@ pub fn resolve_geometry(service: &LayoutService, capacity: LogicalRect, directio
         footer_height: chrome / 2.0,
         gap: 0.0,
         inline_max_height: 0.0,
-        min_viewport: Size { width: 1.0, height: 1.0 },
+        min_viewport: Size {
+            width: 1.0,
+            height: 1.0,
+        },
         scroll: Point { x: 0.0, y: 0.0 },
         available: service
             .layout()
@@ -842,7 +1053,10 @@ pub fn resolve_geometry(service: &LayoutService, capacity: LogicalRect, directio
         let section = service.layout().containing(&request.instance)?;
         env.content.push(SideContentMeasure {
             needed_height: section.size.height.max(request.chrome_height),
-            policy: service.registry().get(&service.layout().instance(&request.instance)?.kind)?.side_height_policy,
+            policy: service
+                .registry()
+                .get(&service.layout().instance(&request.instance)?.kind)?
+                .side_height_policy,
             request,
         });
     }
@@ -854,8 +1068,20 @@ pub fn resolve_geometry(service: &LayoutService, capacity: LogicalRect, directio
             if let SectionLocation::Window { origin, .. } = &section.location
                 && let Some(instance) = presented(section, &env)
             {
-                let height = if section.collapsed { env.header_height } else { section.size.height };
-                push_allocation(&mut allocation, section, instance, origin.x, origin.y, section.size.width, height)?;
+                let height = if section.collapsed {
+                    env.header_height
+                } else {
+                    section.size.height
+                };
+                push_allocation(
+                    &mut allocation,
+                    section,
+                    instance,
+                    origin.x,
+                    origin.y,
+                    section.size.width,
+                    height,
+                )?;
             }
         }
     }
@@ -866,13 +1092,27 @@ pub fn resolve_geometry(service: &LayoutService, capacity: LogicalRect, directio
             None
         } else {
             Some(LogicalRect {
-                origin: Point { x: card.outer.origin.x, y: card.outer.origin.y + chrome / 2.0 },
-                size: Size { width: card.outer.size.width, height: body_height },
+                origin: Point {
+                    x: card.outer.origin.x,
+                    y: card.outer.origin.y + chrome / 2.0,
+                },
+                size: Size {
+                    width: card.outer.size.width,
+                    height: body_height,
+                },
             })
         };
         let zone = service.layout().section(&card.section)?.location.zone();
-        let painted = if zone == Zone::Window { vec![card.outer] } else { intersect_rect(card.outer, capacity).into_iter().collect::<Vec<_>>() };
-        let title_key = service.registry().get(&service.layout().instance(&card.instance)?.kind)?.title_key.clone();
+        let painted = if zone == Zone::Window {
+            vec![card.outer]
+        } else {
+            intersect_rect(card.outer, capacity).into_iter().collect::<Vec<_>>()
+        };
+        let title_key = service
+            .registry()
+            .get(&service.layout().instance(&card.instance)?.kind)?
+            .title_key
+            .clone();
         let input = painted
             .iter()
             .map(|bounds| InputRegion {
@@ -883,14 +1123,26 @@ pub fn resolve_geometry(service: &LayoutService, capacity: LogicalRect, directio
                 accessible_name: title_key.clone(),
             })
             .collect();
-        result.panels.push(ResolvedPanel { instance: card.instance, section: card.section, zone, outer: card.outer, body, painted, input });
+        result.panels.push(ResolvedPanel {
+            instance: card.instance,
+            section: card.section,
+            zone,
+            outer: card.outer,
+            body,
+            painted,
+            input,
+        });
     }
     for section in &service.layout().sections {
         if !result.panels.iter().any(|panel| panel.section == section.id) {
             result.unpresented.push(UnpresentedSection {
                 section: section.id.clone(),
                 reason: if section.location.zone() == Zone::Window {
-                    if service.capabilities().native_windows { UnpresentedReason::Unavailable } else { UnpresentedReason::NativeUnsupported }
+                    if service.capabilities().native_windows {
+                        UnpresentedReason::Unavailable
+                    } else {
+                        UnpresentedReason::NativeUnsupported
+                    }
                 } else {
                     UnpresentedReason::Unavailable
                 },
@@ -912,7 +1164,10 @@ pub fn intersect_rect(a: LogicalRect, b: LogicalRect) -> Option<LogicalRect> {
     if width <= 0.0 || height <= 0.0 {
         return None;
     }
-    Some(LogicalRect { origin: Point { x, y }, size: Size { width, height } })
+    Some(LogicalRect {
+        origin: Point { x, y },
+        size: Size { width, height },
+    })
 }
 
 /// Surfaces child resolves theme tokens. Invalid authored pairs retain raw import
@@ -937,10 +1192,17 @@ impl ContrastOutcome {
         if !requested_alpha.is_finite() || !(0.0..=1.0).contains(&requested_alpha) {
             return Err(error(Rule::Bounds, "invalid requested background alpha"));
         }
-        if let Self::Readable { effective_background_alpha } = self
-            && (!effective_background_alpha.is_finite() || *effective_background_alpha < requested_alpha || *effective_background_alpha > 1.0)
+        if let Self::Readable {
+            effective_background_alpha,
+        } = self
+            && (!effective_background_alpha.is_finite()
+                || *effective_background_alpha < requested_alpha
+                || *effective_background_alpha > 1.0)
         {
-            return Err(error(Rule::Bounds, "resolved background alpha must be finite and only raised"));
+            return Err(error(
+                Rule::Bounds,
+                "resolved background alpha must be finite and only raised",
+            ));
         }
         Ok(())
     }

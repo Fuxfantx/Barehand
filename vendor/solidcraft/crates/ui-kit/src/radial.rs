@@ -85,7 +85,11 @@ fn paint_sector(p: &egui::Painter, center: Pos2, k: usize, fill: Color32, stroke
         mesh.add_triangle(a + 1, a + 2, a + 3);
     }
     p.add(egui::Shape::mesh(mesh));
-    let outline = outer.iter().chain(inner.iter().rev()).map(|p| *p + center.to_vec2()).collect();
+    let outline = outer
+        .iter()
+        .chain(inner.iter().rev())
+        .map(|p| *p + center.to_vec2())
+        .collect();
     p.add(egui::Shape::closed_line(outline, stroke));
 }
 
@@ -106,7 +110,10 @@ pub fn radial_menu(ui: &mut Ui, center: Pos2, items: &[Item], hot: Option<usize>
             center,
             k,
             if lit { accent.soft } else { t.dialog_body },
-            Stroke::new(if lit { 1.6 } else { 1.0 }, if lit { accent.color } else { t.dialog_border }),
+            Stroke::new(
+                if lit { 1.6 } else { 1.0 },
+                if lit { accent.color } else { t.dialog_border },
+            ),
         );
     }
     for (k, item) in items.iter().take(8).enumerate() {
@@ -118,7 +125,10 @@ pub fn radial_menu(ui: &mut Ui, center: Pos2, items: &[Item], hot: Option<usize>
         }
         let a = -FRAC_PI_2 + k as f32 * FRAC_PI_4;
         let at = center + unit(a) * 104.0;
-        let target = Rect::from_center_size(at, vec2(t.space_24 * 2.0 + t.space_12, t.space_24 + t.space_16 + t.space_2));
+        let target = Rect::from_center_size(
+            at,
+            vec2(t.space_24 * 2.0 + t.space_12, t.space_24 + t.space_16 + t.space_2),
+        );
         let response = ui.interact(target, ui.scope_id().with(("radial", k)), Sense::hover());
         solidcraft_ui_registry::publish_target(&format!("radial:{}", item.id), target);
         let ink = if lit { accent.ink } else { t.form_ink };
@@ -131,7 +141,8 @@ pub fn radial_menu(ui: &mut Ui, center: Pos2, items: &[Item], hot: Option<usize>
         );
         let label = solidcraft_ui_text::tr_command(&item.id, &item.label);
         let layout = |scale| {
-            let mut job = egui::text::LayoutJob::simple(label.to_string(), FontId::proportional(t.font_small * scale), ink, 74.0);
+            let mut job =
+                egui::text::LayoutJob::simple(label.to_string(), FontId::proportional(t.font_small * scale), ink, 74.0);
             job.wrap.max_rows = 2;
             painter.layout_job(job)
         };
@@ -144,12 +155,21 @@ pub fn radial_menu(ui: &mut Ui, center: Pos2, items: &[Item], hot: Option<usize>
         }
         painter.galley(at + vec2(-galley.size().x / 2.0, t.space_10), galley, ink);
         response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
-        if lit && ui.input(|i| i.pointer.primary_clicked() && i.pointer.interact_pos().is_some_and(|p| contains(k, p - center))) {
+        if lit
+            && ui.input(|i| {
+                i.pointer.primary_clicked() && i.pointer.interact_pos().is_some_and(|p| contains(k, p - center))
+            })
+        {
             picked = Some(item.clone());
         }
     }
     let p = ui.painter();
-    p.circle(center, INNER - t.space_6, t.dialog_body, Stroke::new(1.0, t.dialog_border));
+    p.circle(
+        center,
+        INNER - t.space_6,
+        t.dialog_body,
+        Stroke::new(1.0, t.dialog_border),
+    );
     if let Some(item) = hot.and_then(|k| items.get(k)) {
         p.text(
             center - vec2(0.0, t.space_6),
@@ -202,7 +222,11 @@ mod tests {
         let output = crate::test_support::raw_frame(&ctx, egui::RawInput::default(), |ui| {
             radial_menu(ui, egui::pos2(300.0, 300.0), &items, None);
         });
-        let first_label = output.shapes.iter().position(|shape| matches!(&shape.shape, egui::Shape::Text(_))).unwrap();
+        let first_label = output
+            .shapes
+            .iter()
+            .position(|shape| matches!(&shape.shape, egui::Shape::Text(_)))
+            .unwrap();
         assert!(output.shapes[first_label + 1..].iter().all(|shape| {
             !matches!(&shape.shape, egui::Shape::Mesh(mesh) if !mesh.vertices.is_empty() && mesh.vertices.iter().all(|v| v.color == Tokens::get().dialog_body))
         }), "later wedges must not paint over the action labels");
@@ -213,7 +237,13 @@ mod tests {
         for k in 0..8 {
             let a = -FRAC_PI_2 + k as f32 * FRAC_PI_4;
             assert!(contains(k, unit(a) * 104.0));
-            for at in [Vec2::ZERO, unit(a) * 200.0, vec2(f32::NAN, 0.0), vec2(f32::INFINITY, 0.0), unit(a + FRAC_PI_4 / 2.0) * 104.0] {
+            for at in [
+                Vec2::ZERO,
+                unit(a) * 200.0,
+                vec2(f32::NAN, 0.0),
+                vec2(f32::INFINITY, 0.0),
+                unit(a + FRAC_PI_4 / 2.0) * 104.0,
+            ] {
                 assert!(!contains(k, at), "sector {k}: {at:?}");
             }
         }
@@ -251,7 +281,10 @@ mod tests {
     #[test]
     fn theme_corner_extremes_keep_radial_geometry_finite_and_clicks_in_their_sectors() {
         for radius in [0, 1, 2, 16, 32] {
-            let _theme = solidcraft_theme::scoped_tokens(Tokens { radius_xl: radius, ..Tokens::dark() });
+            let _theme = solidcraft_theme::scoped_tokens(Tokens {
+                radius_xl: radius,
+                ..Tokens::dark()
+            });
             for k in 0..8 {
                 let (outer, inner) = boundaries(k);
                 assert_eq!(outer.len(), inner.len());

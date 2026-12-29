@@ -2074,15 +2074,19 @@ fn activity_entry(app: &App, source: ActivitySource, now: f64) -> ActivityEntry<
         }
         ActivitySource::Delegate(index) => {
             let delegate = &app.delegates[index];
-            let session = delegate
-                .progress
-                .session_id
-                .as_deref()
+            let parent = delegate.progress.parent_id.as_deref();
+            let session = parent
+                .or(delegate.progress.session_id.as_deref())
                 .and_then(|id| app.sessions.iter().find(|session| session.id == id));
             let (title, target) = if let Some(session) = session {
                 (
                     Cow::Borrowed(session.title.as_str()),
                     ActivityTarget::Session(&session.id),
+                )
+            } else if let Some(parent) = parent {
+                (
+                    Cow::Borrowed(parent),
+                    ActivityTarget::Transcript(&delegate.progress.transcript),
                 )
             } else if !delegate.progress.transcript.is_empty() {
                 (

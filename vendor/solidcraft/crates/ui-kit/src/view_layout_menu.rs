@@ -69,7 +69,12 @@ pub(crate) struct Sections {
 
 pub(crate) fn sections(data: &LayoutMenu) -> Sections {
     let windows = data.windows.len() > 1;
-    Sections { equal: data.visible >= 2, windows, link: data.visible >= 2, detach: data.native && !windows }
+    Sections {
+        equal: data.visible >= 2,
+        windows,
+        link: data.visible >= 2,
+        detach: data.native && !windows,
+    }
 }
 
 pub(crate) fn keep_open(action: &str) -> bool {
@@ -77,7 +82,10 @@ pub(crate) fn keep_open(action: &str) -> bool {
         || action.starts_with("win.bring.")
         || action.starts_with("fill.")
         || action.starts_with("layout.link.")
-        || matches!(action, "layout.single" | "layout.side_by_side" | "layout.stacked" | "layout.large_and_two" | "layout.grid")
+        || matches!(
+            action,
+            "layout.single" | "layout.side_by_side" | "layout.stacked" | "layout.large_and_two" | "layout.grid"
+        )
 }
 
 fn item(id: &str, label: &str, icon: &str) -> crate::Item {
@@ -98,7 +106,11 @@ fn radio(id: &str, label: &str, icon: &str, selected: bool) -> crate::Item {
 pub(crate) fn definition(strip: &TabStrip<'_>, data: &LayoutMenu) -> Vec<crate::Item> {
     let flags = sections(data);
     let mut rows = vec![crate::Item::heading(&data.text.heading)];
-    for row in strip.layout_menu.iter().filter(|row| !row.is_heading() && row.id.starts_with("layout.")) {
+    for row in strip
+        .layout_menu
+        .iter()
+        .filter(|row| !row.is_heading() && row.id.starts_with("layout."))
+    {
         let mut entry = radio(&row.id, tr_label(&row.label), "", row.id == strip.layout_current);
         let layout = row.id.to_owned();
         entry.icon = crate::ItemIcon::paint(move |p, r, opacity| {
@@ -118,9 +130,14 @@ pub(crate) fn definition(strip: &TabStrip<'_>, data: &LayoutMenu) -> Vec<crate::
     rows.push(crate::Item::submenu("layout.fill", &data.text.new_cells, "", fills));
     if flags.windows {
         rows.push(crate::Item::sep());
-        rows.push(crate::Item::heading(&data.text.windows.replace("{design}", &data.design)));
-        for window in
-            data.windows.iter().filter(|window| window.id == data.window).chain(data.windows.iter().filter(|window| window.id != data.window))
+        rows.push(crate::Item::heading(
+            &data.text.windows.replace("{design}", &data.design),
+        ));
+        for window in data
+            .windows
+            .iter()
+            .filter(|window| window.id == data.window)
+            .chain(data.windows.iter().filter(|window| window.id != data.window))
         {
             let mut children = Vec::new();
             if window.id != data.window {
@@ -137,8 +154,12 @@ pub(crate) fn definition(strip: &TabStrip<'_>, data: &LayoutMenu) -> Vec<crate::
                 name.push_str(" · ");
                 name.push_str(display);
             }
-            let mut window_menu =
-                crate::Item::submenu(&format!("layout.window.{}", window.id), &name, crate::icons::window_icon(window.id == data.window), children);
+            let mut window_menu = crate::Item::submenu(
+                &format!("layout.window.{}", window.id),
+                &name,
+                crate::icons::window_icon(window.id == data.window),
+                children,
+            );
             window_menu.tip = Some(name);
             // A current window's child list is informative, but still opens for reading its views.
             window_menu.enabled = !window_menu.children.is_empty();
@@ -147,10 +168,15 @@ pub(crate) fn definition(strip: &TabStrip<'_>, data: &LayoutMenu) -> Vec<crate::
     }
     if flags.link {
         rows.push(crate::Item::sep());
-        let children = [("off", &data.text.off), ("orientation", &data.text.orientation), ("zoom", &data.text.zoom), ("both", &data.text.both)]
-            .into_iter()
-            .map(|(mode, label)| radio(&format!("layout.link.{mode}"), label, "", data.link == mode).on_if(data.can_link))
-            .collect();
+        let children = [
+            ("off", &data.text.off),
+            ("orientation", &data.text.orientation),
+            ("zoom", &data.text.zoom),
+            ("both", &data.text.both),
+        ]
+        .into_iter()
+        .map(|(mode, label)| radio(&format!("layout.link.{mode}"), label, "", data.link == mode).on_if(data.can_link))
+        .collect();
         let current = match data.link.as_str() {
             "orientation" => &data.text.orientation,
             "zoom" => &data.text.zoom,
@@ -174,11 +200,18 @@ pub(crate) fn definition(strip: &TabStrip<'_>, data: &LayoutMenu) -> Vec<crate::
                 let mut entry = item(&format!("win.detach.{}", view.id), &view.name, "");
                 let kind = view.kind.clone();
                 let accent = view.accent;
-                entry.icon = crate::ItemIcon::paint(move |p, r, opacity| paint_view_glyph(p, r, &kind, accent.gamma_multiply(opacity)));
+                entry.icon = crate::ItemIcon::paint(move |p, r, opacity| {
+                    paint_view_glyph(p, r, &kind, accent.gamma_multiply(opacity))
+                });
                 entry
             })
             .collect();
-        rows.push(crate::Item::submenu("layout.detach", &data.text.detach, crate::icons::window_icon(false), children));
+        rows.push(crate::Item::submenu(
+            "layout.detach",
+            &data.text.detach,
+            crate::icons::window_icon(false),
+            children,
+        ));
     }
     rows.push(item("layout.reset_cameras", &data.text.reset, ""));
     let mut clean = item("layout.clean", &data.text.clean, "");
@@ -189,7 +222,9 @@ pub(crate) fn definition(strip: &TabStrip<'_>, data: &LayoutMenu) -> Vec<crate::
     clean.checked = Some(data.clean);
     rows.push(clean);
     rows.push(crate::Item::sep());
-    let saved_icon = crate::ItemIcon::paint(|p, r, opacity| paint_view_glyph(p, r, "tiles", Tokens::get().text_dim.gamma_multiply(opacity)));
+    let saved_icon = crate::ItemIcon::paint(|p, r, opacity| {
+        paint_view_glyph(p, r, "tiles", Tokens::get().text_dim.gamma_multiply(opacity))
+    });
     let mut save = item("layout.save_view", &data.text.save, "");
     save.icon = saved_icon.clone();
     rows.push(save);
@@ -197,7 +232,14 @@ pub(crate) fn definition(strip: &TabStrip<'_>, data: &LayoutMenu) -> Vec<crate::
         let mut children = data
             .saved
             .iter()
-            .map(|name| radio(&format!("layout.saved.{name}"), name, "", data.matching_saved.as_ref() == Some(name)))
+            .map(|name| {
+                radio(
+                    &format!("layout.saved.{name}"),
+                    name,
+                    "",
+                    data.matching_saved.as_ref() == Some(name),
+                )
+            })
             .collect::<Vec<_>>();
         children.push(crate::Item::sep());
         children.push(item("layout.manage", &data.text.manage, ""));

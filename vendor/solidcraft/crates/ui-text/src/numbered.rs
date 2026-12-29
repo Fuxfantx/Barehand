@@ -78,7 +78,11 @@ impl Msg {
     pub fn of(id: &str) -> Option<Self> {
         let english = crate::english();
         let place = english.ids().binary_search(&id).ok()?;
-        Some(Self { place: u32::try_from(place).ok()?, ids: english.ids_fingerprint(), id: "" })
+        Some(Self {
+            place: u32::try_from(place).ok()?,
+            ids: english.ids_fingerprint(),
+            id: "",
+        })
     }
 
     /// The message in this thread's language (English where the language lacks it).
@@ -191,7 +195,10 @@ mod tests {
     fn a_fingerprint_tells_lists_of_ids_apart() {
         // `msg!` computes the same one (crates/ui-text-macros, the same test).
         assert_eq!(fingerprint(["ui.cancel", "ui.file"]), FINGERPRINT);
-        assert_ne!(fingerprint(["ui.cancel", "ui.file"]), fingerprint(["ui.cancel", "ui.files"]));
+        assert_ne!(
+            fingerprint(["ui.cancel", "ui.file"]),
+            fingerprint(["ui.cancel", "ui.files"])
+        );
         // Where one id ends and the next begins counts.
         assert_ne!(fingerprint(["ab", "c"]), fingerprint(["a", "bc"]));
         assert_ne!(fingerprint([]), fingerprint([""]));
@@ -214,7 +221,13 @@ mod tests {
         // A place beyond the table, and a message counted in another list of ids.
         assert_eq!(lookup(table, Msg::checked(4, fingerprint(IDS), "")), None);
         assert_eq!(lookup(table, Msg::checked(0, fingerprint(["ui.cancel"]), "")), None);
-        assert_eq!(lookup(leak(encode(&[], |_| None).unwrap()), Msg::checked(0, fingerprint([]), "")), None);
+        assert_eq!(
+            lookup(
+                leak(encode(&[], |_| None).unwrap()),
+                Msg::checked(0, fingerprint([]), "")
+            ),
+            None
+        );
     }
 
     /// A table that is cut short, or is not a table, gives nothing and never panics.

@@ -795,7 +795,10 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    #[allow(unsafe_code, reason = "wait on the test child's process handles so PID reuse cannot fake survival")]
+    #[allow(
+        unsafe_code,
+        reason = "wait on the test child's process handles so PID reuse cannot fake survival"
+    )]
     fn cleanup_kills_pipe_holding_descendant_after_root_exit() {
         use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0, WAIT_TIMEOUT};
         use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};

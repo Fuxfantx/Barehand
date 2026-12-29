@@ -13,7 +13,10 @@ use std::cell::Cell;
 mod accent;
 mod palettes;
 
-pub use accent::{AccentRecipe, Reach, describe as describe_accent, keep_off_error, max_chroma, oklch, solve as solve_accent, to_oklch};
+pub use accent::{
+    AccentRecipe, Reach, describe as describe_accent, keep_off_error, max_chroma, oklch, solve as solve_accent,
+    to_oklch,
+};
 pub use palettes::icon_strokes;
 
 use egui::{Color32, Stroke};
@@ -111,7 +114,11 @@ pub struct Surfaces {
 
 impl Surfaces {
     pub fn of(t: Tokens) -> Self {
-        Self { panel: t.panel, top: t.viewport_top, bottom: t.viewport_bottom }
+        Self {
+            panel: t.panel,
+            top: t.viewport_top,
+            bottom: t.viewport_bottom,
+        }
     }
 
     pub fn apply(self, t: &mut Tokens) {
@@ -162,7 +169,11 @@ fn oklab_blend(from: Color32, to: Color32, fraction: f32) -> Color32 {
     let s = (light - 0.0894841775 * a - 1.2914855480 * b).powi(3);
     let encode = |linear: f64| {
         let linear = linear.clamp(0.0, 1.0);
-        let srgb = if linear <= 0.0031308 { 12.92 * linear } else { 1.055 * linear.powf(1.0 / 2.4) - 0.055 };
+        let srgb = if linear <= 0.0031308 {
+            12.92 * linear
+        } else {
+            1.055 * linear.powf(1.0 / 2.4) - 0.055
+        };
         (srgb * 255.0).round() as u8
     };
     Color32::from_rgba_unmultiplied(
@@ -231,8 +242,19 @@ pub struct Bevel {
 
 impl Bevel {
     /// Draw inside existing geometry; no extra input targets or layout allocation.
-    pub fn paint(self, painter: &egui::Painter, rect: egui::Rect, radius: impl Into<egui::CornerRadius>, recessed: bool, enabled: bool) {
-        if !rect.is_finite() || self.width <= 0.0 || !self.width.is_finite() || rect.width().min(rect.height()) <= self.width * 4.0 {
+    pub fn paint(
+        self,
+        painter: &egui::Painter,
+        rect: egui::Rect,
+        radius: impl Into<egui::CornerRadius>,
+        recessed: bool,
+        enabled: bool,
+    ) {
+        if !rect.is_finite()
+            || self.width <= 0.0
+            || !self.width.is_finite()
+            || rect.width().min(rect.height()) <= self.width * 4.0
+        {
             return;
         }
         let radius = radius.into();
@@ -247,7 +269,10 @@ impl Bevel {
             let mut rounding: egui::epaint::CornerRadiusF32 = radius.into();
             rounding -= inset;
             let mut path = Vec::new();
-            egui::epaint::tessellator::path::rounded_rectangle(&mut path, egui::epaint::RoundedRect::new(edge, rounding));
+            egui::epaint::tessellator::path::rounded_rectangle(
+                &mut path,
+                egui::epaint::RoundedRect::new(edge, rounding),
+            );
             if let Some(first) = path.first().copied() {
                 path.push(first);
             }
@@ -298,12 +323,22 @@ impl Borders {
 impl Tokens {
     /// Bevel themes use the editable surface colour independently of button faces.
     pub fn input_fill(&self) -> Color32 {
-        if self.borders.bevel.is_some() { self.field } else { self.control_fill }
+        if self.borders.bevel.is_some() {
+            self.field
+        } else {
+            self.control_fill
+        }
     }
 
     pub fn input_bevel(&self, ui: &egui::Ui, response: &egui::Response) {
         if let Some(bevel) = self.borders.bevel {
-            bevel.paint(ui.painter(), response.rect.shrink(1.0), self.control_radius, true, response.enabled());
+            bevel.paint(
+                ui.painter(),
+                response.rect.shrink(1.0),
+                self.control_radius,
+                true,
+                response.enabled(),
+            );
         }
     }
 
@@ -312,12 +347,25 @@ impl Tokens {
     }
 
     /// Compound controls supply the same corner geometry as their selected fill.
-    pub fn button_bevel_with_radius(&self, ui: &egui::Ui, response: &egui::Response, selected: bool, radius: impl Into<egui::CornerRadius>) {
+    pub fn button_bevel_with_radius(
+        &self,
+        ui: &egui::Ui,
+        response: &egui::Response,
+        selected: bool,
+        radius: impl Into<egui::CornerRadius>,
+    ) {
         if let Some(bevel) = self.borders.bevel {
             let pressed = response.enabled()
                 && (response.is_pointer_button_down_on()
-                    || (response.has_focus() && ui.input(|i| i.key_down(egui::Key::Space) || i.key_down(egui::Key::Enter))));
-            bevel.paint(ui.painter(), response.rect, radius, selected || pressed, response.enabled());
+                    || (response.has_focus()
+                        && ui.input(|i| i.key_down(egui::Key::Space) || i.key_down(egui::Key::Enter))));
+            bevel.paint(
+                ui.painter(),
+                response.rect,
+                radius,
+                selected || pressed,
+                response.enabled(),
+            );
         }
     }
 
@@ -332,12 +380,20 @@ impl Tokens {
         if stroke.width <= 0.0 || path.iter().any(|p| !p.is_finite()) {
             return;
         }
-        let length: f32 = path.windows(2).map(|pair| pair.first().zip(pair.get(1)).map_or(0.0, |(a, b)| a.distance(*b))).sum();
+        let length: f32 = path
+            .windows(2)
+            .map(|pair| pair.first().zip(pair.get(1)).map_or(0.0, |(a, b)| a.distance(*b)))
+            .sum();
         if !length.is_finite() {
             return;
         }
         let spacing = (stroke.width * 3.0).max(3.0).max(length / 4096.0);
-        painter.extend(egui::Shape::dotted_line(path, stroke.color, spacing, stroke.width * 0.5));
+        painter.extend(egui::Shape::dotted_line(
+            path,
+            stroke.color,
+            spacing,
+            stroke.width * 0.5,
+        ));
     }
 
     pub fn secondary_line(&self, painter: &egui::Painter, points: [egui::Pos2; 2], color: Color32) {
@@ -349,20 +405,45 @@ impl Tokens {
         }
     }
 
-    pub fn secondary_hline(&self, painter: &egui::Painter, range: impl Into<egui::emath::Rangef>, y: f32, color: Color32) {
+    pub fn secondary_hline(
+        &self,
+        painter: &egui::Painter,
+        range: impl Into<egui::emath::Rangef>,
+        y: f32,
+        color: Color32,
+    ) {
         let range = range.into();
         self.secondary_line(painter, [egui::pos2(range.min, y), egui::pos2(range.max, y)], color);
     }
 
-    pub fn secondary_vline(&self, painter: &egui::Painter, x: f32, range: impl Into<egui::emath::Rangef>, color: Color32) {
+    pub fn secondary_vline(
+        &self,
+        painter: &egui::Painter,
+        x: f32,
+        range: impl Into<egui::emath::Rangef>,
+        color: Color32,
+    ) {
         let range = range.into();
         self.secondary_line(painter, [egui::pos2(x, range.min), egui::pos2(x, range.max)], color);
     }
 
     /// Enclosures stay solid independently of the section-divider pattern.
-    pub fn container_rect(&self, painter: &egui::Painter, rect: egui::Rect, radius: impl Into<egui::CornerRadius>, fill: Color32, color: Color32) {
+    pub fn container_rect(
+        &self,
+        painter: &egui::Painter,
+        rect: egui::Rect,
+        radius: impl Into<egui::CornerRadius>,
+        fill: Color32,
+        color: Color32,
+    ) {
         let radius = radius.into();
-        painter.rect(rect, radius, fill, self.container_border(color), egui::StrokeKind::Inside);
+        painter.rect(
+            rect,
+            radius,
+            fill,
+            self.container_border(color),
+            egui::StrokeKind::Inside,
+        );
         if let Some(bevel) = self.borders.bevel {
             bevel.paint(painter, rect, radius, false, true);
         }
@@ -415,8 +496,16 @@ pub fn parse_accent(s: &str) -> Option<Color32> {
 pub fn file_view_from_theme(t: &mut Tokens, dark: bool, set: impl Fn(&str) -> bool) {
     let fallback = t.text;
     let best = |inks: &[Color32], fills: &[Color32]| {
-        let worst = |ink: Color32| fills.iter().map(|f| contrast_ratio(ink, *f)).fold(f64::INFINITY, f64::min);
-        inks.iter().copied().max_by(|a, b| worst(*a).total_cmp(&worst(*b))).unwrap_or(fallback)
+        let worst = |ink: Color32| {
+            fills
+                .iter()
+                .map(|f| contrast_ratio(ink, *f))
+                .fold(f64::INFINITY, f64::min)
+        };
+        inks.iter()
+            .copied()
+            .max_by(|a, b| worst(*a).total_cmp(&worst(*b)))
+            .unwrap_or(fallback)
     };
     if !set("file_background") {
         t.file_background = t.panel;
@@ -466,7 +555,11 @@ pub fn file_view_from_theme(t: &mut Tokens, dark: bool, set: impl Fn(&str) -> bo
     if !set("file_dim") {
         // Dim where dim text still reads on the page and the cards, else the plain text colour.
         let on = [t.file_surface, t.file_background];
-        t.file_dim = if on.iter().all(|f| contrast_ratio(t.text_dim, *f) >= 4.5) { t.text_dim } else { best(&[t.text, t.form_ink], &on) };
+        t.file_dim = if on.iter().all(|f| contrast_ratio(t.text_dim, *f) >= 4.5) {
+            t.text_dim
+        } else {
+            best(&[t.text, t.form_ink], &on)
+        };
     }
 }
 
@@ -486,7 +579,10 @@ pub fn scoped_tokens(tokens: Tokens) -> impl Drop {
         }
     }
     let restore = Restore(CUSTOM.get());
-    set_custom(Some(Custom { dark: is_dark(), tokens }));
+    set_custom(Some(Custom {
+        dark: is_dark(),
+        tokens,
+    }));
     restore
 }
 
@@ -506,7 +602,10 @@ pub fn scoped_panel_tokens(tokens: Tokens) -> impl Drop {
             PANEL_TOKENS.set(self.previous);
         }
     }
-    Restore { previous: PANEL_TOKENS.replace(Some(tokens)), _thread: std::marker::PhantomData }
+    Restore {
+        previous: PANEL_TOKENS.replace(Some(tokens)),
+        _thread: std::marker::PhantomData,
+    }
 }
 
 /// A tab's selection colours. This is deliberately separate from the global widget style:
@@ -540,7 +639,15 @@ pub enum AccentRamp {
 }
 
 impl AccentRamp {
-    pub const ALL: [Self; 7] = [Self::Main, Self::Sketch, Self::Surface, Self::Mesh, Self::Form, Self::Sheet, Self::Render];
+    pub const ALL: [Self; 7] = [
+        Self::Main,
+        Self::Sketch,
+        Self::Surface,
+        Self::Mesh,
+        Self::Form,
+        Self::Sheet,
+        Self::Render,
+    ];
 
     /// The ramp's fill, ink and tint in `t`, before [`TabAccent::for_ramp`] protects the ink's contrast.
     fn slots(self, t: &Tokens) -> (Color32, Color32, Color32) {
@@ -669,8 +776,16 @@ pub fn panel_readable_inks(mut tokens: Tokens, fills: &[Color32]) -> Tokens {
     };
     let passes = |ink: Color32| fills.iter().all(|fill| contrast_ratio(ink, *fill) >= 4.5);
     // The nearer pole first; fills of different lightness may need the other one.
-    let (pole, other) = if panel_luminance(first) < 0.18 { (Color32::WHITE, Color32::BLACK) } else { (Color32::BLACK, Color32::WHITE) };
-    let primary = if tokens.text.a() == 255 && passes(tokens.text) { tokens.text } else { pole };
+    let (pole, other) = if panel_luminance(first) < 0.18 {
+        (Color32::WHITE, Color32::BLACK)
+    } else {
+        (Color32::BLACK, Color32::WHITE)
+    };
+    let primary = if tokens.text.a() == 255 && passes(tokens.text) {
+        tokens.text
+    } else {
+        pole
+    };
     let lift = |ink: Color32| -> Color32 {
         if ink.a() != 255 || passes(ink) {
             return ink;
@@ -680,7 +795,11 @@ pub fn panel_readable_inks(mut tokens: Tokens, fills: &[Color32]) -> Tokens {
         for target in [primary, pole, other] {
             for step in 1..=64_u16 {
                 let mix = |a: u8, b: u8| ((u16::from(a) * (64 - step) + u16::from(b) * step + 32) / 64) as u8;
-                let candidate = Color32::from_rgb(mix(ink.r(), target.r()), mix(ink.g(), target.g()), mix(ink.b(), target.b()));
+                let candidate = Color32::from_rgb(
+                    mix(ink.r(), target.r()),
+                    mix(ink.g(), target.g()),
+                    mix(ink.b(), target.b()),
+                );
                 if passes(candidate) {
                     return candidate;
                 }
@@ -700,7 +819,10 @@ pub fn panel_readable_inks(mut tokens: Tokens, fills: &[Color32]) -> Tokens {
 /// canonical inks. None reports an authored pair that fails at full opacity.
 pub fn panel_surface_fill(fill: Color32, tokens: &Tokens, requested: f32) -> Option<Color32> {
     let [r, g, b, _] = fill.to_srgba_unmultiplied();
-    if !requested.is_finite() || !(0.0..=1.0).contains(&requested) || !panel_surface_readable(Color32::from_rgb(r, g, b), tokens) {
+    if !requested.is_finite()
+        || !(0.0..=1.0).contains(&requested)
+        || !panel_surface_readable(Color32::from_rgb(r, g, b), tokens)
+    {
         return None;
     }
     // Each candidate is the renderer's exact quantized fill. Round upward so
@@ -723,7 +845,15 @@ pub fn panel_surface_readable(fill: Color32, tokens: &Tokens) -> bool {
     let (low, _) = panel_composite_bounds(fill, Color32::BLACK);
     let (_, high) = panel_composite_bounds(fill, Color32::WHITE);
     let (background_low, background_high) = (panel_luminance(low), panel_luminance(high));
-    [tokens.text, tokens.text_dim, tokens.form_ink, tokens.form_dim, tokens.dialog_label].into_iter().all(|ink| {
+    [
+        tokens.text,
+        tokens.text_dim,
+        tokens.form_ink,
+        tokens.form_dim,
+        tokens.dialog_label,
+    ]
+    .into_iter()
+    .all(|ink| {
         // RGBA inks remain authored. Conservative intervals include every possible
         // composited text luminance, including an interior contrast minimum.
         let ink_low = panel_luminance(panel_composite_bounds(ink, low).0);
@@ -761,7 +891,10 @@ pub fn panel_composite_bounds(source: Color32, background: Color32) -> (Color32,
         let gamma_high = high_source + background * remain;
         let linear_low = encode(decode(low_source / 255.0) + decode(background / 255.0) * remain) * 255.0;
         let linear_high = encode(decode(high_source / 255.0) + decode(background / 255.0) * remain) * 255.0;
-        (gamma_low.min(linear_low).floor().clamp(0.0, 255.0) as u8, gamma_high.max(linear_high).ceil().clamp(0.0, 255.0) as u8)
+        (
+            gamma_low.min(linear_low).floor().clamp(0.0, 255.0) as u8,
+            gamma_high.max(linear_high).ceil().clamp(0.0, 255.0) as u8,
+        )
     };
     let (r0, r1) = channel(source.r(), background.r());
     let (g0, g1) = channel(source.g(), background.g());
@@ -773,7 +906,8 @@ fn readable_fill(fill: Color32, inks: &[Color32], scale: f32) -> Color32 {
     let readable = |candidate| {
         [Color32::BLACK, Color32::WHITE].iter().all(|background| {
             let ground = composite(candidate, *background);
-            inks.iter().all(|ink| contrast_ratio(composite(*ink, ground), ground) >= 4.5)
+            inks.iter()
+                .all(|ink| contrast_ratio(composite(*ink, ground), ground) >= 4.5)
         })
     };
     // A sampled/retargeted colour that already reads must stay bit-exact, including alpha.
@@ -826,18 +960,26 @@ impl TabAccent {
     }
 
     pub fn current(ctx: &egui::Context) -> Self {
-        ctx.data(|d| d.get_temp::<Self>(egui::Id::unique("sc_tab_accent"))).unwrap_or_else(|| Self::for_ramp(&Tokens::get(), AccentRamp::Main))
+        ctx.data(|d| d.get_temp::<Self>(egui::Id::unique("sc_tab_accent")))
+            .unwrap_or_else(|| Self::for_ramp(&Tokens::get(), AccentRamp::Main))
     }
 
     pub fn current_icon_accent(ctx: &egui::Context) -> Option<&'static str> {
-        ctx.data(|d| d.get_temp::<Option<&'static str>>(egui::Id::unique("sc_tab_icon_accent"))).flatten()
+        ctx.data(|d| d.get_temp::<Option<&'static str>>(egui::Id::unique("sc_tab_icon_accent")))
+            .flatten()
     }
 
     /// Store this frame's accent in `ctx` ([`TabAccent::current`]) with the icon accent of the
     /// surface it accents ([`TabAccent::current_icon_accent`]). `focus` is the ramp a focused
     /// numeric editor takes instead of this accent (the host's open editing mode, if it has one),
     /// `tool_active` whether a tool or dialog is open; both only steer focus painting.
-    pub fn set_current(self, icon_accent: Option<&'static str>, focus: Option<AccentRamp>, tool_active: bool, ctx: &egui::Context) {
+    pub fn set_current(
+        self,
+        icon_accent: Option<&'static str>,
+        focus: Option<AccentRamp>,
+        tool_active: bool,
+        ctx: &egui::Context,
+    ) {
         ctx.data_mut(|d| {
             d.insert_temp(egui::Id::unique("sc_tab_accent"), self);
             d.insert_temp(egui::Id::unique("sc_tab_icon_accent"), icon_accent);
@@ -848,27 +990,45 @@ impl TabAccent {
 
     /// Paint only the focused numeric editor, without changing sibling buttons or checkboxes.
     pub fn number_focus(ui: &egui::Ui, response: &egui::Response) {
-        let active = ui.ctx().data(|d| d.get_temp::<bool>(egui::Id::unique("sc_tool_accent"))).unwrap_or(false);
+        let active = ui
+            .ctx()
+            .data(|d| d.get_temp::<bool>(egui::Id::unique("sc_tool_accent")))
+            .unwrap_or(false);
         let t = Tokens::get();
         let color = Self::number_accent_color(ui);
         if active && response.has_focus() && color != t.accent {
-            ui.painter().rect_stroke(response.rect, t.radius_sm, Stroke::new(1.0, color), egui::StrokeKind::Inside);
+            ui.painter().rect_stroke(
+                response.rect,
+                t.radius_sm,
+                Stroke::new(1.0, color),
+                egui::StrokeKind::Inside,
+            );
         }
     }
 
     /// The numeric field focus ink, for controls that own their entire border.
     pub fn number_focus_color(ui: &egui::Ui) -> Color32 {
-        let active = ui.ctx().data(|d| d.get_temp::<bool>(egui::Id::unique("sc_tool_accent"))).unwrap_or(false);
+        let active = ui
+            .ctx()
+            .data(|d| d.get_temp::<bool>(egui::Id::unique("sc_tool_accent")))
+            .unwrap_or(false);
         if !active {
             return ui.visuals().selection.stroke.color;
         }
         let color = Self::number_accent_color(ui);
-        if color == Tokens::get().accent { ui.visuals().selection.stroke.color } else { color }
+        if color == Tokens::get().accent {
+            ui.visuals().selection.stroke.color
+        } else {
+            color
+        }
     }
 
     fn number_accent_color(ui: &egui::Ui) -> Color32 {
         let t = Tokens::get();
-        let focus = ui.ctx().data(|d| d.get_temp::<Option<AccentRamp>>(egui::Id::unique("sc_focus_ramp"))).flatten();
+        let focus = ui
+            .ctx()
+            .data(|d| d.get_temp::<Option<AccentRamp>>(egui::Id::unique("sc_focus_ramp")))
+            .flatten();
         match focus {
             Some(ramp) => Self::for_ramp(&t, ramp).color,
             None => Self::current(ui.ctx()).color,
@@ -899,7 +1059,11 @@ pub struct ViewBackground {
 impl ViewBackground {
     /// One colour over the whole view.
     pub fn flat(colour: [u8; 3]) -> Self {
-        Self { top: colour, middle: None, bottom: colour }
+        Self {
+            top: colour,
+            middle: None,
+            bottom: colour,
+        }
     }
 }
 
@@ -916,7 +1080,9 @@ pub fn set_published(published: Option<PublishedTab>) {
 /// Whether the published theme opts into per-tab surfaces. Render's unauthored preview uses
 /// this cached policy; it must retain its existing scene backplate when the option is absent/off.
 pub fn tab_surfaces_enabled() -> bool {
-    PUBLISHED.get().is_some_and(|p| p.environment == Environment::current() && p.tab_surfaces)
+    PUBLISHED
+        .get()
+        .is_some_and(|p| p.environment == Environment::current() && p.tab_surfaces)
 }
 
 /// A kind of line on a drawing sheet that has its own screen colour (#18989): its place in
@@ -937,7 +1103,13 @@ pub enum PaperLine {
 
 impl PaperLine {
     /// Every kind, in the order of the sets.
-    pub const ALL: [PaperLine; 5] = [PaperLine::Hidden, PaperLine::Centre, PaperLine::Dimension, PaperLine::DimensionText, PaperLine::Note];
+    pub const ALL: [PaperLine; 5] = [
+        PaperLine::Hidden,
+        PaperLine::Centre,
+        PaperLine::Dimension,
+        PaperLine::DimensionText,
+        PaperLine::Note,
+    ];
 
     /// Its place in a set ([`Tokens::paper_lines`]).
     pub const fn index(self) -> usize {
@@ -966,7 +1138,12 @@ pub enum ColorVision {
 }
 
 impl ColorVision {
-    pub const ALL: [ColorVision; 4] = [ColorVision::Off, ColorVision::Protan, ColorVision::Deutan, ColorVision::Tritan];
+    pub const ALL: [ColorVision; 4] = [
+        ColorVision::Off,
+        ColorVision::Protan,
+        ColorVision::Deutan,
+        ColorVision::Tritan,
+    ];
 
     /// The saved value (`ui.prefs` `color_vision`).
     pub fn id(self) -> &'static str {
@@ -1498,7 +1675,12 @@ impl Tokens {
 
     /// Subtle shell elevation, derived from the semantic application-bar colour.
     pub fn shell_shadow(self) -> egui::Shadow {
-        egui::Shadow { offset: [0, self.space_2 as i8], blur: self.space_8 as u8, spread: 0, color: self.app_bar.gamma_multiply(0.18) }
+        egui::Shadow {
+            offset: [0, self.space_2 as i8],
+            blur: self.space_8 as u8,
+            spread: 0,
+            color: self.app_bar.gamma_multiply(0.18),
+        }
     }
 
     /// The X, Y and Z axis colours, in that order.
@@ -1552,11 +1734,17 @@ impl Tokens {
         if let Some(published) = PUBLISHED.get().filter(|p| p.environment == Environment::current()) {
             return published.view;
         }
-        Tokens::viewport_own(vision()).unwrap_or_else(|| Tokens::themed(is_dark(), vision())).with_background(viewport_background())
+        Tokens::viewport_own(vision())
+            .unwrap_or_else(|| Tokens::themed(is_dark(), vision()))
+            .with_background(viewport_background())
     }
 
     pub fn protect_tab_panel(&mut self) {
-        self.panel = readable_fill(self.panel, &[self.text, self.text_dim, self.form_ink, self.dialog_label], 1.0);
+        self.panel = readable_fill(
+            self.panel,
+            &[self.text, self.text_dim, self.form_ink, self.dialog_label],
+            1.0,
+        );
     }
 
     /// Scale only floating surface fill alpha, preserving full-opacity tokens exactly.
@@ -1567,7 +1755,13 @@ impl Tokens {
         }
         let scale = percent.clamp(40.0, 100.0) / 100.0;
         let body_inks = [self.text, self.form_ink, self.dialog_label];
-        let all_inks = [self.text, self.form_ink, self.dialog_label, self.text_dim, self.form_dim];
+        let all_inks = [
+            self.text,
+            self.form_ink,
+            self.dialog_label,
+            self.text_dim,
+            self.form_dim,
+        ];
         for fill in [
             &mut self.panel,
             &mut self.panel_header,
@@ -1581,7 +1775,11 @@ impl Tokens {
             let protected = readable_fill(*fill, &all_inks, scale);
             // Some authored dim inks cannot meet the target without an opaque fill.
             // Keep the existing primary-text floor in that case so opacity still works.
-            *fill = if protected.a() < 255 { protected } else { readable_fill(*fill, &body_inks, scale) };
+            *fill = if protected.a() < 255 {
+                protected
+            } else {
+                readable_fill(*fill, &body_inks, scale)
+            };
         }
         self.nav_tip = readable_fill(self.nav_tip, &[self.nav_tip_ink], scale);
     }
@@ -1659,7 +1857,12 @@ impl Tokens {
     /// These tokens with the 3D view's background the user's own: one flat colour (#7688) or a
     /// gradient, with or without a colour halfway (#9230). As they are for `None`.
     pub fn with_background(mut self, background: Option<ViewBackground>) -> Tokens {
-        if let Some(ViewBackground { top: [r, g, b], middle, bottom: [r2, g2, b2] }) = background {
+        if let Some(ViewBackground {
+            top: [r, g, b],
+            middle,
+            bottom: [r2, g2, b2],
+        }) = background
+        {
             self.viewport_top = Color32::from_rgb(r, g, b);
             self.viewport_middle = middle.map(|[r, g, b]| Color32::from_rgb(r, g, b));
             self.viewport_bottom = Color32::from_rgb(r2, g2, b2);
@@ -1777,7 +1980,11 @@ impl Tokens {
     /// The icons' base ramp for an accent: lighter, the accent, darker.
     pub fn accent_ramp(accent: Color32) -> [Color32; 3] {
         let accent = accent.to_opaque();
-        [accent.lerp_to_gamma(Color32::WHITE, 0.15), accent, accent.lerp_to_gamma(Color32::BLACK, 0.25)]
+        [
+            accent.lerp_to_gamma(Color32::WHITE, 0.15),
+            accent,
+            accent.lerp_to_gamma(Color32::BLACK, 0.25),
+        ]
     }
 
     pub fn with_accent(self, accent: Color32, dark: bool) -> Tokens {
@@ -1796,7 +2003,11 @@ impl Tokens {
         t.accent_soft = panel.lerp_to_gamma(accent, soft);
         t.selected_bg = t.accent_soft;
         // Ink on the soft tint: the accent lifted (dark) or deepened (light) until it reads.
-        let (toward, mut k) = if dark { (Color32::WHITE, 0.35) } else { (Color32::BLACK, 0.35) };
+        let (toward, mut k) = if dark {
+            (Color32::WHITE, 0.35)
+        } else {
+            (Color32::BLACK, 0.35)
+        };
         t.selected_ink = accent.lerp_to_gamma(toward, k);
         while contrast_ratio(t.selected_ink, t.accent_soft) < recipe.text_floor.max(4.5) && k < 1.0 {
             k += 0.1;
@@ -1809,8 +2020,11 @@ impl Tokens {
             None => Color32::WHITE,
         };
         if recipe.dark_on_accent.is_some() && contrast_ratio(t.on_accent, accent) < 4.5 {
-            t.on_accent =
-                if contrast_ratio(Color32::BLACK, accent) >= contrast_ratio(Color32::WHITE, accent) { Color32::BLACK } else { Color32::WHITE };
+            t.on_accent = if contrast_ratio(Color32::BLACK, accent) >= contrast_ratio(Color32::WHITE, accent) {
+                Color32::BLACK
+            } else {
+                Color32::WHITE
+            };
         }
         t.chip = accent;
         t.form_primary = accent;
@@ -1823,25 +2037,44 @@ impl Tokens {
         t.preview_add = accent;
         // The File view's rail and primary action follow the new accent, as they follow a theme's.
         file_view_from_theme(&mut t, dark, |k| {
-            !matches!(k, "file_rail" | "file_rail_hover" | "file_rail_ink" | "file_primary" | "file_primary_ink" | "file_primary_border")
+            !matches!(
+                k,
+                "file_rail"
+                    | "file_rail_hover"
+                    | "file_rail_ink"
+                    | "file_primary"
+                    | "file_primary_ink"
+                    | "file_primary_border"
+            )
         });
         // A family a theme leaves out of the accent's reach keeps its own colours.
         let reach = recipe.reach;
         if !reach.has(Reach::CONTROLS) {
-            (t.accent, t.accent_soft, t.selected_bg, t.selected_ink, t.on_accent) =
-                (original.accent, original.accent_soft, original.selected_bg, original.selected_ink, original.on_accent);
-            (t.chip, t.form_primary, t.form_primary_fill) = (original.chip, original.form_primary, original.form_primary_fill);
+            (t.accent, t.accent_soft, t.selected_bg, t.selected_ink, t.on_accent) = (
+                original.accent,
+                original.accent_soft,
+                original.selected_bg,
+                original.selected_ink,
+                original.on_accent,
+            );
+            (t.chip, t.form_primary, t.form_primary_fill) =
+                (original.chip, original.form_primary, original.form_primary_fill);
         }
         if !reach.has(Reach::SELECTION) {
             (t.sel_face, t.sel_edge) = (original.sel_face, original.sel_edge);
         }
         if !reach.has(Reach::VIEWPORT) {
-            (t.manipulator, t.joint_manipulator, t.preview_add) = (original.manipulator, original.joint_manipulator, original.preview_add);
+            (t.manipulator, t.joint_manipulator, t.preview_add) =
+                (original.manipulator, original.joint_manipulator, original.preview_add);
         }
         if !reach.has(Reach::FILE) {
-            (t.file_rail, t.file_rail_hover, t.file_rail_ink) = (original.file_rail, original.file_rail_hover, original.file_rail_ink);
-            (t.file_primary, t.file_primary_ink, t.file_primary_border) =
-                (original.file_primary, original.file_primary_ink, original.file_primary_border);
+            (t.file_rail, t.file_rail_hover, t.file_rail_ink) =
+                (original.file_rail, original.file_rail_hover, original.file_rail_ink);
+            (t.file_primary, t.file_primary_ink, t.file_primary_border) = (
+                original.file_primary,
+                original.file_primary_ink,
+                original.file_primary_border,
+            );
         }
         t
     }
@@ -1850,7 +2083,11 @@ impl Tokens {
     /// itself, darker (as the built-in logo's blues are).
     pub fn with_accent_logo(mut self) -> Tokens {
         let accent = self.accent.to_opaque();
-        self.logo = [accent.lerp_to_gamma(Color32::WHITE, 0.22), accent, accent.lerp_to_gamma(Color32::BLACK, 0.2)];
+        self.logo = [
+            accent.lerp_to_gamma(Color32::WHITE, 0.22),
+            accent,
+            accent.lerp_to_gamma(Color32::BLACK, 0.2),
+        ];
         self
     }
 
@@ -1906,7 +2143,11 @@ pub fn set_viewport_background(background: Option<ViewBackground>) {
 
 fn visuals(dark: bool) -> egui::Visuals {
     let t = Tokens::themed(dark, vision());
-    let mut v = if dark { egui::Visuals::dark() } else { egui::Visuals::light() };
+    let mut v = if dark {
+        egui::Visuals::dark()
+    } else {
+        egui::Visuals::light()
+    };
     v.panel_fill = t.panel;
     v.window_fill = t.panel;
     v.window_stroke = t.primary_border(t.border);
@@ -1925,14 +2166,24 @@ fn visuals(dark: bool) -> egui::Visuals {
     v.widgets.hovered.bg_fill = t.hover;
     // egui uses the open-state fill for a movable window's active title bar.
     v.widgets.open.weak_bg_fill = t.panel_header;
-    for state in [&mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open] {
+    for state in [
+        &mut v.widgets.inactive,
+        &mut v.widgets.hovered,
+        &mut v.widgets.active,
+        &mut v.widgets.open,
+    ] {
         state.bg_stroke = t.borders.stroke(BorderRole::Control, state.bg_stroke);
     }
     v.window_corner_radius = egui::CornerRadius::same(t.radius_md);
     v.menu_corner_radius = egui::CornerRadius::same(t.radius_md);
     // Keep the existing 2/3 point egui shapes under the default 4 point small token.
     // Set every interaction state so hovering or focusing cannot restore rounded corners.
-    for widget in [&mut v.widgets.noninteractive, &mut v.widgets.inactive, &mut v.widgets.active, &mut v.widgets.open] {
+    for widget in [
+        &mut v.widgets.noninteractive,
+        &mut v.widgets.inactive,
+        &mut v.widgets.active,
+        &mut v.widgets.open,
+    ] {
         widget.corner_radius = egui::CornerRadius::same(t.radius_sm / 2);
     }
     v.widgets.hovered.corner_radius = egui::CornerRadius::same(t.radius_sm.saturating_sub(1));
@@ -1962,12 +2213,20 @@ pub fn apply(ctx: &egui::Context) {
 /// Shared paint-only panel timing. State, geometry and focus commit immediately.
 pub fn panel_motion_duration(ctx: &egui::Context, reduced: bool) -> f32 {
     let requested = ctx.global_style().animation_time;
-    if reduced || !requested.is_finite() || requested <= 0.0 { 0.0 } else { requested.clamp(0.12, 0.16) }
+    if reduced || !requested.is_finite() || requested <= 0.0 {
+        0.0
+    } else {
+        requested.clamp(0.12, 0.16)
+    }
 }
 
 /// The ease-out curve panel motion and tab fades use: progress 0..1 to 0..1.
 pub fn panel_motion_ease(progress: f32) -> f32 {
-    let progress = if progress.is_finite() { progress.clamp(0.0, 1.0) } else { 1.0 };
+    let progress = if progress.is_finite() {
+        progress.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
     1.0 - (1.0 - progress).powi(3)
 }
 
@@ -1981,10 +2240,16 @@ mod tests {
     fn isoparms_are_lighter_than_edges_and_visible_on_the_background() {
         for t in [Tokens::light(), Tokens::dark()] {
             let (iso, edge) = (contrast_ratio(t.isoparm, t.body), contrast_ratio(t.body_edge, t.body));
-            assert!(iso >= 1.5 && iso < edge, "isoparm {iso:.2} against edge {edge:.2} on the body");
+            assert!(
+                iso >= 1.5 && iso < edge,
+                "isoparm {iso:.2} against edge {edge:.2} on the body"
+            );
             for background in [t.viewport_top, t.viewport_bottom] {
                 let ratio = contrast_ratio(t.isoparm, background);
-                assert!(ratio >= 1.5, "isoparm {ratio:.2} on the viewport background {background:?}");
+                assert!(
+                    ratio >= 1.5,
+                    "isoparm {ratio:.2} on the viewport background {background:?}"
+                );
             }
         }
     }
@@ -1997,17 +2262,27 @@ mod tests {
         for dark in [false, true] {
             for mode in ColorVision::ALL {
                 let t = Tokens::themed(dark, mode);
-                let sheets = [("white", t.paper_white, t.paper_ink, t.paper_lines), ("dark", t.paper_dark, t.paper_dark_ink, t.paper_dark_lines)];
+                let sheets = [
+                    ("white", t.paper_white, t.paper_ink, t.paper_lines),
+                    ("dark", t.paper_dark, t.paper_dark_ink, t.paper_dark_lines),
+                ];
                 for (sheet, paper, ink, lines) in sheets {
                     assert!(contrast_ratio(ink, paper) >= 4.5, "{sheet}: the ink");
                     for kind in PaperLine::ALL {
                         let colour = lines[kind.index()];
                         let (ratio, least) = (contrast_ratio(colour, paper), if kind.is_text() { 4.5 } else { 3.0 });
-                        assert!(colour.a() == 255 && ratio >= least, "{sheet}, dark {dark}, {mode:?}: {kind:?} {ratio:.2} < {least}");
+                        assert!(
+                            colour.a() == 255 && ratio >= least,
+                            "{sheet}, dark {dark}, {mode:?}: {kind:?} {ratio:.2} < {least}"
+                        );
                     }
                 }
                 let base = if dark { Tokens::dark() } else { Tokens::light() };
-                assert_eq!([t.paper_lines, t.paper_dark_lines], [base.paper_lines, base.paper_dark_lines], "{mode:?} leaves them as they are");
+                assert_eq!(
+                    [t.paper_lines, t.paper_dark_lines],
+                    [base.paper_lines, base.paper_dark_lines],
+                    "{mode:?} leaves them as they are"
+                );
             }
         }
         assert_eq!(PaperLine::ALL.map(PaperLine::index), [0, 1, 2, 3, 4]);
@@ -2024,7 +2299,13 @@ mod tests {
         tokens.dialog_label = grey;
         let fills = [Color32::from_gray(117), Color32::from_gray(120)];
         let lifted = panel_readable_inks(tokens, &fills);
-        for ink in [lifted.text, lifted.text_dim, lifted.form_ink, lifted.form_dim, lifted.dialog_label] {
+        for ink in [
+            lifted.text,
+            lifted.text_dim,
+            lifted.form_ink,
+            lifted.form_dim,
+            lifted.dialog_label,
+        ] {
             for fill in fills {
                 assert!(contrast_ratio(ink, fill) >= 4.5, "{ink:?} on {fill:?}");
             }
@@ -2036,7 +2317,15 @@ mod tests {
     #[test]
     fn panel_motion_is_bounded_and_reduced_or_invalid_inputs_finish_immediately() {
         let ctx = egui::Context::default();
-        for (requested, expected) in [(0.01, 0.12), (0.14, 0.14), (0.8, 0.16), (0.0, 0.0), (-1.0, 0.0), (f32::NAN, 0.0), (f32::INFINITY, 0.0)] {
+        for (requested, expected) in [
+            (0.01, 0.12),
+            (0.14, 0.14),
+            (0.8, 0.16),
+            (0.0, 0.0),
+            (-1.0, 0.0),
+            (f32::NAN, 0.0),
+            (f32::INFINITY, 0.0),
+        ] {
             ctx.global_style_mut(|style| style.animation_time = requested);
             assert_eq!(super::panel_motion_duration(&ctx, false), expected);
             assert_eq!(super::panel_motion_duration(&ctx, true), 0.0);
@@ -2051,17 +2340,37 @@ mod tests {
 
     #[test]
     fn tabs_fade_has_exact_endpoints_oklab_cubic_midpoint_and_independent_alpha() {
-        let from = Surfaces { panel: Color32::BLACK, top: Color32::BLACK, bottom: Color32::BLACK };
-        let to = Surfaces { panel: Color32::WHITE, top: Color32::WHITE, bottom: Color32::WHITE };
+        let from = Surfaces {
+            panel: Color32::BLACK,
+            top: Color32::BLACK,
+            bottom: Color32::BLACK,
+        };
+        let to = Surfaces {
+            panel: Color32::WHITE,
+            top: Color32::WHITE,
+            bottom: Color32::WHITE,
+        };
         assert_eq!(from.blend(to, 0.0), from);
         assert_eq!(from.blend(to, 1.0), to);
         // Neutral Oklab L at half-time is 1 - (1 - .5)^3 = .875. The independent
         // sRGB encoding of .875^3 is .8375, or byte 214 (gamma blending would give 223).
-        assert_eq!(from.blend(to, 0.5), Surfaces { panel: Color32::from_gray(214), top: Color32::from_gray(214), bottom: Color32::from_gray(214) });
+        assert_eq!(
+            from.blend(to, 0.5),
+            Surfaces {
+                panel: Color32::from_gray(214),
+                top: Color32::from_gray(214),
+                bottom: Color32::from_gray(214)
+            }
+        );
         let a = Color32::from_rgba_unmultiplied(40, 90, 130, 128);
         let b = Color32::from_rgba_unmultiplied(90, 150, 190, 64);
         assert_eq!(oklab_blend(a, b, 0.875).a(), 72);
-        let fade = Fade { from, to, start: 1.0, seconds: 0.24 };
+        let fade = Fade {
+            from,
+            to,
+            start: 1.0,
+            seconds: 0.24,
+        };
         assert_eq!(fade.sample(1.0), (from, true));
         assert_eq!(fade.sample(1.24), (to, false));
         assert_eq!(Fade { seconds: 0.0, ..fade }.sample(1.0), (to, false));
@@ -2075,7 +2384,11 @@ mod tests {
         for dark in [false, true] {
             set_custom(None);
             let actual = visuals(dark);
-            let original = if dark { egui::Visuals::dark() } else { egui::Visuals::light() };
+            let original = if dark {
+                egui::Visuals::dark()
+            } else {
+                egui::Visuals::light()
+            };
             assert_eq!(actual.menu_corner_radius, original.menu_corner_radius);
             // egui 0.37 rounds its widgets 4 points; ours keep the 2 and 3 points egui used before.
             for (a, b) in [
@@ -2087,14 +2400,23 @@ mod tests {
             ] {
                 assert_eq!(a.corner_radius, egui::CornerRadius::same(b));
             }
-            let tokens = Tokens { radius_sm: 0, radius_md: 0, ..Tokens::dark() };
+            let tokens = Tokens {
+                radius_sm: 0,
+                radius_md: 0,
+                ..Tokens::dark()
+            };
             set_custom(Some(Custom { dark, tokens }));
             let square = visuals(dark);
             set_custom(old_custom);
             assert_eq!(square.window_corner_radius, egui::CornerRadius::ZERO);
             assert_eq!(square.menu_corner_radius, egui::CornerRadius::ZERO);
-            for widget in [square.widgets.noninteractive, square.widgets.inactive, square.widgets.hovered, square.widgets.active, square.widgets.open]
-            {
+            for widget in [
+                square.widgets.noninteractive,
+                square.widgets.inactive,
+                square.widgets.hovered,
+                square.widgets.active,
+                square.widgets.open,
+            ] {
                 assert_eq!(widget.corner_radius, egui::CornerRadius::ZERO);
             }
         }
@@ -2135,10 +2457,20 @@ mod tests {
         // own, and the request of the theme would hide among them.
         super::apply(&ctx);
         super::set_dark(previous);
-        assert!(requests.load(Ordering::Relaxed) > before, "a theme change must ask for a repaint");
-        assert!(ctx.has_requested_repaint(), "a theme change must leave a repaint pending");
+        assert!(
+            requests.load(Ordering::Relaxed) > before,
+            "a theme change must ask for a repaint"
+        );
+        assert!(
+            ctx.has_requested_repaint(),
+            "a theme change must leave a repaint pending"
+        );
         let theme = if dark { egui::Theme::Dark } else { egui::Theme::Light };
-        assert_eq!(ctx.style_of(theme).visuals, expected, "the new theme's visuals must be in place");
+        assert_eq!(
+            ctx.style_of(theme).visuals,
+            expected,
+            "the new theme's visuals must be in place"
+        );
     }
 
     #[test]
@@ -2154,10 +2486,21 @@ mod tests {
                     ("figure_accent", t.figure_accent, "selected_bg", t.selected_bg),
                 ] {
                     let contrast = contrast_ratio(ink, surface);
-                    assert!(contrast >= 4.5, "dark={dark} {vision:?}: {ink_name} on {surface_name}: {contrast:.2}");
+                    assert!(
+                        contrast >= 4.5,
+                        "dark={dark} {vision:?}: {ink_name} on {surface_name}: {contrast:.2}"
+                    );
                 }
-                assert_eq!(t.figure_highlight, Color32::WHITE, "a model highlight stays light in either theme");
-                assert_eq!(t.figure_shadow, Color32::BLACK, "a model shadow stays dark in either theme");
+                assert_eq!(
+                    t.figure_highlight,
+                    Color32::WHITE,
+                    "a model highlight stays light in either theme"
+                );
+                assert_eq!(
+                    t.figure_shadow,
+                    Color32::BLACK,
+                    "a model shadow stays dark in either theme"
+                );
             }
         }
     }
@@ -2178,7 +2521,10 @@ mod tests {
                     (t.file_dim, t.file_background),
                     (t.file_dim, t.file_primary),
                 ] {
-                    assert!(super::contrast_ratio(ink, surface) >= 4.5, "dark={dark}: {ink:?} on {surface:?}");
+                    assert!(
+                        super::contrast_ratio(ink, surface) >= 4.5,
+                        "dark={dark}: {ink:?} on {surface:?}"
+                    );
                 }
             }
         }
@@ -2193,7 +2539,12 @@ mod tests {
                 // overridden independently by theme files and hold small-text contrast.
                 for (ramp, color, ink, soft) in [
                     (super::AccentRamp::Sketch, t.sketch_accent, t.sketch_ink, t.sketch_soft),
-                    (super::AccentRamp::Surface, t.surface_fill, t.surface_ink, t.surface_soft),
+                    (
+                        super::AccentRamp::Surface,
+                        t.surface_fill,
+                        t.surface_ink,
+                        t.surface_soft,
+                    ),
                     (super::AccentRamp::Mesh, t.mesh_fill, t.mesh_ink, t.mesh_soft),
                     (super::AccentRamp::Form, t.form_fill, t.form_tab_ink, t.form_soft),
                     (super::AccentRamp::Sheet, t.sheet_fill, t.sheet_ink, t.sheet_soft),
@@ -2206,7 +2557,11 @@ mod tests {
                 }
                 assert_eq!(
                     super::TabAccent::for_ramp(&t, super::AccentRamp::Main),
-                    super::TabAccent { color: t.accent, ink: t.selected_ink, soft: t.accent_soft }
+                    super::TabAccent {
+                        color: t.accent,
+                        ink: t.selected_ink,
+                        soft: t.accent_soft
+                    }
                 );
             }
         }
@@ -2216,9 +2571,21 @@ mod tests {
     fn a_tab_table_resolves_listed_tabs_by_their_ramp_and_others_by_the_main_one() {
         use super::{AccentRamp, TabAccent, TabStyle, TabTable};
         const TABLE: TabTable = TabTable::new(&[
-            TabStyle { name: "Tab A", ramp: AccentRamp::Main, icon_accent: None },
-            TabStyle { name: "Tab B", ramp: AccentRamp::Surface, icon_accent: Some("ramp_b") },
-            TabStyle { name: "Tab C", ramp: AccentRamp::Render, icon_accent: None },
+            TabStyle {
+                name: "Tab A",
+                ramp: AccentRamp::Main,
+                icon_accent: None,
+            },
+            TabStyle {
+                name: "Tab B",
+                ramp: AccentRamp::Surface,
+                icon_accent: Some("ramp_b"),
+            },
+            TabStyle {
+                name: "Tab C",
+                ramp: AccentRamp::Render,
+                icon_accent: None,
+            },
         ]);
         let t = super::Tokens::light();
         assert_eq!(TABLE.names().collect::<Vec<_>>(), ["Tab A", "Tab B", "Tab C"]);
@@ -2226,7 +2593,11 @@ mod tests {
         assert_eq!(TABLE.accent(&t, "Tab C"), TabAccent::for_ramp(&t, AccentRamp::Render));
         assert_eq!(TABLE.icon_accent("Tab B"), Some("ramp_b"));
         for unlisted in ["Tab A", "tab b", "", "unknown"] {
-            assert_eq!(TABLE.accent(&t, unlisted), TabAccent::for_ramp(&t, AccentRamp::Main), "{unlisted}");
+            assert_eq!(
+                TABLE.accent(&t, unlisted),
+                TabAccent::for_ramp(&t, AccentRamp::Main),
+                "{unlisted}"
+            );
             assert_eq!(TABLE.icon_accent(unlisted), None);
         }
         assert!(TABLE.contains("Tab A") && !TABLE.contains("tab b"));
@@ -2235,8 +2606,16 @@ mod tests {
     #[test]
     fn the_first_installed_tab_table_stays_installed() {
         use super::{AccentRamp, TabStyle, TabTable};
-        const FIRST: TabTable = TabTable::new(&[TabStyle { name: "Tab A", ramp: AccentRamp::Sketch, icon_accent: None }]);
-        const SECOND: TabTable = TabTable::new(&[TabStyle { name: "Tab B", ramp: AccentRamp::Mesh, icon_accent: None }]);
+        const FIRST: TabTable = TabTable::new(&[TabStyle {
+            name: "Tab A",
+            ramp: AccentRamp::Sketch,
+            icon_accent: None,
+        }]);
+        const SECOND: TabTable = TabTable::new(&[TabStyle {
+            name: "Tab B",
+            ramp: AccentRamp::Mesh,
+            icon_accent: None,
+        }]);
         assert!(super::install_tabs(FIRST));
         assert!(super::install_tabs(FIRST));
         assert!(!super::install_tabs(SECOND));
@@ -2257,15 +2636,29 @@ mod tests {
         ] {
             for (t, values) in [(super::Tokens::light(), light), (super::Tokens::dark(), dark)] {
                 let [color, ink, soft] = values.map(rgb);
-                assert_eq!(super::TabAccent::for_ramp(&t, ramp), super::TabAccent { color, ink, soft }, "{ramp:?}");
+                assert_eq!(
+                    super::TabAccent::for_ramp(&t, ramp),
+                    super::TabAccent { color, ink, soft },
+                    "{ramp:?}"
+                );
             }
             let accent = super::TabAccent::for_ramp(&super::Tokens::light(), ramp);
-            assert_eq!(accent.ink != accent.color, ramp == Mesh, "only light Mesh separates ink from fill");
+            assert_eq!(
+                accent.ink != accent.color,
+                ramp == Mesh,
+                "only light Mesh separates ink from fill"
+            );
         }
         // These existing Model values intentionally take precedence over the board's proposal.
-        for (t, values) in [(super::Tokens::light(), [0x2678da, 0x1a507f, 0xd6e6fa]), (super::Tokens::dark(), [0x3a88ee, 0x9cc7f5, 0x2a466e])] {
+        for (t, values) in [
+            (super::Tokens::light(), [0x2678da, 0x1a507f, 0xd6e6fa]),
+            (super::Tokens::dark(), [0x3a88ee, 0x9cc7f5, 0x2a466e]),
+        ] {
             let [color, ink, soft] = values.map(rgb);
-            assert_eq!(super::TabAccent::for_ramp(&t, super::AccentRamp::Main), super::TabAccent { color, ink, soft });
+            assert_eq!(
+                super::TabAccent::for_ramp(&t, super::AccentRamp::Main),
+                super::TabAccent { color, ink, soft }
+            );
         }
     }
 
@@ -2282,10 +2675,16 @@ mod tests {
                     ("text on fill", accent.on_fill(&t), accent.color),
                 ] {
                     let ratio = super::contrast_ratio(ink, ground);
-                    assert!(ratio >= 4.5, "{tab:?} dark={dark}: {name} is {ratio:.4}:1 ({ink:?} on {ground:?})");
+                    assert!(
+                        ratio >= 4.5,
+                        "{tab:?} dark={dark}: {name} is {ratio:.4}:1 ({ink:?} on {ground:?})"
+                    );
                 }
                 let white_ok = super::contrast_ratio(t.on_accent, accent.color) >= 4.5;
-                assert_eq!(accent.on_fill(&t), if white_ok { t.on_accent } else { t.tab_on_fill_dark });
+                assert_eq!(
+                    accent.on_fill(&t),
+                    if white_ok { t.on_accent } else { t.tab_on_fill_dark }
+                );
             }
         }
     }
@@ -2296,13 +2695,25 @@ mod tests {
     /// bytes long.
     #[test]
     fn an_accent_with_a_sign_or_a_non_hex_digit_after_the_hash_is_refused() {
-        let taken: Vec<_> =
-            ["#+fffff", "#+FFFFF", "#+0000f", "#+ffff", "#-fffff", "# fffff", "#ffff\u{e9}", "#\u{660}\u{660}\u{660}", "#\u{ff10}\u{ff10}"]
-                .into_iter()
-                .filter_map(|s| super::parse_accent(s).map(|c| (s, c)))
-                .collect();
+        let taken: Vec<_> = [
+            "#+fffff",
+            "#+FFFFF",
+            "#+0000f",
+            "#+ffff",
+            "#-fffff",
+            "# fffff",
+            "#ffff\u{e9}",
+            "#\u{660}\u{660}\u{660}",
+            "#\u{ff10}\u{ff10}",
+        ]
+        .into_iter()
+        .filter_map(|s| super::parse_accent(s).map(|c| (s, c)))
+        .collect();
         assert!(taken.is_empty(), "taken as an accent: {taken:?}");
-        assert_eq!(super::parse_accent("#3B82F6"), Some(egui::Color32::from_rgb(0x3b, 0x82, 0xf6)));
+        assert_eq!(
+            super::parse_accent("#3B82F6"),
+            Some(egui::Color32::from_rgb(0x3b, 0x82, 0xf6))
+        );
         assert_eq!(super::parse_accent(""), None);
     }
 
@@ -2318,7 +2729,10 @@ mod tests {
                     barrier.wait();
                     assert_eq!(super::is_dark(), dark);
                     assert_eq!(super::vision(), vision);
-                    assert_eq!(super::Tokens::get().sketch_accent, super::Tokens::themed(dark, vision).sketch_accent);
+                    assert_eq!(
+                        super::Tokens::get().sketch_accent,
+                        super::Tokens::themed(dark, vision).sketch_accent
+                    );
                 });
             }
         });
@@ -2337,34 +2751,99 @@ mod tests {
                 for same in [None, Some(window)] {
                     super::set_viewport_dark(same);
                     assert_eq!(super::viewport_dark(), window);
-                    assert_eq!(Tokens::get(), Tokens::themed(window, mode), "{mode:?} {window} {same:?}");
+                    assert_eq!(
+                        Tokens::get(),
+                        Tokens::themed(window, mode),
+                        "{mode:?} {window} {same:?}"
+                    );
                     assert_eq!(Tokens::view(), Tokens::get(), "{mode:?} {window} {same:?}");
                 }
                 super::set_viewport_dark(Some(!window));
                 assert_eq!(super::viewport_dark(), !window);
-                let (t, w, v) = (Tokens::get(), Tokens::themed(window, mode), Tokens::themed(!window, mode));
+                let (t, w, v) = (
+                    Tokens::get(),
+                    Tokens::themed(window, mode),
+                    Tokens::themed(!window, mode),
+                );
                 // What is drawn straight onto the view takes all of its side's colours.
                 assert_eq!(Tokens::view(), v);
                 // The two sides differ, so the checks below tell them apart.
                 assert_ne!((w.viewport_top, w.panel), (v.viewport_top, v.panel));
                 // The view's: background and grid, bodies, selection and hover, sketches with their
                 // dimensions and glyphs, the origin, the navigator and triads, box selection, analysis.
-                assert_eq!((t.viewport_top, t.viewport_bottom, t.grid, t.grid_major), (v.viewport_top, v.viewport_bottom, v.grid, v.grid_major));
                 assert_eq!(
-                    (t.body, t.body_edge, t.body_selected, t.sel_face, t.sel_edge, t.hover_edge),
-                    (v.body, v.body_edge, v.body_selected, v.sel_face, v.sel_edge, v.hover_edge)
+                    (t.viewport_top, t.viewport_bottom, t.grid, t.grid_major),
+                    (v.viewport_top, v.viewport_bottom, v.grid, v.grid_major)
                 );
                 assert_eq!(
-                    (t.sketch, t.sketch_fixed, t.dimension, t.glyph_bg, t.glyph_text, t.profile_fill),
-                    (v.sketch, v.sketch_fixed, v.dimension, v.glyph_bg, v.glyph_text, v.profile_fill)
+                    (
+                        t.body,
+                        t.body_edge,
+                        t.body_selected,
+                        t.sel_face,
+                        t.sel_edge,
+                        t.hover_edge
+                    ),
+                    (
+                        v.body,
+                        v.body_edge,
+                        v.body_selected,
+                        v.sel_face,
+                        v.sel_edge,
+                        v.hover_edge
+                    )
                 );
                 assert_eq!(
-                    (t.origin_plane, t.axis_x, t.navigator_face, t.navigator_text, t.axis_y, t.axis_z),
-                    (v.origin_plane, v.axis_x, v.navigator_face, v.navigator_text, v.axis_y, v.axis_z)
+                    (
+                        t.sketch,
+                        t.sketch_fixed,
+                        t.dimension,
+                        t.glyph_bg,
+                        t.glyph_text,
+                        t.profile_fill
+                    ),
+                    (
+                        v.sketch,
+                        v.sketch_fixed,
+                        v.dimension,
+                        v.glyph_bg,
+                        v.glyph_text,
+                        v.profile_fill
+                    )
                 );
                 assert_eq!(
-                    (t.box_window, t.section_cap, t.preview_add, t.sketch_construction, t.continuity),
-                    (v.box_window, v.section_cap, v.preview_add, v.sketch_construction, v.continuity)
+                    (
+                        t.origin_plane,
+                        t.axis_x,
+                        t.navigator_face,
+                        t.navigator_text,
+                        t.axis_y,
+                        t.axis_z
+                    ),
+                    (
+                        v.origin_plane,
+                        v.axis_x,
+                        v.navigator_face,
+                        v.navigator_text,
+                        v.axis_y,
+                        v.axis_z
+                    )
+                );
+                assert_eq!(
+                    (
+                        t.box_window,
+                        t.section_cap,
+                        t.preview_add,
+                        t.sketch_construction,
+                        t.continuity
+                    ),
+                    (
+                        v.box_window,
+                        v.section_cap,
+                        v.preview_add,
+                        v.sketch_construction,
+                        v.continuity
+                    )
                 );
                 assert_eq!((t.joint_manipulator, t.joint_axis), (v.joint_manipulator, v.joint_axis));
                 assert_eq!(t.analysis, v.analysis);
@@ -2388,14 +2867,31 @@ mod tests {
     /// all through this crate.
     #[test]
     fn a_host_sets_and_reads_tokens_without_an_app() {
-        assert_eq!((is_dark(), vision(), custom()), (true, ColorVision::Off, None), "a new thread starts dark, Off, built in");
+        assert_eq!(
+            (is_dark(), vision(), custom()),
+            (true, ColorVision::Off, None),
+            "a new thread starts dark, Off, built in"
+        );
         assert_eq!(Tokens::get(), Tokens::dark());
         set_dark(false);
         assert_eq!(Tokens::get(), Tokens::light());
         set_dark(true);
-        let host = Tokens { accent: Color32::from_rgb(1, 2, 3), panel: Color32::from_rgb(4, 5, 6), ..Tokens::dark() };
-        assert!(set_custom(Some(Custom { dark: true, tokens: host })));
-        assert!(!set_custom(Some(Custom { dark: true, tokens: host })), "setting the same palette changes nothing");
+        let host = Tokens {
+            accent: Color32::from_rgb(1, 2, 3),
+            panel: Color32::from_rgb(4, 5, 6),
+            ..Tokens::dark()
+        };
+        assert!(set_custom(Some(Custom {
+            dark: true,
+            tokens: host
+        })));
+        assert!(
+            !set_custom(Some(Custom {
+                dark: true,
+                tokens: host
+            })),
+            "setting the same palette changes nothing"
+        );
         assert_eq!(Tokens::get(), host);
         {
             let _panel = scoped_panel_tokens(Tokens::light());
@@ -2408,7 +2904,10 @@ mod tests {
             assert_eq!(Tokens::get(), host);
         }
         assert_eq!(Tokens::get(), Tokens::dark());
-        assert_eq!(TabAccent::current(&egui::Context::default()), TabAccent::for_ramp(&Tokens::dark(), super::AccentRamp::Main));
+        assert_eq!(
+            TabAccent::current(&egui::Context::default()),
+            TabAccent::for_ramp(&Tokens::dark(), super::AccentRamp::Main)
+        );
     }
 
     /// Tooltips show while the pointer is still moving and after a short wait (#7679): the egui

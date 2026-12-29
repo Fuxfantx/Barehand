@@ -10,10 +10,96 @@ use crate::{Completion, FinishReason, ProviderError, ProviderErrorKind, StreamSi
 
 #[derive(Debug, Default)]
 struct PartialCall {
+    order: i64,
     id: String,
     name: String,
     arguments: String,
     announced: bool,
+}
+
+/// A delta's position in `tool_calls` is not a stream index. Keep arrival order for
+/// ties and keep *all* owners of an index: some gateways only ever emit index zero.
+#[derive(Debug, Default)]
+struct Calls {
+    slots: Vec<PartialCall>,
+    by_index: BTreeMap<i64, Vec<usize>>,
+    by_id: BTreeMap<String, usize>,
+    last: Option<usize>,
+    next_order: i64,
+}
+
+impl PartialCall {
+    fn complete(&self) -> bool {
+        serde_json::from_str::<serde::de::IgnoredAny>(&self.arguments).is_ok()
+    }
+}
+
+impl Calls {
+    fn resolve(&mut self, index: Option<i64>, id: &str, named: bool) -> Result<&mut PartialCall, ProviderError> {
+        let indexed = index.and_then(|i| self.by_index.get(&i));
+        let recent = indexed.and_then(|owners| owners.last().copied());
+        // A second complete call with a repeated ID is not a name/argument fragment.
+        // Keep both so the runtime can meter the response and reject the duplicate batch.
+        let mut slot = self.by_id.get(id).copied().filter(|&i| {
+            let call = &self.slots[i];
+            !named || call.name.is_empty() || !call.complete()
+        });
+        if slot.is_none() && !id.is_empty() {
+            // A late ID may identify an anonymous call, but never rename another call.
+            slot = recent
+                .or_else(|| if index.is_none() && !named { self.last } else { None })
+                .filter(|&i| self.slots[i].id.is_empty());
+        } else if id.is_empty() {
+            slot = recent;
+            if indexed.is_some_and(|owners| owners.len() > 1) || (index.is_none() && self.slots.len() > 1) {
+                let mut pending = self
+                    .slots
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, call)| indexed.is_none_or(|owners| owners.contains(i)) && !call.complete());
+                if let Some((i, _)) = pending.next() {
+                    if pending.next().is_some() {
+                        return Err(ProviderError::new(
+                            ProviderErrorKind::MalformedResponse,
+                            "ambiguous tool-call continuation without a unique index or ID",
+                        ));
+                    }
+                    slot = Some(i);
+                } else if named {
+                    slot = None;
+                }
+            }
+            if index.is_none() && slot.is_none() {
+                slot = self.last.filter(|&i| {
+                    let call = &self.slots[i];
+                    !(named && !call.name.is_empty() && call.complete())
+                });
+            }
+        }
+        let slot = slot.unwrap_or_else(|| {
+            let order = index.unwrap_or(self.next_order);
+            self.next_order = self.next_order.max(order.saturating_add(1));
+            self.slots.push(PartialCall {
+                order,
+                ..Default::default()
+            });
+            self.slots.len() - 1
+        });
+        if let Some(index) = index
+            && recent != Some(slot)
+        {
+            let owners = self.by_index.entry(index).or_default();
+            owners.retain(|&i| i != slot);
+            owners.push(slot);
+        }
+        let call = &mut self.slots[slot];
+        if !id.is_empty() && call.id.is_empty() {
+            call.id = id.to_owned();
+            self.by_id.insert(call.id.clone(), slot);
+        }
+        self.last = Some(slot);
+        Ok(call)
+    }
 }
 
 /// State for one Chat Completions call.
@@ -22,7 +108,7 @@ pub(crate) struct ChatState {
     text: String,
     reasoning: String,
     refusal: String,
-    tools: BTreeMap<u64, PartialCall>,
+    tools: Calls,
     usage: Usage,
     finish_reason: Option<String>,
     got_done: bool,
@@ -49,11 +135,10 @@ impl ChatState {
             return Ok(());
         }
         let value = crate::event_json(crate::ApiStyle::Chat, event, data)?;
-        self.absorb(&value, sink);
-        Ok(())
+        self.absorb(&value, sink)
     }
 
-    fn absorb(&mut self, value: &Value, sink: &mut dyn StreamSink) {
+    fn absorb(&mut self, value: &Value, sink: &mut dyn StreamSink) -> Result<(), ProviderError> {
         if let Some(object) = value.as_object() {
             if let Some(usage_value) = object.get("usage") {
                 usage::apply_chat(&mut self.usage, usage_value);
@@ -63,7 +148,7 @@ impl ChatState {
                 .and_then(Value::as_array)
                 .and_then(|choices| choices.first())
             else {
-                return;
+                return Ok(());
             };
             if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
                 self.finish_reason = Some(reason.to_owned());
@@ -74,12 +159,13 @@ impl ChatState {
                 .filter(|value| !value.is_null())
                 .or_else(|| choice.get("message").filter(|value| !value.is_null()));
             if let Some(body) = body {
-                self.absorb_message(body, sink);
+                self.absorb_message(body, sink)?;
             }
         }
+        Ok(())
     }
 
-    fn absorb_message(&mut self, body: &Value, sink: &mut dyn StreamSink) {
+    fn absorb_message(&mut self, body: &Value, sink: &mut dyn StreamSink) -> Result<(), ProviderError> {
         if let Some(content) = body.get("content") {
             match content {
                 Value::String(text) => {
@@ -133,34 +219,26 @@ impl ChatState {
             sink.on_reasoning(text);
         }
         let Some(calls) = body.get("tool_calls").and_then(Value::as_array) else {
-            return;
+            return Ok(());
         };
-        for (position, call) in calls.iter().enumerate() {
-            let Some(object) = call.as_object() else {
-                continue;
-            };
-            let index = object.get("index").and_then(Value::as_u64).unwrap_or(position as u64);
-            let entry = self.tools.entry(index).or_default();
-            if let Some(id) = object.get("id").and_then(Value::as_str)
-                && !id.is_empty()
-            {
-                entry.id = id.to_owned();
-            }
-            if let Some(function) = object.get("function").and_then(Value::as_object) {
-                if let Some(name) = function.get("name").and_then(Value::as_str)
-                    && !name.is_empty()
-                {
-                    entry.name.push_str(name);
-                }
-                if let Some(arguments) = function.get("arguments").and_then(Value::as_str) {
-                    entry.arguments.push_str(arguments);
-                }
+        for call in calls.iter().filter(|call| call.is_object()) {
+            let index = call
+                .get("index")
+                .and_then(|v| v.as_i64().or_else(|| v.as_str()?.trim().parse().ok()));
+            let id = call["id"].as_str().unwrap_or_default();
+            let function = &call["function"];
+            let name = function["name"].as_str().unwrap_or_default();
+            let entry = self.tools.resolve(index, id, !name.is_empty())?;
+            entry.name.push_str(name);
+            if let Some(arguments) = function["arguments"].as_str() {
+                entry.arguments.push_str(arguments);
             }
             if !entry.announced && !entry.id.is_empty() && !entry.name.is_empty() {
                 entry.announced = true;
                 sink.on_tool_call(&entry.id, &entry.name);
             }
         }
+        Ok(())
     }
 
     /// Turn the accumulated chunks into a result, or refuse a stream that never finished.
@@ -178,8 +256,10 @@ impl ChatState {
             )
             .retryable());
         }
-        let mut tool_calls = Vec::with_capacity(self.tools.len());
-        for call in self.tools.into_values() {
+        let mut calls = self.tools.slots;
+        calls.sort_by_key(|call| call.order);
+        let mut tool_calls = Vec::with_capacity(calls.len());
+        for call in calls {
             tool_calls.push(ToolCall {
                 id: if call.id.is_empty() {
                     crate::fallback_call_id()
@@ -290,7 +370,7 @@ impl ChatState {
             ));
         }
         let mut state = Self::new();
-        state.absorb(value, sink);
+        state.absorb(value, sink)?;
         state.finish()
     }
 }
@@ -455,6 +535,70 @@ mod tests {
             .unwrap();
         let done = state.finish().unwrap();
         assert_eq!(done.tool_calls.len(), 1);
+    }
+
+    #[test]
+    fn streamed_calls_allow_missing_null_and_reused_indices_without_cross_wiring() {
+        let mut state = ChatState::new();
+        let mut sink = Collect::default();
+        for call in [
+            json!({"index":1,"id":"a","function":{"name":"sh","arguments":"{"}}),
+            json!({"index":"1","id":"b","function":{"name":"other","arguments":"{}"}}),
+            json!({"index":1,"function":{"name":"ell","arguments":"}"}}),
+            json!({"index":0,"id":"first","function":{"name":"one","arguments":"{}"}}),
+            json!({"index":null,"id":"c","function":{"name":"two","arguments":"{"}}),
+            json!({"function":{"arguments":"}"}}),
+            json!({"function":{"name":"three","arguments":"{}"}}),
+            json!({"function":{"name":"four","arguments":"{}"}}),
+        ] {
+            state
+                .handle(&event(json!({"choices":[{"delta":{"tool_calls":[call]}}]})), &mut sink)
+                .unwrap();
+        }
+        state.got_done = true;
+        let calls = state.finish().unwrap().tool_calls;
+        assert_eq!(
+            calls.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+            ["one", "shell", "other", "two", "three", "four"]
+        );
+        assert!(calls.iter().all(|c| !c.id.is_empty() && c.arguments == "{}"));
+        assert_ne!(calls[4].id, calls[5].id);
+        assert_eq!(sink.announced, 4);
+    }
+
+    #[test]
+    fn complete_calls_are_independent_even_when_ids_are_missing_or_duplicated() {
+        let response = json!({"choices":[{"message":{"tool_calls":[
+            {"id":"same","function":{"name":"first","arguments":"{}"}},
+            {"id":"same","function":{"name":"second","arguments":"{}"}},
+            {"id":"","function":{"name":"third","arguments":"{}"}},
+            {"id":null,"function":{"name":"fourth","arguments":"{}"}}
+        ]},"finish_reason":"tool_calls"}]});
+        let calls = ChatState::from_json(&response, &mut Collect::default())
+            .unwrap()
+            .tool_calls;
+        assert_eq!(calls.len(), 4);
+        assert_eq!(calls[0].id, calls[1].id);
+        assert_ne!(calls[2].id, calls[3].id);
+        assert!(calls.iter().all(|call| !call.id.is_empty() && call.arguments == "{}"));
+    }
+
+    #[test]
+    fn ambiguous_parallel_arguments_abort_instead_of_selecting_a_command() {
+        for index in [Value::Null, json!(0)] {
+            let mut state = ChatState::new();
+            let mut sink = Collect::default();
+            for id in ["a", "b"] {
+                state.absorb_message(&json!({"tool_calls":[{"index": index, "id": id, "function":{"name":"shell","arguments":"{"}}]}), &mut sink).unwrap();
+            }
+            let error = state
+                .absorb_message(
+                    &json!({"tool_calls":[{"index": index,"function":{"arguments":"}"}}]}),
+                    &mut sink,
+                )
+                .unwrap_err();
+            assert!(error.to_string().contains("ambiguous"));
+        }
     }
 
     #[test]

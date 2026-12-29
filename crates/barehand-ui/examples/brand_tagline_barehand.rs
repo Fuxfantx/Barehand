@@ -19,17 +19,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             overlay(&mut header, &logo, 30, 23);
             overlay(&mut header, &tagline, 268, i64::from(logo.height()) - 8);
             // Both READMEs already have a paragraph gap before the language switcher.
-            let bottom = header.rows().rposition(|row| row.into_iter().any(|p| p[3] != 0)).unwrap() + 1;
+            let bottom = header
+                .rows()
+                .rposition(|row| row.into_iter().any(|p| p[3] != 0))
+                .unwrap()
+                + 1;
             let height = (bottom as u32 + 8).min(header.height());
             image::imageops::crop_imm(&header, 0, 0, header.width(), height)
-                .to_image().save(dir.join(format!("barehand-{theme}.png")))?;
+                .to_image()
+                .save(dir.join(format!("barehand-{theme}.png")))?;
         }
     } else {
-        let path = arg.map(PathBuf::from).unwrap_or_else(|| root.join("target/brand_tagline_barehand.png"));
+        let path = arg
+            .map(PathBuf::from)
+            .unwrap_or_else(|| root.join("target/brand_tagline_barehand.png"));
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        tagline_rgba(2816).ok_or("could not render the tagline")?.save_with_format(path, image::ImageFormat::Png)?;
+        tagline_rgba(2816)
+            .ok_or("could not render the tagline")?
+            .save_with_format(path, image::ImageFormat::Png)?;
     }
     Ok(())
 }

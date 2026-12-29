@@ -24,6 +24,9 @@ pub struct UiState {
     /// The Conversations heading is folded, hiding its rows.
     #[serde(default)]
     pub folded_conversations: bool,
+    /// Relative order in compact sidebar groups, never a change to session metadata.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub sidebar_order: BTreeMap<String, Vec<String>>,
     /// Favourite model ids per connection, in the order they were starred.
     #[serde(default)]
     pub favorite_models: BTreeMap<String, Vec<String>>,
@@ -59,6 +62,7 @@ mod tests {
             unread: vec!["session-2".to_owned()],
             manual_unread: vec!["session-3".to_owned()],
             folded_conversations: true,
+            sidebar_order: BTreeMap::from([("pinned".into(), vec!["b".into(), "a".into()])]),
             favorite_models: BTreeMap::from([("openai".to_owned(), vec!["gpt-1".to_owned()])]),
             recent_models: BTreeMap::from([("openai".to_owned(), vec!["gpt-2".to_owned(), "gpt-1".to_owned()])]),
         };

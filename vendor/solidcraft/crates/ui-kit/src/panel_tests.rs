@@ -13,66 +13,136 @@ fn host_window_ledger_is_opt_in_pass_scoped_identity_aware_and_fail_closed() {
     let moved = first.translate(egui::vec2(30.0, 40.0));
     let id = egui::Id::unique("actual_window_identity");
     let mut passes = 0;
-    crate::test_support::raw_frame(&ctx, egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
-        passes += 1;
-        assert_eq!(Container::host_window_regions(ui.ctx()), Some(Vec::new()));
-        Container::record_host_window(ui.ctx(), id, Some(first));
-        assert_eq!(Container::host_window_regions(ui.ctx()), Some(Vec::new()), "a producer cannot activate collection without the host");
-        Container::begin_host_windows(ui.ctx());
-        Container::record_host_window(ui.ctx(), id, Some(first));
-        Container::record_host_window(ui.ctx(), id, Some(moved));
-        assert_eq!(Container::host_window_regions(ui.ctx()), Some(vec![moved]), "an identity update replaces its old footprint");
-        Container::record_host_window(ui.ctx(), id, None);
-        assert_eq!(Container::host_window_regions(ui.ctx()), Some(Vec::new()));
-        Container::record_host_window(ui.ctx(), id, Some(first));
-        if ui.ctx().current_pass_index() == 0 {
-            ui.ctx().request_discard("prove persistent window footprints do not leak into a retry pass");
-        }
-    });
+    crate::test_support::raw_frame(
+        &ctx,
+        egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        },
+        |ui| {
+            passes += 1;
+            assert_eq!(Container::host_window_regions(ui.ctx()), Some(Vec::new()));
+            Container::record_host_window(ui.ctx(), id, Some(first));
+            assert_eq!(
+                Container::host_window_regions(ui.ctx()),
+                Some(Vec::new()),
+                "a producer cannot activate collection without the host"
+            );
+            Container::begin_host_windows(ui.ctx());
+            Container::record_host_window(ui.ctx(), id, Some(first));
+            Container::record_host_window(ui.ctx(), id, Some(moved));
+            assert_eq!(
+                Container::host_window_regions(ui.ctx()),
+                Some(vec![moved]),
+                "an identity update replaces its old footprint"
+            );
+            Container::record_host_window(ui.ctx(), id, None);
+            assert_eq!(Container::host_window_regions(ui.ctx()), Some(Vec::new()));
+            Container::record_host_window(ui.ctx(), id, Some(first));
+            if ui.ctx().current_pass_index() == 0 {
+                ui.ctx()
+                    .request_discard("prove persistent window footprints do not leak into a retry pass");
+            }
+        },
+    );
     assert!(passes >= 2);
-    crate::test_support::raw_frame(&ctx, egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
-        assert_eq!(Container::host_window_regions(ui.ctx()), Some(Vec::new()), "a new frame cannot reuse the preceding footprint");
-    });
+    crate::test_support::raw_frame(
+        &ctx,
+        egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        },
+        |ui| {
+            assert_eq!(
+                Container::host_window_regions(ui.ctx()),
+                Some(Vec::new()),
+                "a new frame cannot reuse the preceding footprint"
+            );
+        },
+    );
     for bad in [
         egui::Rect::from_min_size(egui::pos2(f32::NAN, 0.0), egui::vec2(10.0, 10.0)),
         egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(f32::INFINITY, 10.0)),
         egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::ZERO),
     ] {
-        crate::test_support::raw_frame(&ctx, egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
-            Container::begin_host_windows(ui.ctx());
-            Container::record_host_window(ui.ctx(), id, Some(bad));
-            assert!(Container::host_window_regions(ui.ctx()).is_none());
-            Container::record_host_window(ui.ctx(), id, None);
-            assert!(Container::host_window_regions(ui.ctx()).is_none(), "removal cannot erase a hostile-footprint failure in this pass");
-        });
+        crate::test_support::raw_frame(
+            &ctx,
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                Container::begin_host_windows(ui.ctx());
+                Container::record_host_window(ui.ctx(), id, Some(bad));
+                assert!(Container::host_window_regions(ui.ctx()).is_none());
+                Container::record_host_window(ui.ctx(), id, None);
+                assert!(
+                    Container::host_window_regions(ui.ctx()).is_none(),
+                    "removal cannot erase a hostile-footprint failure in this pass"
+                );
+            },
+        );
     }
-    crate::test_support::raw_frame(&ctx, egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
-        Container::begin_host_windows(ui.ctx());
-        for index in 0..256 {
-            Container::record_host_window(ui.ctx(), egui::Id::unique(("bounded_window", index)), Some(first));
-        }
-        assert_eq!(Container::host_window_regions(ui.ctx()).unwrap().len(), 256);
-        Container::record_host_window(ui.ctx(), egui::Id::unique(("bounded_window", 0)), Some(moved));
-        assert_eq!(Container::host_window_regions(ui.ctx()).unwrap().len(), 256, "repainting a known window consumes no extra capacity");
-        Container::record_host_window(ui.ctx(), egui::Id::unique(("bounded_window", 256)), Some(first));
-        assert!(Container::host_window_regions(ui.ctx()).is_none(), "overflow must refuse the whole snapshot instead of truncating windows");
-        Container::record_host_window(ui.ctx(), egui::Id::unique(("bounded_window", 0)), None);
-        assert!(Container::host_window_regions(ui.ctx()).is_none());
-    });
+    crate::test_support::raw_frame(
+        &ctx,
+        egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        },
+        |ui| {
+            Container::begin_host_windows(ui.ctx());
+            for index in 0..256 {
+                Container::record_host_window(ui.ctx(), egui::Id::unique(("bounded_window", index)), Some(first));
+            }
+            assert_eq!(Container::host_window_regions(ui.ctx()).unwrap().len(), 256);
+            Container::record_host_window(ui.ctx(), egui::Id::unique(("bounded_window", 0)), Some(moved));
+            assert_eq!(
+                Container::host_window_regions(ui.ctx()).unwrap().len(),
+                256,
+                "repainting a known window consumes no extra capacity"
+            );
+            Container::record_host_window(ui.ctx(), egui::Id::unique(("bounded_window", 256)), Some(first));
+            assert!(
+                Container::host_window_regions(ui.ctx()).is_none(),
+                "overflow must refuse the whole snapshot instead of truncating windows"
+            );
+            Container::record_host_window(ui.ctx(), egui::Id::unique(("bounded_window", 0)), None);
+            assert!(Container::host_window_regions(ui.ctx()).is_none());
+        },
+    );
     let peer = egui::ViewportId::from_hash_of("independent_native_host");
-    let mut input = egui::RawInput { viewport_id: peer, screen_rect: Some(screen), ..Default::default() };
+    let mut input = egui::RawInput {
+        viewport_id: peer,
+        screen_rect: Some(screen),
+        ..Default::default()
+    };
     input.viewports.entry(peer).or_default().parent = Some(egui::ViewportId::ROOT);
     crate::test_support::raw_frame(&ctx, input, |ui| {
         assert_eq!(ui.ctx().viewport_id(), peer);
-        assert_eq!(Container::host_window_regions(ui.ctx()), Some(Vec::new()), "another viewport cannot inherit root's exhausted ledger");
+        assert_eq!(
+            Container::host_window_regions(ui.ctx()),
+            Some(Vec::new()),
+            "another viewport cannot inherit root's exhausted ledger"
+        );
         Container::begin_host_windows(ui.ctx());
         Container::record_host_window(ui.ctx(), id, Some(moved));
         assert_eq!(Container::host_window_regions(ui.ctx()), Some(vec![moved]));
     });
-    crate::test_support::raw_frame(&ctx, egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
-        Container::begin_host_windows(ui.ctx());
-        assert_eq!(Container::host_window_regions(ui.ctx()), Some(Vec::new()), "root's next pass recovers without peer footprints");
-    });
+    crate::test_support::raw_frame(
+        &ctx,
+        egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        },
+        |ui| {
+            Container::begin_host_windows(ui.ctx());
+            assert_eq!(
+                Container::host_window_regions(ui.ctx()),
+                Some(Vec::new()),
+                "root's next pass recovers without peer footprints"
+            );
+        },
+    );
 }
 
 #[test]
@@ -84,77 +154,92 @@ fn actual_feature_and_system_windows_publish_visible_paint_but_popups_and_modals
             ctx.options_mut(|options| options.max_passes = 1.try_into().unwrap());
             let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 800.0));
             for visible in [false, true, true] {
-                crate::test_support::raw_frame(&ctx, egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
-                    Container::begin_host_windows(ui.ctx());
-                    let id = egui::Id::unique("actual_feature_ledger_producer");
-                    let container = Container::new(ui.ctx(), Surface::Feature);
-                    let frame = Panel::feature_frame(ui.ctx(), crate::LayoutMode::Floating, crate::frame::Side::Left);
-                    let stock = container
-                        .window("Persistent feature")
-                        .id(id)
-                        .title_bar(false)
-                        .collapsible(false)
-                        .resizable(false)
-                        .scroll(false)
-                        .fade_in(false)
-                        .fade_out(false)
-                        .frame(frame)
-                        .fixed_pos(egui::pos2(20.0, 20.0));
-                    let shown = container::FeatureWindow::new(stock, id, frame)
-                        .show_background(ui.ctx(), background.then_some(host_marker), |ui| {
-                            let visible = ui.is_visible() && !ui.is_sizing_pass();
-                            ui.disable();
-                            ui.set_min_size(egui::vec2(160.0, 90.0));
-                            let leaf = ui.button("Disabled content still paints");
-                            assert!(!leaf.enabled());
-                            visible
-                        })
-                        .unwrap();
-                    assert_eq!(shown.inner, Some(visible));
-                    let feature = Container::host_window_regions(ui.ctx()).unwrap();
-                    assert_eq!(feature, if visible { vec![shown.response.rect] } else { Vec::new() });
-                    Window::new(egui::Id::unique("actual_system_ledger_producer"), "", "Persistent system window")
+                crate::test_support::raw_frame(
+                    &ctx,
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        Container::begin_host_windows(ui.ctx());
+                        let id = egui::Id::unique("actual_feature_ledger_producer");
+                        let container = Container::new(ui.ctx(), Surface::Feature);
+                        let frame =
+                            Panel::feature_frame(ui.ctx(), crate::LayoutMode::Floating, crate::frame::Side::Left);
+                        let stock = container
+                            .window("Persistent feature")
+                            .id(id)
+                            .title_bar(false)
+                            .collapsible(false)
+                            .resizable(false)
+                            .scroll(false)
+                            .fade_in(false)
+                            .fade_out(false)
+                            .frame(frame)
+                            .fixed_pos(egui::pos2(20.0, 20.0));
+                        let shown = container::FeatureWindow::new(stock, id, frame)
+                            .show_background(ui.ctx(), background.then_some(host_marker), |ui| {
+                                let visible = ui.is_visible() && !ui.is_sizing_pass();
+                                ui.disable();
+                                ui.set_min_size(egui::vec2(160.0, 90.0));
+                                let leaf = ui.button("Disabled content still paints");
+                                assert!(!leaf.enabled());
+                                visible
+                            })
+                            .unwrap();
+                        assert_eq!(shown.inner, Some(visible));
+                        let feature = Container::host_window_regions(ui.ctx()).unwrap();
+                        assert_eq!(feature, if visible { vec![shown.response.rect] } else { Vec::new() });
+                        Window::new(
+                            egui::Id::unique("actual_system_ledger_producer"),
+                            "",
+                            "Persistent system window",
+                        )
                         .placed(egui::Align2::LEFT_TOP, egui::pos2(400.0, 20.0))
                         .surface(ui.ctx(), false, |ui| {
                             ui.disable();
                             ui.label("Visible system content");
                             (false, Action::None)
                         });
-                    let windows = Container::host_window_regions(ui.ctx()).unwrap();
-                    assert_eq!(windows.len(), if visible { 2 } else { 0 });
-                    if visible {
-                        assert!(windows.contains(&shown.response.rect));
-                        assert!(windows.contains(&registry::rect_of("dialog:window").unwrap()));
-                    }
-                    Container::new(ui.ctx(), Surface::Popup)
-                        .area(egui::Id::unique("transient_popup_not_a_fit_obstacle"))
-                        .fixed_pos(egui::pos2(600.0, 400.0))
-                        .show(ui.ctx(), |ui| {
-                            ui.label("Transient popup");
-                        });
-                    Container::new(ui.ctx(), Surface::Canvas)
-                        .area(egui::Id::unique("model_following_area_not_a_fit_obstacle"))
-                        .fixed_pos(egui::pos2(600.0, 500.0))
-                        .show(ui.ctx(), |ui| {
-                            ui.label("Model-following value box");
-                        });
-                    Window::new(egui::Id::unique("modal_system_wrapper_not_a_fit_obstacle"), "", "Modal system window").surface(
-                        ui.ctx(),
-                        true,
-                        |ui| {
+                        let windows = Container::host_window_regions(ui.ctx()).unwrap();
+                        assert_eq!(windows.len(), if visible { 2 } else { 0 });
+                        if visible {
+                            assert!(windows.contains(&shown.response.rect));
+                            assert!(windows.contains(&registry::rect_of("dialog:window").unwrap()));
+                        }
+                        Container::new(ui.ctx(), Surface::Popup)
+                            .area(egui::Id::unique("transient_popup_not_a_fit_obstacle"))
+                            .fixed_pos(egui::pos2(600.0, 400.0))
+                            .show(ui.ctx(), |ui| {
+                                ui.label("Transient popup");
+                            });
+                        Container::new(ui.ctx(), Surface::Canvas)
+                            .area(egui::Id::unique("model_following_area_not_a_fit_obstacle"))
+                            .fixed_pos(egui::pos2(600.0, 500.0))
+                            .show(ui.ctx(), |ui| {
+                                ui.label("Model-following value box");
+                            });
+                        Window::new(
+                            egui::Id::unique("modal_system_wrapper_not_a_fit_obstacle"),
+                            "",
+                            "Modal system window",
+                        )
+                        .surface(ui.ctx(), true, |ui| {
                             ui.label("Modal system content");
                             (false, Action::None)
-                        },
-                    );
-                    Container::new(ui.ctx(), Surface::Window).modal(egui::Id::unique("modal_not_a_persistent_fit_obstacle")).show(ui.ctx(), |ui| {
-                        ui.label("Modal content");
-                    });
-                    assert_eq!(
-                        Container::host_window_regions(ui.ctx()),
-                        Some(windows),
-                        "popup, modal and model-following wrappers cannot register persistent windows"
-                    );
-                });
+                        });
+                        Container::new(ui.ctx(), Surface::Window)
+                            .modal(egui::Id::unique("modal_not_a_persistent_fit_obstacle"))
+                            .show(ui.ctx(), |ui| {
+                                ui.label("Modal content");
+                            });
+                        assert_eq!(
+                            Container::host_window_regions(ui.ctx()),
+                            Some(windows),
+                            "popup, modal and model-following wrappers cannot register persistent windows"
+                        );
+                    },
+                );
             }
         }
     }
@@ -164,17 +249,29 @@ fn actual_feature_and_system_windows_publish_visible_paint_but_popups_and_modals
 fn universal_kit_chrome_uses_one_container_and_preserves_parent_clipping_and_focus_semantics() {
     use crate::panel_host::{HostChrome, panel_host_control, panel_host_sash, panel_host_surface};
     let mut t = Tokens::get();
-    let bevel = solidcraft_theme::Bevel { width: 1.0, highlight: t.form_ink, light: t.control_border, shadow: t.form_dim, dark_shadow: t.border };
+    let bevel = solidcraft_theme::Bevel {
+        width: 1.0,
+        highlight: t.form_ink,
+        light: t.control_border,
+        shadow: t.form_dim,
+        dark_shadow: t.border,
+    };
     t.borders.primary = Some(egui::Stroke::new(1.0, t.border));
     t.borders.bevel = Some(bevel);
-    t.borders.primary_inset = Some(solidcraft_theme::InsetBorder { stroke: egui::Stroke::new(0.75, t.form_error), gap: 3.0 });
+    t.borders.primary_inset = Some(solidcraft_theme::InsetBorder {
+        stroke: egui::Stroke::new(0.75, t.form_error),
+        gap: 3.0,
+    });
     let _tokens = solidcraft_theme::scoped_tokens(t);
     let ctx = crate::test_support::context();
     ctx.enable_accesskit();
     let bounds = egui::Rect::from_min_size(egui::pos2(20.0, 30.0), egui::vec2(160.0, 120.0));
     let clip = egui::Rect::from_min_max(bounds.min + egui::vec2(5.0, 5.0), bounds.max);
     let header = egui::Rect::from_min_size(bounds.min, egui::vec2(bounds.width(), 32.0));
-    let sash = egui::Rect::from_min_size(egui::pos2(bounds.left(), bounds.bottom() - 4.0), egui::vec2(bounds.width(), 4.0));
+    let sash = egui::Rect::from_min_size(
+        egui::pos2(bounds.left(), bounds.bottom() - 4.0),
+        egui::vec2(bounds.width(), 4.0),
+    );
     let mut calls = 0;
     let output = crate::test_support::raw_frame(&ctx, egui::RawInput::default(), |ui| {
         ui.set_clip_rect(clip);
@@ -189,7 +286,11 @@ fn universal_kit_chrome_uses_one_container_and_preserves_parent_clipping_and_foc
                 calls += 1;
                 assert_eq!(ui.clip_rect(), clip);
                 assert!(clip.contains_rect(content_clip));
-                let outer_frames = ui.stack().iter().filter(|node| node.frame().fill != egui::Color32::TRANSPARENT).count();
+                let outer_frames = ui
+                    .stack()
+                    .iter()
+                    .filter(|node| node.frame().fill != egui::Color32::TRANSPARENT)
+                    .count();
                 assert!(outer_frames <= 1, "a section must not introduce nested outer frames");
                 let title = panel_host_control(
                     ui,
@@ -228,9 +329,17 @@ fn universal_kit_chrome_uses_one_container_and_preserves_parent_clipping_and_foc
     assert!(calls >= 1);
     let tree = output.platform_output.accesskit_update.as_ref().unwrap();
     for label in ["Synthetic long localized panel title", "Resize synthetic neighbours"] {
-        assert!(tree.nodes.iter().any(|(_, node)| node.label() == Some(label)), "actual focusable widget: {label}");
+        assert!(
+            tree.nodes.iter().any(|(_, node)| node.label() == Some(label)),
+            "actual focusable widget: {label}"
+        );
     }
-    let separator = &tree.nodes.iter().find(|(_, node)| node.label() == Some("Resize synthetic neighbours")).unwrap().1;
+    let separator = &tree
+        .nodes
+        .iter()
+        .find(|(_, node)| node.label() == Some("Resize synthetic neighbours"))
+        .unwrap()
+        .1;
     assert_eq!(separator.role(), egui::accesskit::Role::Splitter);
     assert_eq!(separator.orientation(), Some(egui::accesskit::Orientation::Horizontal));
     assert_eq!(separator.numeric_value(), Some(f64::from(bounds.height())));
@@ -258,24 +367,38 @@ fn universal_kit_chrome_uses_one_container_and_preserves_parent_clipping_and_foc
         .find(|(_, node)| node.label() == Some("Resize synthetic neighbours"))
         .unwrap()
         .1;
-    assert_eq!(moved_separator.numeric_value(), separator.numeric_value(), "moving the same controlled panel cannot announce a resize");
+    assert_eq!(
+        moved_separator.numeric_value(),
+        separator.numeric_value(),
+        "moving the same controlled panel cannot announce a resize"
+    );
     let (mut bevel_edges, mut inset_borders) = (0, 0);
     for shape in &output.shapes {
-        assert!(clip.contains_rect(shape.clip_rect), "chrome paint must not escape its inherited clip");
+        assert!(
+            clip.contains_rect(shape.clip_rect),
+            "chrome paint must not escape its inherited clip"
+        );
         crate::test_support::each_shape(&shape.shape, &mut |paint| match paint {
             egui::Shape::LineSegment { stroke, .. }
-                if stroke.width == bevel.width && [bevel.highlight, bevel.light, bevel.shadow, bevel.dark_shadow].contains(&stroke.color) =>
+                if stroke.width == bevel.width
+                    && [bevel.highlight, bevel.light, bevel.shadow, bevel.dark_shadow].contains(&stroke.color) =>
             {
                 bevel_edges += 1;
             }
             egui::Shape::Rect(rect) if rect.stroke.color == t.form_error => {
-                assert!(!clip.contains_rect(rect.rect), "the partial clip must actually trim the inset border");
+                assert!(
+                    !clip.contains_rect(rect.rect),
+                    "the partial clip must actually trim the inset border"
+                );
                 inset_borders += 1;
             }
             _ => {}
         });
     }
-    assert!(bevel_edges > 0 && inset_borders > 0, "exercise both decorations under the inherited partial clip");
+    assert!(
+        bevel_edges > 0 && inset_borders > 0,
+        "exercise both decorations under the inherited partial clip"
+    );
 }
 
 #[test]
@@ -290,40 +413,79 @@ fn universal_surface_uses_adaptive_workspace_fill_and_rounding_with_safe_content
             for free_card in [false, true] {
                 let ctx = crate::test_support::context();
                 layout.publish(&ctx);
-                let shared = if free_card { Container::floating_card(Surface::Panel) } else { Container::new(&ctx, Surface::Panel) };
+                let shared = if free_card {
+                    Container::floating_card(Surface::Panel)
+                } else {
+                    Container::new(&ctx, Surface::Panel)
+                };
                 let expected = shared.frame(&ctx, tokens.panel, crate::frame::Side::Left);
                 if free_card {
                     // A new floating Area first measures invisibly, even with fade disabled.
-                    crate::test_support::raw_frame(&ctx, egui::RawInput { time: Some(0.0), ..Default::default() }, |ui| {
-                        panel_host_surface(ui, egui::Id::unique("adaptive-surface"), bounds, free_card, expected.fill, None, |_, _| {});
-                    });
+                    crate::test_support::raw_frame(
+                        &ctx,
+                        egui::RawInput {
+                            time: Some(0.0),
+                            ..Default::default()
+                        },
+                        |ui| {
+                            panel_host_surface(
+                                ui,
+                                egui::Id::unique("adaptive-surface"),
+                                bounds,
+                                free_card,
+                                expected.fill,
+                                None,
+                                |_, _| {},
+                            );
+                        },
+                    );
                 }
                 for time in [1.0, 2.0] {
-                    let output = crate::test_support::raw_frame(&ctx, egui::RawInput { time: Some(time), ..Default::default() }, |ui| {
-                        panel_host_surface(ui, egui::Id::unique("adaptive-surface"), bounds, free_card, expected.fill, None, |ui, clip| {
-                            assert!(ui.is_visible() && !ui.is_sizing_pass(), "assert the first visible paint and its subsequent frame");
-                            assert!(bounds.contains_rect(clip));
-                            let stroke = expected.stroke.width;
-                            for (corner, center, radius) in [
-                                (clip.left_top(), bounds.left_top(), expected.corner_radius.nw),
-                                (clip.right_top(), bounds.right_top(), expected.corner_radius.ne),
-                                (clip.left_bottom(), bounds.left_bottom(), expected.corner_radius.sw),
-                                (clip.right_bottom(), bounds.right_bottom(), expected.corner_radius.se),
-                            ] {
-                                let radius = f32::from(radius);
-                                let inward = egui::vec2(
-                                    if center.x == bounds.left() { radius } else { -radius },
-                                    if center.y == bounds.top() { radius } else { -radius },
-                                );
-                                if radius > stroke {
-                                    assert!(corner.distance(center + inward) <= radius - stroke + 0.001);
-                                }
-                            }
-                            // A controller may paint an oversized rectangular body;
-                            // its inherited content clip must still protect corners.
-                            ui.painter().with_clip_rect(clip).rect_filled(bounds, 0, tokens.control_fill);
-                        });
-                    });
+                    let output = crate::test_support::raw_frame(
+                        &ctx,
+                        egui::RawInput {
+                            time: Some(time),
+                            ..Default::default()
+                        },
+                        |ui| {
+                            panel_host_surface(
+                                ui,
+                                egui::Id::unique("adaptive-surface"),
+                                bounds,
+                                free_card,
+                                expected.fill,
+                                None,
+                                |ui, clip| {
+                                    assert!(
+                                        ui.is_visible() && !ui.is_sizing_pass(),
+                                        "assert the first visible paint and its subsequent frame"
+                                    );
+                                    assert!(bounds.contains_rect(clip));
+                                    let stroke = expected.stroke.width;
+                                    for (corner, center, radius) in [
+                                        (clip.left_top(), bounds.left_top(), expected.corner_radius.nw),
+                                        (clip.right_top(), bounds.right_top(), expected.corner_radius.ne),
+                                        (clip.left_bottom(), bounds.left_bottom(), expected.corner_radius.sw),
+                                        (clip.right_bottom(), bounds.right_bottom(), expected.corner_radius.se),
+                                    ] {
+                                        let radius = f32::from(radius);
+                                        let inward = egui::vec2(
+                                            if center.x == bounds.left() { radius } else { -radius },
+                                            if center.y == bounds.top() { radius } else { -radius },
+                                        );
+                                        if radius > stroke {
+                                            assert!(corner.distance(center + inward) <= radius - stroke + 0.001);
+                                        }
+                                    }
+                                    // A controller may paint an oversized rectangular body;
+                                    // its inherited content clip must still protect corners.
+                                    ui.painter()
+                                        .with_clip_rect(clip)
+                                        .rect_filled(bounds, 0, tokens.control_fill);
+                                },
+                            );
+                        },
+                    );
                     let mut backgrounds = 0;
                     for shape in &output.shapes {
                         crate::test_support::each_shape(&shape.shape, &mut |shape| {
@@ -331,7 +493,10 @@ fn universal_surface_uses_adaptive_workspace_fill_and_rounding_with_safe_content
                                 && rect.rect == bounds
                                 && rect.stroke == expected.stroke
                             {
-                                assert_eq!(rect.fill, expected.fill, "shared frame alpha is stable from the first visible paint");
+                                assert_eq!(
+                                    rect.fill, expected.fill,
+                                    "shared frame alpha is stable from the first visible paint"
+                                );
                                 assert_eq!(rect.corner_radius, expected.corner_radius);
                                 assert!(rect.fill.a() < 255, "the host must retain the shared frame's alpha");
                                 backgrounds += 1;
@@ -376,7 +541,14 @@ fn universal_header_reuses_title_font_and_six_dot_grip_without_idle_control_tile
                 assert!(response.sense.is_focusable());
             }
             let grip = egui::Rect::from_center_size(
-                egui::pos2(if rtl { group.right() - t.space_10 } else { group.left() + t.space_10 }, group.center().y),
+                egui::pos2(
+                    if rtl {
+                        group.right() - t.space_10
+                    } else {
+                        group.left() + t.space_10
+                    },
+                    group.center().y,
+                ),
                 egui::vec2(t.space_10 + t.space_8, group.height()),
             );
             let response = panel_host_control(
@@ -403,15 +575,24 @@ fn universal_header_reuses_title_font_and_six_dot_grip_without_idle_control_tile
         for clipped in &output.shapes {
             crate::test_support::each_shape(&clipped.shape, &mut |shape| match shape {
                 egui::Shape::Text(text) if text.galley.job.text == "Shared title" => {
-                    assert_eq!(text.galley.job.sections.first().unwrap().format.font_id, crate::type_face::semibold(t.font_heading));
+                    assert_eq!(
+                        text.galley.job.sections.first().unwrap().format.font_id,
+                        crate::type_face::semibold(t.font_heading)
+                    );
                     titles += 1;
                 }
                 egui::Shape::Text(text) if text.galley.job.text == "Shared tab" => {
-                    assert_eq!(text.galley.job.sections.first().unwrap().format.font_id, egui::FontId::proportional(t.font_label));
+                    assert_eq!(
+                        text.galley.job.sections.first().unwrap().format.font_id,
+                        egui::FontId::proportional(t.font_label)
+                    );
                     tabs += 1;
                 }
                 egui::Shape::Text(text) => {
-                    assert_ne!(text.galley.job.text, "Accessible active panel", "grip accessibility name is not a duplicate painted title")
+                    assert_ne!(
+                        text.galley.job.text, "Accessible active panel",
+                        "grip accessibility name is not a duplicate painted title"
+                    )
                 }
                 egui::Shape::Circle(dot) if title.contains(dot.center) && dot.fill == t.text_dim => {
                     assert_eq!(dot.center.x > title.center().x, rtl, "grip follows the leading edge");
@@ -420,7 +601,9 @@ fn universal_header_reuses_title_font_and_six_dot_grip_without_idle_control_tile
                 egui::Shape::Circle(dot) if group.contains(dot.center) && dot.fill == t.text_dim => {
                     group_dots += 1;
                 }
-                egui::Shape::Rect(rect) => assert_ne!(rect.fill, t.panel_header, "idle controls share the outer background"),
+                egui::Shape::Rect(rect) => {
+                    assert_ne!(rect.fill, t.panel_header, "idle controls share the outer background")
+                }
                 _ => {}
             });
         }
@@ -431,9 +614,12 @@ fn universal_header_reuses_title_font_and_six_dot_grip_without_idle_control_tile
 #[test]
 fn universal_drag_source_changes_only_label_ink_and_keeps_existing_fonts() {
     let t = Tokens::get();
-    for (title, selected, attention, enabled) in
-        [(true, false, false, true), (false, true, true, true), (false, false, false, true), (false, false, false, false)]
-    {
+    for (title, selected, attention, enabled) in [
+        (true, false, false, true),
+        (false, true, true, true),
+        (false, false, false, true),
+        (false, false, false, false),
+    ] {
         let ctx = crate::test_support::context();
         let bounds = egui::Rect::from_min_size(egui::pos2(30.0, 30.0), egui::vec2(300.0, t.form_header_height));
         let other = bounds.translate(egui::vec2(0.0, bounds.height()));
@@ -457,11 +643,29 @@ fn universal_drag_source_changes_only_label_ink_and_keeps_existing_fonts() {
                     ui,
                     egui::Id::unique(label),
                     rect,
-                    HostChrome { label, icon: None, icon_only: false, attention, selected, enabled, drag: true, title, grip_only: false, rtl: false },
+                    HostChrome {
+                        label,
+                        icon: None,
+                        icon_only: false,
+                        attention,
+                        selected,
+                        enabled,
+                        drag: true,
+                        title,
+                        grip_only: false,
+                        rtl: false,
+                    },
                     opacity,
                 );
                 assert_eq!(response.rect, rect);
-                assert_eq!(response.sense, if enabled { egui::Sense::click_and_drag() } else { egui::Sense::hover() });
+                assert_eq!(
+                    response.sense,
+                    if enabled {
+                        egui::Sense::click_and_drag()
+                    } else {
+                        egui::Sense::hover()
+                    }
+                );
             }
         });
         let (mut moved, mut others, mut dots) = (0, 0, 0);
@@ -483,7 +687,9 @@ fn universal_drag_source_changes_only_label_ink_and_keeps_existing_fonts() {
                     assert_eq!(dot.fill, t.text_dim, "grip ink remains unchanged");
                     dots += 1;
                 }
-                egui::Shape::Rect(rect) if selected && (rect.rect.intersects(bounds) || rect.rect.intersects(other)) => {
+                egui::Shape::Rect(rect)
+                    if selected && (rect.rect.intersects(bounds) || rect.rect.intersects(other)) =>
+                {
                     assert_eq!(rect.fill, t.selected_bg, "selection fill remains unchanged");
                 }
                 _ => {}
@@ -499,14 +705,19 @@ fn universal_drag_badge_keeps_display_order_on_one_line_and_clamps_without_alloc
     let domain = egui::Rect::from_min_max(egui::pos2(20.0, 30.0), egui::pos2(440.0, 330.0));
     let logical = "אחד שניים שלושה ארבעה חמישה שישה שבעה שמונה תשעה עשרה אחרון";
     let hebrew = solidcraft_ui_text::bidi::visual(logical).into_owned();
-    assert_ne!(hebrew, logical, "exercise an already display-ordered eleven-word Hebrew title");
+    assert_ne!(
+        hebrew, logical,
+        "exercise an already display-ordered eleven-word Hebrew title"
+    );
     let narrow = egui::Rect::from_min_size(domain.min, egui::vec2(180.0, 600.0));
     for (scale, rtl) in [(1.0, false), (2.0, true)] {
         let ctx = crate::test_support::context();
         ctx.set_pixels_per_point(scale);
-        for (title, domain) in
-            [("Full title".to_owned(), domain), ("Full current presentation title without ellipsis ".repeat(5), domain), (hebrew.clone(), narrow)]
-        {
+        for (title, domain) in [
+            ("Full title".to_owned(), domain),
+            ("Full current presentation title without ellipsis ".repeat(5), domain),
+            (hebrew.clone(), narrow),
+        ] {
             let clip = domain.shrink(20.0);
             for at in [
                 clip.center(),
@@ -519,7 +730,10 @@ fn universal_drag_badge_keeps_display_order_on_one_line_and_clamps_without_alloc
                 let mut layer = None;
                 let output = crate::test_support::raw_frame(&ctx, egui::RawInput::default(), |ui| {
                     ui.set_clip_rect(clip);
-                    layer = Some(egui::LayerId::new(egui::Order::Tooltip, ui.scope_id().with("panel_preview")));
+                    layer = Some(egui::LayerId::new(
+                        egui::Order::Tooltip,
+                        ui.scope_id().with("panel_preview"),
+                    ));
                     let before = ui.min_rect();
                     panel_host_drag_title(ui, &title, at, domain, rtl);
                     assert_eq!(ui.min_rect(), before, "paint-only feedback allocates no layout");
@@ -537,24 +751,43 @@ fn universal_drag_badge_keeps_display_order_on_one_line_and_clamps_without_alloc
                             } else {
                                 text_bounds.left() - (clipped.clip_rect.left() + padding)
                             };
-                            assert!(aligned.abs() < 0.01, "keep the reading start visible when the full galley exceeds its clip");
                             assert!(
-                                text.galley.job.sections.iter().all(|section| section.format.color == t.form_ink
-                                    && section.format.font_id == egui::FontId::proportional(t.font_label))
+                                aligned.abs() < 0.01,
+                                "keep the reading start visible when the full galley exceeds its clip"
+                            );
+                            assert!(
+                                text.galley
+                                    .job
+                                    .sections
+                                    .iter()
+                                    .all(|section| section.format.color == t.form_ink
+                                        && section.format.font_id == egui::FontId::proportional(t.font_label))
                             );
                             assert_eq!(text.galley.rows.len(), 1, "never reflow already display-ordered words");
                             if title == hebrew {
-                                assert_eq!(text.galley.job.text, hebrew, "preserve display order without a second bidi pass");
-                                assert!(text_bounds.width() > clipped.clip_rect.width(), "the narrow Hebrew case must exercise clipping");
+                                assert_eq!(
+                                    text.galley.job.text, hebrew,
+                                    "preserve display order without a second bidi pass"
+                                );
+                                assert!(
+                                    text_bounds.width() > clipped.clip_rect.width(),
+                                    "the narrow Hebrew case must exercise clipping"
+                                );
                                 if rtl {
                                     assert!(text_bounds.left() < clipped.clip_rect.left());
                                 }
                             }
                             labels += 1;
                         }
-                        egui::Shape::Rect(rect) if rect.fill == t.dialog_body.to_opaque() && rect.corner_radius == t.radius_sm.into() => {
+                        egui::Shape::Rect(rect)
+                            if rect.fill == t.dialog_body.to_opaque() && rect.corner_radius == t.radius_sm.into() =>
+                        {
                             assert!(clip.contains_rect(rect.rect));
-                            assert_ne!(ctx.layer_id_at(rect.rect.center()), layer, "no tooltip Area or input shield");
+                            assert_ne!(
+                                ctx.layer_id_at(rect.rect.center()),
+                                layer,
+                                "no tooltip Area or input shield"
+                            );
                             if title == "Full title" && at == clip.center() {
                                 assert_eq!(rect.rect.center().x < at.x, rtl, "cursor offset mirrors with direction");
                             }
@@ -587,79 +820,135 @@ const BLUR_HOSTS: [BlurHost; 6] = [
 
 /// Compare the actual stock hosts against the app helpers without requiring a GPU.
 /// mode: 0 = stock, 1 = production zero path, 2 = injected positive marker.
-fn blur_host_fixture(host: BlurHost, mode: u8, position: egui::Pos2, transform: egui::emath::TSTransform) -> (egui::FullOutput, String) {
+fn blur_host_fixture(
+    host: BlurHost,
+    mode: u8,
+    position: egui::Pos2,
+    transform: egui::emath::TSTransform,
+) -> (egui::FullOutput, String) {
     let ctx = crate::test_support::context();
     let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640.0, 480.0));
     let container = Container::for_layout(crate::LayoutMode::Floating, Surface::Feature);
     let frame = container
-        .frame(&ctx, egui::Color32::from_rgba_unmultiplied(40, 80, 100, 180), crate::frame::Side::Left)
+        .frame(
+            &ctx,
+            egui::Color32::from_rgba_unmultiplied(40, 80, 100, 180),
+            crate::frame::Side::Left,
+        )
         .stroke(egui::Stroke::new(2.5, egui::Color32::WHITE))
-        .inner_margin(egui::Margin { left: 9, right: 13, top: 7, bottom: 11 })
-        .outer_margin(egui::Margin { left: -2, right: 3, top: -1, bottom: 4 })
-        .corner_radius(egui::CornerRadius { nw: 3, ne: 7, sw: 11, se: 15 });
+        .inner_margin(egui::Margin {
+            left: 9,
+            right: 13,
+            top: 7,
+            bottom: 11,
+        })
+        .outer_margin(egui::Margin {
+            left: -2,
+            right: 3,
+            top: -1,
+            bottom: 4,
+        })
+        .corner_radius(egui::CornerRadius {
+            nw: 3,
+            ne: 7,
+            sw: 11,
+            se: 15,
+        });
     let id = egui::Id::unique("stock host fixture");
     let mut output = egui::FullOutput::default();
     let mut observation = String::new();
     for _ in 0..3 {
-        output = crate::test_support::raw_frame(&ctx, egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
-            ui.multiply_opacity(0.75);
-            let mut body = |ui: &mut egui::Ui| {
-                let stack: Vec<_> = ui.stack().iter().map(|node| (node.scope_id, node.kind(), *node.frame())).collect();
-                let semantic = format!("{:?}", (ui.scope_id(), ui.max_rect(), ui.clip_rect(), ui.stack().bg_color(), stack));
-                ui.allocate_space(egui::vec2(83.0, 47.0));
-                let response = ui.button("Content stays above its frame");
-                // A child changing its content clip must not cut the host's padding/border.
-                ui.set_clip_rect(ui.clip_rect().shrink(6.0));
-                observation = format!("{semantic} {:?}", (response.id, response.rect, ui.min_rect()));
-            };
-            let background: Option<container::Background> = (mode == 2).then_some(host_marker);
-            let response = match host {
-                BlurHost::Frame => {
-                    if mode == 0 {
-                        let shown = frame.show(ui, &mut body);
-                        Container::paint_inset(ui.painter(), shown.response.rect - frame.outer_margin, frame);
-                        shown.response
-                    } else if mode == 1 {
-                        container.show_frame(ui, frame, screen, &mut body).response
-                    } else {
-                        container.show_frame_background(ui, frame, screen, background, &mut body).response
+        output = crate::test_support::raw_frame(
+            &ctx,
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                ui.multiply_opacity(0.75);
+                let mut body = |ui: &mut egui::Ui| {
+                    let stack: Vec<_> = ui
+                        .stack()
+                        .iter()
+                        .map(|node| (node.scope_id, node.kind(), *node.frame()))
+                        .collect();
+                    let semantic = format!(
+                        "{:?}",
+                        (
+                            ui.scope_id(),
+                            ui.max_rect(),
+                            ui.clip_rect(),
+                            ui.stack().bg_color(),
+                            stack
+                        )
+                    );
+                    ui.allocate_space(egui::vec2(83.0, 47.0));
+                    let response = ui.button("Content stays above its frame");
+                    // A child changing its content clip must not cut the host's padding/border.
+                    ui.set_clip_rect(ui.clip_rect().shrink(6.0));
+                    observation = format!("{semantic} {:?}", (response.id, response.rect, ui.min_rect()));
+                };
+                let background: Option<container::Background> = (mode == 2).then_some(host_marker);
+                let response = match host {
+                    BlurHost::Frame => {
+                        if mode == 0 {
+                            let shown = frame.show(ui, &mut body);
+                            Container::paint_inset(ui.painter(), shown.response.rect - frame.outer_margin, frame);
+                            shown.response
+                        } else if mode == 1 {
+                            container.show_frame(ui, frame, screen, &mut body).response
+                        } else {
+                            container
+                                .show_frame_background(ui, frame, screen, background, &mut body)
+                                .response
+                        }
                     }
-                }
-                BlurHost::Edge(edge) => {
-                    let panel = container.edge(id, edge).exact_size(170.0).resizable(false);
-                    if mode == 0 {
-                        panel.frame(frame).show(ui, &mut body).response
-                    } else if mode == 1 {
-                        container.show_edge(ui, panel, frame, &mut body).response
-                    } else {
-                        Container::show_edge_background(ui, panel, frame, background, &mut body).response
+                    BlurHost::Edge(edge) => {
+                        let panel = container.edge(id, edge).exact_size(170.0).resizable(false);
+                        if mode == 0 {
+                            panel.frame(frame).show(ui, &mut body).response
+                        } else if mode == 1 {
+                            container.show_edge(ui, panel, frame, &mut body).response
+                        } else {
+                            Container::show_edge_background(ui, panel, frame, background, &mut body).response
+                        }
                     }
-                }
-                BlurHost::Window => {
-                    let window = container
-                        .window("Stock host fixture")
-                        .id(id)
-                        .title_bar(false)
-                        .collapsible(false)
-                        .resizable(false)
-                        .scroll(false)
-                        .fade_in(false)
-                        .fade_out(false)
-                        .constrain(false)
-                        .fixed_pos(position)
-                        .frame(frame);
-                    if mode == 0 {
-                        window.show(&ctx, &mut body).unwrap().response
-                    } else {
-                        let window = container::FeatureWindow::new(window, id, frame);
-                        if mode == 1 { window.show(&ctx, &mut body) } else { window.show_background(&ctx, background, &mut body) }.unwrap().response
+                    BlurHost::Window => {
+                        let window = container
+                            .window("Stock host fixture")
+                            .id(id)
+                            .title_bar(false)
+                            .collapsible(false)
+                            .resizable(false)
+                            .scroll(false)
+                            .fade_in(false)
+                            .fade_out(false)
+                            .constrain(false)
+                            .fixed_pos(position)
+                            .frame(frame);
+                        if mode == 0 {
+                            window.show(&ctx, &mut body).unwrap().response
+                        } else {
+                            let window = container::FeatureWindow::new(window, id, frame);
+                            if mode == 1 {
+                                window.show(&ctx, &mut body)
+                            } else {
+                                window.show_background(&ctx, background, &mut body)
+                            }
+                            .unwrap()
+                            .response
+                        }
                     }
-                }
-            };
-            observation.push_str(&format!(" {:?}", (response.id, response.rect)));
-            let layer = if matches!(host, BlurHost::Window) { egui::LayerId::new(egui::Order::Middle, id) } else { ui.layer_id() };
-            ctx.set_transform_layer(layer, transform);
-        });
+                };
+                observation.push_str(&format!(" {:?}", (response.id, response.rect)));
+                let layer = if matches!(host, BlurHost::Window) {
+                    egui::LayerId::new(egui::Order::Middle, id)
+                } else {
+                    ui.layer_id()
+                };
+                ctx.set_transform_layer(layer, transform);
+            },
+        );
     }
     (output, observation)
 }
@@ -668,7 +957,10 @@ fn blur_host_shapes(output: &egui::FullOutput, omit_markers: bool) -> Vec<String
     let mut shapes = Vec::new();
     for clipped in &output.shapes {
         crate::test_support::each_shape(&clipped.shape, &mut |shape| {
-            if omit_markers && (matches!(shape, egui::Shape::Noop) || matches!(shape, egui::Shape::Callback(cb) if cb.callback.is::<HostMarker>())) {
+            if omit_markers
+                && (matches!(shape, egui::Shape::Noop)
+                    || matches!(shape, egui::Shape::Callback(cb) if cb.callback.is::<HostMarker>()))
+            {
                 return;
             }
             shapes.push(format!("{:?} {shape:?}", clipped.clip_rect));
@@ -681,9 +973,14 @@ fn blur_host_shapes(output: &egui::FullOutput, omit_markers: bool) -> Vec<String
 fn blur_stock_hosts_zero_has_identical_shapes_noops_geometry_and_ids() {
     for host in BLUR_HOSTS {
         let (stock, semantics) = blur_host_fixture(host, 0, egui::pos2(30.0, 35.0), egui::emath::TSTransform::IDENTITY);
-        let (off, off_semantics) = blur_host_fixture(host, 1, egui::pos2(30.0, 35.0), egui::emath::TSTransform::IDENTITY);
+        let (off, off_semantics) =
+            blur_host_fixture(host, 1, egui::pos2(30.0, 35.0), egui::emath::TSTransform::IDENTITY);
         assert_eq!(semantics, off_semantics, "{host:?}");
-        assert_eq!(blur_host_shapes(&stock, false), blur_host_shapes(&off, false), "no extra shapes, including Noop slots: {host:?}");
+        assert_eq!(
+            blur_host_shapes(&stock, false),
+            blur_host_shapes(&off, false),
+            "no extra shapes, including Noop slots: {host:?}"
+        );
     }
 }
 
@@ -695,50 +992,85 @@ fn blur_stock_window_open_flag_preserves_closed_close_and_reopen_behavior() {
         let frame = container.frame(&ctx, Tokens::get().dialog_body, crate::frame::Side::Left);
         let id = egui::Id::unique("open flag fixture");
         let mut recorded = Vec::new();
-        for (index, mut keep) in [false, false, true, true, true, false, false, false, true, true, true].into_iter().enumerate() {
+        for (index, mut keep) in [false, false, true, true, true, false, false, false, true, true, true]
+            .into_iter()
+            .enumerate()
+        {
             let initially_open = keep;
             let mut observation = String::new();
             let mut called = false;
-            let output = crate::test_support::raw_frame(&ctx, egui::RawInput { time: Some(index as f64), ..Default::default() }, |_| {
-                Container::begin_host_windows(&ctx);
-                let window = container
-                    .window("Open flag fixture")
-                    .id(id)
-                    .title_bar(false)
-                    .collapsible(false)
-                    .resizable(false)
-                    .scroll(false)
-                    .fade_in(false)
-                    .fade_out(false)
-                    .frame(frame);
-                let mut body = |ui: &mut egui::Ui| {
-                    called = true;
-                    ui.label("Window body");
-                    if index == 4 {
-                        // Window contains a closable Collapsible even with title/collapse
-                        // controls disabled. Target the Window, not that nearer ancestor.
-                        ui.close_kind(egui::UiKind::Window);
+            let output = crate::test_support::raw_frame(
+                &ctx,
+                egui::RawInput {
+                    time: Some(index as f64),
+                    ..Default::default()
+                },
+                |_| {
+                    Container::begin_host_windows(&ctx);
+                    let window = container
+                        .window("Open flag fixture")
+                        .id(id)
+                        .title_bar(false)
+                        .collapsible(false)
+                        .resizable(false)
+                        .scroll(false)
+                        .fade_in(false)
+                        .fade_out(false)
+                        .frame(frame);
+                    let mut body = |ui: &mut egui::Ui| {
+                        called = true;
+                        ui.label("Window body");
+                        if index == 4 {
+                            // Window contains a closable Collapsible even with title/collapse
+                            // controls disabled. Target the Window, not that nearer ancestor.
+                            ui.close_kind(egui::UiKind::Window);
+                        }
+                    };
+                    let shown = if mode == 0 {
+                        // Compare open windows with stock geometry and close handling;
+                        // explicitly closed features skip stock's animated showing.
+                        if initially_open {
+                            window.open(&mut keep).show(&ctx, &mut body)
+                        } else {
+                            None
+                        }
+                    } else {
+                        // A long-lived builder must accept this frame-local mutable borrow.
+                        let window: container::FeatureWindow<'static> =
+                            container::FeatureWindow::new(window, id, frame);
+                        let window = window.open(&mut keep);
+                        if mode == 1 {
+                            window.show(&ctx, &mut body)
+                        } else {
+                            window.show_background(&ctx, Some(host_marker), &mut body)
+                        }
+                    };
+                    if !initially_open {
+                        assert!(
+                            shown.is_none(),
+                            "initially closed and newly closed windows stay hidden immediately"
+                        );
+                        assert_eq!(
+                            Container::host_window_regions(&ctx),
+                            Some(Vec::new()),
+                            "closed windows publish no geometry"
+                        );
                     }
-                };
-                let shown = if mode == 0 {
-                    // Compare open windows with stock geometry and close handling;
-                    // explicitly closed features skip stock's animated showing.
-                    if initially_open { window.open(&mut keep).show(&ctx, &mut body) } else { None }
-                } else {
-                    // A long-lived builder must accept this frame-local mutable borrow.
-                    let window: container::FeatureWindow<'static> = container::FeatureWindow::new(window, id, frame);
-                    let window = window.open(&mut keep);
-                    if mode == 1 { window.show(&ctx, &mut body) } else { window.show_background(&ctx, Some(host_marker), &mut body) }
-                };
-                if !initially_open {
-                    assert!(shown.is_none(), "initially closed and newly closed windows stay hidden immediately");
-                    assert_eq!(Container::host_window_regions(&ctx), Some(Vec::new()), "closed windows publish no geometry");
-                }
-                if index == 4 {
-                    assert!(shown.as_ref().is_some_and(|shown| shown.response.should_close()), "the Window response carries the close request");
-                }
-                observation = format!("{:?}", (keep, shown.map(|shown| (shown.response.id, shown.response.rect, shown.inner))));
-            });
+                    if index == 4 {
+                        assert!(
+                            shown.as_ref().is_some_and(|shown| shown.response.should_close()),
+                            "the Window response carries the close request"
+                        );
+                    }
+                    observation = format!(
+                        "{:?}",
+                        (
+                            keep,
+                            shown.map(|shown| (shown.response.id, shown.response.rect, shown.inner))
+                        )
+                    );
+                },
+            );
             if !initially_open {
                 assert!(!called);
             }
@@ -766,8 +1098,16 @@ fn blur_stock_window_open_flag_preserves_closed_close_and_reopen_behavior() {
         }
         recorded
     }
-    assert_eq!(record(0, false), record(1, false), "zero keeps open stock shapes and Noop counts, with immediate closed visibility");
-    assert_eq!(record(0, true), record(2, true), "positive markers preserve close handling, geometry and IDs, with immediate closed visibility");
+    assert_eq!(
+        record(0, false),
+        record(1, false),
+        "zero keeps open stock shapes and Noop counts, with immediate closed visibility"
+    );
+    assert_eq!(
+        record(0, true),
+        record(2, true),
+        "positive markers preserve close handling, geometry and IDs, with immediate closed visibility"
+    );
 }
 
 #[test]
@@ -776,8 +1116,15 @@ fn blur_stock_hosts_marker_precedes_original_chrome_with_semantics_and_clip_inta
         let position = egui::pos2(30.0, 35.0);
         let (stock, semantics) = blur_host_fixture(host, 0, position, egui::emath::TSTransform::IDENTITY);
         let (marked, marked_semantics) = blur_host_fixture(host, 2, position, egui::emath::TSTransform::IDENTITY);
-        assert_eq!(semantics, marked_semantics, "bg_color, frame metadata, geometry and persistent IDs: {host:?}");
-        assert_eq!(blur_host_shapes(&stock, true), blur_host_shapes(&marked, true), "original shadow/fill/stroke/content: {host:?}");
+        assert_eq!(
+            semantics, marked_semantics,
+            "bg_color, frame metadata, geometry and persistent IDs: {host:?}"
+        );
+        assert_eq!(
+            blur_host_shapes(&stock, true),
+            blur_host_shapes(&marked, true),
+            "original shadow/fill/stroke/content: {host:?}"
+        );
         let mut marker = None;
         let mut fills = 0;
         let mut callbacks = 0;
@@ -792,13 +1139,19 @@ fn blur_stock_hosts_marker_precedes_original_chrome_with_semantics_and_clip_inta
                     callbacks += 1;
                 }
                 egui::Shape::Rect(rect) if rect.blur_width > 0.0 => {
-                    assert!(marker.is_some(), "the marker must also precede the original shadow: {host:?}");
+                    assert!(
+                        marker.is_some(),
+                        "the marker must also precede the original shadow: {host:?}"
+                    );
                     shadows += 1;
                 }
                 egui::Shape::Rect(rect) if marker.is_some_and(|(r, _, _)| r == rect.rect) => {
                     let (_, clip, corners) = marker.unwrap();
                     assert_eq!(rect.corner_radius, corners);
-                    assert_eq!(clip, clipped.clip_rect, "use the outer host clip, including padding/border");
+                    assert_eq!(
+                        clip, clipped.clip_rect,
+                        "use the outer host clip, including padding/border"
+                    );
                     assert!(clip.contains(rect.rect.center()));
                     fills += 1;
                 }
@@ -813,7 +1166,10 @@ fn blur_stock_hosts_marker_precedes_original_chrome_with_semantics_and_clip_inta
 
 #[test]
 fn blur_stock_hosts_late_scaled_layers_and_moved_windows_keep_final_geometry() {
-    let transform = egui::emath::TSTransform { translation: egui::vec2(19.0, -7.0), scaling: 0.75 };
+    let transform = egui::emath::TSTransform {
+        translation: egui::vec2(19.0, -7.0),
+        scaling: 0.75,
+    };
     for host in BLUR_HOSTS {
         for position in [egui::pos2(30.0, 35.0), egui::pos2(-8.0, 135.0)] {
             let (local, _) = blur_host_fixture(host, 2, position, egui::emath::TSTransform::IDENTITY);
@@ -834,7 +1190,11 @@ fn blur_stock_hosts_late_scaled_layers_and_moved_windows_keep_final_geometry() {
             let (rect, clip) = marker(&local);
             let (moved_rect, moved_clip) = marker(&moved);
             assert_eq!(moved_rect, transform.mul_rect(rect), "{host:?}");
-            assert_eq!(moved_clip, transform.mul_rect(clip), "host clipping transforms once: {host:?}");
+            assert_eq!(
+                moved_clip,
+                transform.mul_rect(clip),
+                "host clipping transforms once: {host:?}"
+            );
         }
     }
 }
@@ -856,7 +1216,15 @@ fn blur_stock_frame_marker_uses_final_joined_corner_radii() {
             if let egui::Shape::Callback(cb) = shape
                 && let Some(marker) = cb.callback.downcast_ref::<HostMarker>()
             {
-                assert_eq!(marker.frame.corner_radius, egui::CornerRadius { nw: 0, ne: 0, sw: 0, se: Tokens::get().radius_lg });
+                assert_eq!(
+                    marker.frame.corner_radius,
+                    egui::CornerRadius {
+                        nw: 0,
+                        ne: 0,
+                        sw: 0,
+                        se: Tokens::get().radius_lg
+                    }
+                );
                 matched = true;
             }
         });
@@ -873,9 +1241,18 @@ fn blur_zero_has_no_marker_or_tint_override() {
     assert!(!crate::blur::enabled());
     let fill = egui::Color32::from_rgba_unmultiplied(40, 80, 100, 180);
     assert_eq!(crate::blur::panel_fill(fill), fill);
-    let original = egui::Shape::rect_filled(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(80.0, 40.0)), 9, fill);
+    let original = egui::Shape::rect_filled(
+        egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(80.0, 40.0)),
+        9,
+        fill,
+    );
     let painter = ctx.layer_painter(egui::LayerId::background());
-    let unchanged = crate::blur::decorate(&painter, egui::Frame::NONE.fill(fill), egui::Rect::NOTHING, original.clone());
+    let unchanged = crate::blur::decorate(
+        &painter,
+        egui::Frame::NONE.fill(fill),
+        egui::Rect::NOTHING,
+        original.clone(),
+    );
     assert_eq!(format!("{original:?}"), format!("{unchanged:?}"));
     assert_eq!(state.counters().markers_emitted, 0);
     assert_eq!(state.counters().textures_created, 0);
@@ -887,7 +1264,11 @@ fn checkbox_grid_and_close_header_are_clickable() {
     let (mut first, mut second, mut closed) = (false, true, false);
     let mut draw = |ui: &mut Ui| {
         header(ui, "extrude", "Extrude", || closed = true);
-        checkbox_grid(ui, &mut [("First option", &mut first), ("Second option", &mut second)], 2);
+        checkbox_grid(
+            ui,
+            &mut [("First option", &mut first), ("Second option", &mut second)],
+            2,
+        );
     };
     frame(&ctx, vec![], &mut draw);
     let first_pos = registry::handle_at("dialog:First option").unwrap();
@@ -908,10 +1289,16 @@ fn heading_weight_field_surfaces_and_disclosures_follow_tokens_in_both_themes() 
         match shape {
             egui::Shape::Text(text) => {
                 if text.galley.job.text == "3 mm" {
-                    assert_eq!(text.galley.job.sections.first().unwrap().format.font_id.family, egui::FontFamily::Monospace);
+                    assert_eq!(
+                        text.galley.job.sections.first().unwrap().format.font_id.family,
+                        egui::FontFamily::Monospace
+                    );
                 }
                 if text.galley.job.text == "Fillet" {
-                    assert_eq!(text.galley.job.sections.first().unwrap().format.font_id, crate::type_face::semibold(t.font_heading));
+                    assert_eq!(
+                        text.galley.job.sections.first().unwrap().format.font_id,
+                        crate::type_face::semibold(t.font_heading)
+                    );
                     *title += 1;
                 }
                 if text.galley.job.text == "OPTIONS" {
@@ -921,7 +1308,9 @@ fn heading_weight_field_surfaces_and_disclosures_follow_tokens_in_both_themes() 
                     *section += 1;
                 }
             }
-            egui::Shape::Rect(rect) if rect.fill == t.control_fill && rect.stroke.width == 1.0 && rect.stroke.color == t.control_border => {
+            egui::Shape::Rect(rect)
+                if rect.fill == t.control_fill && rect.stroke.width == 1.0 && rect.stroke.color == t.control_border =>
+            {
                 *fields += 1
             }
             _ => {}
@@ -931,7 +1320,11 @@ fn heading_weight_field_surfaces_and_disclosures_follow_tokens_in_both_themes() 
     for dark in [false, true] {
         solidcraft_theme::set_dark(dark);
         let ctx = crate::test_support::context();
-        ctx.set_visuals(if dark { egui::Visuals::dark() } else { egui::Visuals::light() });
+        ctx.set_visuals(if dark {
+            egui::Visuals::dark()
+        } else {
+            egui::Visuals::light()
+        });
         let mut value = "3 mm".to_string();
         let output = crate::test_support::raw_frame(&ctx, egui::RawInput::default(), |ui| {
             ui.set_width(300.0);
@@ -945,12 +1338,20 @@ fn heading_weight_field_surfaces_and_disclosures_follow_tokens_in_both_themes() 
         });
         let (mut title, mut section, mut fields) = (0, 0, 0);
         for shape in &output.shapes {
-            crate::test_support::each_shape(&shape.shape, &mut |shape| inspect(shape, Tokens::get(), &mut title, &mut section, &mut fields));
+            crate::test_support::each_shape(&shape.shape, &mut |shape| {
+                inspect(shape, Tokens::get(), &mut title, &mut section, &mut fields)
+            });
         }
-        assert_eq!(registry::rect_of("dialog:header").unwrap().height(), Tokens::get().form_header_height);
+        assert_eq!(
+            registry::rect_of("dialog:header").unwrap().height(),
+            Tokens::get().form_header_height
+        );
         assert_eq!(title, 1, "the semibold heading is painted once");
         assert_eq!(section, 1, "semibold small caps are letter spaced and painted once");
-        assert!(fields > 0, "the actual text editor has a token field fill and one pixel border");
+        assert!(
+            fields > 0,
+            "the actual text editor has a token field fill and one pixel border"
+        );
     }
     solidcraft_theme::set_dark(previous);
 }
@@ -962,34 +1363,45 @@ fn panel_keeps_actions_and_body_geometry_in_both_layouts() {
         let vp = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640.0, 480.0));
         for _ in 0..3 {
             registry::clear_handles();
-            crate::test_support::raw_frame(&ctx, egui::RawInput { screen_rect: Some(vp), ..Default::default() }, |_| {
-                let side = crate::frame::Side::Right;
-                let frame = Panel::feature_frame(&ctx, layout, side);
-                let anchor = egui::pos2(vp.right() - crate::SHELL_GAP, vp.top());
-                let panel = Panel::new("Fillet", egui::Id::unique("gallery_feature"), anchor, vp, side, frame);
-                panel.window(&ctx).show(&ctx, |ui| {
-                    panel.feature(
-                        ui,
-                        FeatureOptions {
-                            icon: "fillet",
-                            title: "Fillet",
-                            drag_key: "gallery",
-                            moved: egui::Vec2::ZERO,
-                            docked: anchor,
-                            apply_label: Some("Apply"),
-                        },
-                        false,
-                        true,
-                        |ui| {
-                            let mut radius = "3 mm".to_owned();
-                            row(ui, "Radius", |ui| {
-                                field(ui, &mut radius);
-                            });
-                            ComputeStatus { text: None, busy: false, applying: false }
-                        },
-                    );
-                });
-            });
+            crate::test_support::raw_frame(
+                &ctx,
+                egui::RawInput {
+                    screen_rect: Some(vp),
+                    ..Default::default()
+                },
+                |_| {
+                    let side = crate::frame::Side::Right;
+                    let frame = Panel::feature_frame(&ctx, layout, side);
+                    let anchor = egui::pos2(vp.right() - crate::SHELL_GAP, vp.top());
+                    let panel = Panel::new("Fillet", egui::Id::unique("gallery_feature"), anchor, vp, side, frame);
+                    panel.window(&ctx).show(&ctx, |ui| {
+                        panel.feature(
+                            ui,
+                            FeatureOptions {
+                                icon: "fillet",
+                                title: "Fillet",
+                                drag_key: "gallery",
+                                moved: egui::Vec2::ZERO,
+                                docked: anchor,
+                                apply_label: Some("Apply"),
+                            },
+                            false,
+                            true,
+                            |ui| {
+                                let mut radius = "3 mm".to_owned();
+                                row(ui, "Radius", |ui| {
+                                    field(ui, &mut radius);
+                                });
+                                ComputeStatus {
+                                    text: None,
+                                    busy: false,
+                                    applying: false,
+                                }
+                            },
+                        );
+                    });
+                },
+            );
         }
         let header = registry::rect_of("dialog:header").unwrap();
         let body = registry::rect_of("dialog:row:Radius").unwrap();
@@ -1018,33 +1430,46 @@ fn feature_frame_with(
     registry::clear_handles();
     let mut result = (false, Action::None);
     let mut collapsed = collapsed;
-    crate::test_support::raw_frame(ctx, egui::RawInput { screen_rect: Some(vp), events, focused: true, ..Default::default() }, |_| {
-        placement.publish(ctx);
-        let side = crate::frame::Side::Right;
-        let frame = Panel::feature_frame(ctx, crate::LayoutMode::Floating, side);
-        let anchor = egui::pos2(vp.right() - crate::SHELL_GAP, vp.top());
-        let panel = Panel::new("Fillet", egui::Id::unique("top_actions"), anchor, vp, side, frame);
-        panel.window(ctx).show(ctx, |ui| {
-            let heading = FeatureOptions {
-                icon: "fillet",
-                title: "Fillet",
-                drag_key: "top_actions",
-                moved: egui::Vec2::ZERO,
-                docked: anchor,
-                apply_label: Some("Apply"),
-            };
-            let body = |ui: &mut Ui| {
-                for row_index in 0..rows {
-                    text(ui, &format!("Input {row_index}"), Text::Note("row"));
-                }
-                ComputeStatus { text: None, busy: false, applying: false }
-            };
-            result = match collapsed.as_deref_mut() {
-                Some(collapsed) => panel.feature_collapsible(ui, heading, false, valid, collapsed, body),
-                None => panel.feature(ui, heading, false, valid, body),
-            };
-        });
-    });
+    crate::test_support::raw_frame(
+        ctx,
+        egui::RawInput {
+            screen_rect: Some(vp),
+            events,
+            focused: true,
+            ..Default::default()
+        },
+        |_| {
+            placement.publish(ctx);
+            let side = crate::frame::Side::Right;
+            let frame = Panel::feature_frame(ctx, crate::LayoutMode::Floating, side);
+            let anchor = egui::pos2(vp.right() - crate::SHELL_GAP, vp.top());
+            let panel = Panel::new("Fillet", egui::Id::unique("top_actions"), anchor, vp, side, frame);
+            panel.window(ctx).show(ctx, |ui| {
+                let heading = FeatureOptions {
+                    icon: "fillet",
+                    title: "Fillet",
+                    drag_key: "top_actions",
+                    moved: egui::Vec2::ZERO,
+                    docked: anchor,
+                    apply_label: Some("Apply"),
+                };
+                let body = |ui: &mut Ui| {
+                    for row_index in 0..rows {
+                        text(ui, &format!("Input {row_index}"), Text::Note("row"));
+                    }
+                    ComputeStatus {
+                        text: None,
+                        busy: false,
+                        applying: false,
+                    }
+                };
+                result = match collapsed.as_deref_mut() {
+                    Some(collapsed) => panel.feature_collapsible(ui, heading, false, valid, collapsed, body),
+                    None => panel.feature(ui, heading, false, valid, body),
+                };
+            });
+        },
+    );
     result
 }
 
@@ -1057,16 +1482,32 @@ fn top_placement_puts_the_actions_in_the_header_row_where_they_stay() {
     let header = registry::rect_of("dialog:header").unwrap();
     assert_eq!(header.height(), Tokens::get().form_header_height);
     assert!(registry::rect_of("dialog:footer").is_none(), "the footer row is gone");
-    let (ok, apply, cancel) =
-        (registry::rect_of("dialog:ok").unwrap(), registry::rect_of("dialog:apply").unwrap(), registry::rect_of("dialog:cancel").unwrap());
+    let (ok, apply, cancel) = (
+        registry::rect_of("dialog:ok").unwrap(),
+        registry::rect_of("dialog:apply").unwrap(),
+        registry::rect_of("dialog:cancel").unwrap(),
+    );
     for (name, rect) in [("ok", ok), ("apply", apply), ("cancel", cancel)] {
-        assert!(header.contains_rect(rect), "{name} {rect:?} sits in the header {header:?}");
+        assert!(
+            header.contains_rect(rect),
+            "{name} {rect:?} sits in the header {header:?}"
+        );
         assert_eq!(rect.height(), Tokens::get().form_button_height, "{name}");
     }
-    assert!(cancel.right() < apply.left() && apply.right() < ok.left(), "the footer's order: Cancel, Apply, then OK at the right");
-    assert_eq!(registry::handle_at("dialog:close"), Some(cancel.center()), "Cancel stands in for the close button");
+    assert!(
+        cancel.right() < apply.left() && apply.right() < ok.left(),
+        "the footer's order: Cancel, Apply, then OK at the right"
+    );
+    assert_eq!(
+        registry::handle_at("dialog:close"),
+        Some(cancel.center()),
+        "Cancel stands in for the close button"
+    );
     assert!(registry::handle_at("dialog:OK").is_some() && registry::handle_at("dialog:Cancel").is_some());
-    assert!(registry::handle_at("dialog:title").is_some_and(|at| at.x < cancel.left()), "the title drags clear of the buttons");
+    assert!(
+        registry::handle_at("dialog:title").is_some_and(|at| at.x < cancel.left()),
+        "the title drags clear of the buttons"
+    );
     assert_eq!(registry::count_of("dialog:ok:enabled"), Some(1.0));
 
     // More inputs, a longer card: the buttons stay where they were.
@@ -1080,21 +1521,61 @@ fn top_placement_puts_the_actions_in_the_header_row_where_they_stay() {
     feature_frame_with(&ctx, DialogButtons::Top, 2, false, None, Vec::new());
     assert_eq!(registry::count_of("dialog:ok:enabled"), Some(0.0));
     let at = ok.center();
-    feature_frame_with(&ctx, DialogButtons::Top, 2, false, None, crate::test_support::pointer(at, true));
-    assert_eq!(feature_frame_with(&ctx, DialogButtons::Top, 2, false, None, crate::test_support::pointer(at, false)).1, Action::None);
+    feature_frame_with(
+        &ctx,
+        DialogButtons::Top,
+        2,
+        false,
+        None,
+        crate::test_support::pointer(at, true),
+    );
+    assert_eq!(
+        feature_frame_with(
+            &ctx,
+            DialogButtons::Top,
+            2,
+            false,
+            None,
+            crate::test_support::pointer(at, false)
+        )
+        .1,
+        Action::None
+    );
     feature_frame_with(&ctx, DialogButtons::Bottom, 2, false, None, Vec::new());
-    assert_eq!(registry::count_of("dialog:ok:enabled"), Some(0.0), "the same state at the bottom");
+    assert_eq!(
+        registry::count_of("dialog:ok:enabled"),
+        Some(0.0),
+        "the same state at the bottom"
+    );
 
     // The buttons and the keys answer as the footer's do.
     for (target, expected) in [(ok, Action::Ok), (apply, Action::Apply), (cancel, Action::Cancel)] {
         feature_frame_with(&ctx, DialogButtons::Top, 2, true, None, Vec::new());
-        feature_frame_with(&ctx, DialogButtons::Top, 2, true, None, crate::test_support::pointer(target.center(), true));
-        let clicked = feature_frame_with(&ctx, DialogButtons::Top, 2, true, None, crate::test_support::pointer(target.center(), false));
+        feature_frame_with(
+            &ctx,
+            DialogButtons::Top,
+            2,
+            true,
+            None,
+            crate::test_support::pointer(target.center(), true),
+        );
+        let clicked = feature_frame_with(
+            &ctx,
+            DialogButtons::Top,
+            2,
+            true,
+            None,
+            crate::test_support::pointer(target.center(), false),
+        );
         assert_eq!(clicked, (false, expected));
     }
     for (key, expected) in [(egui::Key::Escape, Action::Cancel), (egui::Key::Enter, Action::Ok)] {
         feature_frame_with(&ctx, DialogButtons::Top, 2, true, None, Vec::new());
-        assert_eq!(feature_frame_with(&ctx, DialogButtons::Top, 2, true, None, crate::test_support::key(key)).1, expected, "{key:?}");
+        assert_eq!(
+            feature_frame_with(&ctx, DialogButtons::Top, 2, true, None, crate::test_support::key(key)).1,
+            expected,
+            "{key:?}"
+        );
     }
 }
 
@@ -1107,33 +1588,65 @@ fn top_placement_shows_the_compute_status_in_the_title_row() {
     let mut output = None;
     for _ in 0..3 {
         registry::clear_handles();
-        output = Some(crate::test_support::raw_frame(&ctx, egui::RawInput { screen_rect: Some(vp), ..Default::default() }, |_| {
-            DialogButtons::Top.publish(&ctx);
-            let side = crate::frame::Side::Right;
-            let anchor = egui::pos2(vp.right() - crate::SHELL_GAP, vp.top());
-            let panel =
-                Panel::new("Fillet", egui::Id::unique("top_status"), anchor, vp, side, Panel::feature_frame(&ctx, crate::LayoutMode::Floating, side));
-            panel.window(&ctx).show(&ctx, |ui| {
-                let heading = FeatureOptions {
-                    icon: "fillet",
-                    title: "Fillet",
-                    drag_key: "top_status",
-                    moved: egui::Vec2::ZERO,
-                    docked: anchor,
-                    apply_label: None,
-                };
-                panel.feature(ui, heading, true, true, |ui| {
-                    text(ui, "Input", Text::Note("row"));
-                    ComputeStatus { text: Some("Computing… 3 s".into()), busy: true, applying: true }
+        output = Some(crate::test_support::raw_frame(
+            &ctx,
+            egui::RawInput {
+                screen_rect: Some(vp),
+                ..Default::default()
+            },
+            |_| {
+                DialogButtons::Top.publish(&ctx);
+                let side = crate::frame::Side::Right;
+                let anchor = egui::pos2(vp.right() - crate::SHELL_GAP, vp.top());
+                let panel = Panel::new(
+                    "Fillet",
+                    egui::Id::unique("top_status"),
+                    anchor,
+                    vp,
+                    side,
+                    Panel::feature_frame(&ctx, crate::LayoutMode::Floating, side),
+                );
+                panel.window(&ctx).show(&ctx, |ui| {
+                    let heading = FeatureOptions {
+                        icon: "fillet",
+                        title: "Fillet",
+                        drag_key: "top_status",
+                        moved: egui::Vec2::ZERO,
+                        docked: anchor,
+                        apply_label: None,
+                    };
+                    panel.feature(ui, heading, true, true, |ui| {
+                        text(ui, "Input", Text::Note("row"));
+                        ComputeStatus {
+                            text: Some("Computing… 3 s".into()),
+                            busy: true,
+                            applying: true,
+                        }
+                    });
                 });
-            });
-        }));
+            },
+        ));
     }
-    let texts: Vec<String> = output.iter().flat_map(crate::test_support::text_shapes).map(|shape| shape.galley.job.text.clone()).collect();
+    let texts: Vec<String> = output
+        .iter()
+        .flat_map(crate::test_support::text_shapes)
+        .map(|shape| shape.galley.job.text.clone())
+        .collect();
     assert!(texts.iter().any(|text| text == "Computing… 3 s"), "{texts:?}");
-    assert!(!texts.iter().any(|text| text == "Fillet"), "the status stands in for the title: {texts:?}");
-    assert_eq!(registry::count_of("dialog:ok:enabled"), Some(0.0), "OK waits for the feature");
-    assert!(registry::rect_of("dialog:header").unwrap().contains_rect(registry::rect_of("dialog:cancel").unwrap()));
+    assert!(
+        !texts.iter().any(|text| text == "Fillet"),
+        "the status stands in for the title: {texts:?}"
+    );
+    assert_eq!(
+        registry::count_of("dialog:ok:enabled"),
+        Some(0.0),
+        "OK waits for the feature"
+    );
+    assert!(
+        registry::rect_of("dialog:header")
+            .unwrap()
+            .contains_rect(registry::rect_of("dialog:cancel").unwrap())
+    );
 }
 
 /// With the buttons in the footer, the busy spinner sits in the footer's row: at its side inset
@@ -1144,40 +1657,60 @@ fn bottom_placement_puts_the_busy_spinner_in_the_footer_row() {
     let vp = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640.0, 480.0));
     for _ in 0..3 {
         registry::clear_handles();
-        crate::test_support::raw_frame(&ctx, egui::RawInput { screen_rect: Some(vp), ..Default::default() }, |_| {
-            DialogButtons::Bottom.publish(&ctx);
-            let side = crate::frame::Side::Right;
-            let anchor = egui::pos2(vp.right() - crate::SHELL_GAP, vp.top());
-            let panel = Panel::new(
-                "Fillet",
-                egui::Id::unique("bottom_status"),
-                anchor,
-                vp,
-                side,
-                Panel::feature_frame(&ctx, crate::LayoutMode::Floating, side),
-            );
-            panel.window(&ctx).show(&ctx, |ui| {
-                let heading = FeatureOptions {
-                    icon: "fillet",
-                    title: "Fillet",
-                    drag_key: "bottom_status",
-                    moved: egui::Vec2::ZERO,
-                    docked: anchor,
-                    apply_label: None,
-                };
-                panel.feature(ui, heading, true, true, |ui| {
-                    text(ui, "Input", Text::Note("row"));
-                    ComputeStatus { text: Some("Computing… 3 s".into()), busy: true, applying: true }
+        crate::test_support::raw_frame(
+            &ctx,
+            egui::RawInput {
+                screen_rect: Some(vp),
+                ..Default::default()
+            },
+            |_| {
+                DialogButtons::Bottom.publish(&ctx);
+                let side = crate::frame::Side::Right;
+                let anchor = egui::pos2(vp.right() - crate::SHELL_GAP, vp.top());
+                let panel = Panel::new(
+                    "Fillet",
+                    egui::Id::unique("bottom_status"),
+                    anchor,
+                    vp,
+                    side,
+                    Panel::feature_frame(&ctx, crate::LayoutMode::Floating, side),
+                );
+                panel.window(&ctx).show(&ctx, |ui| {
+                    let heading = FeatureOptions {
+                        icon: "fillet",
+                        title: "Fillet",
+                        drag_key: "bottom_status",
+                        moved: egui::Vec2::ZERO,
+                        docked: anchor,
+                        apply_label: None,
+                    };
+                    panel.feature(ui, heading, true, true, |ui| {
+                        text(ui, "Input", Text::Note("row"));
+                        ComputeStatus {
+                            text: Some("Computing… 3 s".into()),
+                            busy: true,
+                            applying: true,
+                        }
+                    });
                 });
-            });
-        });
+            },
+        );
     }
     let spinner = registry::rect_of("dialog:footer:spinner").expect("the spinner shows while busy");
     let actions = registry::rect_of("dialog:footer:actions").unwrap();
     let ok = registry::rect_of("dialog:ok").unwrap();
-    assert!(actions.contains_rect(spinner), "{spinner:?} inside the footer row {actions:?}");
-    assert!((spinner.left() - actions.left()).abs() < 0.5, "at the footer's inset: {spinner:?} {actions:?}");
-    assert!((spinner.center().y - ok.center().y).abs() < 0.5, "on the buttons' line: {spinner:?} {ok:?}");
+    assert!(
+        actions.contains_rect(spinner),
+        "{spinner:?} inside the footer row {actions:?}"
+    );
+    assert!(
+        (spinner.left() - actions.left()).abs() < 0.5,
+        "at the footer's inset: {spinner:?} {actions:?}"
+    );
+    assert!(
+        (spinner.center().y - ok.center().y).abs() < 0.5,
+        "on the buttons' line: {spinner:?} {ok:?}"
+    );
 }
 
 #[test]
@@ -1190,12 +1723,33 @@ fn top_placement_keeps_a_managers_fold_beside_the_actions() {
     let header = registry::rect_of("dialog:header").unwrap();
     let fold = registry::handle_at("dialog:collapse").unwrap();
     let cancel = registry::rect_of("dialog:cancel").unwrap();
-    assert!(header.contains(fold) && fold.x < cancel.left(), "{fold:?} left of {cancel:?}");
+    assert!(
+        header.contains(fold) && fold.x < cancel.left(),
+        "{fold:?} left of {cancel:?}"
+    );
     assert!(registry::handle_at("dialog:title").is_some_and(|at| at.x < fold.x));
-    feature_frame_with(&ctx, DialogButtons::Top, 4, true, Some(&mut collapsed), crate::test_support::pointer(fold, true));
-    feature_frame_with(&ctx, DialogButtons::Top, 4, true, Some(&mut collapsed), crate::test_support::pointer(fold, false));
+    feature_frame_with(
+        &ctx,
+        DialogButtons::Top,
+        4,
+        true,
+        Some(&mut collapsed),
+        crate::test_support::pointer(fold, true),
+    );
+    feature_frame_with(
+        &ctx,
+        DialogButtons::Top,
+        4,
+        true,
+        Some(&mut collapsed),
+        crate::test_support::pointer(fold, false),
+    );
     assert!(collapsed);
-    assert_eq!(registry::rect_of("dialog:cancel"), Some(cancel), "folding leaves the buttons in place");
+    assert_eq!(
+        registry::rect_of("dialog:cancel"),
+        Some(cancel),
+        "folding leaves the buttons in place"
+    );
 }
 
 #[test]
@@ -1206,44 +1760,64 @@ fn palette_scrolls_short_views_and_retains_its_status_and_action_handles() {
             let vp = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640.0, height));
             for _ in 0..3 {
                 registry::clear_handles();
-                crate::test_support::raw_frame(&ctx, egui::RawInput { screen_rect: Some(vp), ..Default::default() }, |_| {
-                    let frame = Panel::palette_frame(&ctx, layout);
-                    let bottom = vp.bottom() - crate::SHELL_GAP;
-                    let panel = Panel::new(
-                        "Options",
-                        egui::Id::unique("gallery_palette"),
-                        egui::pos2(vp.right() - crate::SHELL_GAP, 0.0),
-                        vp,
-                        crate::frame::Side::Right,
-                        frame,
-                    );
-                    panel.window(&ctx).show(&ctx, |ui| {
-                        panel.palette(ui, bottom, 0.0, |ui, part| match part {
-                            Part::Header => {
-                                status_header(
-                                    ui,
-                                    "sketch_palette",
-                                    "Sketch 1",
-                                    StatusHeader { icon: "sketch", text: "Fully constrained", complete: true, fraction: 1.0 },
-                                );
-                            }
-                            Part::Body => {
-                                checkbox_row(ui, "snap", "Snap", true);
-                            }
-                            Part::Footer => {
-                                button_pair(
-                                    ui,
-                                    "sketch_palette",
-                                    [false, false],
-                                    [
-                                        PairButton { key: "look_at", label: "ui.look_at", icon: Some("lookat") },
-                                        PairButton { key: "slice", label: "Slice", icon: None },
-                                    ],
-                                );
-                            }
+                crate::test_support::raw_frame(
+                    &ctx,
+                    egui::RawInput {
+                        screen_rect: Some(vp),
+                        ..Default::default()
+                    },
+                    |_| {
+                        let frame = Panel::palette_frame(&ctx, layout);
+                        let bottom = vp.bottom() - crate::SHELL_GAP;
+                        let panel = Panel::new(
+                            "Options",
+                            egui::Id::unique("gallery_palette"),
+                            egui::pos2(vp.right() - crate::SHELL_GAP, 0.0),
+                            vp,
+                            crate::frame::Side::Right,
+                            frame,
+                        );
+                        panel.window(&ctx).show(&ctx, |ui| {
+                            panel.palette(ui, bottom, 0.0, |ui, part| match part {
+                                Part::Header => {
+                                    status_header(
+                                        ui,
+                                        "sketch_palette",
+                                        "Sketch 1",
+                                        StatusHeader {
+                                            icon: "sketch",
+                                            text: "Fully constrained",
+                                            complete: true,
+                                            fraction: 1.0,
+                                        },
+                                    );
+                                }
+                                Part::Body => {
+                                    checkbox_row(ui, "snap", "Snap", true);
+                                }
+                                Part::Footer => {
+                                    button_pair(
+                                        ui,
+                                        "sketch_palette",
+                                        [false, false],
+                                        [
+                                            PairButton {
+                                                key: "look_at",
+                                                label: "ui.look_at",
+                                                icon: Some("lookat"),
+                                            },
+                                            PairButton {
+                                                key: "slice",
+                                                label: "Slice",
+                                                icon: None,
+                                            },
+                                        ],
+                                    );
+                                }
+                            });
                         });
-                    });
-                });
+                    },
+                );
             }
             let scroll = registry::rect_of("sketch_palette:options").unwrap();
             assert!(scroll.is_finite() && scroll.is_positive());
@@ -1263,33 +1837,51 @@ fn wide_tables_remain_bounded_with_pinned_actions_on_small_viewports() {
             let viewport = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 360.0));
             for _ in 0..3 {
                 registry::clear_handles();
-                crate::test_support::raw_frame(&ctx, egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |_| {
-                    let side = crate::frame::Side::Right;
-                    let anchor = viewport.right_top();
-                    let panel =
-                        Panel::new("Table", egui::Id::unique("wide"), anchor, viewport, side, Panel::feature_frame(&ctx, layout, side)).wide();
-                    panel.window(&ctx).show(&ctx, |ui| {
-                        panel.feature(
-                            ui,
-                            FeatureOptions {
-                                icon: "fillet",
-                                title: "Table",
-                                drag_key: "wide",
-                                moved: egui::Vec2::ZERO,
-                                docked: anchor,
-                                apply_label: None,
-                            },
-                            false,
-                            true,
-                            |ui| {
-                                for _ in 0..30 {
-                                    text(ui, "Table body", Text::Note("row"));
-                                }
-                                ComputeStatus { text: None, busy: false, applying: false }
-                            },
-                        );
-                    });
-                });
+                crate::test_support::raw_frame(
+                    &ctx,
+                    egui::RawInput {
+                        screen_rect: Some(viewport),
+                        ..Default::default()
+                    },
+                    |_| {
+                        let side = crate::frame::Side::Right;
+                        let anchor = viewport.right_top();
+                        let panel = Panel::new(
+                            "Table",
+                            egui::Id::unique("wide"),
+                            anchor,
+                            viewport,
+                            side,
+                            Panel::feature_frame(&ctx, layout, side),
+                        )
+                        .wide();
+                        panel.window(&ctx).show(&ctx, |ui| {
+                            panel.feature(
+                                ui,
+                                FeatureOptions {
+                                    icon: "fillet",
+                                    title: "Table",
+                                    drag_key: "wide",
+                                    moved: egui::Vec2::ZERO,
+                                    docked: anchor,
+                                    apply_label: None,
+                                },
+                                false,
+                                true,
+                                |ui| {
+                                    for _ in 0..30 {
+                                        text(ui, "Table body", Text::Note("row"));
+                                    }
+                                    ComputeStatus {
+                                        text: None,
+                                        busy: false,
+                                        applying: false,
+                                    }
+                                },
+                            );
+                        });
+                    },
+                );
             }
             let header = registry::rect_of("dialog:header").unwrap();
             let footer = registry::rect_of("dialog:footer").unwrap();
@@ -1329,12 +1921,21 @@ fn window_is_one_and_a_half_cards_wide_with_its_actions_in_both_themes() {
         assert_eq!(action, Action::None);
         let header = registry::rect_of("dialog:header").unwrap();
         let footer = registry::rect_of("dialog:footer").unwrap();
-        assert!((header.width() - (t.form_card_width * 1.5 - 2.0)).abs() <= 3.0, "{dark}: {header:?}");
+        assert!(
+            (header.width() - (t.form_card_width * 1.5 - 2.0)).abs() <= 3.0,
+            "{dark}: {header:?}"
+        );
         assert_eq!(header.width(), footer.width());
         assert!(footer.top() > header.bottom());
-        let (ok, apply, cancel) =
-            (registry::rect_of("dialog:ok").unwrap(), registry::rect_of("dialog:apply").unwrap(), registry::rect_of("dialog:cancel").unwrap());
-        assert!(cancel.right() < apply.left() && apply.right() < ok.left(), "Cancel, the third action, then the primary one");
+        let (ok, apply, cancel) = (
+            registry::rect_of("dialog:ok").unwrap(),
+            registry::rect_of("dialog:apply").unwrap(),
+            registry::rect_of("dialog:cancel").unwrap(),
+        );
+        assert!(
+            cancel.right() < apply.left() && apply.right() < ok.left(),
+            "Cancel, the third action, then the primary one"
+        );
         assert!(footer.contains_rect(ok) && footer.contains_rect(cancel));
         assert!(registry::handle_at("dialog:Keep").is_some() && registry::handle_at("dialog:close").is_some());
     }
@@ -1347,7 +1948,11 @@ fn escape_closes_a_window_unless_it_keeps_the_card_open() {
         let ctx = crate::test_support::context();
         let mut action = Action::None;
         for frame in 0..3 {
-            let events = if frame == 2 { crate::test_support::key(egui::Key::Escape) } else { Vec::new() };
+            let events = if frame == 2 {
+                crate::test_support::key(egui::Key::Escape)
+            } else {
+                Vec::new()
+            };
             crate::test_support::raw_frame(
                 &ctx,
                 egui::RawInput {
@@ -1357,7 +1962,8 @@ fn escape_closes_a_window_unless_it_keeps_the_card_open() {
                     ..Default::default()
                 },
                 |ui| {
-                    let prompt = Window::new(egui::Id::unique(("prompt_escape", keep)), "settings", "Report").actions("Open", "Close", None);
+                    let prompt = Window::new(egui::Id::unique(("prompt_escape", keep)), "settings", "Report")
+                        .actions("Open", "Close", None);
                     let prompt = if keep { prompt.keep_open_on_escape() } else { prompt };
                     action = prompt
                         .show(ui.ctx(), true, |ui| {
@@ -1367,7 +1973,11 @@ fn escape_closes_a_window_unless_it_keeps_the_card_open() {
                 },
             );
         }
-        assert_eq!(action, if keep { Action::None } else { Action::Cancel }, "keep_open_on_escape={keep}");
+        assert_eq!(
+            action,
+            if keep { Action::None } else { Action::Cancel },
+            "keep_open_on_escape={keep}"
+        );
     }
 }
 
@@ -1413,19 +2023,19 @@ fn window_pages_have_shared_metrics_callbacks_and_a_pinned_left_footer_action() 
                     ..Default::default()
                 },
                 |ui| {
-                    Window::new(ui.scope_id().with("pages"), "settings", "Preferences").cards(3.0).show_pages(
-                        ui.ctx(),
-                        &mut selected,
-                        &pages,
-                        &mut drawn,
-                        |ui| {
+                    Window::new(ui.scope_id().with("pages"), "settings", "Preferences")
+                        .cards(3.0)
+                        .show_pages(ui.ctx(), &mut selected, &pages, &mut drawn, |ui| {
                             button(ui, "Restore defaults", Button::Normal);
-                        },
-                    );
+                        });
                 },
             );
         }
-        assert_eq!((selected, drawn), (1, 2), "hostile page index is bounded before callback dispatch");
+        assert_eq!(
+            (selected, drawn),
+            (1, 2),
+            "hostile page index is bounded before callback dispatch"
+        );
         let nav = registry::rect_of("dialog:pages").unwrap();
         let header = registry::rect_of("dialog:header").unwrap();
         let footer = registry::rect_of("dialog:footer").unwrap();
@@ -1449,13 +2059,9 @@ fn window_pages_have_shared_metrics_callbacks_and_a_pinned_left_footer_action() 
                     ..Default::default()
                 },
                 |ui| {
-                    Window::new(ui.scope_id().with("pages"), "settings", "Preferences").cards(3.0).show_pages(
-                        ui.ctx(),
-                        &mut selected,
-                        &pages,
-                        &mut drawn,
-                        |_| {},
-                    );
+                    Window::new(ui.scope_id().with("pages"), "settings", "Preferences")
+                        .cards(3.0)
+                        .show_pages(ui.ctx(), &mut selected, &pages, &mut drawn, |_| {});
                 },
             );
         }
@@ -1493,7 +2099,9 @@ fn page_window_is_as_opaque_as_every_other_window_in_both_themes() {
                 |ui| {
                     let window = Window::new(ui.scope_id().with("opaque"), "settings", "Preferences");
                     if pages {
-                        window.cards(3.0).show_pages(ui.ctx(), &mut selected, &list, &mut (), |_| {});
+                        window
+                            .cards(3.0)
+                            .show_pages(ui.ctx(), &mut selected, &list, &mut (), |_| {});
                     } else {
                         window.show(ui.ctx(), true, |ui| {
                             text(ui, "Body", Text::Inline);
@@ -1526,8 +2134,15 @@ fn page_window_is_as_opaque_as_every_other_window_in_both_themes() {
         let plain = window_fill(false);
         assert_eq!(plain, t.dialog_body, "{dark}: a plain window is the opaque dialog body");
         let page = window_fill(true);
-        assert_eq!(page.a(), 255, "{dark}: the Preferences page window lets nothing show through");
-        assert_eq!(page, plain, "{dark}: the page window has the same fill as every other window");
+        assert_eq!(
+            page.a(),
+            255,
+            "{dark}: the Preferences page window lets nothing show through"
+        );
+        assert_eq!(
+            page, plain,
+            "{dark}: the page window has the same fill as every other window"
+        );
     }
     solidcraft_theme::set_dark(previous);
 }
@@ -1579,9 +2194,15 @@ fn confirm_routes_enter_escape_selected_answers_and_blocks_background_clicks() {
         }
         assert!(!background, "modal intercepts background pointer events");
         assert_eq!(action, expected, "{key:?}, valid={valid}, selected={selected:?}");
-        assert_eq!(registry::rect_of("confirm:disc").unwrap().size(), egui::vec2(36.0, 36.0));
-        let (ghost, cancel, primary) =
-            (registry::rect_of("dialog:apply").unwrap(), registry::rect_of("dialog:cancel").unwrap(), registry::rect_of("dialog:ok").unwrap());
+        assert_eq!(
+            registry::rect_of("confirm:disc").unwrap().size(),
+            egui::vec2(36.0, 36.0)
+        );
+        let (ghost, cancel, primary) = (
+            registry::rect_of("dialog:apply").unwrap(),
+            registry::rect_of("dialog:cancel").unwrap(),
+            registry::rect_of("dialog:ok").unwrap(),
+        );
         assert!(ghost.right() < cancel.left() && cancel.right() < primary.left());
         assert!(registry::rect_of("dialog:note:confirm_detail").is_some());
     }
@@ -1603,13 +2224,12 @@ fn destructive_confirm_paints_error_primary_with_readable_on_colour_in_both_them
                     ..Default::default()
                 },
                 |ui| {
-                    Confirm::new(ui.scope_id().with("delete"), "delete", "Delete").tone(Tone::Danger).actions("Delete", "Cancel", None).show(
-                        ui.ctx(),
-                        true,
-                        |ui| {
+                    Confirm::new(ui.scope_id().with("delete"), "delete", "Delete")
+                        .tone(Tone::Danger)
+                        .actions("Delete", "Cancel", None)
+                        .show(ui.ctx(), true, |ui| {
                             text(ui, "These features will be deleted:", Text::Report("message", false));
-                        },
-                    );
+                        });
                 },
             ));
         }
@@ -1623,7 +2243,11 @@ fn destructive_confirm_paints_error_primary_with_readable_on_colour_in_both_them
             });
         }
         assert!(painted_fill, "{dark}: primary must use form_error");
-        let ink = if solidcraft_theme::contrast_ratio(t.on_accent, t.form_error) >= 4.5 { t.on_accent } else { t.tab_on_fill_dark };
+        let ink = if solidcraft_theme::contrast_ratio(t.on_accent, t.form_error) >= 4.5 {
+            t.on_accent
+        } else {
+            t.tab_on_fill_dark
+        };
         assert!(solidcraft_theme::contrast_ratio(ink, t.form_error) >= 4.5);
         let mut painted_ink = false;
         for shape in &shapes {
@@ -1632,7 +2256,10 @@ fn destructive_confirm_paints_error_primary_with_readable_on_colour_in_both_them
                     && text.galley.job.sections.iter().all(|section| section.format.color == ink));
             });
         }
-        assert!(painted_ink, "{dark}: destructive primary text must use readable on-colour");
+        assert!(
+            painted_ink,
+            "{dark}: destructive primary text must use readable on-colour"
+        );
     }
     solidcraft_theme::set_dark(previous);
 }
@@ -1644,7 +2271,8 @@ fn window_footer_is_optional_and_can_contain_only_a_left_action() {
         for _ in 0..3 {
             registry::clear_handles();
             frame(&ctx, vec![], |ui| {
-                let window = Window::new(ui.scope_id().with("optional_footer"), "settings", "Preferences").actions("", "", None);
+                let window =
+                    Window::new(ui.scope_id().with("optional_footer"), "settings", "Preferences").actions("", "", None);
                 if left {
                     window.show_with_left(
                         ui.ctx(),
@@ -1688,7 +2316,11 @@ fn universal_containers_follow_one_layout_without_changing_transient_surfaces() 
             let docked = docked.frame(&ctx, t.panel, Side::Left);
             assert_eq!(docked.corner_radius.nw, 0, "{surface:?}: flush with left edge");
             assert_eq!(docked.fill, floating.fill);
-            assert_eq!(docked.shadow, egui::Shadow::NONE, "compact surfaces meet their edge without shadows");
+            assert_eq!(
+                docked.shadow,
+                egui::Shadow::NONE,
+                "compact surfaces meet their edge without shadows"
+            );
         }
         for surface in [
             Surface::ApplicationBar,
@@ -1705,7 +2337,10 @@ fn universal_containers_follow_one_layout_without_changing_transient_surfaces() 
             let floating = Container::new(&ctx, surface).frame(&ctx, t.panel, Side::Left);
             LayoutMode::Docked.publish(&ctx);
             let docked = Container::new(&ctx, surface).frame(&ctx, t.panel, Side::Left);
-            assert_eq!(floating, docked, "{surface:?}: anchored/modal/canvas content never becomes a workspace dock");
+            assert_eq!(
+                floating, docked,
+                "{surface:?}: anchored/modal/canvas content never becomes a workspace dock"
+            );
         }
     }
     solidcraft_theme::set_dark(previous);
@@ -1717,13 +2352,24 @@ fn required_platform_window_keeps_recovery_pending_until_an_explicit_choice() {
     for _ in 0..3 {
         registry::clear_handles();
         frame(&ctx, vec![], |ui| {
-            assert!(!Window::new(ui.scope_id().with("required_recovery"), "restore", "Recover unsaved work?").required().show_body(ui.ctx(), |ui| {
-                button(ui, "Recover", Button::Normal);
-                button(ui, "Discard", Button::Normal);
-            }));
+            assert!(
+                !Window::new(
+                    ui.scope_id().with("required_recovery"),
+                    "restore",
+                    "Recover unsaved work?"
+                )
+                .required()
+                .show_body(ui.ctx(), |ui| {
+                    button(ui, "Recover", Button::Normal);
+                    button(ui, "Discard", Button::Normal);
+                })
+            );
         });
     }
-    assert!(registry::handle_at("dialog:close").is_none(), "recovery cannot be dismissed through the header");
+    assert!(
+        registry::handle_at("dialog:close").is_none(),
+        "recovery cannot be dismissed through the header"
+    );
     assert!(registry::rect_of("dialog:header").is_some());
     assert!(registry::rect_of("dialog:footer").is_none());
 }
@@ -1735,12 +2381,28 @@ fn required_platform_window_keeps_recovery_pending_until_an_explicit_choice() {
 fn window_body_buttons_stay_visible_after_the_page_grows_from_nothing() {
     for desktop in [false, true] {
         for ppp in [1.0, 1.5, 2.0] {
-            for size in [egui::vec2(2992.0, 1692.0), egui::vec2(1496.0, 846.0), egui::vec2(800.0, 600.0), egui::vec2(320.0, 200.0)] {
+            for size in [
+                egui::vec2(2992.0, 1692.0),
+                egui::vec2(1496.0, 846.0),
+                egui::vec2(800.0, 600.0),
+                egui::vec2(320.0, 200.0),
+            ] {
                 let ctx = crate::test_support::context();
                 let mut buttons = Vec::new();
-                for page in [egui::Vec2::ZERO, egui::vec2(1.0, 1.0), egui::vec2(300.0, 150.0), size, size, size, size] {
+                for page in [
+                    egui::Vec2::ZERO,
+                    egui::vec2(1.0, 1.0),
+                    egui::vec2(300.0, 150.0),
+                    size,
+                    size,
+                    size,
+                    size,
+                ] {
                     let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, page);
-                    let viewport = egui::ViewportInfo { native_pixels_per_point: Some(ppp), ..Default::default() };
+                    let viewport = egui::ViewportInfo {
+                        native_pixels_per_point: Some(ppp),
+                        ..Default::default()
+                    };
                     let input = egui::RawInput {
                         screen_rect: Some(screen),
                         focused: true,
@@ -1749,7 +2411,11 @@ fn window_body_buttons_stay_visible_after_the_page_grows_from_nothing() {
                     };
                     buttons.clear();
                     crate::test_support::raw_frame(&ctx, input, |ui| {
-                        let window = Window::new(egui::Id::unique("sc_browser_recovery"), "restore", "Recover unsaved work?");
+                        let window = Window::new(
+                            egui::Id::unique("sc_browser_recovery"),
+                            "restore",
+                            "Recover unsaved work?",
+                        );
                         let body = |ui: &mut Ui| {
                             ui.label("“Bracket” had unsaved changes when this page last closed.");
                             ui.horizontal(|ui| {
@@ -1760,7 +2426,9 @@ fn window_body_buttons_stay_visible_after_the_page_grows_from_nothing() {
                             });
                         };
                         if desktop {
-                            window.actions("", "Later", None).show_with_left(ui.ctx(), true, body, |_| {});
+                            window
+                                .actions("", "Later", None)
+                                .show_with_left(ui.ctx(), true, body, |_| {});
                         } else {
                             window.required().show_body(ui.ctx(), body);
                         }
@@ -1769,7 +2437,10 @@ fn window_body_buttons_stay_visible_after_the_page_grows_from_nothing() {
                 let screen = ctx.content_rect();
                 assert_eq!(buttons.len(), 2, "desktop {desktop}, {size:?} at {ppp}");
                 for (label, rect, clip) in &buttons {
-                    assert!(rect.height() > 0.0 && rect.width() > 0.0, "{label}: desktop {desktop}, {size:?} at {ppp}: {rect:?}");
+                    assert!(
+                        rect.height() > 0.0 && rect.width() > 0.0,
+                        "{label}: desktop {desktop}, {size:?} at {ppp}: {rect:?}"
+                    );
                     assert!(
                         clip.contains_rect(*rect) && screen.contains_rect(*rect),
                         "{label} hidden: desktop {desktop}, {size:?} at {ppp}: {rect:?} clipped to {clip:?} on {screen:?}"
@@ -1788,18 +2459,31 @@ fn a_wrapping_footer_keeps_the_native_actions_at_wide_and_narrow_widths() {
         let run = |events| {
             registry::clear_handles();
             let mut action = Action::None;
-            raw_frame(&ctx, egui::RawInput { screen_rect: Some(screen), events, focused: true, ..Default::default() }, |ui| {
-                action = Window::new(egui::Id::unique("wrap_actions"), "update", "Update available")
-                    .cards(3.0)
-                    .actions("Install and close SolidCraft", "Remind me later", Some("Skip this version"))
-                    .wrap_actions()
-                    .show(ui.ctx(), true, |ui| {
-                        for _ in 0..30 {
-                            ui.label("Release note");
-                        }
-                    })
-                    .1;
-            });
+            raw_frame(
+                &ctx,
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    focused: true,
+                    ..Default::default()
+                },
+                |ui| {
+                    action = Window::new(egui::Id::unique("wrap_actions"), "update", "Update available")
+                        .cards(3.0)
+                        .actions(
+                            "Install and close SolidCraft",
+                            "Remind me later",
+                            Some("Skip this version"),
+                        )
+                        .wrap_actions()
+                        .show(ui.ctx(), true, |ui| {
+                            for _ in 0..30 {
+                                ui.label("Release note");
+                            }
+                        })
+                        .1;
+                },
+            );
             action
         };
         for _ in 0..3 {
@@ -1808,12 +2492,21 @@ fn a_wrapping_footer_keeps_the_native_actions_at_wide_and_narrow_widths() {
         let footer = registry::rect_of("dialog:footer").unwrap();
         let targets = ["dialog:ok", "dialog:apply", "dialog:cancel"].map(|id| registry::rect_of(id).unwrap());
         assert!(screen.contains_rect(footer), "{width}: {footer:?}");
-        assert!(targets.iter().all(|target| footer.contains_rect(*target)), "{width}: {targets:?} in {footer:?}");
+        assert!(
+            targets.iter().all(|target| footer.contains_rect(*target)),
+            "{width}: {targets:?} in {footer:?}"
+        );
         if stacked {
-            assert!(targets.windows(2).all(|pair| pair[0].bottom() <= pair[1].top()), "{targets:?}");
+            assert!(
+                targets.windows(2).all(|pair| pair[0].bottom() <= pair[1].top()),
+                "{targets:?}"
+            );
         } else {
             assert_eq!(footer.height(), Tokens::get().form_footer_height);
-            assert!(targets.windows(2).all(|pair| pair[0].left() >= pair[1].right()), "{targets:?}");
+            assert!(
+                targets.windows(2).all(|pair| pair[0].left() >= pair[1].right()),
+                "{targets:?}"
+            );
         }
         assert_eq!(run(key(egui::Key::Enter)), Action::Ok);
         assert_eq!(run(key(egui::Key::Escape)), Action::Cancel);
@@ -1825,50 +2518,79 @@ fn a_wrapping_footer_keeps_the_native_actions_at_wide_and_narrow_widths() {
 /// labels that fit leave the card at its design width. The busy spinner keeps its place beside them.
 #[test]
 fn a_tool_card_asks_for_the_width_its_row_of_footer_actions_needs() {
-    for (ok, apply, cancel, wider) in
-        [("Done", "Apply", "Cancel", false), ("Finish this operation", "Apply and keep the tool open", "Cancel without applying", true)]
-    {
+    for (ok, apply, cancel, wider) in [
+        ("Done", "Apply", "Cancel", false),
+        (
+            "Finish this operation",
+            "Apply and keep the tool open",
+            "Cancel without applying",
+            true,
+        ),
+    ] {
         let ctx = crate::test_support::context();
         let vp = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0));
         let design = Tokens::get().form_card_width;
         let grow_key = egui::Id::unique("row_of_actions_grow");
-        let asked = || ctx.data(|d| d.get_temp::<f32>(Panel::actions_width_key(grow_key))).unwrap_or(0.0);
+        let asked = || {
+            ctx.data(|d| d.get_temp::<f32>(Panel::actions_width_key(grow_key)))
+                .unwrap_or(0.0)
+        };
         for _ in 0..3 {
             registry::clear_handles();
             let width = design.max(asked());
-            crate::test_support::raw_frame(&ctx, egui::RawInput { screen_rect: Some(vp), ..Default::default() }, |_| {
-                let side = crate::frame::Side::Right;
-                let anchor = egui::pos2(vp.right() - crate::SHELL_GAP, vp.top());
-                let frame = Panel::feature_frame(&ctx, crate::LayoutMode::Floating, side);
-                let panel = Panel::new("Fillet", egui::Id::unique("row_of_actions"), anchor, vp, side, frame)
-                    .actions(ok, cancel)
-                    .width(width)
-                    .grow_label(grow_key);
-                panel.window(&ctx).show(&ctx, |ui| {
-                    let heading = FeatureOptions {
-                        icon: "fillet",
-                        title: "Fillet",
-                        drag_key: "row_of_actions",
-                        moved: egui::Vec2::ZERO,
-                        docked: anchor,
-                        apply_label: Some(apply),
-                    };
-                    panel.feature(ui, heading, true, true, |ui| {
-                        text(ui, "Input", Text::Note("row"));
-                        ComputeStatus { text: None, busy: true, applying: false }
+            crate::test_support::raw_frame(
+                &ctx,
+                egui::RawInput {
+                    screen_rect: Some(vp),
+                    ..Default::default()
+                },
+                |_| {
+                    let side = crate::frame::Side::Right;
+                    let anchor = egui::pos2(vp.right() - crate::SHELL_GAP, vp.top());
+                    let frame = Panel::feature_frame(&ctx, crate::LayoutMode::Floating, side);
+                    let panel = Panel::new("Fillet", egui::Id::unique("row_of_actions"), anchor, vp, side, frame)
+                        .actions(ok, cancel)
+                        .width(width)
+                        .grow_label(grow_key);
+                    panel.window(&ctx).show(&ctx, |ui| {
+                        let heading = FeatureOptions {
+                            icon: "fillet",
+                            title: "Fillet",
+                            drag_key: "row_of_actions",
+                            moved: egui::Vec2::ZERO,
+                            docked: anchor,
+                            apply_label: Some(apply),
+                        };
+                        panel.feature(ui, heading, true, true, |ui| {
+                            text(ui, "Input", Text::Note("row"));
+                            ComputeStatus {
+                                text: None,
+                                busy: true,
+                                applying: false,
+                            }
+                        });
                     });
-                });
-            });
+                },
+            );
         }
         assert_eq!(asked() > design, wider, "{ok}: asked for {} of {design}", asked());
         let footer = registry::rect_of("dialog:footer").unwrap();
         let targets = ["dialog:ok", "dialog:apply", "dialog:cancel"].map(|id| registry::rect_of(id).unwrap());
         assert_eq!(footer.height(), Tokens::get().form_footer_height);
         assert!(vp.contains_rect(footer), "{ok}: {footer:?}");
-        assert!(targets.iter().all(|target| footer.contains_rect(*target)), "{ok}: {targets:?} in {footer:?}");
-        assert!(targets.windows(2).all(|pair| pair[0].left() >= pair[1].right()), "{ok}: {targets:?}");
+        assert!(
+            targets.iter().all(|target| footer.contains_rect(*target)),
+            "{ok}: {targets:?} in {footer:?}"
+        );
+        assert!(
+            targets.windows(2).all(|pair| pair[0].left() >= pair[1].right()),
+            "{ok}: {targets:?}"
+        );
         let spinner = registry::rect_of("dialog:footer:spinner").unwrap();
-        assert!(spinner.left() >= footer.left() && spinner.right() <= targets[2].left(), "{ok}: {spinner:?} beside {targets:?}");
+        assert!(
+            spinner.left() >= footer.left() && spinner.right() <= targets[2].left(),
+            "{ok}: {spinner:?} beside {targets:?}"
+        );
     }
 }
 
@@ -1879,19 +2601,55 @@ fn adjoining_compact_frames_share_one_stroke_and_only_exposed_corners_round() {
     let ctx = crate::test_support::context();
     LayoutMode::Docked.publish(&ctx);
     let t = Tokens::get();
-    let browser = Container::new(&ctx, Surface::Panel).joined(DockEdges { left: true, top: true, ..Default::default() });
+    let browser = Container::new(&ctx, Surface::Panel).joined(DockEdges {
+        left: true,
+        top: true,
+        ..Default::default()
+    });
     let frame = browser.frame(&ctx, t.panel, Side::Left);
-    assert_eq!(frame.corner_radius, egui::CornerRadius { nw: 0, ne: 0, sw: 0, se: t.radius_lg });
-    let joined = browser.joined(DockEdges { left: true, top: true, bottom: true, ..Default::default() });
-    assert_eq!(joined.frame(&ctx, t.panel, Side::Left).corner_radius, egui::CornerRadius::ZERO);
+    assert_eq!(
+        frame.corner_radius,
+        egui::CornerRadius {
+            nw: 0,
+            ne: 0,
+            sw: 0,
+            se: t.radius_lg
+        }
+    );
+    let joined = browser.joined(DockEdges {
+        left: true,
+        top: true,
+        bottom: true,
+        ..Default::default()
+    });
+    assert_eq!(
+        joined.frame(&ctx, t.panel, Side::Left).corner_radius,
+        egui::CornerRadius::ZERO
+    );
     let a = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(100.0, 60.0));
     let allocation = frame.outer_rect(a);
     let below = egui::Rect::from_min_size(egui::pos2(a.left(), allocation.bottom()), a.size());
     let beside = egui::Rect::from_min_size(egui::pos2(allocation.right(), a.top()), a.size());
-    assert_eq!(frame.outer_rect(below).top(), allocation.bottom(), "vertical allocations touch");
-    assert_eq!(frame.outer_rect(beside).left(), allocation.right(), "horizontal allocations touch");
-    assert_eq!(frame.widget_rect(a).bottom() - frame.stroke.width, frame.widget_rect(below).top(), "one shared horizontal border");
-    assert_eq!(frame.widget_rect(a).right() - frame.stroke.width, frame.widget_rect(beside).left(), "one shared vertical border");
+    assert_eq!(
+        frame.outer_rect(below).top(),
+        allocation.bottom(),
+        "vertical allocations touch"
+    );
+    assert_eq!(
+        frame.outer_rect(beside).left(),
+        allocation.right(),
+        "horizontal allocations touch"
+    );
+    assert_eq!(
+        frame.widget_rect(a).bottom() - frame.stroke.width,
+        frame.widget_rect(below).top(),
+        "one shared horizontal border"
+    );
+    assert_eq!(
+        frame.widget_rect(a).right() - frame.stroke.width,
+        frame.widget_rect(beside).left(),
+        "one shared vertical border"
+    );
 }
 
 #[test]
@@ -1901,8 +2659,19 @@ fn compact_tool_sheet_corners_follow_its_right_edge_contact() {
     let t = Tokens::get();
     let container = Container::new(&ctx, Surface::Feature);
     let frame = container.frame(&ctx, t.dialog_body, crate::frame::Side::Right);
-    assert_eq!(container.tool_frame(frame, false).corner_radius, egui::CornerRadius::same(t.radius_lg));
-    assert_eq!(container.tool_frame(frame, true).corner_radius, egui::CornerRadius { nw: t.radius_lg, ne: 0, sw: t.radius_lg, se: 0 });
+    assert_eq!(
+        container.tool_frame(frame, false).corner_radius,
+        egui::CornerRadius::same(t.radius_lg)
+    );
+    assert_eq!(
+        container.tool_frame(frame, true).corner_radius,
+        egui::CornerRadius {
+            nw: t.radius_lg,
+            ne: 0,
+            sw: t.radius_lg,
+            se: 0
+        }
+    );
 }
 
 #[test]
@@ -1919,14 +2688,19 @@ fn border_hierarchy_reaches_hosts_sections_controls_and_inset_without_new_target
             container: None,
             bevel: None,
             control: Some(Stroke::new(1.5, Color32::BLUE)),
-            primary_inset: Some(InsetBorder { stroke: Stroke::new(0.75, Color32::YELLOW), gap: 3.0 }),
+            primary_inset: Some(InsetBorder {
+                stroke: Stroke::new(0.75, Color32::YELLOW),
+                gap: 3.0,
+            }),
         };
         let _restore = solidcraft_theme::scoped_tokens(t);
         let ctx = crate::test_support::context();
         let mut value = "12 mm".to_string();
         let output = crate::test_support::raw_frame(&ctx, egui::RawInput::default(), |ui| {
             let container = Container::for_layout(crate::LayoutMode::Floating, Surface::Panel);
-            let frame = container.frame(ui.ctx(), t.panel, crate::frame::Side::Left).inner_margin(12);
+            let frame = container
+                .frame(ui.ctx(), t.panel, crate::frame::Side::Left)
+                .inner_margin(12);
             let bounds = ui.max_rect();
             container.show_frame(ui, frame, bounds, |ui| {
                 ui.set_width(280.0);
@@ -1987,15 +2761,22 @@ fn border_hierarchy_reaches_hosts_sections_controls_and_inset_without_new_target
 fn inset_border_skips_tiny_or_invalid_surfaces_and_keeps_dock_contacts_square() {
     let mut t = Tokens::dark();
     t.borders.primary = Some(egui::Stroke::new(4.0, egui::Color32::WHITE));
-    t.borders.primary_inset = Some(solidcraft_theme::InsetBorder { stroke: egui::Stroke::new(4.0, egui::Color32::YELLOW), gap: 12.0 });
+    t.borders.primary_inset = Some(solidcraft_theme::InsetBorder {
+        stroke: egui::Stroke::new(4.0, egui::Color32::YELLOW),
+        gap: 12.0,
+    });
     let _restore = solidcraft_theme::scoped_tokens(t);
     let ctx = crate::test_support::context();
     let output = crate::test_support::raw_frame(&ctx, egui::RawInput::default(), |ui| {
-        let frame =
-            Container::for_layout(crate::LayoutMode::Docked, Surface::Panel).joined(DockEdges::ALL).frame(&ctx, t.panel, crate::frame::Side::Left);
+        let frame = Container::for_layout(crate::LayoutMode::Docked, Surface::Panel)
+            .joined(DockEdges::ALL)
+            .frame(&ctx, t.panel, crate::frame::Side::Left);
         assert_eq!(frame.corner_radius, egui::CornerRadius::ZERO);
         assert_eq!(frame.outer_margin.left, -4);
-        for rect in [egui::Rect::from_min_size(egui::pos2(20.0, 20.0), egui::vec2(20.0, 20.0)), egui::Rect::NOTHING] {
+        for rect in [
+            egui::Rect::from_min_size(egui::pos2(20.0, 20.0), egui::vec2(20.0, 20.0)),
+            egui::Rect::NOTHING,
+        ] {
             Container::paint_inset(ui.painter(), rect, frame);
         }
     });
@@ -2012,7 +2793,10 @@ fn inset_border_skips_tiny_or_invalid_surfaces_and_keeps_dock_contacts_square() 
 fn menu_companion_is_visible_in_frame_padding_and_bounded_by_its_surface() {
     let mut t = Tokens::dark();
     t.borders.primary = Some(egui::Stroke::new(2.0, egui::Color32::WHITE));
-    t.borders.primary_inset = Some(solidcraft_theme::InsetBorder { stroke: egui::Stroke::new(0.75, egui::Color32::YELLOW), gap: 3.0 });
+    t.borders.primary_inset = Some(solidcraft_theme::InsetBorder {
+        stroke: egui::Stroke::new(0.75, egui::Color32::YELLOW),
+        gap: 3.0,
+    });
     let _restore = solidcraft_theme::scoped_tokens(t);
     let ctx = crate::test_support::context();
     let mut surface = egui::Rect::NOTHING;
@@ -2073,7 +2857,10 @@ fn bevel_lighting_reverses_for_fields_and_pressed_buttons_without_changing_geome
             .iter()
             .find_map(|shape| match &shape.shape {
                 egui::Shape::LineSegment { points: [a, b], stroke }
-                    if (a.y - rect.top() - inset).abs() < 0.01 && (b.y - a.y).abs() < 0.01 && a.x >= rect.left() && b.x <= rect.right() =>
+                    if (a.y - rect.top() - inset).abs() < 0.01
+                        && (b.y - a.y).abs() < 0.01
+                        && a.x >= rect.left()
+                        && b.x <= rect.right() =>
                 {
                     Some(stroke.color)
                 }
@@ -2094,14 +2881,24 @@ fn bevel_lighting_reverses_for_fields_and_pressed_buttons_without_changing_geome
     };
     let down = crate::test_support::raw_frame(
         &ctx,
-        egui::RawInput { events: crate::test_support::pointer(original_rect.center(), true), ..Default::default() },
+        egui::RawInput {
+            events: crate::test_support::pointer(original_rect.center(), true),
+            ..Default::default()
+        },
         &mut draw,
     );
     assert_eq!(button_rect, original_rect);
     assert_eq!(top_color(&down, button_rect, 0.5), bevel.shadow);
     let tiny = Rect::from_min_size(Pos2::ZERO, egui::vec2(2.0, 2.0));
-    let output = crate::test_support::raw_frame(&ctx, egui::RawInput::default(), |ui| bevel.paint(ui.painter(), tiny, 0, false, true));
-    assert!(!output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::LineSegment { .. })));
+    let output = crate::test_support::raw_frame(&ctx, egui::RawInput::default(), |ui| {
+        bevel.paint(ui.painter(), tiny, 0, false, true)
+    });
+    assert!(
+        !output
+            .shapes
+            .iter()
+            .any(|s| matches!(&s.shape, egui::Shape::LineSegment { .. }))
+    );
 }
 
 /// A left-anchored panel in a view that came out inside out keeps an anchor instead of
@@ -2124,7 +2921,9 @@ fn a_left_panel_in_an_inside_out_view_keeps_an_anchor() {
 
 /// Cards for a column, in the shape a host measures them: content height and minimum height.
 fn stack_cards(spec: &[(f32, f32)]) -> Vec<StackCard> {
-    spec.iter().map(|&(content, minimum)| StackCard { content, minimum }).collect()
+    spec.iter()
+        .map(|&(content, minimum)| StackCard { content, minimum })
+        .collect()
 }
 
 /// Places a stack and checks what must hold for every host: inside the column, never overlapping,
@@ -2135,16 +2934,39 @@ fn checked_stack(column: egui::Rect, cards: &[StackCard]) -> Vec<StackSlot> {
     let mut previous: Option<egui::Rect> = None;
     for (i, (slot, card)) in slots.iter().zip(cards).enumerate() {
         assert_eq!(slot.rect.width(), column.width(), "card {i} spans the column");
-        assert!(slot.rect.top().is_finite() && slot.rect.bottom().is_finite(), "card {i} is drawn at a finite height");
-        assert!(slot.rect.top() >= column.top() - 0.01, "card {i} starts {} above the column", column.top() - slot.rect.top());
-        assert!(slot.rect.bottom() <= column.bottom() + 0.01, "card {i} ends {} below the column", slot.rect.bottom() - column.bottom());
+        assert!(
+            slot.rect.top().is_finite() && slot.rect.bottom().is_finite(),
+            "card {i} is drawn at a finite height"
+        );
+        assert!(
+            slot.rect.top() >= column.top() - 0.01,
+            "card {i} starts {} above the column",
+            column.top() - slot.rect.top()
+        );
+        assert!(
+            slot.rect.bottom() <= column.bottom() + 0.01,
+            "card {i} ends {} below the column",
+            slot.rect.bottom() - column.bottom()
+        );
         if let Some(above) = previous {
-            assert!(slot.rect.top() >= above.bottom() - 0.01, "card {i} overlaps the card above it");
+            assert!(
+                slot.rect.top() >= above.bottom() - 0.01,
+                "card {i} overlaps the card above it"
+            );
         }
         if !slot.folded {
-            assert!(slot.rect.height() >= card.minimum - 0.01, "card {i} is {} high, below its minimum {}", slot.rect.height(), card.minimum);
+            assert!(
+                slot.rect.height() >= card.minimum - 0.01,
+                "card {i} is {} high, below its minimum {}",
+                slot.rect.height(),
+                card.minimum
+            );
         }
-        assert_eq!(slot.scrolls, card.content > slot.rect.height() + 0.5, "card {i} must report whether it scrolls");
+        assert_eq!(
+            slot.scrolls,
+            card.content > slot.rect.height() + 0.5,
+            "card {i} must report whether it scrolls"
+        );
         previous = Some(slot.rect);
     }
     slots
@@ -2163,8 +2985,15 @@ fn stacked_cards_share_a_tall_column_by_their_content() {
         let cards = stack_cards(spec);
         let slots = checked_stack(column, &cards);
         for (i, (slot, card)) in slots.iter().zip(&cards).enumerate() {
-            assert_eq!(slot.rect.height(), card.content, "card {i} is given exactly what its content needs");
-            assert!(!slot.scrolls && !slot.folded, "card {i} fits, so it neither scrolls nor folds");
+            assert_eq!(
+                slot.rect.height(),
+                card.content,
+                "card {i} is given exactly what its content needs"
+            );
+            assert!(
+                !slot.scrolls && !slot.folded,
+                "card {i} fits, so it neither scrolls nor folds"
+            );
         }
     }
 }
@@ -2181,8 +3010,14 @@ fn stacked_cards_share_a_short_column_down_to_their_minimums() {
     for (i, slot) in slots.iter().enumerate() {
         assert!(slot.scrolls && !slot.folded, "card {i} scrolls, it is not folded");
     }
-    assert!(slots[0].rect.height() > slots[1].rect.height(), "the card that lacks most gets most");
-    assert!(slots[0].rect.height() > 80.0 && slots[2].rect.height() > 40.0, "the spare goes to the cards that lack room");
+    assert!(
+        slots[0].rect.height() > slots[1].rect.height(),
+        "the card that lacks most gets most"
+    );
+    assert!(
+        slots[0].rect.height() > 80.0 && slots[2].rect.height() > 40.0,
+        "the spare goes to the cards that lack room"
+    );
 }
 
 /// A column too short for every minimum folds the lowest cards to their header, and keeps the ones
@@ -2191,13 +3026,26 @@ fn stacked_cards_share_a_short_column_down_to_their_minimums() {
 fn stacked_cards_fold_to_their_header_when_the_column_cannot_hold_every_minimum() {
     let t = Tokens::get();
     let cards = stack_cards(&[(300.0, 120.0), (300.0, 120.0), (300.0, 120.0), (300.0, 120.0)]);
-    let column = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 2.0 * 120.0 + t.form_header_height + t.space_8 * 3.0));
+    let column = egui::Rect::from_min_size(
+        egui::Pos2::ZERO,
+        egui::vec2(320.0, 2.0 * 120.0 + t.form_header_height + t.space_8 * 3.0),
+    );
     let slots = checked_stack(column, &cards);
-    assert_eq!(slots.iter().filter(|slot| slot.folded).count(), 3, "three of the four cards have to fold");
+    assert_eq!(
+        slots.iter().filter(|slot| slot.folded).count(),
+        3,
+        "three of the four cards have to fold"
+    );
     assert!(!slots[0].folded, "the top card keeps its minimum");
-    assert!(slots[1].folded && slots[2].folded && slots[3].folded, "the lowest cards fold first");
+    assert!(
+        slots[1].folded && slots[2].folded && slots[3].folded,
+        "the lowest cards fold first"
+    );
     for slot in slots.iter().filter(|slot| slot.folded) {
-        assert!(slot.rect.height() <= t.form_header_height + 0.01, "a folded card is its header high");
+        assert!(
+            slot.rect.height() <= t.form_header_height + 0.01,
+            "a folded card is its header high"
+        );
     }
 }
 
@@ -2209,18 +3057,33 @@ fn stacked_cards_degrade_to_finite_rects_and_never_overlap() {
     for height in [120.0, 40.0, 0.0] {
         let column = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, height));
         let slots = checked_stack(column, &cards);
-        assert!(slots.iter().all(|slot| slot.folded), "nothing fits at {height}: every card folds");
+        assert!(
+            slots.iter().all(|slot| slot.folded),
+            "nothing fits at {height}: every card folds"
+        );
     }
     // Un rect invertido no es un sitio donde dibujar: se trata como vacio, sin panic ni rects sueltos.
     let inverted = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, -50.0));
     for slot in Panel::stack_bounds(inverted, &cards) {
-        assert!(slot.rect.height() == 0.0 && slot.rect.top() == inverted.top(), "an inverted column holds nothing");
+        assert!(
+            slot.rect.height() == 0.0 && slot.rect.top() == inverted.top(),
+            "an inverted column holds nothing"
+        );
     }
-    assert!(Panel::stack_bounds(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 400.0)), &[]).is_empty());
+    assert!(
+        Panel::stack_bounds(
+            egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 400.0)),
+            &[]
+        )
+        .is_empty()
+    );
     let nonsense = stack_cards(&[(f32::NAN, -10.0), (f32::INFINITY, f32::NAN)]);
     let column = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, f32::NAN));
     for slot in Panel::stack_bounds(column, &nonsense) {
-        assert!(slot.rect.top().is_finite() && slot.rect.height().is_finite(), "a nonsense measurement still draws somewhere finite");
+        assert!(
+            slot.rect.top().is_finite() && slot.rect.height().is_finite(),
+            "a nonsense measurement still draws somewhere finite"
+        );
     }
 }
 
@@ -2234,10 +3097,20 @@ fn feature_body_fades_out_only_where_content_runs_on() {
             match shape {
                 egui::Shape::Vec(all) => all.iter().for_each(|shape| walk(shape, found)),
                 egui::Shape::Mesh(mesh) => {
-                    let clear = |want: bool| mesh.vertices.iter().filter(move |v| (v.color == egui::Color32::TRANSPARENT) == want).map(|v| v.pos.y);
-                    if let (Some(clear_y), Some(fill_y)) = (clear(true).reduce(f32::min), clear(false).reduce(f32::min)) {
+                    let clear = |want: bool| {
+                        mesh.vertices
+                            .iter()
+                            .filter(move |v| (v.color == egui::Color32::TRANSPARENT) == want)
+                            .map(|v| v.pos.y)
+                    };
+                    if let (Some(clear_y), Some(fill_y)) = (clear(true).reduce(f32::min), clear(false).reduce(f32::min))
+                    {
                         // A bottom fade runs from clear at its top to the card colour below.
-                        if clear_y < fill_y { found.1 = true } else { found.0 = true }
+                        if clear_y < fill_y {
+                            found.1 = true
+                        } else {
+                            found.0 = true
+                        }
                     }
                 }
                 _ => {}
@@ -2263,13 +3136,24 @@ fn feature_body_fades_out_only_where_content_runs_on() {
             } else {
                 Vec::new()
             };
-            let input = egui::RawInput { screen_rect: Some(vp), time: Some(f64::from(frame) * 0.1), events, ..Default::default() };
+            let input = egui::RawInput {
+                screen_rect: Some(vp),
+                time: Some(f64::from(frame) * 0.1),
+                events,
+                ..Default::default()
+            };
             output = Some(crate::test_support::raw_frame(&ctx, input, |_| {
                 DialogButtons::Bottom.publish(&ctx);
                 let side = crate::frame::Side::Right;
                 let anchor = egui::pos2(vp.right() - crate::SHELL_GAP, vp.top());
-                let panel =
-                    Panel::new("Hole", egui::Id::unique("fade"), anchor, vp, side, Panel::feature_frame(&ctx, crate::LayoutMode::Floating, side));
+                let panel = Panel::new(
+                    "Hole",
+                    egui::Id::unique("fade"),
+                    anchor,
+                    vp,
+                    side,
+                    Panel::feature_frame(&ctx, crate::LayoutMode::Floating, side),
+                );
                 panel.window(&ctx).show(&ctx, |ui| {
                     let heading = FeatureOptions {
                         icon: "fillet",
@@ -2283,19 +3167,39 @@ fn feature_body_fades_out_only_where_content_runs_on() {
                         for _ in 0..rows {
                             text(ui, "Input", Text::Note("row"));
                         }
-                        ComputeStatus { text: None, busy: false, applying: false }
+                        ComputeStatus {
+                            text: None,
+                            busy: false,
+                            applying: false,
+                        }
                     });
                 });
             }));
         }
         let mut found = (false, false);
-        output.unwrap().shapes.iter().for_each(|clipped| walk(&clipped.shape, &mut found));
+        output
+            .unwrap()
+            .shapes
+            .iter()
+            .for_each(|clipped| walk(&clipped.shape, &mut found));
         found
     }
     assert_eq!(fades(1, 0.0), (false, false), "short content has no fade");
-    assert_eq!(fades(40, 0.0), (false, true), "at the top, long content fades out above the footer only");
-    assert_eq!(fades(40, 200.0), (true, true), "scrolled part way, it fades out at both ends");
-    assert_eq!(fades(40, 10_000.0), (true, false), "at the end, it fades out below the header only");
+    assert_eq!(
+        fades(40, 0.0),
+        (false, true),
+        "at the top, long content fades out above the footer only"
+    );
+    assert_eq!(
+        fades(40, 200.0),
+        (true, true),
+        "scrolled part way, it fades out at both ends"
+    );
+    assert_eq!(
+        fades(40, 10_000.0),
+        (true, false),
+        "at the end, it fades out below the header only"
+    );
 }
 
 /// One frame with a docked dialog keyed "k" shown or not; returns its offset that frame.
@@ -2350,8 +3254,16 @@ fn a_dialog_replaced_on_the_next_frame_opens_docked_and_one_hidden_a_frame_stays
     crate::frame::set_dock_offset(&ctx, "k", to);
     assert_eq!(owned_dock_frame(&ctx, Some(1)), to, "kept while open");
     owned_dock_frame(&ctx, None);
-    assert_eq!(owned_dock_frame(&ctx, Some(1)), to, "hidden a frame while open, it keeps its place");
-    assert_eq!(owned_dock_frame(&ctx, Some(2)), egui::Vec2::ZERO, "the next dialog, on the very next frame, opens docked");
+    assert_eq!(
+        owned_dock_frame(&ctx, Some(1)),
+        to,
+        "hidden a frame while open, it keeps its place"
+    );
+    assert_eq!(
+        owned_dock_frame(&ctx, Some(2)),
+        egui::Vec2::ZERO,
+        "the next dialog, on the very next frame, opens docked"
+    );
     assert_eq!(owned_dock_frame(&ctx, Some(2)), egui::Vec2::ZERO, "and stays docked");
     crate::frame::set_dock_offset(&ctx, "k", to);
     assert_eq!(owned_dock_frame(&ctx, Some(2)), to, "dragged, it stays");
@@ -2393,20 +3305,19 @@ fn a_page_window_shows_its_whole_list_when_the_screen_has_room() {
                 ..Default::default()
             },
             |ui| {
-                Window::new(ui.scope_id().with("tall"), "settings", "Preferences").page_rows(24.0).show_pages(
-                    ui.ctx(),
-                    &mut selected,
-                    &list,
-                    &mut (),
-                    |_| {},
-                );
+                Window::new(ui.scope_id().with("tall"), "settings", "Preferences")
+                    .page_rows(24.0)
+                    .show_pages(ui.ctx(), &mut selected, &list, &mut (), |_| {});
             },
         );
     }
     let pages = registry::rect_of("dialog:pages").expect("the page list is published");
     for handle in [&handles[0], &handles[19]] {
         let row = registry::rect_of(handle).expect("every page row is published");
-        assert!(pages.contains_rect(row), "{handle} at {row:?} is inside the list {pages:?}");
+        assert!(
+            pages.contains_rect(row),
+            "{handle} at {row:?} is inside the list {pages:?}"
+        );
     }
 }
 
@@ -2422,26 +3333,57 @@ fn a_card_wants_only_the_height_its_room_cut_off() {
     let id = egui::Id::unique("wanted_height");
     let draw = |shape: &dyn Fn(Panel<'static>) -> Panel<'static>, collapsed: bool| {
         for _ in 0..3 {
-            crate::test_support::raw_frame(&ctx, egui::RawInput { screen_rect: Some(vp), ..Default::default() }, |_| {
-                let panel = shape(Panel::new("Hole", id, anchor, vp, side, Panel::feature_frame(&ctx, crate::LayoutMode::Floating, side)));
-                panel.window(&ctx).show(&ctx, |ui| {
-                    let heading =
-                        FeatureOptions { icon: "hole", title: "Hole", drag_key: "", moved: egui::Vec2::ZERO, docked: anchor, apply_label: None };
-                    let mut folded = collapsed;
-                    panel.feature_collapsible(ui, heading, false, true, &mut folded, |ui| {
-                        for row in 0..40 {
-                            text(ui, &format!("Row {row}"), Text::Note("row"));
-                        }
-                        ComputeStatus { text: None, busy: false, applying: false }
+            crate::test_support::raw_frame(
+                &ctx,
+                egui::RawInput {
+                    screen_rect: Some(vp),
+                    ..Default::default()
+                },
+                |_| {
+                    let panel = shape(Panel::new(
+                        "Hole",
+                        id,
+                        anchor,
+                        vp,
+                        side,
+                        Panel::feature_frame(&ctx, crate::LayoutMode::Floating, side),
+                    ));
+                    panel.window(&ctx).show(&ctx, |ui| {
+                        let heading = FeatureOptions {
+                            icon: "hole",
+                            title: "Hole",
+                            drag_key: "",
+                            moved: egui::Vec2::ZERO,
+                            docked: anchor,
+                            apply_label: None,
+                        };
+                        let mut folded = collapsed;
+                        panel.feature_collapsible(ui, heading, false, true, &mut folded, |ui| {
+                            for row in 0..40 {
+                                text(ui, &format!("Row {row}"), Text::Note("row"));
+                            }
+                            ComputeStatus {
+                                text: None,
+                                busy: false,
+                                applying: false,
+                            }
+                        });
                     });
-                });
-            });
+                },
+            );
         }
         Panel::wanted_height(&ctx, id)
     };
-    assert!(draw(&|p| p, false) > 100.0, "a long body in a short room wants the rest");
+    assert!(
+        draw(&|p| p, false) > 100.0,
+        "a long body in a short room wants the rest"
+    );
     assert_eq!(draw(&|p| p, true), 0.0, "folded, it wants nothing");
     assert!(draw(&|p| p, false) > 100.0);
-    assert_eq!(draw(&|p| p.body_height(Some(80.0)), false), 0.0, "a body held to a set height");
+    assert_eq!(
+        draw(&|p| p.body_height(Some(80.0)), false),
+        0.0,
+        "a body held to a set height"
+    );
     assert_eq!(draw(&|p| p.body_rows(3.0), false), 0.0, "a body held to a row count");
 }

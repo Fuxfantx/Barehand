@@ -13,7 +13,8 @@ use barehand_ui::theme::{self, Palette};
 use barehand_ui::widgets::{self, line, paint_galley_midline_centered, truncated_line, wash};
 use egui::{Context, CursorIcon, FontId, Id, Key, Modifiers, Order, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2};
 
-use super::conversation::{BranchRequest, RewindRequest, WorkKey};
+use super::conversation::{BranchRequest, WorkKey};
+use super::markdown::LinkTarget;
 
 const ROW_HEIGHT: f32 = 32.0;
 const PANEL_RADIUS: f32 = theme::MENU_RADIUS as f32;
@@ -38,12 +39,13 @@ pub enum ContextAction {
     MinimizeWindow,
     ToggleMaximizeWindow,
     CloseWindow,
+    CiteInComposer(String),
     ClearTextSelection,
-    OpenLinkPreview { url: String, local: bool },
-    OpenLinkExternal { url: String, local: bool },
+    OpenLinkPreview(LinkTarget),
+    OpenLinkExternal(LinkTarget),
     RevealFileLocation { path: std::path::PathBuf, explicit: bool },
     Branch(BranchRequest),
-    Retry(RewindRequest),
+    Retry(f64),
     RewindTo { user_index: u32 },
 }
 

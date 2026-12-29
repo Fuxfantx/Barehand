@@ -8,7 +8,11 @@ fn id(path: &str) -> NodeId {
 }
 
 fn node(id: NodeId, kind: NodeKind) -> Node {
-    Node { id, kind, hints: Hints::default() }
+    Node {
+        id,
+        kind,
+        hints: Hints::default(),
+    }
 }
 
 #[derive(Default)]
@@ -35,7 +39,10 @@ impl Module<Context> for Counter {
     }
 
     fn instance(&self) -> InstanceEpoch {
-        InstanceEpoch { module: self.id.to_string(), instance: self.session }
+        InstanceEpoch {
+            module: self.id.to_string(),
+            instance: self.session,
+        }
     }
 
     fn describe(&self, cx: &Context) -> Node {
@@ -53,7 +60,10 @@ impl Module<Context> for Counter {
             commit: CommitPolicy::OnSubmit,
             help: None,
         });
-        let lazy = NodeKind::Deferred { key: "details".into(), placeholder: None };
+        let lazy = NodeKind::Deferred {
+            key: "details".into(),
+            placeholder: None,
+        };
         let list = NodeKind::Collection(Collection {
             shape: CollectionShape::List,
             columns: vec![],
@@ -63,9 +73,16 @@ impl Module<Context> for Counter {
             reorder: None,
             drag: None,
         });
-        let mut children =
-            vec![node(root.child("value").unwrap(), count), node(root.child("more").unwrap(), lazy), node(root.child("items").unwrap(), list)];
-        let subject = if self.session == 1 && cx.count == 0 { "old" } else { "new" };
+        let mut children = vec![
+            node(root.child("value").unwrap(), count),
+            node(root.child("more").unwrap(), lazy),
+            node(root.child("items").unwrap(), list),
+        ];
+        let subject = if self.session == 1 && cx.count == 0 {
+            "old"
+        } else {
+            "new"
+        };
         children.push(node(root.child(subject).unwrap(), NodeKind::Separator));
         node(root.clone(), NodeKind::FocusScope { children })
     }
@@ -81,7 +98,10 @@ impl Module<Context> for Counter {
             }
             Act::Dismiss => self.session += 1,
             Act::Focus => {
-                outcome.effects.push(Effect::FocusRequest { node: intent.node.clone(), reason: FocusReason::User });
+                outcome.effects.push(Effect::FocusRequest {
+                    node: intent.node.clone(),
+                    reason: FocusReason::User,
+                });
                 outcome.effects.push(Effect::WakeAfter { ms: 40 });
                 outcome.undo = UndoClass::Ui;
             }
@@ -127,7 +147,15 @@ fn fixture() -> (Runtime<Context>, Context, TestHost) {
 }
 
 fn intent(act: Act, phase: Phase) -> Intent {
-    Intent { node: id("counter/value"), instance: InstanceEpoch { module: "counter".into(), instance: 1 }, act, phase }
+    Intent {
+        node: id("counter/value"),
+        instance: InstanceEpoch {
+            module: "counter".into(),
+            instance: 1,
+        },
+        act,
+        phase,
+    }
 }
 
 fn set(value: i64, phase: Phase) -> Intent {
@@ -163,12 +191,22 @@ fn stamps_identify_the_host_and_increase_across_drains_and_threads() {
         post_many(main.clone());
     });
     let batch = queue.drain();
-    assert_eq!(batch.iter().map(|item| item.sequence).collect::<Vec<_>>(), (1..=100).collect::<Vec<_>>());
+    assert_eq!(
+        batch.iter().map(|item| item.sequence).collect::<Vec<_>>(),
+        (1..=100).collect::<Vec<_>>()
+    );
     for host in [HostInstance(1), HostInstance(2)] {
         assert_eq!(batch.iter().filter(|item| item.host == host).count(), 50);
     }
     main.post(input.clone()).unwrap();
-    assert_eq!(queue.drain(), [StampedIntent { host: HostInstance(1), sequence: 101, intent: input.clone() }]);
+    assert_eq!(
+        queue.drain(),
+        [StampedIntent {
+            host: HostInstance(1),
+            sequence: 101,
+            intent: input.clone()
+        }]
+    );
     drop(queue);
     assert_eq!(main.post(input), Err(PostError::Closed));
 }
@@ -177,13 +215,35 @@ fn stamps_identify_the_host_and_increase_across_drains_and_threads() {
 fn coalesces_only_consecutive_live_sets_for_the_same_node() {
     use Phase::*;
     let (mut runtime, mut cx, mut host) = fixture();
-    let other = Intent { node: id("counter/more"), ..set(5, Live) };
+    let other = Intent {
+        node: id("counter/more"),
+        ..set(5, Live)
+    };
     let hover = intent(Act::Hover(true), Live);
-    let inputs = [set(1, Live), set(2, Live), set(3, Commit), set(4, Live), other.clone(), set(6, Live), hover.clone(), set(7, Live), set(8, Cancel)];
+    let inputs = [
+        set(1, Live),
+        set(2, Live),
+        set(3, Commit),
+        set(4, Live),
+        other.clone(),
+        set(6, Live),
+        hover.clone(),
+        set(7, Live),
+        set(8, Cancel),
+    ];
     for input in inputs {
         host.queue(input);
     }
-    let expected = [set(2, Live), set(3, Commit), set(4, Live), other, set(6, Live), hover, set(7, Live), set(8, Cancel)];
+    let expected = [
+        set(2, Live),
+        set(3, Commit),
+        set(4, Live),
+        other,
+        set(6, Live),
+        hover,
+        set(7, Live),
+        set(8, Cancel),
+    ];
     let report = runtime.frame(&mut cx, &mut host);
     assert_eq!(report.handled, expected.len());
     assert_eq!(cx.seen, expected);
@@ -223,7 +283,14 @@ fn routing_uses_current_nodes_after_context_or_epoch_changes() {
     for (change, epoch) in [(set(1, Phase::Commit), 1), (intent(Act::Dismiss, Phase::Commit), 2)] {
         let (mut runtime, mut cx, mut host) = fixture();
         host.queue(change);
-        let target = |path| Intent { node: id(path), instance: InstanceEpoch { module: "counter".into(), instance: epoch }, ..set(1, Phase::Commit) };
+        let target = |path| Intent {
+            node: id(path),
+            instance: InstanceEpoch {
+                module: "counter".into(),
+                instance: epoch,
+            },
+            ..set(1, Phase::Commit)
+        };
         let removed = target("counter/old");
         let added = target("counter/new");
         host.queue(removed.clone());
@@ -238,7 +305,10 @@ fn routing_uses_current_nodes_after_context_or_epoch_changes() {
 #[test]
 fn unknown_module_is_reported_by_first_segment() {
     let (mut runtime, mut cx, mut host) = fixture();
-    let unknown = Intent { node: id("counterfeit/value"), ..set(5, Phase::Live) };
+    let unknown = Intent {
+        node: id("counterfeit/value"),
+        ..set(5, Phase::Live)
+    };
     host.queue(unknown.clone());
     let report = runtime.frame(&mut cx, &mut host);
     assert_eq!(report.unroutable, [unknown]);
@@ -259,7 +329,13 @@ fn exactly_one_settle_pass_follows_a_nonempty_handled_batch() {
     assert_eq!(runtime.frame(&mut cx, &mut host).handled, 2);
     // One routing refresh between handlers, with only the final settle presented.
     assert_eq!((cx.describes.get(), host.frames.len()), (4, 3));
-    assert!(matches!(&host.find(&id("counter/value")).unwrap().kind, NodeKind::Value(ValueNode { value: ValueData::Integer(8), .. })));
+    assert!(matches!(
+        &host.find(&id("counter/value")).unwrap().kind,
+        NodeKind::Value(ValueNode {
+            value: ValueData::Integer(8),
+            ..
+        })
+    ));
     assert_eq!(runtime.frame(&mut cx, &mut host).handled, 0);
     assert_eq!((cx.describes.get(), host.frames.len()), (5, 4));
 }
@@ -301,14 +377,20 @@ fn effects_and_undo_keep_handler_order_and_repaint_uses_the_minimum_wake() {
     host.queue(set(1, Phase::Commit));
     let report = runtime.frame(&mut cx, &mut host);
     let effects = [
-        Effect::FocusRequest { node: id("counter/value"), reason: FocusReason::User },
+        Effect::FocusRequest {
+            node: id("counter/value"),
+            reason: FocusReason::User,
+        },
         Effect::WakeAfter { ms: 40 },
         Effect::WakeAfter { ms: 7 },
         Effect::WakeAfter { ms: 20 },
     ];
     assert_eq!(host.effects(), effects.map(|effect| (module.clone(), effect)));
     assert_eq!(report.repaint_after_ms, Some(7));
-    assert_eq!(report.undo, [UndoClass::Ui, UndoClass::None, UndoClass::None, UndoClass::Document].map(|undo| (module.clone(), undo)));
+    assert_eq!(
+        report.undo,
+        [UndoClass::Ui, UndoClass::None, UndoClass::None, UndoClass::Document].map(|undo| (module.clone(), undo))
+    );
     assert_eq!(runtime.frame(&mut cx, &mut host).repaint_after_ms, None);
 }
 
@@ -318,11 +400,33 @@ fn invalid_descriptions_are_reported_and_omitted() {
     let module = ModuleId::new("counter").unwrap();
     let leaf = node(id("counter/value"), NodeKind::Separator);
     for (root, error) in [
-        (leaf.clone(), ValidationError::InvalidModuleRoot { module: module.clone(), node: leaf.id.clone() }),
-        (node(id("counter"), NodeKind::FocusScope { children: vec![leaf.clone(), leaf.clone()] }), ValidationError::DuplicateId { id: leaf.id }),
         (
-            node(id("counter"), NodeKind::FocusScope { children: vec![node(id("counterfeit/value"), NodeKind::Separator)] }),
-            ValidationError::OutsideModule { module: module.clone(), node: id("counterfeit/value") },
+            leaf.clone(),
+            ValidationError::InvalidModuleRoot {
+                module: module.clone(),
+                node: leaf.id.clone(),
+            },
+        ),
+        (
+            node(
+                id("counter"),
+                NodeKind::FocusScope {
+                    children: vec![leaf.clone(), leaf.clone()],
+                },
+            ),
+            ValidationError::DuplicateId { id: leaf.id },
+        ),
+        (
+            node(
+                id("counter"),
+                NodeKind::FocusScope {
+                    children: vec![node(id("counterfeit/value"), NodeKind::Separator)],
+                },
+            ),
+            ValidationError::OutsideModule {
+                module: module.clone(),
+                node: id("counterfeit/value"),
+            },
         ),
     ] {
         cx.override_root = Some(root);
@@ -337,15 +441,23 @@ fn invalid_descriptions_are_reported_and_omitted() {
 fn deferred_fill_and_row_window_use_the_addressed_module() {
     let (mut runtime, mut cx, mut host) = fixture();
     runtime.frame(&mut cx, &mut host);
-    let NodeKind::Deferred { key, .. } = &host.find(&id("counter/more")).unwrap().kind else { panic!("expected deferred node") };
+    let NodeKind::Deferred { key, .. } = &host.find(&id("counter/more")).unwrap().kind else {
+        panic!("expected deferred node")
+    };
     let module = &host.last_frame().unwrap().modules[0].module;
     assert_eq!(runtime.fill(&cx, module, key).unwrap().id, id("counter/details"));
     assert_eq!(runtime.fill(&cx, module, "unknown"), None);
     let collection = host.find(&id("counter/items")).unwrap();
     let window = runtime.rows(&cx, collection, 6, 2).unwrap();
     assert_eq!(window.start, 6);
-    assert_eq!(window.rows.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["counter/items/6", "counter/items/7"]);
-    let unknown = Node { id: id("unknown/items"), ..collection.clone() };
+    assert_eq!(
+        window.rows.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+        ["counter/items/6", "counter/items/7"]
+    );
+    let unknown = Node {
+        id: id("unknown/items"),
+        ..collection.clone()
+    };
     assert_eq!(runtime.rows(&cx, &unknown, 6, 2), None);
 }
 
@@ -353,11 +465,25 @@ fn deferred_fill_and_row_window_use_the_addressed_module() {
 fn fetched_row_selection_is_admitted_only_for_its_epoch() {
     let (mut runtime, mut cx, mut host) = fixture();
     let row = id("counter/items/6");
-    let select = Intent { node: row.clone(), ..intent(Act::Select { ids: vec![row], mode: SelectMode::Replace }, Phase::Commit) };
+    let select = Intent {
+        node: row.clone(),
+        ..intent(
+            Act::Select {
+                ids: vec![row],
+                mode: SelectMode::Replace,
+            },
+            Phase::Commit,
+        )
+    };
     host.queue(select.clone());
-    assert_eq!(runtime.frame(&mut cx, &mut host).unroutable, std::slice::from_ref(&select));
+    assert_eq!(
+        runtime.frame(&mut cx, &mut host).unroutable,
+        std::slice::from_ref(&select)
+    );
 
-    runtime.rows(&cx, host.find(&id("counter/items")).unwrap(), 6, 2).unwrap();
+    runtime
+        .rows(&cx, host.find(&id("counter/items")).unwrap(), 6, 2)
+        .unwrap();
     host.queue(select.clone());
     assert_eq!(runtime.frame(&mut cx, &mut host).handled, 1);
     assert_eq!(cx.seen, std::slice::from_ref(&select));
@@ -377,8 +503,13 @@ fn fetched_row_selection_is_admitted_only_for_its_epoch() {
 #[test]
 fn filled_node_receives_intents_after_validation() {
     let (mut runtime, mut cx, mut host) = fixture();
-    let target = runtime.fill(&cx, &ModuleId::new("counter").unwrap(), "details").unwrap();
-    let focus = Intent { node: target.id, ..intent(Act::Focus, Phase::Commit) };
+    let target = runtime
+        .fill(&cx, &ModuleId::new("counter").unwrap(), "details")
+        .unwrap();
+    let focus = Intent {
+        node: target.id,
+        ..intent(Act::Focus, Phase::Commit)
+    };
     host.queue(focus.clone());
     assert_eq!(runtime.frame(&mut cx, &mut host).handled, 1);
     assert_eq!(cx.seen, [focus]);
@@ -389,9 +520,17 @@ fn returned_window_must_fit_the_collection_snapshot() {
     let (mut runtime, mut cx, mut host) = fixture();
     runtime.frame(&mut cx, &mut host);
     let mut node = host.find(&id("counter/items")).unwrap().clone();
-    assert_eq!(runtime.rows(&cx, &node, 10, 1), Some(RowWindow { start: 10, rows: vec![] }));
+    assert_eq!(
+        runtime.rows(&cx, &node, 10, 1),
+        Some(RowWindow {
+            start: 10,
+            rows: vec![]
+        })
+    );
     assert_eq!(runtime.rows(&cx, &node, 11, 1), None);
-    let NodeKind::Collection(collection) = &mut node.kind else { panic!("expected collection") };
+    let NodeKind::Collection(collection) = &mut node.kind else {
+        panic!("expected collection")
+    };
     collection.total_rows = 9;
     assert_eq!(runtime.rows(&cx, &node, 8, 2), None);
 }
@@ -402,7 +541,10 @@ fn a_window_cannot_introduce_a_node_owned_by_another_module() {
     runtime.frame(&mut cx, &mut host);
     cx.row_badges.push(node(id("other/badge"), NodeKind::Separator));
     assert_eq!(runtime.rows(&cx, host.find(&id("counter/items")).unwrap(), 0, 1), None);
-    let row = Intent { node: id("counter/items/0"), ..intent(Act::Focus, Phase::Commit) };
+    let row = Intent {
+        node: id("counter/items/0"),
+        ..intent(Act::Focus, Phase::Commit)
+    };
     host.queue(row.clone());
     assert_eq!(runtime.frame(&mut cx, &mut host).unroutable, [row]);
 }
@@ -419,8 +561,17 @@ fn describe_all_includes_hidden_modules_and_preserves_identity() {
     assert_eq!(description.module.as_str(), "counter");
     assert_eq!(description.root.id, id("counter"));
     assert_eq!(description.role, Role::ToolPanel);
-    assert_eq!(description.instance, InstanceEpoch { module: "counter".into(), instance: 1 });
-    assert_eq!(serde_json::from_value::<Frame>(serde_json::to_value(&frame).unwrap()).unwrap(), frame);
+    assert_eq!(
+        description.instance,
+        InstanceEpoch {
+            module: "counter".into(),
+            instance: 1
+        }
+    );
+    assert_eq!(
+        serde_json::from_value::<Frame>(serde_json::to_value(&frame).unwrap()).unwrap(),
+        frame
+    );
 }
 
 #[test]
@@ -430,7 +581,10 @@ fn module_ids_validate_a_single_segment_on_construction_and_decode() {
         assert!(serde_json::from_value::<ModuleId>(serde_json::json!(invalid)).is_err());
     }
     let valid = "tool_panel.2:abc-1";
-    assert_eq!(ModuleId::new(valid).unwrap(), serde_json::from_value(serde_json::json!(valid)).unwrap());
+    assert_eq!(
+        ModuleId::new(valid).unwrap(),
+        serde_json::from_value(serde_json::json!(valid)).unwrap()
+    );
 }
 
 #[test]
@@ -438,6 +592,12 @@ fn test_host_declares_every_act_and_agent_input() {
     let caps = TestHost::default().caps();
     assert_eq!(caps.inputs, BTreeSet::from([InputSource::Agent]));
     let schema = schemars::schema_for!(ActKind);
-    assert_eq!(caps.producible.len(), schema.get("enum").unwrap().as_array().unwrap().len());
-    assert_eq!(serde_json::from_value::<HostCaps>(serde_json::to_value(&caps).unwrap()).unwrap(), caps);
+    assert_eq!(
+        caps.producible.len(),
+        schema.get("enum").unwrap().as_array().unwrap().len()
+    );
+    assert_eq!(
+        serde_json::from_value::<HostCaps>(serde_json::to_value(&caps).unwrap()).unwrap(),
+        caps
+    );
 }

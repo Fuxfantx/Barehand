@@ -32,14 +32,26 @@ enum HostIcon {
 impl ItemIcon {
     /// A texture the host made.
     pub fn texture(texture: TextureId) -> Self {
-        Self { name: String::new(), host: Some(HostIcon::Texture(texture)) }
+        Self {
+            name: String::new(),
+            host: Some(HostIcon::Texture(texture)),
+        }
     }
     /// The host's own painter, called with the icon's rect and opacity.
     pub fn paint(paint: impl Fn(&egui::Painter, Rect, f32) + Send + Sync + 'static) -> Self {
-        Self { name: String::new(), host: Some(HostIcon::Paint(Arc::new(paint))) }
+        Self {
+            name: String::new(),
+            host: Some(HostIcon::Paint(Arc::new(paint))),
+        }
     }
-    pub fn paint_named(name: impl Into<String>, paint: impl Fn(&egui::Painter, Rect, f32) + Send + Sync + 'static) -> Self {
-        Self { name: name.into(), host: Some(HostIcon::Paint(Arc::new(paint))) }
+    pub fn paint_named(
+        name: impl Into<String>,
+        paint: impl Fn(&egui::Painter, Rect, f32) + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            host: Some(HostIcon::Paint(Arc::new(paint))),
+        }
     }
     pub(crate) fn as_icon(&self) -> Icon<'_> {
         match &self.host {
@@ -59,7 +71,10 @@ impl std::ops::Deref for ItemIcon {
 
 impl From<&str> for ItemIcon {
     fn from(name: &str) -> Self {
-        Self { name: name.into(), host: None }
+        Self {
+            name: name.into(),
+            host: None,
+        }
     }
 }
 
@@ -125,7 +140,12 @@ pub struct MenuActivation {
 impl MenuActivation {
     pub fn post(&self, sink: &solidcraft_ui_intent::IntentSink) {
         use solidcraft_ui_intent::{Act, Intent, Phase};
-        if let Err(error) = sink.post(Intent { node: self.node.clone(), instance: self.instance.clone(), act: Act::Activate, phase: Phase::Commit }) {
+        if let Err(error) = sink.post(Intent {
+            node: self.node.clone(),
+            instance: self.instance.clone(),
+            act: Act::Activate,
+            phase: Phase::Commit,
+        }) {
             log::warn!("Menu action {}: {error}", self.node);
         }
     }
@@ -230,7 +250,12 @@ const KEY_ROOM: f32 = 0.5;
 
 /// Lays out the note on the right of a menu row, elided to `room` points.
 fn laid_out_key(painter: &egui::Painter, text: &str, room: f32, t: &Tokens) -> Arc<egui::Galley> {
-    let mut job = egui::text::LayoutJob::simple(solidcraft_ui_text::tr_label(text).to_string(), FontId::monospace(t.font_small), t.text_dim, room);
+    let mut job = egui::text::LayoutJob::simple(
+        solidcraft_ui_text::tr_label(text).to_string(),
+        FontId::monospace(t.font_small),
+        t.text_dim,
+        room,
+    );
     job.wrap.max_rows = 1;
     job.wrap.break_anywhere = true;
     job.wrap.overflow_character = Some('\u{2026}');
@@ -311,11 +336,20 @@ impl Item {
         self
     }
     pub fn submenu(id: &str, label: &str, icon: &str, children: Vec<Item>) -> Self {
-        let enabled = children.iter().any(|item| item.enabled && !item.is_sep() && !item.is_heading());
-        Self { children, enabled, ..Self::action(id, label, icon) }
+        let enabled = children
+            .iter()
+            .any(|item| item.enabled && !item.is_sep() && !item.is_heading());
+        Self {
+            children,
+            enabled,
+            ..Self::action(id, label, icon)
+        }
     }
     pub fn lazy_submenu(id: &str, label: &str, icon: &str) -> Self {
-        Self { lazy_children: true, ..Self::action(id, label, icon) }
+        Self {
+            lazy_children: true,
+            ..Self::action(id, label, icon)
+        }
     }
     pub fn checked(mut self, checked: bool) -> Self {
         self.checked = Some(checked);
@@ -363,10 +397,22 @@ impl ItemDetail {
     /// The width a large row needs for `label` and its detail, unelided.
     pub(crate) fn row_width(&self, ctx: &egui::Context, label: &str) -> f32 {
         let t = Tokens::get();
-        let measure = |text: &str, font: FontId| ctx.fonts_mut(|fonts| fonts.layout_no_wrap(text.to_string(), font, t.form_ink).size().x);
-        let name = measure(solidcraft_ui_text::tr_label(label), crate::type_face::semibold(t.font_heading));
-        let badge = self.badge.as_deref().map_or(0.0, |badge| measure(badge, FontId::proportional(t.font_small)) + t.space_12 + t.space_8);
-        let lines = self.lines.iter().take(Self::MAX_LINES).map(|line| measure(line, FontId::proportional(t.font_body))).fold(0.0, f32::max);
+        let measure = |text: &str, font: FontId| {
+            ctx.fonts_mut(|fonts| fonts.layout_no_wrap(text.to_string(), font, t.form_ink).size().x)
+        };
+        let name = measure(
+            solidcraft_ui_text::tr_label(label),
+            crate::type_face::semibold(t.font_heading),
+        );
+        let badge = self.badge.as_deref().map_or(0.0, |badge| {
+            measure(badge, FontId::proportional(t.font_small)) + t.space_12 + t.space_8
+        });
+        let lines = self
+            .lines
+            .iter()
+            .take(Self::MAX_LINES)
+            .map(|line| measure(line, FontId::proportional(t.font_body)))
+            .fold(0.0, f32::max);
         Self::text_left(&t) + (name + badge).max(lines) + t.space_12
     }
 
@@ -385,12 +431,18 @@ impl ItemDetail {
         }
         // The stripe on the left says which ramp the row belongs to.
         painter.rect_filled(
-            Rect::from_min_max(pos2(r.left() + t.space_2, r.top() + t.space_8), pos2(r.left() + t.space_2 + t.space_4, r.bottom() - t.space_8)),
+            Rect::from_min_max(
+                pos2(r.left() + t.space_2, r.top() + t.space_8),
+                pos2(r.left() + t.space_2 + t.space_4, r.bottom() - t.space_8),
+            ),
             t.radius_sm / 2,
             accent.color,
         );
         let side = Self::tile(&t);
-        let tile = Rect::from_min_size(pos2(r.left() + t.space_16 + t.space_2, r.center().y - side / 2.0), vec2(side, side));
+        let tile = Rect::from_min_size(
+            pos2(r.left() + t.space_16 + t.space_2, r.center().y - side / 2.0),
+            vec2(side, side),
+        );
         painter.rect_filled(tile, t.radius_xl.saturating_sub(1), accent.soft);
         let icon = item.icon.as_icon();
         if !icon.is_blank() {
@@ -407,7 +459,12 @@ impl ItemDetail {
             painter.layout_job(job)
         };
         let name = line(label, crate::type_face::semibold(t.font_heading));
-        let lines: Vec<_> = self.lines.iter().take(Self::MAX_LINES).map(|text| line(text, FontId::proportional(t.font_body))).collect();
+        let lines: Vec<_> = self
+            .lines
+            .iter()
+            .take(Self::MAX_LINES)
+            .map(|text| line(text, FontId::proportional(t.font_body)))
+            .collect();
         let gap = t.space_2;
         let block = name.size().y + lines.iter().map(|galley| galley.size().y + gap).sum::<f32>();
         let ppp = ui.ctx().pixels_per_point().max(0.5);
@@ -416,9 +473,16 @@ impl ItemDetail {
         let name_size = name.size();
         painter.galley(pos2(x, y), name, ink);
         if let Some(badge) = &self.badge {
-            let text = painter.layout_no_wrap(badge.clone(), FontId::proportional(t.font_small), if current { t.on_accent } else { accent.ink });
+            let text = painter.layout_no_wrap(
+                badge.clone(),
+                FontId::proportional(t.font_small),
+                if current { t.on_accent } else { accent.ink },
+            );
             let pill = Rect::from_min_size(
-                pos2(x + name_size.x + t.space_8, y + (name_size.y - text.size().y - t.space_3) / 2.0),
+                pos2(
+                    x + name_size.x + t.space_8,
+                    y + (name_size.y - text.size().y - t.space_3) / 2.0,
+                ),
                 text.size() + vec2(t.space_12, t.space_3),
             );
             painter.rect_filled(pill, t.radius_lg, if current { accent.color } else { accent.soft });
@@ -456,12 +520,15 @@ impl Menu {
     pub fn separator_stroke(t: &Tokens) -> Stroke {
         let stroke = t.tertiary_border(t.dialog_rule);
         let visible = |c: Color32| {
-            solidcraft_theme::contrast_ratio(solidcraft_theme::composite(c, t.dialog_body), t.dialog_body) >= Self::SEPARATOR_MIN_CONTRAST
+            solidcraft_theme::contrast_ratio(solidcraft_theme::composite(c, t.dialog_body), t.dialog_body)
+                >= Self::SEPARATOR_MIN_CONTRAST
         };
         if stroke.width <= 0.0 || stroke.color == Color32::TRANSPARENT || visible(stroke.color) {
             return stroke;
         }
-        let fallback = [t.dialog_rule, t.dialog_border, t.border, t.form_dim].into_iter().find(|&c| visible(c));
+        let fallback = [t.dialog_rule, t.dialog_border, t.border, t.form_dim]
+            .into_iter()
+            .find(|&c| visible(c));
         Stroke::new(stroke.width, fallback.unwrap_or(stroke.color))
     }
 
@@ -497,7 +564,11 @@ impl Menu {
         let gap = margin.right + 2.0;
         let right = row.right() + gap;
         let left = row.left() - gap - size.x;
-        let x = if right + size.x <= screen.right() && !(leftward && left >= screen.left()) { right } else { left.max(screen.left()) };
+        let x = if right + size.x <= screen.right() && !(leftward && left >= screen.left()) {
+            right
+        } else {
+            left.max(screen.left())
+        };
         let y = (row.top() - margin.top).min(screen.bottom() - size.y).max(screen.top());
         pos2(x, y)
     }
@@ -506,7 +577,11 @@ impl Menu {
         super::Container::menu_frame()
     }
 
-    pub(super) fn show_frame<R>(ui: &mut Ui, frame: egui::Frame, add: impl FnOnce(&mut Ui) -> R) -> egui::InnerResponse<R> {
+    pub(super) fn show_frame<R>(
+        ui: &mut Ui,
+        frame: egui::Frame,
+        add: impl FnOnce(&mut Ui) -> R,
+    ) -> egui::InnerResponse<R> {
         let bounds = ui.max_rect();
         Container::new(ui.ctx(), Surface::Popup).show_frame(ui, frame, bounds, |ui| {
             ui.visuals_mut().widgets.noninteractive.bg_stroke = Self::separator_stroke(&Tokens::get());
@@ -526,14 +601,19 @@ impl Menu {
     pub fn separator(ui: &mut Ui) {
         let t = Tokens::get();
         let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), t.space_10 + 1.0), Sense::hover());
-        ui.painter().hline(r.x_range(), r.center().y, Self::separator_stroke(&t));
+        ui.painter()
+            .hline(r.x_range(), r.center().y, Self::separator_stroke(&t));
     }
 
     pub fn heading(ui: &mut Ui, label: &str) {
         let t = Tokens::get();
         let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), t.space_24), Sense::hover());
         let galley = ui.painter().layout_job(Self::heading_job(label));
-        ui.painter().galley(pos2(r.left() + t.space_8, r.center().y - galley.size().y / 2.0), galley, t.form_dim);
+        ui.painter().galley(
+            pos2(r.left() + t.space_8, r.center().y - galley.size().y / 2.0),
+            galley,
+            t.form_dim,
+        );
     }
 
     /// The width a [`Menu::heading`] of `label` takes, with its inset on both sides. A list under
@@ -567,7 +647,11 @@ impl Menu {
                 input.consume_key(egui::Modifiers::NONE, egui::Key::End),
             )
         });
-        let usable: Vec<_> = enabled.iter().enumerate().filter_map(|(k, on)| on.then_some(k)).collect();
+        let usable: Vec<_> = enabled
+            .iter()
+            .enumerate()
+            .filter_map(|(k, on)| on.then_some(k))
+            .collect();
         if home || end {
             *selected = if home { usable.first() } else { usable.last() }.copied();
         } else if up || down {
@@ -655,11 +739,19 @@ impl<'a> MenuItem<'a> {
 
     pub(crate) fn trailing_check_width(icon: Icon<'_>, checkable: bool) -> f32 {
         let t = Tokens::get();
-        if !icon.is_blank() && checkable { t.space_16 + t.space_8 } else { 0.0 }
+        if !icon.is_blank() && checkable {
+            t.space_16 + t.space_8
+        } else {
+            0.0
+        }
     }
 
     fn translated_label(&self) -> &str {
-        if self.command_label { solidcraft_ui_text::tr_command(self.id, self.label) } else { solidcraft_ui_text::tr_label(self.label) }
+        if self.command_label {
+            solidcraft_ui_text::tr_command(self.id, self.label)
+        } else {
+            solidcraft_ui_text::tr_label(self.label)
+        }
     }
 
     pub fn show(&self, ui: &mut Ui) -> Response {
@@ -667,16 +759,25 @@ impl<'a> MenuItem<'a> {
         // Areas first measure intrinsic content. Filling their provisional available
         // width would make a flipped submenu cover its parent and consume the opening click.
         let width = if ui.is_sizing_pass() {
-            let label = ui.painter().layout_no_wrap(self.translated_label().to_string(), FontId::proportional(t.font_label), t.form_ink);
-            let shortcut = ui.painter().layout_no_wrap(self.shortcut.to_string(), FontId::monospace(t.font_small), t.form_dim);
+            let label = ui.painter().layout_no_wrap(
+                self.translated_label().to_string(),
+                FontId::proportional(t.font_label),
+                t.form_ink,
+            );
+            let shortcut =
+                ui.painter()
+                    .layout_no_wrap(self.shortcut.to_string(), FontId::monospace(t.font_small), t.form_dim);
             let trailing = if self.submenu { t.space_16 } else { 0.0 };
             let check = Self::trailing_check_width(self.icon, self.checked.is_some());
-            (t.control_height + t.space_2 + label.size().x + shortcut.size().x + t.space_24 + trailing + check).min(ui.available_width())
+            (t.control_height + t.space_2 + label.size().x + shortcut.size().x + t.space_24 + trailing + check)
+                .min(ui.available_width())
         } else {
             ui.available_width()
         };
-        let (r, response) =
-            ui.allocate_exact_size(vec2(width, t.control_height + t.space_2), if self.enabled { Sense::click() } else { Sense::hover() });
+        let (r, response) = ui.allocate_exact_size(
+            vec2(width, t.control_height + t.space_2),
+            if self.enabled { Sense::click() } else { Sense::hover() },
+        );
         self.paint(ui, r, &response, 0.0);
         response
     }
@@ -685,7 +786,8 @@ impl<'a> MenuItem<'a> {
     pub fn paint(&self, ui: &Ui, r: Rect, response: &Response, trailing: f32) {
         let t = Tokens::get();
         let enabled = self.enabled && ui.is_enabled();
-        let hot = enabled && (self.highlighted || (!self.suppress_pointer_hot && (response.hovered() || response.has_focus())));
+        let hot = enabled
+            && (self.highlighted || (!self.suppress_pointer_hot && (response.hovered() || response.has_focus())));
         let ink = if self.danger {
             t.form_error
         } else if hot {
@@ -709,7 +811,10 @@ impl<'a> MenuItem<'a> {
             painter.rect_filled(r, t.control_radius, t.accent_soft);
         }
         let indent = t.space_16 * self.indent.min(16) as f32;
-        let icon = Rect::from_center_size(pos2(r.left() + indent + t.control_height / 2.0, r.center().y), vec2(t.space_16, t.space_16));
+        let icon = Rect::from_center_size(
+            pos2(r.left() + indent + t.control_height / 2.0, r.center().y),
+            vec2(t.space_16, t.space_16),
+        );
         if let Some(on) = self.checked.filter(|_| self.icon.is_blank()) {
             if self.radio {
                 painter.circle_stroke(icon.center(), t.space_4, Stroke::new(1.0, dim));
@@ -720,12 +825,22 @@ impl<'a> MenuItem<'a> {
                 super::checks::paint_check_glyph(&painter, icon, false, t.form_primary);
             }
         } else if let Some(color) = self.swatch {
-            painter.rect(icon, t.radius_sm, color, t.control_border_stroke(t.control_border), egui::StrokeKind::Inside);
+            painter.rect(
+                icon,
+                t.radius_sm,
+                color,
+                t.control_border_stroke(t.control_border),
+                egui::StrokeKind::Inside,
+            );
         } else if !self.icon.is_blank() {
             match self.icon {
-                Icon::Kit(name @ ("window_here" | "window_other")) => icons::paint_ink(&painter, icon, name, t.text_dim),
+                Icon::Kit(name @ ("window_here" | "window_other")) => {
+                    icons::paint_ink(&painter, icon, name, t.text_dim)
+                }
                 Icon::Kit(name) if self.danger => icons::paint_danger(&painter, icon, name, 1.0),
-                Icon::Kit(name) if self.accent.is_some() => icons::paint_accented(&painter, icon, name, self.accent, 1.0),
+                Icon::Kit(name) if self.accent.is_some() => {
+                    icons::paint_accented(&painter, icon, name, self.accent, 1.0)
+                }
                 Icon::Kit(name) if hot => icons::paint_ink(&painter, icon, name, dim),
                 plain => plain.paint_plain(&painter, icon, 1.0),
             }
@@ -735,7 +850,11 @@ impl<'a> MenuItem<'a> {
         if self.submenu {
             let c = pos2(right - t.space_4, r.center().y);
             painter.add(egui::Shape::line(
-                vec![c + vec2(-t.space_2, -t.space_4), c + vec2(t.space_2, 0.0), c + vec2(-t.space_2, t.space_4)],
+                vec![
+                    c + vec2(-t.space_2, -t.space_4),
+                    c + vec2(t.space_2, 0.0),
+                    c + vec2(-t.space_2, t.space_4),
+                ],
                 Stroke::new(1.0, dim),
             ));
             right -= t.space_16;
@@ -760,8 +879,16 @@ impl<'a> MenuItem<'a> {
             let whole = solidcraft_ui_text::tr_label(self.shortcut).to_string();
             let untruncated = painter.layout_no_wrap(whole.clone(), FontId::monospace(t.font_small), dim);
             let fits = untruncated.size().x <= room + 0.5;
-            let key = if fits { untruncated } else { laid_out_key(&painter, self.shortcut, room, &t) };
-            painter.galley(pos2(right - key.size().x, r.center().y - key.size().y / 2.0), key.clone(), dim);
+            let key = if fits {
+                untruncated
+            } else {
+                laid_out_key(&painter, self.shortcut, room, &t)
+            };
+            painter.galley(
+                pos2(right - key.size().x, r.center().y - key.size().y / 2.0),
+                key.clone(),
+                dim,
+            );
             right -= key.size().x + t.space_8;
             // Cutting the note short can leave two rows that look the same: design names are free
             // text, and two file names can differ only past the ellipsis. A row that had to cut its
@@ -772,7 +899,8 @@ impl<'a> MenuItem<'a> {
             }
         }
         let left = r.left() + indent + t.control_height + t.space_2;
-        let mut job = egui::text::LayoutJob::simple_singleline(label.to_string(), FontId::proportional(t.font_label), ink);
+        let mut job =
+            egui::text::LayoutJob::simple_singleline(label.to_string(), FontId::proportional(t.font_label), ink);
         job.wrap.max_width = (right - left).max(0.0);
         job.wrap.max_rows = 1;
         let galley = painter.layout_job(job);
@@ -780,9 +908,16 @@ impl<'a> MenuItem<'a> {
             painter.galley(pos2(left, r.center().y - galley.size().y / 2.0), galley, ink);
         }
         response.widget_info(|| match self.checked {
-            Some(checked) => {
-                egui::WidgetInfo::selected(if self.radio { egui::Role::RadioButton } else { egui::Role::CheckBox }, enabled, checked, label)
-            }
+            Some(checked) => egui::WidgetInfo::selected(
+                if self.radio {
+                    egui::Role::RadioButton
+                } else {
+                    egui::Role::CheckBox
+                },
+                enabled,
+                checked,
+                label,
+            ),
             None => egui::WidgetInfo::labeled(egui::Role::Button, enabled, label),
         });
         if self.publish_handle {
@@ -820,9 +955,19 @@ pub fn scroll_rows<R>(ui: &mut Ui, id: egui::Id, room: f32, estimate: f32, add: 
     scroll_rows_reveal(ui, id, room, estimate, None, add)
 }
 
-fn scroll_rows_reveal<R>(ui: &mut Ui, id: egui::Id, room: f32, estimate: f32, reveal: Option<(f32, f32)>, add: impl FnOnce(&mut Ui) -> R) -> R {
+fn scroll_rows_reveal<R>(
+    ui: &mut Ui,
+    id: egui::Id,
+    room: f32,
+    estimate: f32,
+    reveal: Option<(f32, f32)>,
+    add: impl FnOnce(&mut Ui) -> R,
+) -> R {
     let t = Tokens::get();
-    let mut state = ui.ctx().data(|d| d.get_temp::<ScrollRows>(id)).unwrap_or(ScrollRows { content: estimate, offset: 0.0 });
+    let mut state = ui.ctx().data(|d| d.get_temp::<ScrollRows>(id)).unwrap_or(ScrollRows {
+        content: estimate,
+        offset: 0.0,
+    });
     let room = if room.is_finite() { room.max(0.0) } else { 0.0 };
     if !(state.content.is_finite() && state.content > room + 0.5) {
         // Measure the rows as they are, so a list that grows past the room starts scrolling.
@@ -872,8 +1017,20 @@ fn scroll_rows_reveal<R>(ui: &mut Ui, id: egui::Id, room: f32, estimate: f32, re
         ui.ctx().request_repaint();
     }
     let content = out.content_size.y;
-    let content = if content.is_finite() && content > 0.0 { content } else { state.content };
-    ui.ctx().data_mut(|d| d.insert_temp(id, ScrollRows { content, offset: offset.clamp(0.0, (content - view).max(0.0)) }));
+    let content = if content.is_finite() && content > 0.0 {
+        content
+    } else {
+        state.content
+    };
+    ui.ctx().data_mut(|d| {
+        d.insert_temp(
+            id,
+            ScrollRows {
+                content,
+                offset: offset.clamp(0.0, (content - view).max(0.0)),
+            },
+        )
+    });
     out.inner
 }
 
@@ -894,7 +1051,10 @@ fn scroll_bar(ui: &mut Ui, id: egui::Id, up: bool, active: bool, height: f32) ->
     let ink = if active { ink } else { ink.gamma_multiply(0.4) };
     let c = r.center();
     let (w, h) = (t.space_8, if up { -t.space_4 } else { t.space_4 });
-    ui.painter().add(egui::Shape::line(vec![c + vec2(-w, -h / 2.0), c + vec2(0.0, h / 2.0), c + vec2(w, -h / 2.0)], Stroke::new(1.5, ink)));
+    ui.painter().add(egui::Shape::line(
+        vec![c + vec2(-w, -h / 2.0), c + vec2(0.0, h / 2.0), c + vec2(w, -h / 2.0)],
+        Stroke::new(1.5, ink),
+    ));
     let label = if up { "Scroll up" } else { "Scroll down" };
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, active, label));
     solidcraft_ui_registry::publish_target(&format!("menu:scroll_{}", if up { "up" } else { "down" }), r);
@@ -947,7 +1107,9 @@ pub fn rename_menu(ui: &mut Ui, value: &mut String, focused: &mut bool) -> Optio
         super::scope(ui, |ui| {
             Menu::heading(ui, "Rename");
             let id = egui::Id::unique("sc_rename_text");
-            let response = ui.add(super::fields::text_input(egui::TextEdit::singleline(value).id(id)).desired_width(ui.available_width()));
+            let response = ui.add(
+                super::fields::text_input(egui::TextEdit::singleline(value).id(id)).desired_width(ui.available_width()),
+            );
             t.input_bevel(ui, &response);
             solidcraft_ui_registry::publish_target("rename:name", response.rect);
             if !*focused {
@@ -962,7 +1124,9 @@ pub fn rename_menu(ui: &mut Ui, value: &mut String, focused: &mut bool) -> Optio
                 *focused = true;
             }
             // Leaving the box with Tab keeps the new name as Enter does; only Escape cancels (#3313).
-            if ui.input(|i| i.key_pressed(egui::Key::Enter)) || (response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Tab))) {
+            if ui.input(|i| i.key_pressed(egui::Key::Enter))
+                || (response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Tab)))
+            {
                 done = Some(true);
             }
             if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -986,8 +1150,15 @@ mod tests {
     #[test]
     fn a_large_row_draws_its_label_badge_and_description_lines_at_its_own_height() {
         let ctx = crate::test_support::context();
-        let detail = ItemDetail { lines: vec!["First line".into(), "Second line".into()], badge: Some("Current".into()), ramp: None };
-        let items = [Item::action("big", "Large", "").key("current").detail(detail), Item::action("small", "Small", "")];
+        let detail = ItemDetail {
+            lines: vec!["First line".into(), "Second line".into()],
+            badge: Some("Current".into()),
+            ramp: None,
+        };
+        let items = [
+            Item::action("big", "Large", "").key("current").detail(detail),
+            Item::action("small", "Small", ""),
+        ];
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
             Menu::items(ui, egui::Id::unique("large-row-test"), &items, false);
         });
@@ -1005,7 +1176,11 @@ mod tests {
         }
         let t = Tokens::get();
         let height = Menu::height(&items) - Menu::frame().total_margin().sum().y;
-        assert_eq!(height, ItemDetail::row_height(2) + t.control_height + t.space_2, "a large row is taller than a compact one");
+        assert_eq!(
+            height,
+            ItemDetail::row_height(2) + t.control_height + t.space_2,
+            "a large row is taller than a compact one"
+        );
         assert!(ItemDetail::row_height(2) > t.control_height + t.space_2);
     }
 
@@ -1013,7 +1188,10 @@ mod tests {
     fn checkable_menu_rows_keep_their_icon_in_both_states() {
         const HOST: TextureId = TextureId::User(7);
         let ctx = crate::test_support::context();
-        let item = Item { icon: ItemIcon::texture(HOST), ..Item::action("id", "Label", "") };
+        let item = Item {
+            icon: ItemIcon::texture(HOST),
+            ..Item::action("id", "Label", "")
+        };
         for checked in [false, true] {
             let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
                 let mut row = MenuItem::new(&item.id, &item.label, item.icon.as_icon());
@@ -1021,22 +1199,45 @@ mod tests {
                 row.show(ui);
             });
             output.textures_delta.clear();
-            assert!(output.shapes.iter().any(|clipped| matches!(&clipped.shape, egui::Shape::Mesh(mesh) if mesh.texture_id == HOST)));
-            assert_eq!(output.shapes.iter().any(|clipped| matches!(&clipped.shape, egui::Shape::Path(_))), checked);
+            assert!(
+                output
+                    .shapes
+                    .iter()
+                    .any(|clipped| matches!(&clipped.shape, egui::Shape::Mesh(mesh) if mesh.texture_id == HOST))
+            );
+            assert_eq!(
+                output
+                    .shapes
+                    .iter()
+                    .any(|clipped| matches!(&clipped.shape, egui::Shape::Path(_))),
+                checked
+            );
         }
     }
 
     #[test]
     fn a_menu_row_draws_a_hosts_texture_and_an_item_still_reads_as_its_kit_name() {
         const HOST: TextureId = TextureId::User(7);
-        let item = Item { icon: ItemIcon::texture(HOST), ..Item::action("id", "Label", "") };
+        let item = Item {
+            icon: ItemIcon::texture(HOST),
+            ..Item::action("id", "Label", "")
+        };
         let mut output = crate::test_support::context().run_ui(egui::RawInput::default(), |ui| {
             MenuItem::new(&item.id, &item.label, item.icon.as_icon()).show(ui);
         });
         output.textures_delta.clear();
-        assert!(output.shapes.iter().any(|clipped| matches!(&clipped.shape, egui::Shape::Mesh(mesh) if mesh.texture_id == HOST)));
+        assert!(
+            output
+                .shapes
+                .iter()
+                .any(|clipped| matches!(&clipped.shape, egui::Shape::Mesh(mesh) if mesh.texture_id == HOST))
+        );
 
-        assert_eq!(serde_json::to_value(&item.icon).unwrap(), serde_json::json!(""), "a host's picture has no name to report");
+        assert_eq!(
+            serde_json::to_value(&item.icon).unwrap(),
+            serde_json::json!(""),
+            "a host's picture has no name to report"
+        );
         let named = ItemIcon::from("delete");
         assert!(named == "delete" && matches!(named.as_icon(), Icon::Kit("delete")));
         assert_eq!(serde_json::to_value(&named).unwrap(), serde_json::json!("delete"));
@@ -1050,14 +1251,23 @@ mod tests {
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
             let t = Tokens::get();
             let painter = ui.painter().clone();
-            medidas =
-                Some((laid_out_key(&painter, "Topcraft_Messschieber_Unterteil_final_v3.sc", ROOM, &t), laid_out_key(&painter, "plate.sc", ROOM, &t)));
+            medidas = Some((
+                laid_out_key(&painter, "Topcraft_Messschieber_Unterteil_final_v3.sc", ROOM, &t),
+                laid_out_key(&painter, "plate.sc", ROOM, &t),
+            ));
         });
         output.textures_delta.clear();
         let (key, short) = medidas.expect("the row laid the note out");
         assert!(key.elided, "a name wider than its room must be elided");
-        assert!(key.size().x <= ROOM + 0.5, "elided note is {} wide, room is {ROOM}", key.size().x);
-        assert!(!short.elided && short.size().x < ROOM, "a short note keeps its whole text");
+        assert!(
+            key.size().x <= ROOM + 0.5,
+            "elided note is {} wide, room is {ROOM}",
+            key.size().x
+        );
+        assert!(
+            !short.elided && short.size().x < ROOM,
+            "a short note keeps its whole text"
+        );
     }
 
     /// A note that did not fit is cut short, so the row says the whole name on hover; a note that
@@ -1075,7 +1285,11 @@ mod tests {
             for frame in 0..4 {
                 let input = egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(260.0, 40.0))),
-                    events: if frame == 0 { vec![egui::Event::PointerMoved(at)] } else { Vec::new() },
+                    events: if frame == 0 {
+                        vec![egui::Event::PointerMoved(at)]
+                    } else {
+                        Vec::new()
+                    },
                     time: Some(f64::from(frame)),
                     ..Default::default()
                 };
@@ -1111,9 +1325,15 @@ mod tests {
         let mut selected = None;
         let mut accepted = false;
         let mut frame = |events| {
-            let mut output = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
-                accepted = Menu::navigate(ui.ctx(), &[true, false, true], &mut selected);
-            });
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    accepted = Menu::navigate(ui.ctx(), &[true, false, true], &mut selected);
+                },
+            );
             output.textures_delta.clear();
             (selected, accepted)
         };
@@ -1128,7 +1348,10 @@ mod tests {
 
     #[test]
     fn radial_list_placement_handles_narrow_windows_and_oversized_menus() {
-        for screen in [Rect::from_min_size(pos2(0.0, 0.0), vec2(180.0, 720.0)), Rect::from_min_size(pos2(30.0, 20.0), vec2(800.0, 300.0))] {
+        for screen in [
+            Rect::from_min_size(pos2(0.0, 0.0), vec2(180.0, 720.0)),
+            Rect::from_min_size(pos2(30.0, 20.0), vec2(800.0, 300.0)),
+        ] {
             for list_height in [40.0, 500.0, 2000.0] {
                 let center = Menu::marking_center(screen.center(), screen);
                 let at = Menu::marking_list_place(center, list_height, screen);
@@ -1147,7 +1370,11 @@ mod tests {
             let mut result = MenuOutput::default();
             let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
                 if visible {
-                    let response = ui.interact(Rect::from_min_size(pos2(10.0, 10.0), vec2(80.0, 30.0)), owner, Sense::click());
+                    let response = ui.interact(
+                        Rect::from_min_size(pos2(10.0, 10.0), vec2(80.0, 30.0)),
+                        owner,
+                        Sense::click(),
+                    );
                     if open {
                         Menu::open_button(&response);
                     }
@@ -1163,7 +1390,10 @@ mod tests {
             frame(false, false);
         }
         let restored = frame(true, false);
-        assert!(!restored.open && restored.rows.is_empty(), "returning to the owner requires a fresh opening gesture");
+        assert!(
+            !restored.open && restored.rows.is_empty(),
+            "returning to the owner requires a fresh opening gesture"
+        );
         assert!(frame(true, true).open, "an explicit programmatic opening still works");
     }
 
@@ -1177,21 +1407,27 @@ mod tests {
         let mut frame = |events, focus_editor, standalone| {
             let mut result = MenuOutput::default();
             let mut remaining = Vec::new();
-            let mut output = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
-                result = if standalone {
-                    Menu::popup(ui.ctx(), id, MenuAnchor::Point(pos2(250.0, 10.0)), &items, false)
-                } else {
-                    Menu::items(ui, id, &items, false)
-                };
-                remaining = [egui::Key::Enter, egui::Key::ArrowLeft, egui::Key::ArrowRight]
-                    .into_iter()
-                    .filter(|key| ui.input(|input| input.key_pressed(*key)))
-                    .collect();
-                let editor = ui.add(egui::TextEdit::singleline(&mut comment).id(editor_id));
-                if focus_editor {
-                    editor.request_focus();
-                }
-            });
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    result = if standalone {
+                        Menu::popup(ui.ctx(), id, MenuAnchor::Point(pos2(250.0, 10.0)), &items, false)
+                    } else {
+                        Menu::items(ui, id, &items, false)
+                    };
+                    remaining = [egui::Key::Enter, egui::Key::ArrowLeft, egui::Key::ArrowRight]
+                        .into_iter()
+                        .filter(|key| ui.input(|input| input.key_pressed(*key)))
+                        .collect();
+                    let editor = ui.add(egui::TextEdit::singleline(&mut comment).id(editor_id));
+                    if focus_editor {
+                        editor.request_focus();
+                    }
+                },
+            );
             output.textures_delta.clear();
             (result, remaining)
         };
@@ -1199,13 +1435,19 @@ mod tests {
             frame(vec![], true, false);
             assert!(ctx.text_edit_focused());
             let (result, remaining) = frame(key(pressed), false, false);
-            assert!(result.picked.is_none() && !result.close, "editing must not activate Delete or dismiss the form");
+            assert!(
+                result.picked.is_none() && !result.close,
+                "editing must not activate Delete or dismiss the form"
+            );
             assert!(remaining.contains(&pressed), "the later editor still receives its key");
         }
         let (menu, _) = frame(vec![], false, false);
         ctx.memory_mut(|memory| memory.request_focus(menu.rows[0].1.id));
         assert!(!ctx.text_edit_focused());
-        assert_eq!(frame(key(egui::Key::Enter), false, false).0.picked.map(|item| item.id), Some("delete".into()));
+        assert_eq!(
+            frame(key(egui::Key::Enter), false, false).0.picked.map(|item| item.id),
+            Some("delete".into())
+        );
         frame(vec![], true, false);
         assert!(ctx.text_edit_focused());
         assert_eq!(
@@ -1222,9 +1464,15 @@ mod tests {
         let items = [Item::action("delete", "Delete", "delete")];
         let frame = |fresh| {
             let mut result = MenuOutput::default();
-            let mut output = ctx.run_ui(egui::RawInput { events: key(egui::Key::Enter), ..Default::default() }, |ui| {
-                result = Menu::items(ui, id, &items, fresh);
-            });
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    events: key(egui::Key::Enter),
+                    ..Default::default()
+                },
+                |ui| {
+                    result = Menu::items(ui, id, &items, fresh);
+                },
+            );
             output.textures_delta.clear();
             result
         };
@@ -1232,20 +1480,39 @@ mod tests {
         assert!(opened.open && !opened.close && opened.picked.is_none());
         assert_eq!(frame(false).picked.map(|item| item.id), Some("delete".into()));
         let reopened = frame(true);
-        assert!(reopened.open && !reopened.close && reopened.picked.is_none(), "immediate reopening also protects the opener key");
+        assert!(
+            reopened.open && !reopened.close && reopened.picked.is_none(),
+            "immediate reopening also protects the opener key"
+        );
     }
 
     #[test]
     fn shared_menu_rejects_changed_branch_actions_and_bounds_popups() {
         let ctx = crate::test_support::context();
         let id = egui::Id::unique("menu-changing-branch");
-        let old = [Item::submenu("old", "Old", "", vec![Item::action("delete-old", "Delete old", "")])];
-        let new = [Item::submenu("new", "New", "", vec![Item::action("delete-new", "Delete new", "")])];
+        let old = [Item::submenu(
+            "old",
+            "Old",
+            "",
+            vec![Item::action("delete-old", "Delete old", "")],
+        )];
+        let new = [Item::submenu(
+            "new",
+            "New",
+            "",
+            vec![Item::action("delete-new", "Delete new", "")],
+        )];
         let frame = |items: &[Item], events| {
             let mut result = MenuOutput::default();
-            let mut output = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
-                result = Menu::popup(ui.ctx(), id, MenuAnchor::Point(pos2(10.0, 10.0)), items, false);
-            });
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    result = Menu::popup(ui.ctx(), id, MenuAnchor::Point(pos2(10.0, 10.0)), items, false);
+                },
+            );
             output.textures_delta.clear();
             result
         };
@@ -1255,14 +1522,29 @@ mod tests {
         frame(&old, vec![]);
         frame(&old, vec![]);
         let changed = frame(&new, key(egui::Key::Enter));
-        assert!(changed.picked.is_none() && changed.depth == 0, "Enter cannot activate an unseen replacement branch");
+        assert!(
+            changed.picked.is_none() && changed.depth == 0,
+            "Enter cannot activate an unseen replacement branch"
+        );
         Menu::reveal(&ctx, id, &new, "delete-new");
-        assert_eq!(frame(&new, key(egui::Key::Enter)).picked.map(|item| item.id), Some("delete-new".into()));
+        assert_eq!(
+            frame(&new, key(egui::Key::Enter)).picked.map(|item| item.id),
+            Some("delete-new".into())
+        );
         let bounds = Rect::from_min_size(pos2(100.0, 100.0), vec2(280.0, 220.0));
-        let rows: Vec<_> = (0..40).map(|i| Item::action(&i.to_string(), "Long menu action", "")).collect();
+        let rows: Vec<_> = (0..40)
+            .map(|i| Item::action(&i.to_string(), "Long menu action", ""))
+            .collect();
         for _ in 0..3 {
             let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-                let popup = Menu::popup_with_bounds(ui.ctx(), id.with("bounded"), MenuAnchor::Point(pos2(120.0, 280.0)), &rows, false, bounds);
+                let popup = Menu::popup_with_bounds(
+                    ui.ctx(),
+                    id.with("bounded"),
+                    MenuAnchor::Point(pos2(120.0, 280.0)),
+                    &rows,
+                    false,
+                    bounds,
+                );
                 assert!(bounds.contains_rect(popup.rect.unwrap()));
             });
             output.textures_delta.clear();
@@ -1298,22 +1580,40 @@ mod tests {
         ))];
         let frame = |events| {
             let mut result = MenuOutput::default();
-            let mut output = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
-                result = Menu::popup(ui.ctx(), id, MenuAnchor::Point(pos2(20.0, 20.0)), &items, false);
-            });
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    result = Menu::popup(ui.ctx(), id, MenuAnchor::Point(pos2(20.0, 20.0)), &items, false);
+                },
+            );
             output.textures_delta.clear();
             result
         };
         frame(vec![]);
         let painted = frame(vec![]);
-        let more = painted.rows.iter().find(|(item, _)| item.id == "more").unwrap().1.clone();
+        let more = painted
+            .rows
+            .iter()
+            .find(|(item, _)| item.id == "more")
+            .unwrap()
+            .1
+            .clone();
         ctx.memory_mut(|memory| memory.request_focus(more.id));
         let entered = frame(key(egui::Key::Enter));
-        assert!(entered.picked.is_none() && entered.open, "Enter on More cannot remove the primary item");
+        assert!(
+            entered.picked.is_none() && entered.open,
+            "Enter on More cannot remove the primary item"
+        );
         frame(vec![]);
         let expanded = frame(vec![]);
         assert!(expanded.rows.iter().any(|(item, _)| item.id == "inspect"));
-        assert!(frame(key(egui::Key::Escape)).open, "Escape closes only the auxiliary menu");
+        assert!(
+            frame(key(egui::Key::Escape)).open,
+            "Escape closes only the auxiliary menu"
+        );
         assert!(ctx.memory(|memory| memory.has_focus(more.id)));
         let reopened = frame(key(egui::Key::Enter));
         assert!(reopened.picked.is_none() && reopened.open);
@@ -1325,20 +1625,33 @@ mod tests {
     fn popup_scrolling_fits_a_host_shorter_than_three_controls() {
         let ctx = crate::test_support::context();
         let bounds = Rect::from_min_size(pos2(100.0, 100.0), vec2(280.0, 64.0));
-        let rows: Vec<_> = (0..12).map(|index| Item::action(&index.to_string(), "Action", "")).collect();
-        for (index, anchor) in [MenuAnchor::Point(bounds.left_bottom()), MenuAnchor::Rect(Rect::from_center_size(bounds.center(), vec2(100.0, 24.0)))]
-            .into_iter()
-            .enumerate()
+        let rows: Vec<_> = (0..12)
+            .map(|index| Item::action(&index.to_string(), "Action", ""))
+            .collect();
+        for (index, anchor) in [
+            MenuAnchor::Point(bounds.left_bottom()),
+            MenuAnchor::Rect(Rect::from_center_size(bounds.center(), vec2(100.0, 24.0))),
+        ]
+        .into_iter()
+        .enumerate()
         {
             let id = egui::Id::unique(("tiny-menu-host", index));
             Menu::set_cursor(&ctx, id, 0, Some(11));
             for pass in 0..3 {
                 let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
                     let result = Menu::popup_with_bounds(ui.ctx(), id, anchor, &rows, false, bounds);
-                    assert!(bounds.contains_rect(result.rect.unwrap()), "popup {:?} exceeds host {:?}", result.rect, bounds);
+                    assert!(
+                        bounds.contains_rect(result.rect.unwrap()),
+                        "popup {:?} exceeds host {:?}",
+                        result.rect,
+                        bounds
+                    );
                     if pass == 2 {
                         let focused = &result.rows.iter().find(|(item, _)| item.id == "11").unwrap().1;
-                        assert_eq!(focused.interact_rect, focused.rect, "the selected action remains fully interactable in a short host");
+                        assert_eq!(
+                            focused.interact_rect, focused.rect,
+                            "the selected action remains fully interactable in a short host"
+                        );
                     }
                 });
                 output.textures_delta.clear();
@@ -1355,14 +1668,25 @@ mod tests {
             let mut result = MenuOutput::default();
             let mut hot = Vec::new();
             let mut contains = false;
-            let mut output = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
-                result = Menu::popup(ui.ctx(), id, MenuAnchor::Point(pos2(20.0, 20.0)), &items, false);
-                hot = result.rows.iter().filter(|(_, response)| Menu::row_is_hot(response)).map(|(item, _)| item.id.clone()).collect();
-                contains = Menu::contains_pointer(ui.ctx());
-                if result.sizing {
-                    assert!(!contains, "invisible measuring bounds cannot keep a parent form open");
-                }
-            });
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    result = Menu::popup(ui.ctx(), id, MenuAnchor::Point(pos2(20.0, 20.0)), &items, false);
+                    hot = result
+                        .rows
+                        .iter()
+                        .filter(|(_, response)| Menu::row_is_hot(response))
+                        .map(|(item, _)| item.id.clone())
+                        .collect();
+                    contains = Menu::contains_pointer(ui.ctx());
+                    if result.sizing {
+                        assert!(!contains, "invisible measuring bounds cannot keep a parent form open");
+                    }
+                },
+            );
             output.textures_delta.clear();
             (result, hot, contains)
         };
@@ -1383,13 +1707,22 @@ mod tests {
     fn shared_menu_pointer_membership_is_scoped_to_its_source_layer() {
         let ctx = crate::test_support::context();
         let items = [Item::action("pick", "Pick", "")];
-        let mut output = ctx.run_ui(egui::RawInput { events: vec![egui::Event::PointerMoved(pos2(40.0, 10.0))], ..Default::default() }, |ui| {
-            let source = ui.layer_id();
-            Menu::items(ui, egui::Id::unique("embedded-membership"), &items, false);
-            assert!(Menu::contains_pointer(ui.ctx()));
-            assert!(Menu::contains_pointer_in(ui.ctx(), source));
-            assert!(!Menu::contains_pointer_in(ui.ctx(), egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("unrelated-form"))));
-        });
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                events: vec![egui::Event::PointerMoved(pos2(40.0, 10.0))],
+                ..Default::default()
+            },
+            |ui| {
+                let source = ui.layer_id();
+                Menu::items(ui, egui::Id::unique("embedded-membership"), &items, false);
+                assert!(Menu::contains_pointer(ui.ctx()));
+                assert!(Menu::contains_pointer_in(ui.ctx(), source));
+                assert!(!Menu::contains_pointer_in(
+                    ui.ctx(),
+                    egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("unrelated-form"))
+                ));
+            },
+        );
         output.textures_delta.clear();
     }
 
@@ -1400,19 +1733,31 @@ mod tests {
         let items = [Item::action("remove", "Remove", "delete")];
         let frame = |events| {
             let mut result = MenuOutput::default();
-            let mut output = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
-                result = Menu::popup(ui.ctx(), id, MenuAnchor::Point(pos2(20.0, 20.0)), &items, false);
-            });
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    result = Menu::popup(ui.ctx(), id, MenuAnchor::Point(pos2(20.0, 20.0)), &items, false);
+                },
+            );
             output.textures_delta.clear();
             result
         };
         frame(vec![]);
         frame(vec![]);
         Menu::set_cursor(&ctx, id, 0, Some(0));
-        let events = key(egui::Key::Enter).into_iter().chain(key(egui::Key::Escape)).collect();
+        let events = key(egui::Key::Enter)
+            .into_iter()
+            .chain(key(egui::Key::Escape))
+            .collect();
         let cancelled = frame(events);
         assert!(cancelled.close && !cancelled.open);
-        assert!(cancelled.picked.is_none(), "the caller must not dispatch Remove after Escape cancelled its menu");
+        assert!(
+            cancelled.picked.is_none(),
+            "the caller must not dispatch Remove after Escape cancelled its menu"
+        );
     }
 
     #[test]
@@ -1422,12 +1767,21 @@ mod tests {
             let ctx = crate::test_support::context();
             let id = egui::Id::unique(("side-bounded-root", top.to_bits()));
             let anchor = Rect::from_min_size(pos2(50.0, top), vec2(100.0, 24.0));
-            let items: Vec<_> = (0..50).map(|index| Item::action(&index.to_string(), &format!("Action {index}"), "")).collect();
+            let items: Vec<_> = (0..50)
+                .map(|index| Item::action(&index.to_string(), &format!("Action {index}"), ""))
+                .collect();
             let frame = |events| {
                 let mut result = MenuOutput::default();
-                let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
-                    result = Menu::popup(ui.ctx(), id, MenuAnchor::Rect(anchor), &items, false);
-                });
+                let mut output = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        result = Menu::popup(ui.ctx(), id, MenuAnchor::Rect(anchor), &items, false);
+                    },
+                );
                 output.textures_delta.clear();
                 result
             };
@@ -1436,7 +1790,10 @@ mod tests {
             let opened = frame(vec![]);
             let bounds = opened.rect.unwrap();
             assert!(screen.contains_rect(bounds));
-            assert!(!bounds.intersect(anchor).is_positive(), "scrolling root {bounds:?} must not cover opener {anchor:?}");
+            assert!(
+                !bounds.intersect(anchor).is_positive(),
+                "scrolling root {bounds:?} must not cover opener {anchor:?}"
+            );
             if below {
                 assert!(bounds.top() >= anchor.bottom());
             } else {
@@ -1445,9 +1802,15 @@ mod tests {
             frame(key(egui::Key::End));
             let revealed = frame(vec![]);
             let last = &revealed.rows.last().unwrap().1;
-            assert_eq!(last.interact_rect, last.rect, "the final action is reachable after scrolling");
+            assert_eq!(
+                last.interact_rect, last.rect,
+                "the final action is reachable after scrolling"
+            );
             assert!(revealed.rect.unwrap().contains_rect(last.rect));
-            assert_eq!(frame(key(egui::Key::Enter)).picked.map(|item| item.id), Some("49".into()));
+            assert_eq!(
+                frame(key(egui::Key::Enter)).picked.map(|item| item.id),
+                Some("49".into())
+            );
         }
     }
 
@@ -1460,15 +1823,28 @@ mod tests {
         items.extend((0..20).map(|index| Item::action(&index.to_string(), &format!("Choice {index}"), "")));
         for _ in 0..3 {
             solidcraft_ui_registry::clear_handles();
-            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
-                let popup = Menu::popup(ui.ctx(), id, MenuAnchor::Point(pos2(300.0, 500.0)), &items, false);
-                let bounds = popup.rect.unwrap();
-                let last = &popup.rows.last().unwrap().1;
-                assert!(screen.contains_rect(bounds));
-                assert!(bounds.contains_rect(last.rect), "all twenty rows fit without scrolling: {:?} in {bounds:?}", last.rect);
-                assert_eq!(last.interact_rect, last.rect);
-                assert!(solidcraft_ui_registry::rect_of("menu:scroll_down").is_none(), "placement and scroll height use the same window bottom");
-            });
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| {
+                    let popup = Menu::popup(ui.ctx(), id, MenuAnchor::Point(pos2(300.0, 500.0)), &items, false);
+                    let bounds = popup.rect.unwrap();
+                    let last = &popup.rows.last().unwrap().1;
+                    assert!(screen.contains_rect(bounds));
+                    assert!(
+                        bounds.contains_rect(last.rect),
+                        "all twenty rows fit without scrolling: {:?} in {bounds:?}",
+                        last.rect
+                    );
+                    assert_eq!(last.interact_rect, last.rect);
+                    assert!(
+                        solidcraft_ui_registry::rect_of("menu:scroll_down").is_none(),
+                        "placement and scroll height use the same window bottom"
+                    );
+                },
+            );
             output.textures_delta.clear();
         }
     }
@@ -1484,10 +1860,19 @@ mod tests {
         items.push(Item::action("disabled", "Disabled", "").on_if(false));
         let frame = |events| {
             let mut result = MenuOutput::default();
-            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
-                result = Menu::popup(ui.ctx(), id, MenuAnchor::Point(pos2(10.0, 10.0)), &items, false);
-            });
-            let labels: Vec<_> = crate::test_support::text_shapes(&output).map(|text| text.galley.job.text.clone()).collect();
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    result = Menu::popup(ui.ctx(), id, MenuAnchor::Point(pos2(10.0, 10.0)), &items, false);
+                },
+            );
+            let labels: Vec<_> = crate::test_support::text_shapes(&output)
+                .map(|text| text.galley.job.text.clone())
+                .collect();
             output.textures_delta.clear();
             (result, labels)
         };
@@ -1496,12 +1881,28 @@ mod tests {
         frame(key(egui::Key::End));
         assert_eq!(Menu::cursor(&ctx, id, 0), Some(50));
         let (visible, _) = frame(vec![]);
-        let last = visible.rows.iter().find(|(item, _)| item.id == "row.49").unwrap().1.rect;
-        assert!(visible.rect.unwrap().intersects(last), "End reveals the last enabled row");
+        let last = visible
+            .rows
+            .iter()
+            .find(|(item, _)| item.id == "row.49")
+            .unwrap()
+            .1
+            .rect;
+        assert!(
+            visible.rect.unwrap().intersects(last),
+            "End reveals the last enabled row"
+        );
         frame(key(egui::Key::ArrowUp));
         assert_eq!(Menu::cursor(&ctx, id, 0), Some(49));
         let (before_wheel, _) = frame(vec![]);
-        let original = before_wheel.rows.iter().find(|(item, _)| item.id == "row.48").unwrap().1.rect.top();
+        let original = before_wheel
+            .rows
+            .iter()
+            .find(|(item, _)| item.id == "row.48")
+            .unwrap()
+            .1
+            .rect
+            .top();
         let (wheel, _) = frame(vec![
             egui::Event::PointerMoved(pos2(100.0, 120.0)),
             egui::Event::MouseWheel {
@@ -1512,10 +1913,27 @@ mod tests {
                 phase: egui::TouchPhase::Move,
             },
         ]);
-        let before = wheel.rows.iter().find(|(item, _)| item.id == "row.48").unwrap().1.rect.top();
+        let before = wheel
+            .rows
+            .iter()
+            .find(|(item, _)| item.id == "row.48")
+            .unwrap()
+            .1
+            .rect
+            .top();
         let (still, _) = frame(vec![]);
-        let after = still.rows.iter().find(|(item, _)| item.id == "row.48").unwrap().1.rect.top();
-        assert!(after > original + 1.0, "the wheel must actually move the list toward its earlier rows");
+        let after = still
+            .rows
+            .iter()
+            .find(|(item, _)| item.id == "row.48")
+            .unwrap()
+            .1
+            .rect
+            .top();
+        assert!(
+            after > original + 1.0,
+            "the wheel must actually move the list toward its earlier rows"
+        );
         assert!(after >= before - 1.0, "idle cursor must not undo wheel scrolling");
     }
 
@@ -1526,14 +1944,24 @@ mod tests {
         let items = [Item::action("open", "Open", "")];
         let frame = |events, fresh| {
             let mut result = MenuOutput::default();
-            let mut output = ctx.run_ui(egui::RawInput { focused: false, events, ..Default::default() }, |ui| {
-                result = Menu::popup(ui.ctx(), id, MenuAnchor::Point(pos2(20.0, 20.0)), &items, fresh);
-            });
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    focused: false,
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    result = Menu::popup(ui.ctx(), id, MenuAnchor::Point(pos2(20.0, 20.0)), &items, fresh);
+                },
+            );
             output.textures_delta.clear();
             result
         };
         assert!(frame(vec![], true).open);
-        assert!(frame(vec![], false).open, "automation may interact with a background window");
+        assert!(
+            frame(vec![], false).open,
+            "automation may interact with a background window"
+        );
         assert!(frame(vec![egui::Event::WindowFocused(false)], false).close);
     }
 
@@ -1541,15 +1969,33 @@ mod tests {
     fn shared_menu_keeps_parent_handles_and_walks_nested_keyboard_rows() {
         let ctx = crate::test_support::context();
         let id = egui::Id::unique("nested-menu-identity");
-        let inner =
-            Item::submenu("appearance", "Appearance", "", vec![Item::action("appearance", "Appearance", ""), Item::action("swatch", "Blue", "")]);
-        let items = [Item::submenu("component", "Component", "", vec![Item::action("rename", "Rename", ""), inner])];
+        let inner = Item::submenu(
+            "appearance",
+            "Appearance",
+            "",
+            vec![
+                Item::action("appearance", "Appearance", ""),
+                Item::action("swatch", "Blue", ""),
+            ],
+        );
+        let items = [Item::submenu(
+            "component",
+            "Component",
+            "",
+            vec![Item::action("rename", "Rename", ""), inner],
+        )];
         let frame = |events| {
             solidcraft_ui_registry::clear_handles();
             let mut result = MenuOutput::default();
-            let mut output = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
-                result = Menu::popup(ui.ctx(), id, MenuAnchor::Point(pos2(20.0, 20.0)), &items, false);
-            });
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    result = Menu::popup(ui.ctx(), id, MenuAnchor::Point(pos2(20.0, 20.0)), &items, false);
+                },
+            );
             output.textures_delta.clear();
             result
         };
@@ -1564,9 +2010,19 @@ mod tests {
         assert_eq!(frame(key(egui::Key::ArrowRight)).depth, 2);
         frame(vec![]);
         let output = frame(vec![]);
-        let parent = output.rows.iter().find(|(item, _)| item.id == "appearance").unwrap().1.rect;
+        let parent = output
+            .rows
+            .iter()
+            .find(|(item, _)| item.id == "appearance")
+            .unwrap()
+            .1
+            .rect;
         assert_eq!(solidcraft_ui_registry::rect_of("menu:appearance"), Some(parent));
-        assert!(!Menu::level_rect(&ctx, id, 1).unwrap().intersects(Menu::level_rect(&ctx, id, 2).unwrap()));
+        assert!(
+            !Menu::level_rect(&ctx, id, 1)
+                .unwrap()
+                .intersects(Menu::level_rect(&ctx, id, 2).unwrap())
+        );
         frame(key(egui::Key::ArrowLeft));
         assert!(Menu::level_rect(&ctx, id, 2).is_none());
         assert_eq!(Menu::cursor(&ctx, id, 1), Some(1));
@@ -1576,11 +2032,20 @@ mod tests {
     fn overlapping_flyout_requires_a_separate_child_click() {
         let ctx = crate::test_support::context();
         let id = egui::Id::unique("narrow-overlapping-flyout");
-        let items = [Item::submenu("create", "Create", "", vec![Item::action("extrude", "Extrude", "")])];
+        let items = [Item::submenu(
+            "create",
+            "Create",
+            "",
+            vec![Item::action("extrude", "Extrude", "")],
+        )];
         let frame = |events| {
             let mut result = MenuOutput::default();
             let mut output = ctx.run_ui(
-                egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(200.0, 400.0))), events, ..Default::default() },
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(200.0, 400.0))),
+                    events,
+                    ..Default::default()
+                },
                 |ui| {
                     result = Menu::popup(ui.ctx(), id, MenuAnchor::Point(pos2(5.0, 10.0)), &items, false);
                 },
@@ -1595,10 +2060,17 @@ mod tests {
         frame(vec![]);
         let expanded = frame(vec![]);
         assert!(
-            expanded.rows.iter().any(|(item, response)| item.id == "extrude" && response.rect.contains(at)),
+            expanded
+                .rows
+                .iter()
+                .any(|(item, response)| item.id == "extrude" && response.rect.contains(at)),
             "opener {at:?}, depth {}, rows {:?}",
             expanded.depth,
-            expanded.rows.iter().map(|(item, response)| (&item.id, response.rect)).collect::<Vec<_>>()
+            expanded
+                .rows
+                .iter()
+                .map(|(item, response)| (&item.id, response.rect))
+                .collect::<Vec<_>>()
         );
         let click = || {
             [true, false]
@@ -1610,7 +2082,10 @@ mod tests {
                 })
                 .to_vec()
         };
-        assert!(frame(click()).picked.is_none(), "the opening click cannot run the child under its opener");
+        assert!(
+            frame(click()).picked.is_none(),
+            "the opening click cannot run the child under its opener"
+        );
         assert_eq!(frame(click()).picked.map(|item| item.id), Some("extrude".into()));
     }
 
@@ -1646,16 +2121,32 @@ mod tests {
                 "style",
                 "Style",
                 "",
-                vec![Item::action("style.a", "A", "").checked(true), Item::action("style.b", "B", "").checked(false)],
+                vec![
+                    Item::action("style.a", "A", "").checked(true),
+                    Item::action("style.b", "B", "").checked(false),
+                ],
             ),
             Item::action("disabled", "Disabled", "").on_if(false),
             Item::action("close", "Close", ""),
         ];
         let frame = |events| {
             let mut result = MenuOutput::default();
-            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
-                result = Menu::popup(ui.ctx(), id, MenuAnchor::Rect(Rect::from_min_size(pos2(276.0, 4.0), vec2(32.0, 26.0))), &items, false);
-            });
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    result = Menu::popup(
+                        ui.ctx(),
+                        id,
+                        MenuAnchor::Rect(Rect::from_min_size(pos2(276.0, 4.0), vec2(32.0, 26.0))),
+                        &items,
+                        false,
+                    );
+                },
+            );
             output.textures_delta.clear();
             result
         };
@@ -1667,20 +2158,32 @@ mod tests {
         let picked = frame(key(egui::Key::Enter));
         assert_eq!(picked.picked.as_ref().map(|item| item.id.as_str()), Some("style.b"));
         assert!(picked.close && !picked.open);
-        assert!(!ctx.input(|input| input.key_pressed(egui::Key::Enter)), "menu keys are consumed before camera input");
+        assert!(
+            !ctx.input(|input| input.key_pressed(egui::Key::Enter)),
+            "menu keys are consumed before camera input"
+        );
     }
 
     #[test]
     fn shared_menu_skips_disabled_rows_preserves_toggle_data_and_bounds_stale_paths() {
         let ctx = crate::test_support::context();
         let id = egui::Id::unique("shared-menu-toggle");
-        let toggle = Item::action("toggle", "Translated label", "").checked(false).keep_open(true).with(serde_json::json!({"target":17}));
+        let toggle = Item::action("toggle", "Translated label", "")
+            .checked(false)
+            .keep_open(true)
+            .with(serde_json::json!({"target":17}));
         let items = vec![Item::action("off", "Off", "").on_if(false), Item::sep(), toggle.clone()];
         let frame = |events| {
             let mut result = MenuOutput::default();
-            let mut output = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
-                result = Menu::popup(ui.ctx(), id, MenuAnchor::Point(pos2(20.0, 20.0)), &items, false);
-            });
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    result = Menu::popup(ui.ctx(), id, MenuAnchor::Point(pos2(20.0, 20.0)), &items, false);
+                },
+            );
             output.textures_delta.clear();
             result
         };
@@ -1701,23 +2204,46 @@ mod tests {
         let ctx = crate::test_support::context();
         let id = egui::Id::unique("same-menu-id-in-two-windows");
         let other = egui::ViewportId(egui::Id::unique("other-menu-window"));
-        let items = vec![Item::submenu("parent", "Parent", "", vec![Item::action("child", "Child", "")])];
-        let input = egui::RawInput { viewport_id: egui::ViewportId::ROOT, ..Default::default() };
+        let items = vec![Item::submenu(
+            "parent",
+            "Parent",
+            "",
+            vec![Item::action("child", "Child", "")],
+        )];
+        let input = egui::RawInput {
+            viewport_id: egui::ViewportId::ROOT,
+            ..Default::default()
+        };
         let mut output = ctx.run_ui(input, |ui| {
             Menu::popup(ui.ctx(), id, MenuAnchor::Point(pos2(20.0, 20.0)), &items, false);
             assert!(Menu::is_open(ui.ctx(), id));
             assert!(Menu::any_open(ui.ctx()));
         });
         output.textures_delta.clear();
-        let mut input = egui::RawInput { viewport_id: other, ..Default::default() };
+        let mut input = egui::RawInput {
+            viewport_id: other,
+            ..Default::default()
+        };
         input.viewports.insert(other, egui::ViewportInfo::default());
         let mut output = ctx.run_ui(input, |ui| {
-            assert!(!Menu::is_open(ui.ctx(), id), "another window cannot inherit this menu's state");
-            assert!(!Menu::any_open(ui.ctx()), "menus in another window cannot block its controls");
+            assert!(
+                !Menu::is_open(ui.ctx(), id),
+                "another window cannot inherit this menu's state"
+            );
+            assert!(
+                !Menu::any_open(ui.ctx()),
+                "menus in another window cannot block its controls"
+            );
             Menu::reveal(ui.ctx(), id, &items, "child");
             assert_eq!(Menu::open_path(ui.ctx(), id), vec![0]);
             // The definition can change between frames, including removal of the open parent.
-            Menu::popup(ui.ctx(), id, MenuAnchor::Point(pos2(f32::NAN, f32::INFINITY)), &[], false);
+            Menu::popup(
+                ui.ctx(),
+                id,
+                MenuAnchor::Point(pos2(f32::NAN, f32::INFINITY)),
+                &[],
+                false,
+            );
             assert!(Menu::open_path(ui.ctx(), id).is_empty());
             Menu::set_cursor(ui.ctx(), id, usize::MAX, Some(usize::MAX));
         });
@@ -1733,13 +2259,19 @@ mod tests {
         let items = vec![item];
         let frame = |events, preview| {
             let mut result = MenuOutput::default();
-            let mut output = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
-                result = if preview {
-                    Menu::preview(ui.ctx(), id, MenuAnchor::Point(pos2(20.0, 20.0)), &items)
-                } else {
-                    Menu::popup(ui.ctx(), id, MenuAnchor::Point(pos2(20.0, 20.0)), &items, false)
-                };
-            });
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    result = if preview {
+                        Menu::preview(ui.ctx(), id, MenuAnchor::Point(pos2(20.0, 20.0)), &items)
+                    } else {
+                        Menu::popup(ui.ctx(), id, MenuAnchor::Point(pos2(20.0, 20.0)), &items, false)
+                    };
+                },
+            );
             output.textures_delta.clear();
             result
         };
@@ -1749,14 +2281,29 @@ mod tests {
         frame(
             vec![
                 egui::Event::PointerMoved(at),
-                egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+                egui::Event::PointerButton {
+                    pos: at,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
             ],
             false,
         );
         let drag = frame(vec![egui::Event::PointerMoved(at + vec2(40.0, 0.0))], false);
-        assert!(drag.rows.iter().any(|(item, response)| item.id == "command" && response.drag_started()), "the host receives the real drag response");
+        assert!(
+            drag.rows
+                .iter()
+                .any(|(item, response)| item.id == "command" && response.drag_started()),
+            "the host receives the real drag response"
+        );
         let preview = frame(vec![egui::Event::PointerMoved(at + vec2(60.0, 0.0))], true);
-        assert!(preview.rows.iter().all(|(_, response)| !response.drag_started() && !response.enabled()));
+        assert!(
+            preview
+                .rows
+                .iter()
+                .all(|(_, response)| !response.drag_started() && !response.enabled())
+        );
         assert!(preview.picked.is_none());
     }
 
@@ -1767,9 +2314,15 @@ mod tests {
         let mut items = vec![Item::lazy_submenu("body:1", "Body 1", "")];
         let frame = |items: &[Item], events| {
             let mut result = MenuOutput::default();
-            let mut output = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
-                result = Menu::popup(ui.ctx(), id, MenuAnchor::Point(pos2(20.0, 20.0)), items, false);
-            });
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    result = Menu::popup(ui.ctx(), id, MenuAnchor::Point(pos2(20.0, 20.0)), items, false);
+                },
+            );
             output.textures_delta.clear();
             result
         };
@@ -1849,24 +2402,39 @@ mod tests {
         blueprint_like.dialog_rule = Color32::from_rgb(0x25, 0x47, 0x64);
         blueprint_like.dialog_border = Color32::from_rgb(0x31, 0x57, 0x77);
         blueprint_like.borders.tertiary = Some(Stroke::new(1.5, Color32::from_rgb(0x10, 0x27, 0x48)));
-        assert_eq!(Menu::separator_stroke(&blueprint_like), Stroke::new(1.5, blueprint_like.dialog_rule));
+        assert_eq!(
+            Menu::separator_stroke(&blueprint_like),
+            Stroke::new(1.5, blueprint_like.dialog_rule)
+        );
 
         let mut rule_vanishes = blueprint_like;
         rule_vanishes.dialog_rule = blueprint_like.dialog_body;
-        assert_eq!(Menu::separator_stroke(&rule_vanishes), Stroke::new(1.5, rule_vanishes.dialog_border));
+        assert_eq!(
+            Menu::separator_stroke(&rule_vanishes),
+            Stroke::new(1.5, rule_vanishes.dialog_border)
+        );
 
         let mut border_vanishes = rule_vanishes;
         border_vanishes.dialog_border = border_vanishes.dialog_body;
-        assert_eq!(Menu::separator_stroke(&border_vanishes), Stroke::new(1.5, border_vanishes.border));
+        assert_eq!(
+            Menu::separator_stroke(&border_vanishes),
+            Stroke::new(1.5, border_vanishes.border)
+        );
 
         let mut all_borders_vanish = border_vanishes;
         all_borders_vanish.border = all_borders_vanish.dialog_body;
-        assert_eq!(Menu::separator_stroke(&all_borders_vanish), Stroke::new(1.5, all_borders_vanish.form_dim));
+        assert_eq!(
+            Menu::separator_stroke(&all_borders_vanish),
+            Stroke::new(1.5, all_borders_vanish.form_dim)
+        );
 
         let mut transparent_fallback = Tokens::light();
         transparent_fallback.borders.tertiary = Some(Stroke::new(1.0, transparent_fallback.dialog_body));
         transparent_fallback.dialog_rule = Color32::TRANSPARENT;
-        assert_eq!(Menu::separator_stroke(&transparent_fallback), Stroke::new(1.0, transparent_fallback.dialog_border));
+        assert_eq!(
+            Menu::separator_stroke(&transparent_fallback),
+            Stroke::new(1.0, transparent_fallback.dialog_border)
+        );
 
         for base in [Tokens::light(), Tokens::dark()] {
             let mut translucent = base;

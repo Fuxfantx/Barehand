@@ -49,7 +49,13 @@ impl Slide {
         }
         let time = ((now - self.started) as f32 / duration).clamp(0.0, 1.0);
         let progress = solidcraft_theme::panel_motion_ease(time);
-        (Rect::from_min_max(self.from.min.lerp(self.to.min, progress), self.from.max.lerp(self.to.max, progress)), time < 1.0)
+        (
+            Rect::from_min_max(
+                self.from.min.lerp(self.to.min, progress),
+                self.from.max.lerp(self.to.max, progress),
+            ),
+            time < 1.0,
+        )
     }
 }
 
@@ -85,17 +91,28 @@ impl DragPaint {
         // under the pointer wherever it has no landing yet.
         let full = carried.is_some();
         let carried = carried.filter(|_| landing.is_none());
-        let floating = carried.is_some() || landing.is_some_and(|preview| preview.target == Some(HostDropTargetId::Float));
+        let floating =
+            carried.is_some() || landing.is_some_and(|preview| preview.target == Some(HostDropTargetId::Float));
         self.shown = None;
         let receiver = landing.and_then(|preview| match &preview.destination {
-            Some(Destination::JoinTab { section, .. }) => layout.sections.iter().find(|card| card.section == *section).map(|card| &card.instance),
+            Some(Destination::JoinTab { section, .. }) => layout
+                .sections
+                .iter()
+                .find(|card| card.section == *section)
+                .map(|card| &card.instance),
             _ => None,
         });
 
         for card in cards {
             let preview = source == Some(&card.instance) && receiver != Some(&card.instance);
             let target = (!preview || landing.is_some())
-                .then(|| layout.sections.iter().find(|section| section.instance == card.instance).map(|section| egui_rect(section.outer)))
+                .then(|| {
+                    layout
+                        .sections
+                        .iter()
+                        .find(|section| section.instance == card.instance)
+                        .map(|section| egui_rect(section.outer))
+                })
                 .flatten()
                 .or(carried.filter(|_| preview));
             let Some(target) = target else {
@@ -108,12 +125,24 @@ impl DragPaint {
             // The title follows the pointer between destinations. Once there is
             // a landing, reveal the preview there instead of flashing the old dock.
             let initial = if preview { target } else { card.committed_bounds };
-            let slide = self.slides.entry(card.instance.clone()).or_insert(Slide { from: initial, to: initial, started: now });
+            let slide = self.slides.entry(card.instance.clone()).or_insert(Slide {
+                from: initial,
+                to: initial,
+                started: now,
+            });
             let (current, _) = slide.current(now, duration);
             if slide.to != target {
                 // A floating landing moves with the pointer; easing would trail it.
-                let from = if preview && floating && self.floating { target } else { current };
-                *slide = Slide { from, to: target, started: now };
+                let from = if preview && floating && self.floating {
+                    target
+                } else {
+                    current
+                };
+                *slide = Slide {
+                    from,
+                    to: target,
+                    started: now,
+                };
             }
             let (bounds, animated) = slide.current(now, duration);
             moving |= animated;
@@ -126,7 +155,13 @@ impl DragPaint {
             if preview && carried.is_some() {
                 replace_shapes(ui.ctx(), card, Some(bounds), ui.clip_rect(), 1.0);
             } else if bounds != card.bounds || preview {
-                replace_shapes(ui.ctx(), card, Some(bounds), clip, if preview && !full { 0.68 } else { 1.0 });
+                replace_shapes(
+                    ui.ctx(),
+                    card,
+                    Some(bounds),
+                    clip,
+                    if preview && !full { 0.68 } else { 1.0 },
+                );
             }
         }
         self.floating = floating;
@@ -151,7 +186,11 @@ pub struct WindowCard {
 impl WindowCard {
     /// `body` is the part of the card below its header.
     pub(super) fn copy(ctx: &Context, card: &CardPaint, body: Rect) -> Self {
-        let shapes = ctx.graphics(|graphics| graphics.get(card.layer).map_or_else(Vec::new, |list| card_entries(list, card).cloned().collect()));
+        let shapes = ctx.graphics(|graphics| {
+            graphics
+                .get(card.layer)
+                .map_or_else(Vec::new, |list| card_entries(list, card).cloned().collect())
+        });
         Self { bounds: body, shapes }
     }
 
@@ -168,13 +207,21 @@ impl WindowCard {
 }
 
 fn card_entries<'a>(list: &'a PaintList, card: &CardPaint) -> impl Iterator<Item = &'a ClippedShape> {
-    list.all_entries().skip(card.start).take(card.end.saturating_sub(card.start))
+    list.all_entries()
+        .skip(card.start)
+        .take(card.end.saturating_sub(card.start))
 }
 
 fn replace_shapes(ctx: &Context, card: &CardPaint, bounds: Option<Rect>, clip: Rect, opacity: f32) {
     ctx.graphics_mut(|graphics| {
-        let Some(list) = graphics.get_mut(card.layer) else { return };
-        let shapes: Vec<_> = if bounds.is_some() { card_entries(list, card).cloned().collect() } else { Vec::new() };
+        let Some(list) = graphics.get_mut(card.layer) else {
+            return;
+        };
+        let shapes: Vec<_> = if bounds.is_some() {
+            card_entries(list, card).cloned().collect()
+        } else {
+            Vec::new()
+        };
         for index in card.start..card.end {
             list.set(ShapeIdx(index), Rect::NOTHING, Shape::Noop);
         }
@@ -195,35 +242,48 @@ fn relocated(
 ) -> impl Iterator<Item = (Rect, Shape)> {
     let visible = bounds.intersect(clip);
     let offset = bounds.min - original.min;
-    shapes.into_iter().filter(move |_| visible.is_positive()).filter_map(move |ClippedShape { clip_rect, mut shape, .. }| {
-        let old = clip_rect.intersect(original);
-        let translated = if relocate_shape(&mut shape, original, bounds) { visible } else { old.translate(offset).intersect(visible) };
-        if !translated.is_positive() {
-            return None;
-        }
-        if opacity < 1.0 {
-            egui::epaint::shape_transform::adjust_colors(&mut shape, move |color| {
-                if *color != egui::Color32::PLACEHOLDER {
-                    *color = color.gamma_multiply(opacity);
-                }
-            });
-        }
-        Some((translated, shape))
-    })
+    shapes.into_iter().filter(move |_| visible.is_positive()).filter_map(
+        move |ClippedShape {
+                  clip_rect, mut shape, ..
+              }| {
+            let old = clip_rect.intersect(original);
+            let translated = if relocate_shape(&mut shape, original, bounds) {
+                visible
+            } else {
+                old.translate(offset).intersect(visible)
+            };
+            if !translated.is_positive() {
+                return None;
+            }
+            if opacity < 1.0 {
+                egui::epaint::shape_transform::adjust_colors(&mut shape, move |color| {
+                    if *color != egui::Color32::PLACEHOLDER {
+                        *color = color.gamma_multiply(opacity);
+                    }
+                });
+            }
+            Some((translated, shape))
+        },
+    )
 }
 
 // The captured frame already carries the correct fill, stroke, radius
 // and transparency. Resize that rectangle instead of painting a second frame.
 fn relocate_shape(shape: &mut Shape, original: Rect, bounds: Rect) -> bool {
     if let Shape::Vec(shapes) = shape {
-        return shapes.iter_mut().fold(false, |resized, shape| relocate_shape(shape, original, bounds) | resized);
+        return shapes.iter_mut().fold(false, |resized, shape| {
+            relocate_shape(shape, original, bounds) | resized
+        });
     }
     let inset = Tokens::get().space_4;
     if let Shape::Rect(frame) = shape
         && (frame.rect.min - original.min).abs().max_elem() <= inset
         && (frame.rect.max - original.max).abs().max_elem() <= inset
     {
-        frame.rect = Rect::from_min_max(bounds.min + (frame.rect.min - original.min), bounds.max + (frame.rect.max - original.max));
+        frame.rect = Rect::from_min_max(
+            bounds.min + (frame.rect.min - original.min),
+            bounds.max + (frame.rect.max - original.max),
+        );
         return true;
     }
     shape.translate(bounds.min - original.min);
@@ -244,7 +304,19 @@ pub(super) fn paint_unmounted(ui: &Ui, layout: &HostLayout, section: &HostSectio
     let frame = ui_kit::panel_host_frame(ui.ctx(), section.zone == Zone::Floating);
     ui_kit::Container::paint_frame(&painter, frame, bounds);
     let header = egui_rect(section.header);
-    let title = painter.layout_no_wrap(title.to_owned(), egui::FontId::proportional(tokens.font_heading), tokens.form_ink);
-    let x = if layout.direction == Direction::Rtl { header.right() - tokens.space_8 - title.size().x } else { header.left() + tokens.space_8 };
-    painter.with_clip_rect(header.intersect(clip)).galley(egui::pos2(x, header.center().y - title.size().y / 2.0), title, tokens.form_ink);
+    let title = painter.layout_no_wrap(
+        title.to_owned(),
+        egui::FontId::proportional(tokens.font_heading),
+        tokens.form_ink,
+    );
+    let x = if layout.direction == Direction::Rtl {
+        header.right() - tokens.space_8 - title.size().x
+    } else {
+        header.left() + tokens.space_8
+    };
+    painter.with_clip_rect(header.intersect(clip)).galley(
+        egui::pos2(x, header.center().y - title.size().y / 2.0),
+        title,
+        tokens.form_ink,
+    );
 }

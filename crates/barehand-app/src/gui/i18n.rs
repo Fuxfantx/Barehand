@@ -15,17 +15,11 @@ pub(crate) fn t(language: Language, en: &'static str, zh: &'static str) -> &'sta
 }
 
 /// The language picker's options, in display order.
-pub(super) const OPTIONS: [(&str, Language); 2] = [
-    ("English", Language::English),
-    ("简体中文", Language::Chinese),
-];
+pub(super) const OPTIONS: [(&str, Language); 2] = [("English", Language::English), ("简体中文", Language::Chinese)];
 
 /// The index of a language in [`OPTIONS`].
 pub(super) fn option_index(language: Language) -> usize {
-    OPTIONS
-        .iter()
-        .position(|(_, option)| *option == language)
-        .unwrap_or(0)
+    OPTIONS.iter().position(|(_, option)| *option == language).unwrap_or(0)
 }
 
 #[cfg(test)]

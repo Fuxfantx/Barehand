@@ -16,7 +16,11 @@ pub fn within(v: f32, lo: f32, hi: f32) -> f32 {
 /// Shared active-tab hover tint for the browser and collapsible panel chrome.
 pub fn panel_header_hover(painter: &egui::Painter, rect: egui::Rect) {
     let t = Tokens::get();
-    painter.rect_filled(rect, t.radius_lg.saturating_sub(t.space_4 as u8), solidcraft_theme::TabAccent::current(painter.ctx()).soft);
+    painter.rect_filled(
+        rect,
+        t.radius_lg.saturating_sub(t.space_4 as u8),
+        solidcraft_theme::TabAccent::current(painter.ctx()).soft,
+    );
 }
 
 /// Feature title/icon/close band. Tokens: `form_header_height, form_icon_size, form_close_size, form_inset, font_label, text, dialog_rule, space_8/10; icon_button_at tokens`.
@@ -52,21 +56,31 @@ fn header_actions(
     rule: bool,
 ) {
     let t = Tokens::get();
-    let (rect, _) = ui.allocate_exact_size(vec2(dimension(ui.available_width()), header_height()), egui::Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(
+        vec2(dimension(ui.available_width()), header_height()),
+        egui::Sense::hover(),
+    );
     // Shared card chrome: 12 pt left inset, 19 pt icon, 8 pt gap and 26 pt close target.
     let icon_rect = egui::Rect::from_center_size(
         egui::pos2(rect.left() + t.space_12 + t.form_icon_size / 2.0, rect.center().y),
         vec2(t.form_icon_size, t.form_icon_size),
     );
     if icon.0.is_empty() {
-        ui.painter().circle_filled(icon_rect.center(), t.space_3, solidcraft_theme::TabAccent::current(ui.ctx()).ink);
+        ui.painter().circle_filled(
+            icon_rect.center(),
+            t.space_3,
+            solidcraft_theme::TabAccent::current(ui.ctx()).ink,
+        );
     } else if let Some(ink) = icon.1 {
         crate::icons::paint_ink(ui.painter(), icon_rect, icon.0, ink);
     } else {
         crate::icons::paint_icon(ui.painter(), icon_rect, icon.0, 1.0);
     }
     let close_rect = egui::Rect::from_center_size(
-        egui::pos2((rect.right() - t.space_8 - t.form_close_size / 2.0).max(rect.left()), rect.center().y),
+        egui::pos2(
+            (rect.right() - t.space_8 - t.form_close_size / 2.0).max(rect.left()),
+            rect.center().y,
+        ),
         vec2(t.form_close_size, t.form_close_size),
     );
     if closeable {
@@ -78,11 +92,22 @@ fn header_actions(
     }
     // The fold sits just left of the close button (at the bar's right end without one); the
     // accessory starts left of the fold, so a page window can offer both (Preferences search).
-    let mut right = if closeable { close_rect.left() } else { rect.right() - t.space_8 };
+    let mut right = if closeable {
+        close_rect.left()
+    } else {
+        rect.right() - t.space_8
+    };
     if let Some(collapsed) = collapsed {
-        let fold = egui::Rect::from_min_size(egui::pos2(right - t.form_close_size - t.space_4, close_rect.top()), close_rect.size());
-        let response =
-            super::disclosure_button_at(ui, fold, !*collapsed, solidcraft_ui_text::tr_label(if *collapsed { "Expand" } else { "Collapse" }));
+        let fold = egui::Rect::from_min_size(
+            egui::pos2(right - t.form_close_size - t.space_4, close_rect.top()),
+            close_rect.size(),
+        );
+        let response = super::disclosure_button_at(
+            ui,
+            fold,
+            !*collapsed,
+            solidcraft_ui_text::tr_label(if *collapsed { "Expand" } else { "Collapse" }),
+        );
         solidcraft_ui_registry::publish_handle("dialog:collapse", response.rect.center());
         if response.clicked() {
             *collapsed = !*collapsed;
@@ -91,13 +116,21 @@ fn header_actions(
     }
     let right = if let Some((width, actions)) = actions {
         let end = if closeable { right - t.space_8 } else { right };
-        let width = if closeable { width.min((end - icon_rect.right() - t.space_24 * 4.0).max(0.0)) } else { width };
+        let width = if closeable {
+            width.min((end - icon_rect.right() - t.space_24 * 4.0).max(0.0))
+        } else {
+            width
+        };
         let action_rect = egui::Rect::from_center_size(
             egui::pos2(end - width / 2.0, rect.center().y),
             vec2(width, if closeable { t.form_close_size } else { t.control_height }),
         );
         let builder = egui::UiBuilder::new().max_rect(action_rect);
-        let builder = if closeable { builder.layout(egui::Layout::left_to_right(egui::Align::Center)) } else { builder };
+        let builder = if closeable {
+            builder.layout(egui::Layout::left_to_right(egui::Align::Center))
+        } else {
+            builder
+        };
         let mut action_ui = ui.new_child(builder);
         if closeable {
             action_ui.set_clip_rect(ui.clip_rect().intersect(action_rect));
@@ -110,7 +143,18 @@ fn header_actions(
     };
     let left = (icon_rect.right() + t.space_8).min(right);
     let title_rect = egui::Rect::from_min_max(egui::pos2(left, rect.top()), egui::pos2(right.max(left), rect.bottom()));
-    paint_text(ui, title_rect, title, crate::type_face::semibold(if icon.0.is_empty() { t.font_label } else { t.font_heading }), t.form_ink, false);
+    paint_text(
+        ui,
+        title_rect,
+        title,
+        crate::type_face::semibold(if icon.0.is_empty() {
+            t.font_label
+        } else {
+            t.font_heading
+        }),
+        t.form_ink,
+        false,
+    );
     let title_response = ui.interact(title_rect, ui.make_persistent_id("title_text"), egui::Sense::hover());
     title_response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), title));
     solidcraft_ui_registry::publish_rect("dialog:header", rect);
@@ -141,7 +185,8 @@ impl DialogButtons {
     }
 
     pub fn current(ctx: &egui::Context) -> Self {
-        ctx.data(|data| data.get_temp(egui::Id::unique("sc_dialog_buttons"))).unwrap_or_default()
+        ctx.data(|data| data.get_temp(egui::Id::unique("sc_dialog_buttons")))
+            .unwrap_or_default()
     }
 }
 
@@ -155,9 +200,19 @@ pub struct TopHeader<'a> {
 }
 
 impl<'a> TopHeader<'a> {
-    pub fn new(ui: &mut Ui, ok: &'a str, apply: Option<&'a str>, cancel: &'a str, collapsed: Option<&mut bool>, close: &mut bool) -> Self {
+    pub fn new(
+        ui: &mut Ui,
+        ok: &'a str,
+        apply: Option<&'a str>,
+        cancel: &'a str,
+        collapsed: Option<&mut bool>,
+        close: &mut bool,
+    ) -> Self {
         let t = Tokens::get();
-        let (band, _) = ui.allocate_exact_size(vec2(dimension(ui.available_width()), header_height()), egui::Sense::hover());
+        let (band, _) = ui.allocate_exact_size(
+            vec2(dimension(ui.available_width()), header_height()),
+            egui::Sense::hover(),
+        );
         let icon = egui::Rect::from_center_size(
             egui::pos2(band.left() + t.space_12 + t.form_icon_size / 2.0, band.center().y),
             vec2(t.form_icon_size, t.form_icon_size),
@@ -170,7 +225,11 @@ impl<'a> TopHeader<'a> {
         let beside_buttons = |right: f32| buttons < end && right >= buttons;
         // An icon target to the left of what is already placed, `space_4` clear of the buttons.
         let target = |right: f32| {
-            let right = if beside_buttons(right) { right - t.space_4 } else { right };
+            let right = if beside_buttons(right) {
+                right - t.space_4
+            } else {
+                right
+            };
             egui::Rect::from_center_size(
                 egui::pos2((right - t.form_close_size / 2.0).max(band.left()), band.center().y),
                 vec2(t.form_close_size, t.form_close_size),
@@ -193,8 +252,12 @@ impl<'a> TopHeader<'a> {
         }
         if let Some(collapsed) = collapsed {
             let fold = target(right);
-            let response =
-                super::disclosure_button_at(ui, fold, !*collapsed, solidcraft_ui_text::tr_label(if *collapsed { "Expand" } else { "Collapse" }));
+            let response = super::disclosure_button_at(
+                ui,
+                fold,
+                !*collapsed,
+                solidcraft_ui_text::tr_label(if *collapsed { "Expand" } else { "Collapse" }),
+            );
             solidcraft_ui_registry::publish_handle("dialog:collapse", response.rect.center());
             if response.clicked() {
                 *collapsed = !*collapsed;
@@ -216,25 +279,49 @@ impl<'a> TopHeader<'a> {
 
     /// The icon (the compute spinner while busy), the title (the compute status while there is
     /// one: the footer that showed it is gone) and the buttons. Returns the action asked for.
-    pub fn finish(&self, ui: &mut Ui, icon: &str, title: &str, state: &ComputeStatus, ok_enabled: bool) -> super::Action {
+    pub fn finish(
+        &self,
+        ui: &mut Ui,
+        icon: &str,
+        title: &str,
+        state: &ComputeStatus,
+        ok_enabled: bool,
+    ) -> super::Action {
         let t = Tokens::get();
         if state.busy {
             egui::Spinner::new().size(t.space_14).paint_at(ui, self.icon);
-            let status = state.text.as_deref().unwrap_or_else(|| solidcraft_ui_text::tr_label("Updating the preview"));
-            ui.interact(self.icon, ui.scope_id().with("compute_status"), egui::Sense::hover()).backing_on_hover_text(status);
+            let status = state
+                .text
+                .as_deref()
+                .unwrap_or_else(|| solidcraft_ui_text::tr_label("Updating the preview"));
+            ui.interact(self.icon, ui.scope_id().with("compute_status"), egui::Sense::hover())
+                .backing_on_hover_text(status);
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
         } else {
             crate::icons::paint_icon(ui.painter(), self.icon, icon, 1.0);
         }
         let heading = crate::type_face::semibold(t.font_heading);
         match state.text.as_deref() {
-            Some(status) => paint_text(ui, self.title, status, crate::type_face::medium(t.font_label), t.form_dim, false),
+            Some(status) => paint_text(
+                ui,
+                self.title,
+                status,
+                crate::type_face::medium(t.font_label),
+                t.form_dim,
+                false,
+            ),
             None => paint_text(ui, self.title, title, heading.clone(), t.form_ink, false),
         }
         let title_response = ui.interact(self.title, ui.make_persistent_id("title_text"), egui::Sense::hover());
         title_response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), title));
         // The buttons take the row's width first; a title that no longer fits says itself on hover.
-        if ui.painter().layout_no_wrap(title.to_owned(), heading, t.form_ink).size().x > self.title.width() {
+        if ui
+            .painter()
+            .layout_no_wrap(title.to_owned(), heading, t.form_ink)
+            .size()
+            .x
+            > self.title.width()
+        {
             title_response.backing_on_hover_text(title);
         }
         self.actions.show(ui, ok_enabled)
@@ -257,12 +344,29 @@ pub struct InspectorNames<'a> {
     pub remove_label: &'a str,
 }
 
-pub fn inspector_header(ui: &mut Ui, icon: &str, title: &str, kind: &str, names: InspectorNames<'_>) -> Option<InspectorAction> {
+pub fn inspector_header(
+    ui: &mut Ui,
+    icon: &str,
+    title: &str,
+    kind: &str,
+    names: InspectorNames<'_>,
+) -> Option<InspectorAction> {
     let t = Tokens::get();
     let mut action = None;
-    let (rect, _) = ui.allocate_exact_size(vec2(dimension(ui.available_width()), header_height()), egui::Sense::hover());
-    let icon_rect = egui::Rect::from_center_size(egui::pos2(rect.left() + (t.space_16 + t.space_4), rect.center().y), vec2(t.space_14, t.space_14));
-    crate::icons::paint_ink(ui.painter(), icon_rect, icon, solidcraft_theme::TabAccent::current(ui.ctx()).ink);
+    let (rect, _) = ui.allocate_exact_size(
+        vec2(dimension(ui.available_width()), header_height()),
+        egui::Sense::hover(),
+    );
+    let icon_rect = egui::Rect::from_center_size(
+        egui::pos2(rect.left() + (t.space_16 + t.space_4), rect.center().y),
+        vec2(t.space_14, t.space_14),
+    );
+    crate::icons::paint_ink(
+        ui.painter(),
+        icon_rect,
+        icon,
+        solidcraft_theme::TabAccent::current(ui.ctx()).ink,
+    );
     let close_rect = egui::Rect::from_center_size(
         egui::pos2(rect.right() - (t.space_16 + t.space_4), rect.center().y),
         vec2(t.form_close_size, t.form_close_size),
@@ -282,7 +386,12 @@ pub fn inspector_header(ui: &mut Ui, icon: &str, title: &str, kind: &str, names:
             action = Some(InspectorAction::Remove);
         }
     }
-    let badge_width = ui.painter().layout_no_wrap(kind.to_owned(), crate::type_face::semibold(t.font_small), t.form_ink).size().x + t.space_16;
+    let badge_width = ui
+        .painter()
+        .layout_no_wrap(kind.to_owned(), crate::type_face::semibold(t.font_small), t.form_ink)
+        .size()
+        .x
+        + t.space_16;
     let badge = egui::Rect::from_center_size(
         egui::pos2(more_rect.left() - t.space_8 - badge_width / 2.0, rect.center().y),
         vec2(badge_width, t.space_16 + t.space_4),
@@ -291,8 +400,18 @@ pub fn inspector_header(ui: &mut Ui, icon: &str, title: &str, kind: &str, names:
         let mut badge_ui = ui.new_child(egui::UiBuilder::new().id_salt("inspector_kind").max_rect(badge));
         super::workspace_chip(&mut badge_ui, kind);
     }
-    let name = egui::Rect::from_min_max(egui::pos2(icon_rect.right() + t.space_8, rect.top()), egui::pos2(badge.left() - t.space_8, rect.bottom()));
-    paint_text(ui, name, title, crate::type_face::semibold(t.font_label), t.form_ink, false);
+    let name = egui::Rect::from_min_max(
+        egui::pos2(icon_rect.right() + t.space_8, rect.top()),
+        egui::pos2(badge.left() - t.space_8, rect.bottom()),
+    );
+    paint_text(
+        ui,
+        name,
+        title,
+        crate::type_face::semibold(t.font_label),
+        t.form_ink,
+        false,
+    );
     ui.interact(name, ui.make_persistent_id("inspector_title"), egui::Sense::hover())
         .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), title));
     t.secondary_hline(ui.painter(), rect.x_range(), rect.bottom(), t.dialog_rule);
@@ -420,7 +539,15 @@ impl<'a> Panel<'a> {
                 // Every card keeps its floor; what is left over is shared by what each one lacks.
                 let spare = room - sum(&floor);
                 let lacks: f32 = (0..n).map(|i| (want[i] - floor[i]).max(0.0)).sum();
-                heights = (0..n).map(|i| if lacks > 0.0 { floor[i] + spare * (want[i] - floor[i]).max(0.0) / lacks } else { floor[i] }).collect();
+                heights = (0..n)
+                    .map(|i| {
+                        if lacks > 0.0 {
+                            floor[i] + spare * (want[i] - floor[i]).max(0.0) / lacks
+                        } else {
+                            floor[i]
+                        }
+                    })
+                    .collect();
             } else {
                 // Not even the floors fit: fold the lowest cards to their header until they do.
                 heights = floor.clone();
@@ -461,7 +588,11 @@ impl<'a> Panel<'a> {
                 let height = heights[i].max(0.0);
                 let rect = egui::Rect::from_min_size(egui::pos2(column.left(), y), egui::vec2(column.width(), height));
                 y += height + gap;
-                StackSlot { rect, scrolls: sane(cards[i].content) > height + 0.5, folded: folded[i] }
+                StackSlot {
+                    rect,
+                    scrolls: sane(cards[i].content) > height + 0.5,
+                    folded: folded[i],
+                }
             })
             .collect()
     }
@@ -472,7 +603,11 @@ impl<'a> Panel<'a> {
         bounds.max.y = bounds.top()
             + bounds
                 .height()
-                .min(Tokens::get().form_header_height + Tokens::get().control_height * 10.0 + Tokens::get().space_8 * 2.0)
+                .min(
+                    Tokens::get().form_header_height
+                        + Tokens::get().control_height * 10.0
+                        + Tokens::get().space_8 * 2.0,
+                )
                 .min((bounds.height() * 0.5).floor());
         bounds
     }
@@ -484,7 +619,12 @@ impl<'a> Panel<'a> {
     /// Pinned inline actions inside an existing feature/card surface. This is not
     /// a second window or painted card: the parent owns the chrome. Tokens:
     /// control_height, space_24/8; bounded row count preserves finite geometry.
-    pub fn pinned_footer<R>(ui: &mut Ui, key: &'static str, rows: usize, add: impl FnOnce(&mut Ui) -> R) -> egui::InnerResponse<R> {
+    pub fn pinned_footer<R>(
+        ui: &mut Ui,
+        key: &'static str,
+        rows: usize,
+        add: impl FnOnce(&mut Ui) -> R,
+    ) -> egui::InnerResponse<R> {
         let t = Tokens::get();
         // This band is content inside the enclosing card, not a second adaptive card.
         let host = super::Container::new(ui.ctx(), super::Surface::Viewport);
@@ -509,7 +649,16 @@ impl<'a> Panel<'a> {
             )
             .show(ui, |ui| {
                 let band = ui.max_rect().expand2(vec2(t.space_12, t.space_8));
-                ui.painter().rect_filled(band, egui::CornerRadius { nw: 0, ne: 0, sw: t.radius_xl, se: t.radius_xl }, t.dialog_footer);
+                ui.painter().rect_filled(
+                    band,
+                    egui::CornerRadius {
+                        nw: 0,
+                        ne: 0,
+                        sw: t.radius_xl,
+                        se: t.radius_xl,
+                    },
+                    t.dialog_footer,
+                );
                 t.secondary_hline(ui.painter(), band.x_range(), band.top(), t.dialog_rule);
                 solidcraft_ui_registry::publish_rect("dialog:editor_footer", band);
                 add(ui)
@@ -542,20 +691,31 @@ impl<'a> Panel<'a> {
     ) -> Option<egui::InnerResponse<R>> {
         let container = super::Container::floating_card(super::Surface::Panel);
         let rect = container.bottom_strip_rect(available, height);
-        if !rect.is_finite() || rect.width() < Tokens::get().control_height || rect.height() < Tokens::get().control_height {
+        if !rect.is_finite()
+            || rect.width() < Tokens::get().control_height
+            || rect.height() < Tokens::get().control_height
+        {
             return None;
         }
         let ctx = ui.ctx().clone();
-        Some(container.area(egui::Id::unique(id)).fixed_pos(rect.min).movable(false).show(&ctx, |ui| {
-            let frame = container.frame(&ctx, Tokens::get().panel, crate::frame::Side::Left).inner_margin(Tokens::get().space_4);
+        Some(
             container
-                .show_frame(ui, frame, rect, |ui| {
-                    ui.set_min_size((rect.size() - frame.total_margin().sum()).max(egui::Vec2::ZERO));
-                    ui.set_max_size((rect.size() - frame.total_margin().sum()).max(egui::Vec2::ZERO));
-                    super::scope(ui, add)
-                })
-                .inner
-        }))
+                .area(egui::Id::unique(id))
+                .fixed_pos(rect.min)
+                .movable(false)
+                .show(&ctx, |ui| {
+                    let frame = container
+                        .frame(&ctx, Tokens::get().panel, crate::frame::Side::Left)
+                        .inner_margin(Tokens::get().space_4);
+                    container
+                        .show_frame(ui, frame, rect, |ui| {
+                            ui.set_min_size((rect.size() - frame.total_margin().sum()).max(egui::Vec2::ZERO));
+                            ui.set_max_size((rect.size() - frame.total_margin().sum()).max(egui::Vec2::ZERO));
+                            super::scope(ui, add)
+                        })
+                        .inner
+                }),
+        )
     }
 
     /// Bounded floating workspace card. The shared grip chooses a side; the inner resize
@@ -617,129 +777,195 @@ impl<'a> Panel<'a> {
         let display_width = if options.compact {
             minimum
         } else {
-            *width = if width.is_finite() { width.clamp(minimum, maximum) } else { t.form_card_width.min(maximum) };
+            *width = if width.is_finite() {
+                width.clamp(minimum, maximum)
+            } else {
+                t.form_card_width.min(maximum)
+            };
             *width
         };
         let left = side == "left";
         let rect = egui::Rect::from_min_size(
-            egui::pos2(if left { bounds.left() } else { bounds.right() - display_width }, bounds.top()),
+            egui::pos2(
+                if left {
+                    bounds.left()
+                } else {
+                    bounds.right() - display_width
+                },
+                bounds.top(),
+            ),
             vec2(display_width, bounds.height()),
         );
         let ctx = ui.ctx().clone();
         let mut move_side = None;
-        let response = container.area(egui::Id::unique(options.id)).fixed_pos(rect.min).movable(false).show(&ctx, |ui| {
-            let frame = container
-                .frame(
-                    &ctx,
-                    if options.editor { t.dialog_body } else { t.panel },
-                    if left { crate::frame::Side::Left } else { crate::frame::Side::Right },
-                )
-                .inner_margin(0.0);
-            let content = container.show_frame(ui, frame, bounds, |ui| {
-                let size = (rect.size() - frame.total_margin().sum()).max(egui::Vec2::ZERO);
-                // Allocate the bounded host once; overflowing controls scroll/clip inside a child,
-                // so a short window cannot grow a floating dock over the top bar or bottom strip.
-                let (body, _) = ui.allocate_exact_size(size, egui::Sense::hover());
-                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(body).id_salt("workspace_body"));
-                let ui = &mut child;
-                if !options.enabled {
-                    ui.disable();
-                }
-                ui.set_clip_rect(ui.clip_rect().intersect(body));
-                ui.set_width(size.x);
-                ui.set_max_height(size.y);
-                if options.fill_height {
-                    ui.set_min_height(size.y);
-                }
-                // Use the same fixed-height header as Panel/Window. Workspace cards are
-                // persistent; their navigation lives in the separately padded body.
-                ui.spacing_mut().item_spacing.y = 0.0;
-                let band = egui::Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), header_height()));
-                let grip_rect = if tree { egui::Rect::from_min_size(band.min, vec2(t.space_24 * 2.0 + t.space_8, band.height())) } else { band };
-                let grip = ui
-                    .interact(grip_rect, ui.scope_id().with("workspace_grip"), egui::Sense::click_and_drag())
-                    .on_hover_cursor(egui::CursorIcon::Grab);
-                solidcraft_ui_registry::publish_target(&format!("{}:grip", options.id), grip.rect);
-                let (target, label) = if left { ("right", "Move to right side") } else { ("left", "Move to left side") };
-                let mut item = super::Item::action(options.move_command, label, "");
-                item.aliases.push(format!("{}:move_side", options.id));
-                if super::Menu::context_items(&grip, &[item]).is_some() {
-                    move_side = Some(target);
-                }
-                header(ui, &options);
-                solidcraft_ui_registry::publish_rect(&format!("{}:header", options.id), band);
-                if grip.dragged() {
-                    let frame_nr = ui.ctx().cumulative_frame_nr();
-                    ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("sc_dock_drag_frame"), frame_nr));
-                    ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
-                }
-                if grip.drag_stopped()
-                    && let Some(at) = ui.ctx().pointer_latest_pos()
-                {
-                    *side = if at.x < options.bounds.center().x { "left" } else { "right" }.into();
-                    ui.ctx().request_repaint();
-                }
-                egui::Frame::NONE
-                    .inner_margin(if tree {
-                        egui::Margin::symmetric(0, t.space_4 as i8)
-                    } else if options.editor {
-                        egui::Margin { left: t.space_12 as i8, right: t.space_12 as i8, top: t.space_10 as i8, bottom: 0 }
+        let response = container
+            .area(egui::Id::unique(options.id))
+            .fixed_pos(rect.min)
+            .movable(false)
+            .show(&ctx, |ui| {
+                let frame = container
+                    .frame(
+                        &ctx,
+                        if options.editor { t.dialog_body } else { t.panel },
+                        if left {
+                            crate::frame::Side::Left
+                        } else {
+                            crate::frame::Side::Right
+                        },
+                    )
+                    .inner_margin(0.0);
+                let content = container.show_frame(ui, frame, bounds, |ui| {
+                    let size = (rect.size() - frame.total_margin().sum()).max(egui::Vec2::ZERO);
+                    // Allocate the bounded host once; overflowing controls scroll/clip inside a child,
+                    // so a short window cannot grow a floating dock over the top bar or bottom strip.
+                    let (body, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+                    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(body).id_salt("workspace_body"));
+                    let ui = &mut child;
+                    if !options.enabled {
+                        ui.disable();
+                    }
+                    ui.set_clip_rect(ui.clip_rect().intersect(body));
+                    ui.set_width(size.x);
+                    ui.set_max_height(size.y);
+                    if options.fill_height {
+                        ui.set_min_height(size.y);
+                    }
+                    // Use the same fixed-height header as Panel/Window. Workspace cards are
+                    // persistent; their navigation lives in the separately padded body.
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    let band = egui::Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), header_height()));
+                    let grip_rect = if tree {
+                        egui::Rect::from_min_size(band.min, vec2(t.space_24 * 2.0 + t.space_8, band.height()))
                     } else {
-                        egui::Margin::same(if options.icon.is_empty() { t.space_10 } else { t.space_12 } as i8)
-                    })
-                    .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = t.form_gap_y;
-                        if tree {
-                            ui.spacing_mut().item_spacing.y = 0.0;
+                        band
+                    };
+                    let grip = ui
+                        .interact(
+                            grip_rect,
+                            ui.scope_id().with("workspace_grip"),
+                            egui::Sense::click_and_drag(),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::Grab);
+                    solidcraft_ui_registry::publish_target(&format!("{}:grip", options.id), grip.rect);
+                    let (target, label) = if left {
+                        ("right", "Move to right side")
+                    } else {
+                        ("left", "Move to left side")
+                    };
+                    let mut item = super::Item::action(options.move_command, label, "");
+                    item.aliases.push(format!("{}:move_side", options.id));
+                    if super::Menu::context_items(&grip, &[item]).is_some() {
+                        move_side = Some(target);
+                    }
+                    header(ui, &options);
+                    solidcraft_ui_registry::publish_rect(&format!("{}:header", options.id), band);
+                    if grip.dragged() {
+                        let frame_nr = ui.ctx().cumulative_frame_nr();
+                        ui.ctx()
+                            .data_mut(|d| d.insert_temp(egui::Id::unique("sc_dock_drag_frame"), frame_nr));
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                    }
+                    if grip.drag_stopped()
+                        && let Some(at) = ui.ctx().pointer_latest_pos()
+                    {
+                        *side = if at.x < options.bounds.center().x {
+                            "left"
+                        } else {
+                            "right"
                         }
-                        super::scope(ui, |ui| {
-                            if options.editor {
-                                ui.spacing_mut().item_spacing.y = t.space_8;
+                        .into();
+                        ui.ctx().request_repaint();
+                    }
+                    egui::Frame::NONE
+                        .inner_margin(if tree {
+                            egui::Margin::symmetric(0, t.space_4 as i8)
+                        } else if options.editor {
+                            egui::Margin {
+                                left: t.space_12 as i8,
+                                right: t.space_12 as i8,
+                                top: t.space_10 as i8,
+                                bottom: 0,
                             }
-                            add(ui)
+                        } else {
+                            egui::Margin::same(if options.icon.is_empty() {
+                                t.space_10
+                            } else {
+                                t.space_12
+                            } as i8)
                         })
-                    })
-                    .inner
-            });
-            let card = content.response.rect;
-            let rail = egui::Rect::from_x_y_ranges(
-                if left { card.right() - t.space_6..=card.right() } else { card.left()..=card.left() + t.space_6 },
-                card.y_range(),
-            );
-            let resize =
-                ui.interact(rail, ui.scope_id().with("workspace_resize"), egui::Sense::DRAG).on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
-            solidcraft_ui_registry::publish_target(&format!("{}:resize", options.id), rail);
-            if resize.dragged() && !options.compact {
-                let delta = ui.input(|i| i.pointer.delta().x) * if left { 1.0 } else { -1.0 };
-                if delta.is_finite() {
-                    *width = (*width + delta).clamp(minimum, maximum);
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = t.form_gap_y;
+                            if tree {
+                                ui.spacing_mut().item_spacing.y = 0.0;
+                            }
+                            super::scope(ui, |ui| {
+                                if options.editor {
+                                    ui.spacing_mut().item_spacing.y = t.space_8;
+                                }
+                                add(ui)
+                            })
+                        })
+                        .inner
+                });
+                let card = content.response.rect;
+                let rail = egui::Rect::from_x_y_ranges(
+                    if left {
+                        card.right() - t.space_6..=card.right()
+                    } else {
+                        card.left()..=card.left() + t.space_6
+                    },
+                    card.y_range(),
+                );
+                let resize = ui
+                    .interact(rail, ui.scope_id().with("workspace_resize"), egui::Sense::DRAG)
+                    .on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
+                solidcraft_ui_registry::publish_target(&format!("{}:resize", options.id), rail);
+                if resize.dragged() && !options.compact {
+                    let delta = ui.input(|i| i.pointer.delta().x) * if left { 1.0 } else { -1.0 };
+                    if delta.is_finite() {
+                        *width = (*width + delta).clamp(minimum, maximum);
+                    }
                 }
-            }
-            (content.inner, move_side)
-        });
+                (content.inner, move_side)
+            });
         Some(response)
     }
 
     /// Shared floating card surface for panels, windows and modal confirmations.
     pub(super) fn card_frame(ctx: &egui::Context) -> egui::Frame {
         let t = Tokens::get();
-        super::Container::new(ctx, super::Surface::Window).frame(ctx, t.dialog_body, crate::frame::Side::Right).inner_margin(0.0)
+        super::Container::new(ctx, super::Surface::Window)
+            .frame(ctx, t.dialog_body, crate::frame::Side::Right)
+            .inner_margin(0.0)
     }
 
     /// Feature surface; shared container policy supplies the border and shadow.
     pub fn feature_frame(ctx: &egui::Context, layout: super::LayoutMode, side: crate::frame::Side) -> egui::Frame {
-        super::Container::for_layout(layout, super::Surface::Feature).frame(ctx, Tokens::get().dialog_body, side).inner_margin(0.0)
+        super::Container::for_layout(layout, super::Surface::Feature)
+            .frame(ctx, Tokens::get().dialog_body, side)
+            .inner_margin(0.0)
     }
 
     /// Sketch palette uses the same layout policy as every other workspace panel.
     pub fn palette_frame(ctx: &egui::Context, layout: super::LayoutMode) -> egui::Frame {
         let t = Tokens::get();
         super::Container::for_layout(layout, super::Surface::Palette)
-            .frame(ctx, t.panel.gamma_multiply(t.sketch_palette_alpha), crate::frame::Side::Right)
+            .frame(
+                ctx,
+                t.panel.gamma_multiply(t.sketch_palette_alpha),
+                crate::frame::Side::Right,
+            )
             .inner_margin(0.0)
     }
 
-    pub fn new(title: &'a str, id: egui::Id, anchor: egui::Pos2, viewport: egui::Rect, side: crate::frame::Side, frame: egui::Frame) -> Self {
+    pub fn new(
+        title: &'a str,
+        id: egui::Id,
+        anchor: egui::Pos2,
+        viewport: egui::Rect,
+        side: crate::frame::Side,
+        frame: egui::Frame,
+    ) -> Self {
         Self {
             title,
             id,
@@ -829,7 +1055,9 @@ impl<'a> Panel<'a> {
     /// part of its body that scrolled out of sight. A card placed by its bottom edge is placed for
     /// its whole height.
     pub fn wanted_height(ctx: &egui::Context, id: egui::Id) -> f32 {
-        ctx.data(|d| d.get_temp::<f32>(id.with("body_wants"))).filter(|h| h.is_finite()).unwrap_or(0.0)
+        ctx.data(|d| d.get_temp::<f32>(id.with("body_wants")))
+            .filter(|h| h.is_finite())
+            .unwrap_or(0.0)
     }
 
     /// The scrolling body's height on the last frame, for a card the user resizes.
@@ -857,8 +1085,14 @@ impl<'a> Panel<'a> {
             crate::frame::Side::Left => within(self.anchor.x, viewport.left(), viewport.right() - width),
         };
         let t = Tokens::get();
-        let chrome = t.form_header_height + t.form_footer_height + t.form_gap_y * 2.0 + self.frame.total_margin().sum().y + gap;
-        egui::pos2(x, self.anchor.y.clamp(viewport.top(), (viewport.bottom() - chrome).max(viewport.top())))
+        let chrome =
+            t.form_header_height + t.form_footer_height + t.form_gap_y * 2.0 + self.frame.total_margin().sum().y + gap;
+        egui::pos2(
+            x,
+            self.anchor
+                .y
+                .clamp(viewport.top(), (viewport.bottom() - chrome).max(viewport.top())),
+        )
     }
 
     /// One positioned frame supplies both the outer surface and its footer corners.
@@ -869,7 +1103,9 @@ impl<'a> Panel<'a> {
             crate::frame::Side::Left => anchor.x + self.width.min(self.viewport.width().max(0.0)),
         };
         let container = super::Container::new(ctx, super::Surface::Feature);
-        self.joined.map_or(container, |edges| container.joined(edges)).tool_frame(self.frame, right >= self.viewport.right() - 0.5)
+        self.joined
+            .map_or(container, |edges| container.joined(edges))
+            .tool_frame(self.frame, right >= self.viewport.right() - 0.5)
     }
 
     pub fn window(&self, ctx: &egui::Context) -> super::container::FeatureWindow<'a> {
@@ -964,7 +1200,14 @@ impl<'a> Panel<'a> {
         collapsed: Option<&mut bool>,
         body: impl FnOnce(&mut Ui) -> ComputeStatus,
     ) -> (bool, super::Action) {
-        self.feature_contents(ui, heading, disabled, valid, collapsed, (body, None::<fn(&mut Ui)>, None::<(f32, fn(&mut Ui))>))
+        self.feature_contents(
+            ui,
+            heading,
+            disabled,
+            valid,
+            collapsed,
+            (body, None::<fn(&mut Ui)>, None::<(f32, fn(&mut Ui))>),
+        )
     }
 
     /// Feature card with an explicit left footer control. Keeps the bottom action row together
@@ -978,7 +1221,14 @@ impl<'a> Panel<'a> {
         body: impl FnOnce(&mut Ui) -> ComputeStatus,
         left: impl FnOnce(&mut Ui),
     ) -> (bool, super::Action) {
-        self.feature_contents(ui, heading, disabled, valid, None, (body, Some(left), None::<(f32, fn(&mut Ui))>))
+        self.feature_contents(
+            ui,
+            heading,
+            disabled,
+            valid,
+            None,
+            (body, Some(left), None::<(f32, fn(&mut Ui))>),
+        )
     }
 
     /// Standard feature chrome with a fixed-height diagram between the scrolling form and actions.
@@ -990,7 +1240,14 @@ impl<'a> Panel<'a> {
         body: impl FnOnce(&mut Ui) -> ComputeStatus,
         diagram: (f32, impl FnOnce(&mut Ui)),
     ) -> (bool, super::Action) {
-        self.feature_contents(ui, heading, state.0, state.1, None, (body, None::<fn(&mut Ui)>, Some(diagram)))
+        self.feature_contents(
+            ui,
+            heading,
+            state.0,
+            state.1,
+            None,
+            (body, None::<fn(&mut Ui)>, Some(diagram)),
+        )
     }
 
     fn feature_contents(
@@ -1000,7 +1257,11 @@ impl<'a> Panel<'a> {
         disabled: bool,
         valid: bool,
         mut collapsed: Option<&mut bool>,
-        contents: (impl FnOnce(&mut Ui) -> ComputeStatus, Option<impl FnOnce(&mut Ui)>, Option<(f32, impl FnOnce(&mut Ui))>),
+        contents: (
+            impl FnOnce(&mut Ui) -> ComputeStatus,
+            Option<impl FnOnce(&mut Ui)>,
+            Option<(f32, impl FnOnce(&mut Ui))>,
+        ),
     ) -> (bool, super::Action) {
         let (body, left, diagram) = contents;
         let pinned = diagram.is_some();
@@ -1011,11 +1272,24 @@ impl<'a> Panel<'a> {
             if heading.drag_key.is_empty() {
                 solidcraft_ui_registry::publish_handle("dialog:title", band.center());
             } else {
-                crate::frame::drag_dock(ui, band, heading.drag_key, heading.moved, self.bounded_anchor(ui.ctx()) - heading.docked);
+                crate::frame::drag_dock(
+                    ui,
+                    band,
+                    heading.drag_key,
+                    heading.moved,
+                    self.bounded_anchor(ui.ctx()) - heading.docked,
+                );
             }
             let mut close = false;
             let top = if !pinned && left.is_none() && DialogButtons::current(ui.ctx()) == DialogButtons::Top {
-                Some(TopHeader::new(ui, self.ok, heading.apply_label, self.cancel, collapsed.as_deref_mut(), &mut close))
+                Some(TopHeader::new(
+                    ui,
+                    self.ok,
+                    heading.apply_label,
+                    self.cancel,
+                    collapsed.as_deref_mut(),
+                    &mut close,
+                ))
             } else {
                 if let Some(collapsed) = collapsed.as_deref_mut() {
                     collapsible_header(ui, heading.icon, heading.title, collapsed, || close = true);
@@ -1050,21 +1324,31 @@ impl<'a> Panel<'a> {
             let footer_height = if top.is_some() { 0.0 } else { t.form_footer_height };
             let diagram_height = diagram.as_ref().map_or(0.0, |(height, _)| *height);
             let gaps = if pinned { 2.0 } else { 1.0 };
-            let fields_height = (bottom - ui.cursor().top() - footer_height - diagram_height - gaps * ui.spacing().item_spacing.y).max(0.0);
+            let fields_height =
+                (bottom - ui.cursor().top() - footer_height - diagram_height - gaps * ui.spacing().item_spacing.y)
+                    .max(0.0);
             let fields_height = match self.body_height {
                 Some(height) => fields_height.min(height),
-                None => self.body_rows.map_or(fields_height, |rows| fields_height.min(rows * t.control_height + t.space_12 * 2.0)),
+                None => self.body_rows.map_or(fields_height, |rows| {
+                    fields_height.min(rows * t.control_height + t.space_12 * 2.0)
+                }),
             };
             let fields_rect = egui::Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), fields_height));
             let state = if collapsed.as_deref().copied().unwrap_or(false) {
                 solidcraft_ui_registry::publish_count("dialog:body:content_height", 0.0);
-                ui.ctx().data_mut(|d| d.insert_temp(self.id.with("body_wants"), 0.0_f32));
-                ComputeStatus { text: None, busy: disabled, applying: disabled }
+                ui.ctx()
+                    .data_mut(|d| d.insert_temp(self.id.with("body_wants"), 0.0_f32));
+                ComputeStatus {
+                    text: None,
+                    busy: disabled,
+                    applying: disabled,
+                }
             } else {
                 ui.scope_builder(egui::UiBuilder::new().max_rect(fields_rect), |ui| {
                     if self.reset_scroll {
                         // Clear persisted offset, animation and momentum once per opening.
-                        egui::scroll_area::State::default().store(ui.ctx(), ui.make_persistent_id(egui::IdSalt::new("feature_fields")));
+                        egui::scroll_area::State::default()
+                            .store(ui.ctx(), ui.make_persistent_id(egui::IdSalt::new("feature_fields")));
                     }
                     let scroll = egui::ScrollArea::vertical()
                         .id_salt("feature_fields")
@@ -1087,17 +1371,25 @@ impl<'a> Panel<'a> {
                         });
                     // egui's `inner_rect` is the room the body may take; a body that shrinks to
                     // short content is shown at its content's height (#23917).
-                    let shown =
-                        if self.body_height.is_none() { scroll.inner_rect.height().min(scroll.content_size.y) } else { scroll.inner_rect.height() };
+                    let shown = if self.body_height.is_none() {
+                        scroll.inner_rect.height().min(scroll.content_size.y)
+                    } else {
+                        scroll.inner_rect.height()
+                    };
                     ui.ctx().data_mut(|d| {
                         d.insert_temp(self.id.with("body_height"), shown);
                         // Only what the room cut off: a body held to a set height or row count
                         // hides the rest by design.
                         let cap = match self.body_height {
                             Some(height) => height,
-                            None => self.body_rows.map_or(f32::INFINITY, |rows| rows * t.control_height + t.space_12 * 2.0),
+                            None => self
+                                .body_rows
+                                .map_or(f32::INFINITY, |rows| rows * t.control_height + t.space_12 * 2.0),
                         };
-                        d.insert_temp(self.id.with("body_wants"), (scroll.content_size.y.min(cap) - shown).max(0.0));
+                        d.insert_temp(
+                            self.id.with("body_wants"),
+                            (scroll.content_size.y.min(cap) - shown).max(0.0),
+                        );
                         let scrolls = scroll.content_size.y > scroll.inner_rect.height() + 0.5;
                         d.insert_temp(self.id.with("body_scrollbar"), scrolls.then_some(scroll.inner_rect));
                     });
@@ -1107,7 +1399,13 @@ impl<'a> Panel<'a> {
                     let (view, offset) = (scroll.inner_rect, scroll.state.clamped_offset().y);
                     let band = t.space_24.min(view.height() / 2.0);
                     let edges = [
-                        (offset > 0.5, view.top(), view.top() + band, self.frame.fill, egui::Color32::TRANSPARENT),
+                        (
+                            offset > 0.5,
+                            view.top(),
+                            view.top() + band,
+                            self.frame.fill,
+                            egui::Color32::TRANSPARENT,
+                        ),
                         (
                             offset + view.height() < scroll.content_size.y - 0.5,
                             view.bottom() - band,
@@ -1128,8 +1426,14 @@ impl<'a> Panel<'a> {
                             ui.painter().add(mesh);
                         }
                     }
-                    solidcraft_ui_registry::publish_count("dialog:body:content_height", f64::from(scroll.content_size.y));
-                    solidcraft_ui_registry::publish_count("dialog:body:scroll_y", f64::from(scroll.state.clamped_offset().y));
+                    solidcraft_ui_registry::publish_count(
+                        "dialog:body:content_height",
+                        f64::from(scroll.content_size.y),
+                    );
+                    solidcraft_ui_registry::publish_count(
+                        "dialog:body:scroll_y",
+                        f64::from(scroll.state.clamped_offset().y),
+                    );
                     solidcraft_ui_registry::publish_rect("dialog:body:viewport", scroll.inner_rect);
                     scroll.inner
                 })
@@ -1164,11 +1468,16 @@ impl<'a> Panel<'a> {
                         left(ui);
                     }
                     if state.busy {
-                        let (rect, _) = ui.allocate_exact_size(vec2(t.space_16, ui.available_height()), egui::Sense::hover());
+                        let (rect, _) =
+                            ui.allocate_exact_size(vec2(t.space_16, ui.available_height()), egui::Sense::hover());
                         egui::Spinner::new().size(t.space_14).paint_at(ui, rect);
                         solidcraft_ui_registry::publish_rect("dialog:footer:spinner", rect);
-                        let status = state.text.as_deref().unwrap_or_else(|| solidcraft_ui_text::tr_label("Updating the preview"));
-                        ui.interact(rect, ui.scope_id().with("compute_status"), egui::Sense::hover()).backing_on_hover_text(status);
+                        let status = state
+                            .text
+                            .as_deref()
+                            .unwrap_or_else(|| solidcraft_ui_text::tr_label("Updating the preview"));
+                        ui.interact(rect, ui.scope_id().with("compute_status"), egui::Sense::hover())
+                            .backing_on_hover_text(status);
                         ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
                     }
                 },
@@ -1201,7 +1510,9 @@ impl<'a> Panel<'a> {
                 let footer_height = if at_top { 0.0 } else { t.form_footer_height };
                 let body_height = (bottom - ui.cursor().top() - footer_height).max(0.0);
                 let mut body = |ui: &mut Ui| {
-                    egui::Frame::NONE.inner_margin(egui::Margin::symmetric(t.space_10 as i8, t.space_4 as i8)).show(ui, |ui| add(ui, Part::Body));
+                    egui::Frame::NONE
+                        .inner_margin(egui::Margin::symmetric(t.space_10 as i8, t.space_4 as i8))
+                        .show(ui, |ui| add(ui, Part::Body));
                 };
                 if short {
                     body(ui);
@@ -1358,8 +1669,12 @@ impl<'a> Window<'a> {
 
     /// Content inset for a page-based window, independent of its navigation rail.
     pub fn page_padding(mut self, padding: egui::Margin) -> Self {
-        self.page_padding =
-            egui::Margin { left: padding.left.max(0), right: padding.right.max(0), top: padding.top.max(0), bottom: padding.bottom.max(0) };
+        self.page_padding = egui::Margin {
+            left: padding.left.max(0),
+            right: padding.right.max(0),
+            top: padding.top.max(0),
+            bottom: padding.bottom.max(0),
+        };
         self
     }
 
@@ -1410,13 +1725,26 @@ impl<'a> Window<'a> {
         self.surface(ctx, false, |ui| self.content(ui, valid, body, left))
     }
 
-    pub fn content(&self, ui: &mut Ui, valid: bool, body: impl FnOnce(&mut Ui), left: impl FnOnce(&mut Ui)) -> (bool, super::Action) {
+    pub fn content(
+        &self,
+        ui: &mut Ui,
+        valid: bool,
+        body: impl FnOnce(&mut Ui),
+        left: impl FnOnce(&mut Ui),
+    ) -> (bool, super::Action) {
         super::scope(ui, |ui| {
             let t = Tokens::get();
             ui.spacing_mut().item_spacing.y = 0.0;
             let mut close = false;
             if !self.page_header_in_titlebar {
-                header_impl(ui, (self.icon, self.page_chrome.then_some(t.form_primary)), self.title, None, self.closeable, || close = true);
+                header_impl(
+                    ui,
+                    (self.icon, self.page_chrome.then_some(t.form_primary)),
+                    self.title,
+                    None,
+                    self.closeable,
+                    || close = true,
+                );
             }
             let stacked_height = if self.wrap_actions && !self.left_slot {
                 super::actions::stacked_footer_height(ui, self.ok, self.cancel, self.apply, valid)
@@ -1424,28 +1752,36 @@ impl<'a> Window<'a> {
                 None
             };
             let footer_height = stacked_height.unwrap_or(t.form_footer_height);
-            egui::Frame::NONE.inner_margin(if self.body_padding { t.space_12 } else { 0.0 }).show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = t.form_gap_y;
-                if self.body_padding {
-                    let height = (dimension(ui.ctx().content_rect().height()) - t.form_header_height - footer_height - t.space_24 * 2.0).max(0.0);
-                    // Offer the body all the room the screen leaves, not just the height the card
-                    // had last frame: a card first laid out on a tiny page (a browser canvas not
-                    // sized yet) would otherwise keep a body of no height, its buttons hidden (#9472).
-                    egui::ScrollArea::vertical()
-                        .id_salt("window_body")
-                        .max_height(height)
-                        .min_scrolled_height(height)
-                        .auto_shrink([false, true])
-                        .show(ui, body);
-                } else {
-                    body(ui);
-                }
-            });
+            egui::Frame::NONE
+                .inner_margin(if self.body_padding { t.space_12 } else { 0.0 })
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = t.form_gap_y;
+                    if self.body_padding {
+                        let height = (dimension(ui.ctx().content_rect().height())
+                            - t.form_header_height
+                            - footer_height
+                            - t.space_24 * 2.0)
+                            .max(0.0);
+                        // Offer the body all the room the screen leaves, not just the height the card
+                        // had last frame: a card first laid out on a tiny page (a browser canvas not
+                        // sized yet) would otherwise keep a body of no height, its buttons hidden (#9472).
+                        egui::ScrollArea::vertical()
+                            .id_salt("window_body")
+                            .max_height(height)
+                            .min_scrolled_height(height)
+                            .auto_shrink([false, true])
+                            .show(ui, body);
+                    } else {
+                        body(ui);
+                    }
+                });
             if !self.enter_submits {
-                ui.ctx().input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+                ui.ctx()
+                    .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
             }
             if !self.escape_closes {
-                ui.ctx().input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+                ui.ctx()
+                    .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
             }
             let action = if self.ok.is_empty() && self.cancel.is_empty() && self.apply.is_none() && !self.left_slot {
                 super::Action::None
@@ -1455,7 +1791,11 @@ impl<'a> Window<'a> {
                     self.ok,
                     self.cancel,
                     valid,
-                    super::Footer { apply: self.apply, nothing_to_apply: self.nothing_to_apply, ..Default::default() },
+                    super::Footer {
+                        apply: self.apply,
+                        nothing_to_apply: self.nothing_to_apply,
+                        ..Default::default()
+                    },
                     stacked_height,
                     left,
                 )
@@ -1525,7 +1865,16 @@ impl<'a> Window<'a> {
             // stay hidden until the fold expands the window again.
             self.actions("", "", None).show(ctx, true, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
-                header_actions(ui, (icon, Some(Tokens::get().form_primary)), title, fold, closeable, || header_closed.set(true), None, false);
+                header_actions(
+                    ui,
+                    (icon, Some(Tokens::get().form_primary)),
+                    title,
+                    fold,
+                    closeable,
+                    || header_closed.set(true),
+                    None,
+                    false,
+                );
             })
         } else {
             self.show_with_left(
@@ -1550,7 +1899,17 @@ impl<'a> Window<'a> {
                             true,
                         );
                     }
-                    page_list_sized(ui, selected, pages, state, rows, padding, if in_titlebar { None } else { header }, hooks, header.is_some());
+                    page_list_sized(
+                        ui,
+                        selected,
+                        pages,
+                        state,
+                        rows,
+                        padding,
+                        if in_titlebar { None } else { header },
+                        hooks,
+                        header.is_some(),
+                    );
                 },
                 left,
             )
@@ -1569,14 +1928,22 @@ impl<'a> Window<'a> {
     }
 
     /// The same bounded card frame, either movable or an input-blocking modal.
-    pub(super) fn surface(&self, ctx: &egui::Context, modal: bool, add: impl FnOnce(&mut Ui) -> (bool, super::Action)) -> (bool, super::Action) {
+    pub(super) fn surface(
+        &self,
+        ctx: &egui::Context,
+        modal: bool,
+        add: impl FnOnce(&mut Ui) -> (bool, super::Action),
+    ) -> (bool, super::Action) {
         let frame = if self.page_chrome {
             // A system window covers what is behind it, like every other window (#9078).
-            super::navigation_popup_frame().inner_margin(0).fill(Tokens::get().dialog_body)
+            super::navigation_popup_frame()
+                .inner_margin(0)
+                .fill(Tokens::get().dialog_body)
         } else {
             Panel::card_frame(ctx)
         };
-        let inner_width = (self.width.min(dimension(ctx.content_rect().width())) - frame.total_margin().sum().x).max(0.0);
+        let inner_width =
+            (self.width.min(dimension(ctx.content_rect().width())) - frame.total_margin().sum().x).max(0.0);
         if modal {
             let shown = super::Container::new(ctx, super::Surface::Window)
                 .modal(self.id)
@@ -1607,14 +1974,20 @@ impl<'a> Window<'a> {
         let window = match (self.anchor, self.placed) {
             (Some((align, offset)), _) => window.anchor(align, offset),
             (None, Some((pivot, pos))) => window.pivot(pivot).default_pos(pos),
-            (None, None) => window.pivot(egui::Align2::CENTER_CENTER).default_pos(ctx.content_rect().center() - vec2(0.0, row_height() * 2.5)),
+            (None, None) => window
+                .pivot(egui::Align2::CENTER_CENTER)
+                .default_pos(ctx.content_rect().center() - vec2(0.0, row_height() * 2.5)),
         };
         // egui remembers a Window's position as its pivot point, and the opening placement
         // centres that pivot, so the frame after a size change — the title bar's fold — would
         // slide the card to keep the old centre: the folded bar jumps to the middle of where
         // the window was. The card lays out from the top-left it already had, so re-anchor the
         // remembered pivot to that corner, the way a LEFT_TOP-pivoted window behaves.
-        let before = if self.anchor.is_none() { egui::containers::AreaState::load(ctx, self.id) } else { None };
+        let before = if self.anchor.is_none() {
+            egui::containers::AreaState::load(ctx, self.id)
+        } else {
+            None
+        };
         let shown = super::container::FeatureWindow::new(window, self.id, frame).show(ctx, |ui| {
             let result = add(ui);
             super::Container::finish_content(ui, frame);
@@ -1626,7 +1999,11 @@ impl<'a> Window<'a> {
                 // `Area::end` re-derived the response around the old centre with the new size;
                 // the card itself drew from the top-left it had, and that is the corner to keep.
                 let rect = shown.response.rect;
-                let top_left = if before.size == Some(rect.size()) { rect.min } else { before.left_top_pos() };
+                let top_left = if before.size == Some(rect.size()) {
+                    rect.min
+                } else {
+                    before.left_top_pos()
+                };
                 if let Some(mut state) = egui::containers::AreaState::load(ctx, self.id) {
                     state.set_left_top_pos(top_left);
                     let layer = shown.response.layer_id;
@@ -1659,7 +2036,17 @@ pub struct PageListHooks<'a, S> {
 
 #[cfg(any(test, feature = "test-support"))]
 pub fn page_list<S>(ui: &mut Ui, selected: &mut usize, pages: &[WindowPage<'_, S>], state: &mut S) {
-    page_list_sized(ui, selected, pages, state, 16.0, egui::Margin::same(Tokens::get().space_16 as i8), None, None, false);
+    page_list_sized(
+        ui,
+        selected,
+        pages,
+        state,
+        16.0,
+        egui::Margin::same(Tokens::get().space_16 as i8),
+        None,
+        None,
+        false,
+    );
 }
 
 fn page_list_sized<S>(
@@ -1678,19 +2065,37 @@ fn page_list_sized<S>(
     let t = Tokens::get();
     // The search strip, the gap under it, and the following item spacing sit above the page.
     // They must not eat the rows the page already had, or the graphics checkboxes fall out of view.
-    let header_band = if header.is_some() { t.control_height + t.form_gap_y + t.space_8 } else { 0.0 };
+    let header_band = if header.is_some() {
+        t.control_height + t.form_gap_y + t.space_8
+    } else {
+        0.0
+    };
     // The window grows to show its whole page list when the screen has room, so opening a page low
     // in the list never scrolls the ones at the top out of reach. Each row and group heading is as
     // the list below allocates it, with the item gap after it.
     let list_needs = pages
         .iter()
-        .map(|page| t.control_height + t.space_4 + t.space_2 + if page.group.is_some() { t.space_8 + t.space_24 + t.space_2 } else { 0.0 })
+        .map(|page| {
+            t.control_height
+                + t.space_4
+                + t.space_2
+                + if page.group.is_some() {
+                    t.space_8 + t.space_24 + t.space_2
+                } else {
+                    0.0
+                }
+        })
         .sum::<f32>()
         + t.space_6
-        + if sidebar_footer.is_some() { t.space_10 } else { t.space_6 }
+        + if sidebar_footer.is_some() {
+            t.space_10
+        } else {
+            t.space_6
+        }
         + sidebar_footer.map_or(0.0, |(height, _)| dimension(height));
-    let height = (dimension(ui.ctx().content_rect().height()) - t.form_header_height - t.form_footer_height - t.space_24 * 3.0)
-        .clamp(0.0, (t.control_height * rows + header_band).max(list_needs));
+    let height =
+        (dimension(ui.ctx().content_rect().height()) - t.form_header_height - t.form_footer_height - t.space_24 * 3.0)
+            .clamp(0.0, (t.control_height * rows + header_band).max(list_needs));
     let (body, _) = ui.allocate_exact_size(vec2(dimension(ui.available_width()), height), egui::Sense::hover());
     let width = if body.width() + 2.0 * super::NAV_BORDER < WINDOW_PAGES_NARROW_AT {
         WINDOW_PAGES_NARROW_WIDTH
@@ -1704,12 +2109,18 @@ fn page_list_sized<S>(
     solidcraft_ui_registry::publish_rect("dialog:pages", nav);
     *selected = (*selected).min(pages.len().saturating_sub(1));
     let nav_inner = if sidebar_footer.is_some() {
-        egui::Rect::from_min_max(nav.min + vec2(t.space_8, t.space_6), nav.max - vec2(t.space_8, t.space_10))
+        egui::Rect::from_min_max(
+            nav.min + vec2(t.space_8, t.space_6),
+            nav.max - vec2(t.space_8, t.space_10),
+        )
     } else {
         nav.shrink2(vec2(t.space_8, t.space_6))
     };
     let footer_height = sidebar_footer.map_or(0.0, |(height, _)| dimension(height).min(nav_inner.height()));
-    let list = egui::Rect::from_min_max(nav_inner.min, egui::pos2(nav_inner.right(), nav_inner.bottom() - footer_height));
+    let list = egui::Rect::from_min_max(
+        nav_inner.min,
+        egui::pos2(nav_inner.right(), nav_inner.bottom() - footer_height),
+    );
     ui.scope_builder(egui::UiBuilder::new().max_rect(list), |ui| {
         ui.set_clip_rect(ui.clip_rect().intersect(nav));
         ui.spacing_mut().item_spacing.y = t.space_2;
@@ -1719,62 +2130,86 @@ fn page_list_sized<S>(
             data.insert_temp(selection_id, *selected);
             previous != Some(*selected)
         });
-        egui::ScrollArea::vertical().id_salt("window_pages").max_height(list.height()).show(ui, |ui| {
-            for (index, page) in pages.iter().enumerate() {
-                if let Some(group) = page.group {
-                    ui.add_space(t.space_8);
-                    let (rect, _) = ui.allocate_exact_size(vec2(dimension(ui.available_width()), t.space_24), egui::Sense::hover());
-                    let rect = rect.shrink2(vec2(t.space_10, 0.0));
+        egui::ScrollArea::vertical()
+            .id_salt("window_pages")
+            .max_height(list.height())
+            .show(ui, |ui| {
+                for (index, page) in pages.iter().enumerate() {
+                    if let Some(group) = page.group {
+                        ui.add_space(t.space_8);
+                        let (rect, _) = ui.allocate_exact_size(
+                            vec2(dimension(ui.available_width()), t.space_24),
+                            egui::Sense::hover(),
+                        );
+                        let rect = rect.shrink2(vec2(t.space_10, 0.0));
+                        paint_text(
+                            ui,
+                            rect,
+                            &solidcraft_ui_text::tr_by_id(group).to_uppercase(),
+                            crate::type_face::semibold(t.font_small),
+                            t.form_dim,
+                            true,
+                        );
+                    }
+                    let label = solidcraft_ui_text::tr_by_id(page.label);
+                    let (rect, response) = ui.allocate_exact_size(
+                        vec2(dimension(ui.available_width()), t.control_height + t.space_4),
+                        egui::Sense::click(),
+                    );
+                    if response.clicked() {
+                        *selected = index;
+                        if let Some(on_select) = on_select {
+                            on_select(state, index);
+                        }
+                    }
+                    let on = *selected == index;
+                    if on && changed && sidebar_footer.is_some() && !list.contains_rect(rect) {
+                        response.scroll_to_me(Some(egui::Align::Center));
+                    }
+                    if on || response.hovered() || response.has_focus() {
+                        ui.painter()
+                            .rect_filled(rect, t.control_radius, if on { t.selected_bg } else { t.hover });
+                    }
+                    // On SolidCraft 95 and CGA the primary colour is the selected fill: the selection ink reads instead.
+                    let ink = if on {
+                        super::layout::selection_ink(&t)
+                    } else {
+                        t.form_ink
+                    };
+                    let icon = egui::Rect::from_center_size(
+                        egui::pos2(rect.left() + t.space_10 + t.space_8, rect.center().y),
+                        vec2(t.space_16, t.space_16),
+                    );
+                    match page.icon {
+                        super::Icon::Kit(name) => {
+                            crate::icons::paint_ink(ui.painter(), icon, name, if on { ink } else { t.form_dim })
+                        }
+                        host => host.paint(ui.painter(), icon, 1.0),
+                    }
+                    let text_rect = egui::Rect::from_min_max(
+                        egui::pos2(icon.right() + super::NAV_ROW_GAP, rect.top()),
+                        rect.right_bottom(),
+                    );
                     paint_text(
                         ui,
-                        rect,
-                        &solidcraft_ui_text::tr_by_id(group).to_uppercase(),
-                        crate::type_face::semibold(t.font_small),
-                        t.form_dim,
-                        true,
+                        text_rect,
+                        label,
+                        if on {
+                            crate::type_face::semibold(t.font_label)
+                        } else {
+                            egui::FontId::proportional(t.font_label)
+                        },
+                        ink,
+                        false,
                     );
-                }
-                let label = solidcraft_ui_text::tr_by_id(page.label);
-                let (rect, response) =
-                    ui.allocate_exact_size(vec2(dimension(ui.available_width()), t.control_height + t.space_4), egui::Sense::click());
-                if response.clicked() {
-                    *selected = index;
-                    if let Some(on_select) = on_select {
-                        on_select(state, index);
+                    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), on, label));
+                    if response.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                     }
+                    solidcraft_ui_registry::publish_target(page.handle, rect);
+                    response.backing_on_hover_text(label);
                 }
-                let on = *selected == index;
-                if on && changed && sidebar_footer.is_some() && !list.contains_rect(rect) {
-                    response.scroll_to_me(Some(egui::Align::Center));
-                }
-                if on || response.hovered() || response.has_focus() {
-                    ui.painter().rect_filled(rect, t.control_radius, if on { t.selected_bg } else { t.hover });
-                }
-                // On SolidCraft 95 and CGA the primary colour is the selected fill: the selection ink reads instead.
-                let ink = if on { super::layout::selection_ink(&t) } else { t.form_ink };
-                let icon =
-                    egui::Rect::from_center_size(egui::pos2(rect.left() + t.space_10 + t.space_8, rect.center().y), vec2(t.space_16, t.space_16));
-                match page.icon {
-                    super::Icon::Kit(name) => crate::icons::paint_ink(ui.painter(), icon, name, if on { ink } else { t.form_dim }),
-                    host => host.paint(ui.painter(), icon, 1.0),
-                }
-                let text_rect = egui::Rect::from_min_max(egui::pos2(icon.right() + super::NAV_ROW_GAP, rect.top()), rect.right_bottom());
-                paint_text(
-                    ui,
-                    text_rect,
-                    label,
-                    if on { crate::type_face::semibold(t.font_label) } else { egui::FontId::proportional(t.font_label) },
-                    ink,
-                    false,
-                );
-                response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), on, label));
-                if response.hovered() {
-                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                }
-                solidcraft_ui_registry::publish_target(page.handle, rect);
-                response.backing_on_hover_text(label);
-            }
-        });
+            });
     });
     if let Some((_, footer)) = sidebar_footer {
         let rect = egui::Rect::from_min_max(egui::pos2(nav_inner.left(), list.bottom()), nav_inner.max);
@@ -1793,9 +2228,9 @@ fn page_list_sized<S>(
     };
     let content = content - padding;
     ui.scope_builder(
-        egui::UiBuilder::new()
-            .max_rect(content)
-            .ui_stack_info(egui::UiStackInfo::default().with_tag_value(super::preferences::PAGE_SCROLL_GUTTER, padding.right)),
+        egui::UiBuilder::new().max_rect(content).ui_stack_info(
+            egui::UiStackInfo::default().with_tag_value(super::preferences::PAGE_SCROLL_GUTTER, padding.right),
+        ),
         |ui| {
             let clip = egui::Rect::from_min_max(content.min, egui::pos2(body.right(), content.bottom()));
             ui.set_clip_rect(ui.clip_rect().intersect(clip));

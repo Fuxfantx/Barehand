@@ -285,6 +285,7 @@ fn parse_models(value: Value) -> Result<Vec<ModelEntry>, String> {
                 modalities
             },
             reasoning: has_efforts,
+            delegate_allowed: true,
         });
     }
     Ok(models)
@@ -1048,6 +1049,7 @@ mod tests {
             efforts: vec!["low".into(), "ultra".into()],
             input_modalities: vec!["text".into(), "image".into()],
             reasoning: true,
+            delegate_allowed: false,
         }];
         let added = merge_models(
             &mut saved,
@@ -1059,11 +1061,13 @@ mod tests {
                 efforts: vec!["low".into(), "high".into(), "max".into(), "persistent".into()],
                 input_modalities: vec!["text".into(), "image".into(), "audio".into()],
                 reasoning: true,
+                delegate_allowed: true,
             }],
         );
         assert_eq!(added, Merge { added: 0, updated: 1 });
         // The person's own levels survive; persistent is only appended at the end.
         assert_eq!(saved[0].efforts, ["low", "ultra", "persistent"]);
+        assert!(!saved[0].delegate_allowed);
         // A second merge does not duplicate it.
         let repeated = merge_models(
             &mut saved,
@@ -1075,6 +1079,7 @@ mod tests {
                 efforts: vec!["low".into(), "persistent".into()],
                 input_modalities: vec!["text".into()],
                 reasoning: true,
+                delegate_allowed: true,
             }],
         );
         assert_eq!(repeated, Merge::default());

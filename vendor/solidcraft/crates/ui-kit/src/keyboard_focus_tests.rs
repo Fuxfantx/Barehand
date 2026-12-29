@@ -2,10 +2,26 @@ use crate::test_support::*;
 use crate::*;
 
 fn key(key: egui::Key, shift: bool) -> Vec<egui::Event> {
-    let modifiers = if shift { egui::Modifiers::SHIFT } else { egui::Modifiers::NONE };
+    let modifiers = if shift {
+        egui::Modifiers::SHIFT
+    } else {
+        egui::Modifiers::NONE
+    };
     vec![
-        egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers },
-        egui::Event::Key { key, physical_key: None, pressed: false, repeat: false, modifiers },
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        },
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: false,
+            repeat: false,
+            modifiers,
+        },
     ]
 }
 
@@ -27,8 +43,14 @@ impl Form {
     fn new() -> Self {
         let ctx = context();
         install_keyboard_focus(&ctx);
-        let mut form =
-            Self { ctx, text: "Bracket".into(), value: "12 mm".into(), number: 40.0, cell: "width".into(), rects: [egui::Rect::NOTHING; 4] };
+        let mut form = Self {
+            ctx,
+            text: "Bracket".into(),
+            value: "12 mm".into(),
+            number: 40.0,
+            cell: "width".into(),
+            rects: [egui::Rect::NOTHING; 4],
+        };
         form.frame(Vec::new());
         form
     }
@@ -41,7 +63,13 @@ impl Form {
                 screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
                 ..Default::default()
             };
-            let (text, value, number, cell, rects) = (&mut self.text, &mut self.value, &mut self.number, &mut self.cell, &mut self.rects);
+            let (text, value, number, cell, rects) = (
+                &mut self.text,
+                &mut self.value,
+                &mut self.number,
+                &mut self.cell,
+                &mut self.rects,
+            );
             raw_frame(&self.ctx, input, |ui| {
                 ui.set_width(280.0);
                 scope(ui, |ui| {
@@ -59,14 +87,25 @@ impl Form {
 /// text box has the focus, so a word being composed is not dropped; with none focused it stays off.
 #[test]
 fn logic_alone_keeps_the_input_method_of_a_focused_text_box() {
-    let logic_alone = |ctx: &egui::Context| ctx.run_logic(&egui::RawInput::default(), install_keyboard_focus).platform_output.ime;
+    let logic_alone = |ctx: &egui::Context| {
+        ctx.run_logic(&egui::RawInput::default(), install_keyboard_focus)
+            .platform_output
+            .ime
+    };
     let mut f = Form::new();
     assert_eq!(logic_alone(&f.ctx), None, "no box focused: the input method stays off");
     f.frame(key(egui::Key::Tab, false));
-    assert!(logic_alone(&f.ctx).is_some(), "the focused text box keeps the input method on");
+    assert!(
+        logic_alone(&f.ctx).is_some(),
+        "the focused text box keeps the input method on"
+    );
     assert!(logic_alone(&f.ctx).is_some(), "and through every control request");
     f.frame(key(egui::Key::Escape, false));
-    assert_eq!(logic_alone(&f.ctx), None, "the box let go: the input method is off again");
+    assert_eq!(
+        logic_alone(&f.ctx),
+        None,
+        "the box let go: the input method is off again"
+    );
 }
 
 /// The chat composer and report description must keep both committed Japanese text and an
@@ -74,13 +113,24 @@ fn logic_alone_keeps_the_input_method_of_a_focused_text_box() {
 #[test]
 fn chat_and_report_keep_japanese_composition_across_logic_polls() {
     fn draw(ctx: &egui::Context, text: &mut String, report: bool, events: Vec<egui::Event>, focus: bool) {
-        raw_frame(ctx, egui::RawInput { events, ..Default::default() }, |ui| {
-            let id = egui::Id::unique("japanese draft");
-            let response = if report { text_area(ui, "Description", id, text, 5, 24_000) } else { assistant_input(ui, id, text, "Message") };
-            if focus {
-                response.request_focus();
-            }
-        });
+        raw_frame(
+            ctx,
+            egui::RawInput {
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                let id = egui::Id::unique("japanese draft");
+                let response = if report {
+                    text_area(ui, "Description", id, text, 5, 24_000)
+                } else {
+                    assistant_input(ui, id, text, "Message")
+                };
+                if focus {
+                    response.request_focus();
+                }
+            },
+        );
     }
     for report in [false, true] {
         let ctx = context();
@@ -88,17 +138,31 @@ fn chat_and_report_keep_japanese_composition_across_logic_polls() {
         let mut text = String::new();
         draw(&ctx, &mut text, report, Vec::new(), true);
         draw(&ctx, &mut text, report, typed("説明："), false);
-        let preedit = |text: &str| vec![egui::Event::Ime(egui::ImeEvent::Preedit { text: text.into(), active_range_chars: None })];
+        let preedit = |text: &str| {
+            vec![egui::Event::Ime(egui::ImeEvent::Preedit {
+                text: text.into(),
+                active_range_chars: None,
+            })]
+        };
         draw(&ctx, &mut text, report, preedit("にほん"), false);
         assert_eq!(text, "説明：にほん");
         for _ in 0..4 {
             let output = ctx.run_logic(&egui::RawInput::default(), install_keyboard_focus);
-            let ime = output.platform_output.ime.expect("polling must not disable the OS input method");
+            let ime = output
+                .platform_output
+                .ime
+                .expect("polling must not disable the OS input method");
             assert!(!ime.should_interrupt_composition, "polling must not cancel composition");
             draw(&ctx, &mut text, report, Vec::new(), false);
             assert_eq!(text, "説明：にほん", "quiet repaints keep committed and composing text");
         }
-        draw(&ctx, &mut text, report, vec![egui::Event::Ime(egui::ImeEvent::Commit("日本".into()))], false);
+        draw(
+            &ctx,
+            &mut text,
+            report,
+            vec![egui::Event::Ime(egui::ImeEvent::Commit("日本".into()))],
+            false,
+        );
         assert_eq!(text, "説明：日本", "conversion replaces only the preedit");
     }
 }
@@ -111,26 +175,47 @@ fn a_box_that_keeps_the_keyboard_leaves_the_input_method_alone() {
         let ctx = context();
         let mut text = String::new();
         let mut draw = |events: Vec<egui::Event>| {
-            let output = raw_frame(&ctx, egui::RawInput { events, ..Default::default() }, |ui| {
-                if expression {
-                    focused_field(ui, &mut text)
-                } else {
-                    focused_text_field(ui, &mut text, "Name")
-                };
-            });
-            (output.platform_output.ime.map(|ime| ime.should_interrupt_composition), text.clone())
+            let output = raw_frame(
+                &ctx,
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    if expression {
+                        focused_field(ui, &mut text)
+                    } else {
+                        focused_text_field(ui, &mut text, "Name")
+                    };
+                },
+            );
+            (
+                output.platform_output.ime.map(|ime| ime.should_interrupt_composition),
+                text.clone(),
+            )
         };
         for _ in 0..3 {
             draw(Vec::new());
         }
-        assert_eq!(draw(Vec::new()).0, Some(false), "expression {expression}: the box is not asked for again");
+        assert_eq!(
+            draw(Vec::new()).0,
+            Some(false),
+            "expression {expression}: the box is not asked for again"
+        );
         if expression {
             continue;
         }
-        let preedit = vec![egui::Event::Ime(egui::ImeEvent::Preedit { text: "ni".into(), active_range_chars: None })];
+        let preedit = vec![egui::Event::Ime(egui::ImeEvent::Preedit {
+            text: "ni".into(),
+            active_range_chars: None,
+        })];
         assert_eq!(draw(preedit), (Some(false), "ni".into()), "a word begun");
         assert_eq!(draw(Vec::new()).0, Some(false), "and kept");
-        assert_eq!(draw(vec![egui::Event::Ime(egui::ImeEvent::Commit("你".into()))]), (Some(false), "你".into()), "and committed");
+        assert_eq!(
+            draw(vec![egui::Event::Ime(egui::ImeEvent::Commit("你".into()))]),
+            (Some(false), "你".into()),
+            "and committed"
+        );
         // It still takes the keyboard back from a press elsewhere.
         draw(pointer(egui::pos2(500.0, 400.0), true));
         draw(pointer(egui::pos2(500.0, 400.0), false));
@@ -165,7 +250,11 @@ fn tab_into_a_text_or_number_box_selects_its_text_and_a_click_does_not() {
     f.frame(key(egui::Key::Tab, false));
     f.frame(key(egui::Key::Tab, true));
     f.frame(typed("Plate"));
-    assert_eq!((f.text.as_str(), f.value.as_str()), ("Plate", "12 mm"), "Shift+Tab back into the text box selected it");
+    assert_eq!(
+        (f.text.as_str(), f.value.as_str()),
+        ("Plate", "12 mm"),
+        "Shift+Tab back into the text box selected it"
+    );
 
     // A click at the end of the text box puts the caret there: typing adds to the text.
     let mut f = Form::new();
@@ -190,16 +279,30 @@ fn escape_that_blurs_a_text_editor_keeps_keyboard_ownership() {
         ui.add(egui::TextEdit::singleline(&mut text).id(id));
     });
     assert!(ctx.text_edit_focused());
-    raw_frame(&ctx, egui::RawInput { events: key(egui::Key::Escape, false), ..Default::default() }, |ui| {
-        assert!(!ctx.egui_wants_keyboard_input());
-        assert_eq!(text_edit_escape_owner(&ctx), Some(id));
-        assert!(text_edit_owned_escape(&ctx));
-        ui.add(egui::TextEdit::singleline(&mut text).id(id));
-    });
-    raw_frame(&ctx, egui::RawInput { events: key(egui::Key::Escape, false), ..Default::default() }, |ui| {
-        assert!(!text_edit_owned_escape(&ctx));
-        ui.add(egui::TextEdit::singleline(&mut text).id(id));
-    });
+    raw_frame(
+        &ctx,
+        egui::RawInput {
+            events: key(egui::Key::Escape, false),
+            ..Default::default()
+        },
+        |ui| {
+            assert!(!ctx.egui_wants_keyboard_input());
+            assert_eq!(text_edit_escape_owner(&ctx), Some(id));
+            assert!(text_edit_owned_escape(&ctx));
+            ui.add(egui::TextEdit::singleline(&mut text).id(id));
+        },
+    );
+    raw_frame(
+        &ctx,
+        egui::RawInput {
+            events: key(egui::Key::Escape, false),
+            ..Default::default()
+        },
+        |ui| {
+            assert!(!text_edit_owned_escape(&ctx));
+            ui.add(egui::TextEdit::singleline(&mut text).id(id));
+        },
+    );
 }
 
 /// Enter or Shift+Enter in a table cell reports the move; a held key, a Ctrl+Enter or another
@@ -215,14 +318,47 @@ fn a_cell_reads_enter_down_shift_enter_up_and_tab_along() {
         (key(egui::Key::Tab, true), true),
         (key(egui::Key::Enter, false), false),
         (
-            vec![egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::COMMAND }],
+            vec![egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::COMMAND,
+            }],
             true,
         ),
-        (vec![egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: true, modifiers: egui::Modifiers::NONE }], true),
+        (
+            vec![egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            true,
+        ),
     ] {
-        raw_frame(&ctx, egui::RawInput { events, ..Default::default() }, |ui| seen.push(cell_key(ui, focused)));
+        raw_frame(
+            &ctx,
+            egui::RawInput {
+                events,
+                ..Default::default()
+            },
+            |ui| seen.push(cell_key(ui, focused)),
+        );
     }
-    assert_eq!(seen, [Some(CellKey::Down), Some(CellKey::Up), Some(CellKey::Next), Some(CellKey::Previous), None, None, None]);
+    assert_eq!(
+        seen,
+        [
+            Some(CellKey::Down),
+            Some(CellKey::Up),
+            Some(CellKey::Next),
+            Some(CellKey::Previous),
+            None,
+            None,
+            None
+        ]
+    );
 }
 
 /// File cards must reveal keyboard focus while their enclosing scroll area is still open.
@@ -264,14 +400,22 @@ fn file_cards_scroll_into_view_with_tab_and_shift_tab() {
     draw(Vec::new());
     draw(Vec::new());
     for shift in [false, true] {
-        let order: Vec<usize> = if shift { (0..7).rev().collect() } else { (0..8).collect() };
+        let order: Vec<usize> = if shift {
+            (0..7).rev().collect()
+        } else {
+            (0..8).collect()
+        };
         for index in order {
             draw(key(egui::Key::Tab, shift));
             draw(Vec::new());
             let (cards, viewport) = draw(Vec::new());
             let card = &cards[index];
             assert!(card.has_focus(), "card {index}, reverse={shift} must have focus");
-            assert!(viewport.contains_rect(card.rect), "card {index}, reverse={shift}: {:?} outside {viewport:?}", card.rect);
+            assert!(
+                viewport.contains_rect(card.rect),
+                "card {index}, reverse={shift}: {:?} outside {viewport:?}",
+                card.rect
+            );
         }
     }
 }

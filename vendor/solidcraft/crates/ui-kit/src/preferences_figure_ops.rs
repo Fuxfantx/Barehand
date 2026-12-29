@@ -3,7 +3,9 @@
 //! `docs/design/preferences/figures/`), painted with egui shapes in the colours of the current
 //! `Tokens`. Nothing is rasterised and no image is loaded; every figure costs a few dozen shapes.
 //! Any rectangle, including an empty, infinite or enormous one, is safe to paint into.
-use egui::{Align2, Color32, CornerRadius, FontId, Mesh, Painter, Pos2, Rect, Shape, Stroke, StrokeKind, Vec2, pos2, vec2};
+use egui::{
+    Align2, Color32, CornerRadius, FontId, Mesh, Painter, Pos2, Rect, Shape, Stroke, StrokeKind, Vec2, pos2, vec2,
+};
 use solidcraft_theme::Tokens;
 
 /// Colour roles of the figures. Each reads one `Tokens` field (`docs/design/preferences/tokens.md`).
@@ -249,9 +251,16 @@ impl Ctx<'_> {
             Ink::Cv2 => t.axis_x,
             Ink::Cv3 => t.bend_up,
             Ink::Cv4 => t.bend_down,
-            Ink::Slot(n) => self.sample.and_then(|s| s.slots.get(n as usize).copied()).unwrap_or(Color32::TRANSPARENT),
+            Ink::Slot(n) => self
+                .sample
+                .and_then(|s| s.slots.get(n as usize).copied())
+                .unwrap_or(Color32::TRANSPARENT),
         });
-        if a >= 1.0 { c } else { c.gamma_multiply(a.clamp(0.0, 1.0)) }
+        if a >= 1.0 {
+            c
+        } else {
+            c.gamma_multiply(a.clamp(0.0, 1.0))
+        }
     }
 
     fn text_ink(&self, ink: Ink, a: f32, text: &str) -> Color32 {
@@ -264,7 +273,11 @@ impl Ctx<'_> {
                 _ => None,
             };
             if let Some(axis) = axis {
-                let ground = if matches!(ink, Ink::White) { axis } else { t.navigator_face };
+                let ground = if matches!(ink, Ink::White) {
+                    axis
+                } else {
+                    t.navigator_face
+                };
                 let intended = if matches!(ink, Ink::White) { t.on_accent } else { axis };
                 if solidcraft_theme::contrast_ratio(intended, ground) >= 4.5 {
                     return intended;
@@ -273,7 +286,10 @@ impl Ctx<'_> {
                 // discs and strokes, choosing a legible token only for the tiny glyph.
                 return [intended, t.navigator_text, t.on_accent, t.tab_on_fill_dark]
                     .into_iter()
-                    .max_by(|a, b| solidcraft_theme::contrast_ratio(*a, ground).total_cmp(&solidcraft_theme::contrast_ratio(*b, ground)))
+                    .max_by(|a, b| {
+                        solidcraft_theme::contrast_ratio(*a, ground)
+                            .total_cmp(&solidcraft_theme::contrast_ratio(*b, ground))
+                    })
                     .unwrap_or(intended);
             }
         }
@@ -302,7 +318,12 @@ pub(super) fn paint(p: &Painter, rect: Rect, figure: &Figure, sample: Option<&Th
 /// Rectangular scissoring alone leaves the bar's square corners outside the rounded ground.
 pub(super) fn paint_rounded(p: &Painter, rect: Rect, figure: &Figure, sample: &ThemeSample, radius: f32) {
     let size = rect.size();
-    if !rect.is_finite() || !size.is_finite() || size.min_elem() < 1.0 || size.max_elem() > MAX_SIDE || !radius.is_finite() {
+    if !rect.is_finite()
+        || !size.is_finite()
+        || size.min_elem() < 1.0
+        || size.max_elem() > MAX_SIDE
+        || !radius.is_finite()
+    {
         return;
     }
     let [fw, fh] = figure.size;
@@ -310,8 +331,10 @@ pub(super) fn paint_rounded(p: &Painter, rect: Rect, figure: &Figure, sample: &T
         return;
     }
     let scale = (size.x / fw).min(size.y / fh);
-    let outline: Vec<_> =
-        rounded(Rect::from_min_size(Pos2::ZERO, vec2(fw, fh)), radius.max(0.0) / scale).into_iter().map(|point| [point.x, point.y]).collect();
+    let outline: Vec<_> = rounded(Rect::from_min_size(Pos2::ZERO, vec2(fw, fh)), radius.max(0.0) / scale)
+        .into_iter()
+        .map(|point| [point.x, point.y])
+        .collect();
     paint(p, rect, figure, Some(sample), Some(&outline));
 }
 
@@ -348,16 +371,35 @@ pub struct NavigatorAxis {
 /// Canonical navigator geometry with the real navigator palette; no global theme mutation.
 /// `axes` are the six signed axes as the caller's camera poses them.
 pub fn paint_navigation_axes(p: &Painter, rect: Rect, axes: &[NavigatorAxis]) {
-    let Some((p, scale)) = navigation_canvas(p, rect) else { return };
+    let Some((p, scale)) = navigation_canvas(p, rect) else {
+        return;
+    };
     let t = Tokens::get();
     let c = rect.center();
-    p.circle(c, 46.0 * scale, t.overlay.gamma_multiply(0.35), Stroke::new(scale, t.border.gamma_multiply(0.75)));
-    let mut tips: Vec<_> =
-        axes.iter().map(|axis| (axis, c + crate::view_compass::tip_offset([f64::from(axis.screen.x), f64::from(axis.screen.y)]) * scale)).collect();
+    p.circle(
+        c,
+        46.0 * scale,
+        t.overlay.gamma_multiply(0.35),
+        Stroke::new(scale, t.border.gamma_multiply(0.75)),
+    );
+    let mut tips: Vec<_> = axes
+        .iter()
+        .map(|axis| {
+            (
+                axis,
+                c + crate::view_compass::tip_offset([f64::from(axis.screen.x), f64::from(axis.screen.y)]) * scale,
+            )
+        })
+        .collect();
     tips.sort_by(|a, b| a.0.depth.total_cmp(&b.0.depth));
     for (index, (axis, at)) in tips.iter().enumerate() {
         if index == 3 {
-            p.circle(c, 3.6 * scale, t.text.gamma_multiply(0.9), Stroke::new(1.4 * scale, t.panel));
+            p.circle(
+                c,
+                3.6 * scale,
+                t.text.gamma_multiply(0.9),
+                Stroke::new(1.4 * scale, t.panel),
+            );
         }
         crate::icons::glyphs::axis_tip_scaled(&p, c, axis.name, axis.direction, *at, axis.depth, false, t, scale);
     }
@@ -365,9 +407,17 @@ pub fn paint_navigation_axes(p: &Painter, rect: Rect, axes: &[NavigatorAxis]) {
 
 /// An original flanged body in the navigator palette: the user's chosen body stands in its place.
 pub fn paint_navigation_custom(p: &Painter, rect: Rect) {
-    let Some((p, scale)) = navigation_canvas(p, rect) else { return };
+    let Some((p, scale)) = navigation_canvas(p, rect) else {
+        return;
+    };
     let t = Tokens::get();
-    let ctx = Ctx { t: &t, sample: None, palette: Palette::Navigator, origin: rect.min, scale };
+    let ctx = Ctx {
+        t: &t,
+        sample: None,
+        palette: Palette::Navigator,
+        origin: rect.min,
+        scale,
+    };
     let c = rect.center();
     let line = Stroke::new(1.4 * scale, ctx.ink(Ink::Line, 1.0));
     // Draw the lower flange, stem and upper flange from back to front. Curved faces
@@ -381,7 +431,11 @@ pub fn paint_navigation_custom(p: &Painter, rect: Rect) {
         p.add(Shape::ellipse_stroke(bottom, ellipse, line));
         let side = Rect::from_min_max(top - vec2(radius, 0.0), bottom + vec2(radius, 0.0));
         p.rect_filled(side, CornerRadius::ZERO, ctx.ink(Ink::Right, 1.0));
-        p.rect_filled(Rect::from_min_max(side.min, bottom), CornerRadius::ZERO, ctx.ink(Ink::Left, 1.0));
+        p.rect_filled(
+            Rect::from_min_max(side.min, bottom),
+            CornerRadius::ZERO,
+            ctx.ink(Ink::Left, 1.0),
+        );
         for x in [-radius, radius] {
             p.line_segment([top + vec2(x, 0.0), bottom + vec2(x, 0.0)], line);
         }
@@ -396,7 +450,15 @@ pub fn paint_navigation_custom(p: &Painter, rect: Rect) {
 
 /// Preserve the mouse's figure palette, with slightly stronger lettering.
 pub(super) fn paint_mouse(p: &Painter, rect: Rect) {
-    paint_with_tokens(p, rect, &super::preferences_figure_data::MOUSE_MAPPING, None, None, &Tokens::get(), Palette::Mouse);
+    paint_with_tokens(
+        p,
+        rect,
+        &super::preferences_figure_data::MOUSE_MAPPING,
+        None,
+        None,
+        &Tokens::get(),
+        Palette::Mouse,
+    );
 }
 
 /// Match both cards' drawing scale and safely bound their painter.
@@ -405,7 +467,10 @@ fn navigation_canvas(p: &Painter, rect: Rect) -> Option<(Painter, f32)> {
     if !rect.min.is_finite() || !size.is_finite() || size.min_elem() < 1.0 || size.max_elem() > MAX_SIDE {
         return None;
     }
-    Some((p.with_clip_rect(rect.intersect(p.clip_rect())), (size.x / 172.5).min(size.y / 92.0)))
+    Some((
+        p.with_clip_rect(rect.intersect(p.clip_rect())),
+        (size.x / 172.5).min(size.y / 92.0),
+    ))
 }
 
 fn paint_with_tokens(
@@ -418,7 +483,13 @@ fn paint_with_tokens(
     palette: Palette,
 ) {
     let size = rect.size();
-    if !rect.min.is_finite() || !size.is_finite() || size.x < 1.0 || size.y < 1.0 || size.x > MAX_SIDE || size.y > MAX_SIDE {
+    if !rect.min.is_finite()
+        || !size.is_finite()
+        || size.x < 1.0
+        || size.y < 1.0
+        || size.x > MAX_SIDE
+        || size.y > MAX_SIDE
+    {
         return;
     }
     let [fw, fh] = figure.size;
@@ -427,7 +498,13 @@ fn paint_with_tokens(
     }
     let scale = (size.x / fw).min(size.y / fh);
     let fitted = Rect::from_center_size(rect.center(), vec2(fw * scale, fh * scale));
-    let ctx = Ctx { t, sample, palette, origin: fitted.min, scale };
+    let ctx = Ctx {
+        t,
+        sample,
+        palette,
+        origin: fitted.min,
+        scale,
+    };
     let p = p.with_clip_rect(fitted.intersect(p.clip_rect()));
     let outer: Option<Vec<Pos2>> = clip.map(|c| c.iter().map(|&q| ctx.at(q)).collect());
     // Nested clips are inside one another in every figure, so the innermost one is the clip.
@@ -439,10 +516,25 @@ fn paint_with_tokens(
                 stack.pop();
             }
             Op::Clip(_) | Op::Unclip => {}
-            Op::Rect { r, radius: 0.0, fill, line } if *r == [0.0, 0.0, fw, fh] => {
+            Op::Rect {
+                r,
+                radius: 0.0,
+                fill,
+                line,
+            } if *r == [0.0, 0.0, fw, fh] => {
                 // Shared card figures use concentric inner and outer corners.
                 let radius = (f32::from(t.radius_lg) - t.space_4).max(0.0) / scale;
-                draw(&p, &ctx, &Op::Rect { r: *r, radius, fill: *fill, line: *line }, outer.as_deref().or(stack.last().map(Vec::as_slice)));
+                draw(
+                    &p,
+                    &ctx,
+                    &Op::Rect {
+                        r: *r,
+                        radius,
+                        fill: *fill,
+                        line: *line,
+                    },
+                    outer.as_deref().or(stack.last().map(Vec::as_slice)),
+                );
             }
             _ => draw(&p, &ctx, op, outer.as_deref().or(stack.last().map(Vec::as_slice))),
         }
@@ -488,7 +580,13 @@ fn draw(p: &Painter, ctx: &Ctx, op: &Op, clip: Option<&[Pos2]>) {
                 p.circle_stroke(centre, radius, ctx.stroke(l));
             }
         }
-        Op::Poly { pts, closed, fill, grad, line } => {
+        Op::Poly {
+            pts,
+            closed,
+            fill,
+            grad,
+            line,
+        } => {
             let points: Vec<Pos2> = pts.iter().map(|&q| ctx.at(q)).collect();
             poly(p, ctx, &points, *closed, fill, grad.as_ref(), line, clip);
         }
@@ -514,7 +612,15 @@ fn draw(p: &Painter, ctx: &Ctx, op: &Op, clip: Option<&[Pos2]>) {
             let radius = vec2(c[2] * ctx.scale, c[3] * ctx.scale);
             glow(p, centre, radius, ctx.ink(Ink::Shadow, *a));
         }
-        Op::Text { at, size, anchor, ink, a, s, .. } => {
+        Op::Text {
+            at,
+            size,
+            anchor,
+            ink,
+            a,
+            s,
+            ..
+        } => {
             if clip.is_some() {
                 return;
             }
@@ -550,7 +656,16 @@ fn draw(p: &Painter, ctx: &Ctx, op: &Op, clip: Option<&[Pos2]>) {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn poly(p: &Painter, ctx: &Ctx, pts: &[Pos2], closed: bool, fill: &Option<P>, grad: Option<&G>, line: &Option<L>, clip: Option<&[Pos2]>) {
+fn poly(
+    p: &Painter,
+    ctx: &Ctx,
+    pts: &[Pos2],
+    closed: bool,
+    fill: &Option<P>,
+    grad: Option<&G>,
+    line: &Option<L>,
+    clip: Option<&[Pos2]>,
+) {
     if pts.len() < 2 || pts.len() > MAX_POINTS || pts.iter().any(|q| !q.is_finite()) {
         return;
     }
@@ -567,7 +682,9 @@ fn poly(p: &Painter, ctx: &Ctx, pts: &[Pos2], closed: bool, fill: &Option<P>, gr
             let (top, bottom) = (ctx.ink(g.top, 1.0), ctx.ink(g.bottom, 1.0));
             let (y0, y1) = (ctx.at([0.0, g.y[0]]).y, ctx.at([0.0, g.y[1]]).y);
             let span = (y1 - y0).max(1e-3);
-            fill_polygon(p, shape, |q| top.lerp_to_gamma(bottom, ((q.y - y0) / span).clamp(0.0, 1.0)));
+            fill_polygon(p, shape, |q| {
+                top.lerp_to_gamma(bottom, ((q.y - y0) / span).clamp(0.0, 1.0))
+            });
         } else if let Some(f) = fill {
             let ink = match f.ink {
                 Ink::Black => Ink::Shadow,
@@ -605,7 +722,12 @@ fn poly(p: &Painter, ctx: &Ctx, pts: &[Pos2], closed: bool, fill: &Option<P>, gr
 fn rounded(rect: Rect, radius: f32) -> Vec<Pos2> {
     let r = radius.min(rect.width() * 0.5).min(rect.height() * 0.5).max(0.0);
     if r < 0.01 {
-        return vec![rect.left_top(), rect.right_top(), rect.right_bottom(), rect.left_bottom()];
+        return vec![
+            rect.left_top(),
+            rect.right_top(),
+            rect.right_bottom(),
+            rect.left_bottom(),
+        ];
     }
     let mut out = Vec::with_capacity(28);
     for (centre, start) in [
@@ -659,8 +781,14 @@ fn fill_polygon(p: &Painter, pts: &[Pos2], colour_at: impl Fn(Pos2) -> Color32) 
             mesh.add_triangle(0, i, i + 1);
         }
     } else {
-        let area: f32 = (0..n).map(|i| pts[i].x * pts[(i + 1) % n].y - pts[(i + 1) % n].x * pts[i].y).sum();
-        let mut idx: Vec<usize> = if area >= 0.0 { (0..n).collect() } else { (0..n).rev().collect() };
+        let area: f32 = (0..n)
+            .map(|i| pts[i].x * pts[(i + 1) % n].y - pts[(i + 1) % n].x * pts[i].y)
+            .sum();
+        let mut idx: Vec<usize> = if area >= 0.0 {
+            (0..n).collect()
+        } else {
+            (0..n).rev().collect()
+        };
         let mut guard = 0;
         while idx.len() > 3 && guard < n * n {
             guard += 1;
@@ -705,7 +833,10 @@ fn glow(p: &Painter, centre: Pos2, radius: egui::Vec2, ink: Color32) {
     mesh.colored_vertex(centre, ink);
     for i in 0..=SEGMENTS {
         let a = std::f32::consts::TAU * i as f32 / SEGMENTS as f32;
-        mesh.colored_vertex(centre + vec2(a.cos() * radius.x, a.sin() * radius.y), Color32::TRANSPARENT);
+        mesh.colored_vertex(
+            centre + vec2(a.cos() * radius.x, a.sin() * radius.y),
+            Color32::TRANSPARENT,
+        );
     }
     for i in 1..=SEGMENTS {
         mesh.add_triangle(0, i, i + 1);
@@ -719,7 +850,9 @@ fn clip_polygon(subject: &[Pos2], clip: &[Pos2]) -> Vec<Pos2> {
     if n < 3 {
         return Vec::new();
     }
-    let area: f32 = (0..n).map(|i| clip[i].x * clip[(i + 1) % n].y - clip[(i + 1) % n].x * clip[i].y).sum();
+    let area: f32 = (0..n)
+        .map(|i| clip[i].x * clip[(i + 1) % n].y - clip[(i + 1) % n].x * clip[i].y)
+        .sum();
     let side = if area >= 0.0 { 1.0 } else { -1.0 };
     let mut out = subject.to_vec();
     for i in 0..n {
@@ -760,7 +893,9 @@ fn clip_path(path: &[Pos2], clip: &[Pos2]) -> Vec<Vec<Pos2>> {
     if n < 3 {
         return Vec::new();
     }
-    let area: f32 = (0..n).map(|i| clip[i].x * clip[(i + 1) % n].y - clip[(i + 1) % n].x * clip[i].y).sum();
+    let area: f32 = (0..n)
+        .map(|i| clip[i].x * clip[(i + 1) % n].y - clip[(i + 1) % n].x * clip[i].y)
+        .sum();
     let side = if area >= 0.0 { 1.0 } else { -1.0 };
     let mut runs: Vec<Vec<Pos2>> = Vec::new();
     for w in path.windows(2) {
@@ -804,17 +939,34 @@ mod tests {
     #[test]
     fn navigator_palette_preserves_axis_hues_and_uses_legible_lettering() {
         for t in [Tokens::light(), Tokens::dark()] {
-            let ctx = Ctx { t: &t, sample: None, palette: Palette::Navigator, origin: Pos2::ZERO, scale: 1.0 };
+            let ctx = Ctx {
+                t: &t,
+                sample: None,
+                palette: Palette::Navigator,
+                origin: Pos2::ZERO,
+                scale: 1.0,
+            };
             assert_eq!(ctx.ink(Ink::Ground, 1.0), t.navigator_face);
             assert_eq!(ctx.ink(Ink::Line, 1.0), t.figure_line);
             assert_eq!(ctx.ink(Ink::Text, 1.0), t.navigator_text);
-            for (ink, axis, label) in [(Ink::AxisX, t.axis_x, "X"), (Ink::AxisY, t.axis_y, "Y"), (Ink::AxisZ, t.axis_z, "Z")] {
+            for (ink, axis, label) in [
+                (Ink::AxisX, t.axis_x, "X"),
+                (Ink::AxisY, t.axis_y, "Y"),
+                (Ink::AxisZ, t.axis_z, "Z"),
+            ] {
                 assert_eq!(ctx.ink(ink, 1.0), axis, "the navigator's real axis palette");
                 assert!(solidcraft_theme::contrast_ratio(ctx.text_ink(Ink::White, 1.0, label), axis) >= 4.5);
                 assert!(solidcraft_theme::contrast_ratio(ctx.text_ink(ink, 1.0, label), t.navigator_face) >= 4.5);
             }
-            let ordinary = Ctx { palette: Palette::Figure, ..ctx };
-            assert_eq!(ordinary.ink(Ink::AxisX, 1.0), t.figure_axis_x, "other illustrations keep their palette");
+            let ordinary = Ctx {
+                palette: Palette::Figure,
+                ..ctx
+            };
+            assert_eq!(
+                ordinary.ink(Ink::AxisX, 1.0),
+                t.figure_axis_x,
+                "other illustrations keep their palette"
+            );
         }
     }
 
@@ -823,7 +975,13 @@ mod tests {
         let ctx = crate::test_support::context();
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
             let t = Tokens::light();
-            let drawing = Ctx { t: &t, sample: None, palette: Palette::Figure, origin: pos2(10.0, 10.0), scale: 1.0 };
+            let drawing = Ctx {
+                t: &t,
+                sample: None,
+                palette: Palette::Figure,
+                origin: pos2(10.0, 10.0),
+                scale: 1.0,
+            };
             draw(
                 ui.painter(),
                 &drawing,
@@ -831,7 +989,13 @@ mod tests {
                     r: [0.0, 0.0, 104.0, 54.0],
                     radius: 5.0,
                     fill: None,
-                    line: Some(L { ink: Ink::Line, a: 1.0, w: 1.0, dash: [3.0, 3.0], round: false }),
+                    line: Some(L {
+                        ink: Ink::Line,
+                        a: 1.0,
+                        w: 1.0,
+                        dash: [3.0, 3.0],
+                        round: false,
+                    }),
                 },
                 None,
             );
@@ -851,7 +1015,11 @@ mod tests {
         let tri = [pos2(0.0, 0.0), pos2(10.0, 0.0), pos2(0.0, 10.0)];
         let out = clip_polygon(&square(), &tri);
         let n = out.len();
-        let area: f32 = (0..n).map(|i| out[i].x * out[(i + 1) % n].y - out[(i + 1) % n].x * out[i].y).sum::<f32>().abs() / 2.0;
+        let area: f32 = (0..n)
+            .map(|i| out[i].x * out[(i + 1) % n].y - out[(i + 1) % n].x * out[i].y)
+            .sum::<f32>()
+            .abs()
+            / 2.0;
         assert!((area - 50.0).abs() < 1e-3, "{area}");
     }
 
@@ -860,12 +1028,22 @@ mod tests {
         let tri = [pos2(0.0, 0.0), pos2(10.0, 0.0), pos2(0.0, 10.0)];
         let runs = clip_path(&[pos2(-5.0, 2.0), pos2(15.0, 2.0)], &tri);
         assert_eq!(runs.len(), 1);
-        assert!((runs[0][0].x - 0.0).abs() < 1e-3 && (runs[0][1].x - 8.0).abs() < 1e-3, "{:?}", runs);
+        assert!(
+            (runs[0][0].x - 0.0).abs() < 1e-3 && (runs[0][1].x - 8.0).abs() < 1e-3,
+            "{:?}",
+            runs
+        );
     }
 
     #[test]
     fn concave_polygons_are_detected() {
         assert!(is_convex(&square()));
-        assert!(!is_convex(&[pos2(0.0, 0.0), pos2(10.0, 0.0), pos2(5.0, 2.0), pos2(10.0, 10.0), pos2(0.0, 10.0)]));
+        assert!(!is_convex(&[
+            pos2(0.0, 0.0),
+            pos2(10.0, 0.0),
+            pos2(5.0, 2.0),
+            pos2(10.0, 10.0),
+            pos2(0.0, 10.0)
+        ]));
     }
 }

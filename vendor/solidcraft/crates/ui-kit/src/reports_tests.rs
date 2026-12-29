@@ -13,8 +13,10 @@ fn fitting_report_rows_stay_inside_list_and_enclosing_horizontal_viewport() {
                     harness::frame(&ctx, vec![], |ui| {
                         ui.set_width(width);
                         ui.spacing_mut().scroll.content_margin = egui::Margin::same(1);
-                        let outer =
-                            egui::ScrollArea::horizontal().max_width((width * ppp).floor() / ppp).content_margin(egui::Margin::ZERO).show(ui, |ui| {
+                        let outer = egui::ScrollArea::horizontal()
+                            .max_width((width * ppp).floor() / ppp)
+                            .content_margin(egui::Margin::ZERO)
+                            .show(ui, |ui| {
                                 let t = Tokens::get();
                                 let columns = [
                                     crate::Column::new("Crash Reports", 1.0).flex(),
@@ -40,7 +42,11 @@ fn fitting_report_rows_stay_inside_list_and_enclosing_horizontal_viewport() {
                                                     crate::icon_label_button(ui, "Report…", "bug_report", true, false);
                                                 },
                                             );
-                                            crate::text(ui, "solid.fillet · replayable", crate::Text::MonoNote("detail"));
+                                            crate::text(
+                                                ui,
+                                                "solid.fillet · replayable",
+                                                crate::Text::MonoNote("detail"),
+                                            );
                                             crate::text(
                                                 ui,
                                                 "The radius produced a degenerate face while rebuilding Fillet2.",
@@ -64,14 +70,23 @@ fn fitting_report_rows_stay_inside_list_and_enclosing_horizontal_viewport() {
                     let last_actions = registry::rect_of(&format!("dialog:table:reports:{}:cell:", count - 1)).unwrap();
                     for label in ["Delete", "Copy path", "Report…"] {
                         let button = registry::rect_of(&format!("dialog:button::{label}")).unwrap();
-                        assert!(last_actions.expand(1.0).contains_rect(button), "{label} escaped {last_actions:?}: {button:?}");
+                        assert!(
+                            last_actions.expand(1.0).contains_rect(button),
+                            "{label} escaped {last_actions:?}: {button:?}"
+                        );
                     }
                     let viewport = registry::rect_of("dialog:list:reports:viewport").unwrap();
                     let content = registry::count_of("dialog:list:reports:content_width").unwrap() as f32;
-                    assert!(content <= viewport.width().ceil(), "{width} at {ppp}, {count} rows: content {content}, viewport {viewport:?}");
+                    assert!(
+                        content <= viewport.width().ceil(),
+                        "{width} at {ppp}, {count} rows: content {content}, viewport {viewport:?}"
+                    );
                     let viewport = registry::rect_of("dialog:table:reports:viewport").unwrap();
                     let content = registry::count_of("dialog:table:reports:content_width").unwrap() as f32;
-                    assert!(content <= viewport.width().ceil(), "wrapping report details widened the table: {content} outside {viewport:?}");
+                    assert!(
+                        content <= viewport.width().ceil(),
+                        "wrapping report details widened the table: {content} outside {viewport:?}"
+                    );
                 }
             }
         }
@@ -92,7 +107,10 @@ fn crash_cards_are_separate_bounded_and_keep_actions_independent() {
                 harness::raw_frame(
                     &ctx,
                     egui::RawInput {
-                        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width + 40.0, 900.0))),
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(width + 40.0, 900.0),
+                        )),
                         events,
                         focused: true,
                         ..Default::default()
@@ -100,38 +118,45 @@ fn crash_cards_are_separate_bounded_and_keep_actions_independent() {
                     |ui| {
                         crate::scope(ui, |ui| {
                             ui.set_width(width);
-                            let output = egui::ScrollArea::vertical().id_salt("crash_cards").max_height(800.0).show(ui, |ui| {
-                                ui.spacing_mut().item_spacing.y = Tokens::get().space_8;
-                                for index in 0..3 {
-                                    report_card(
-                                        ui,
-                                        &index.to_string(),
-                                        ReportCardSummary {
-                                            title: "Fillet stopped unexpectedly with a very long command name",
-                                            subtitle: "24 Nov, 09:30 · happened 3 times · replayable",
-                                            icon: "warning",
-                                            ink: Tokens::get().form_error,
-                                        },
-                                        ReportCardDetails {
-                                            fields: &[
-                                                ("version", "Version", "0.49.0 · abc1234"),
-                                                ("command", "Command", "solid.fillet"),
-                                                ("system", "System", "Windows · x86_64"),
-                                                ("empty", "Empty", ""),
-                                            ],
-                                            code: "index out of bounds\nblends.rs:418",
-                                        },
-                                        &mut states.borrow_mut()[index],
-                                        "Copy path",
-                                        |action, response| {
-                                            if response.clicked() {
-                                                clicked.borrow_mut().push((index, action));
-                                            }
-                                        },
-                                    );
-                                }
-                            });
-                            assert!(output.content_size.x <= output.inner_rect.width().ceil(), "{width} at {ppp}: {:?}", output.content_size);
+                            let output = egui::ScrollArea::vertical()
+                                .id_salt("crash_cards")
+                                .max_height(800.0)
+                                .show(ui, |ui| {
+                                    ui.spacing_mut().item_spacing.y = Tokens::get().space_8;
+                                    for index in 0..3 {
+                                        report_card(
+                                            ui,
+                                            &index.to_string(),
+                                            ReportCardSummary {
+                                                title: "Fillet stopped unexpectedly with a very long command name",
+                                                subtitle: "24 Nov, 09:30 · happened 3 times · replayable",
+                                                icon: "warning",
+                                                ink: Tokens::get().form_error,
+                                            },
+                                            ReportCardDetails {
+                                                fields: &[
+                                                    ("version", "Version", "0.49.0 · abc1234"),
+                                                    ("command", "Command", "solid.fillet"),
+                                                    ("system", "System", "Windows · x86_64"),
+                                                    ("empty", "Empty", ""),
+                                                ],
+                                                code: "index out of bounds\nblends.rs:418",
+                                            },
+                                            &mut states.borrow_mut()[index],
+                                            "Copy path",
+                                            |action, response| {
+                                                if response.clicked() {
+                                                    clicked.borrow_mut().push((index, action));
+                                                }
+                                            },
+                                        );
+                                    }
+                                });
+                            assert!(
+                                output.content_size.x <= output.inner_rect.width().ceil(),
+                                "{width} at {ppp}: {:?}",
+                                output.content_size
+                            );
                         });
                     },
                 )
@@ -142,10 +167,14 @@ fn crash_cards_are_separate_bounded_and_keep_actions_independent() {
             for index in 0..3 {
                 let card = registry::rect_of(&format!("dialog:card:{index}")).unwrap();
                 let t = solidcraft_theme::Tokens::get();
-                let expected_height = t.control_height + t.space_4 + 2.0 * (t.space_4 + t.container_border(t.border).width);
+                let expected_height =
+                    t.control_height + t.space_4 + 2.0 * (t.space_4 + t.container_border(t.border).width);
                 assert!((card.height() - expected_height).abs() <= 3.0);
                 for part in ["title", "subtitle", "toggle", "tile", "report", "delete"] {
-                    assert!(card.expand(1.0).contains_rect(registry::rect_of(&format!("dialog:card:{index}:{part}")).unwrap()));
+                    assert!(
+                        card.expand(1.0)
+                            .contains_rect(registry::rect_of(&format!("dialog:card:{index}:{part}")).unwrap())
+                    );
                 }
                 assert!(registry::rect_of(&format!("dialog:card:{index}:version")).is_none());
                 assert!(registry::rect_of(&format!("dialog:card:{index}:copy")).is_none());
@@ -172,7 +201,10 @@ fn crash_cards_are_separate_bounded_and_keep_actions_independent() {
             assert_eq!(*states.borrow(), [false, true, false]);
             let card = registry::rect_of("dialog:card:1").unwrap();
             for field in ["version", "command", "system", "code", "copy", "copy_details"] {
-                assert!(card.contains_rect(registry::rect_of(&format!("dialog:card:1:{field}")).unwrap()), "{field}");
+                assert!(
+                    card.contains_rect(registry::rect_of(&format!("dialog:card:1:{field}")).unwrap()),
+                    "{field}"
+                );
             }
             assert!(registry::rect_of("dialog:card:1:empty").is_none());
             let version = registry::rect_of("dialog:card:1:version").unwrap();
@@ -203,7 +235,11 @@ fn crash_cards_are_separate_bounded_and_keep_actions_independent() {
                 repeat: false,
                 modifiers: egui::Modifiers::NONE,
             }]);
-            assert_eq!(*states.borrow(), [false, true, false], "Space opens the focused summary");
+            assert_eq!(
+                *states.borrow(),
+                [false, true, false],
+                "Space opens the focused summary"
+            );
             let assert_header_has_no_outline = |output: &egui::FullOutput| {
                 let header = registry::rect_of("dialog:card:1:toggle").unwrap();
                 let mut tinted = false;
@@ -212,7 +248,11 @@ fn crash_cards_are_separate_bounded_and_keep_actions_independent() {
                         && rect.rect == header
                     {
                         tinted = true;
-                        assert_eq!(rect.stroke, egui::Stroke::NONE, "header focus/expanded state uses tint only");
+                        assert_eq!(
+                            rect.stroke,
+                            egui::Stroke::NONE,
+                            "header focus/expanded state uses tint only"
+                        );
                     }
                 }
                 assert!(tinted, "the hovered/expanded header has its tint");
@@ -226,7 +266,8 @@ fn crash_cards_are_separate_bounded_and_keep_actions_independent() {
                     .unwrap()
                     .nodes
                     .iter()
-                    .any(|(_, node)| node.role() == egui::accesskit::Role::DisclosureTriangle && node.is_expanded() == Some(true))
+                    .any(|(_, node)| node.role() == egui::accesskit::Role::DisclosureTriangle
+                        && node.is_expanded() == Some(true))
             );
             draw(vec![egui::Event::Key {
                 key: egui::Key::Space,

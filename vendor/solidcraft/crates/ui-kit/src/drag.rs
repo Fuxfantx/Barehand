@@ -11,7 +11,13 @@ pub fn insertion_marker(painter: &egui::Painter, x: f32, top: f32, bottom: f32) 
     insertion_marker_with_ink(painter, x, top, bottom, Tokens::get().accent)
 }
 
-pub fn insertion_marker_with_ink(painter: &egui::Painter, x: f32, top: f32, bottom: f32, ink: egui::Color32) -> egui::Rect {
+pub fn insertion_marker_with_ink(
+    painter: &egui::Painter,
+    x: f32,
+    top: f32,
+    bottom: f32,
+    ink: egui::Color32,
+) -> egui::Rect {
     let rect = egui::Rect::from_min_max(egui::pos2(x - 1.0, top), egui::pos2(x + 1.0, bottom));
     painter.rect_filled(rect, 1, ink);
     rect
@@ -34,14 +40,22 @@ pub fn held_drag_scroll(ui: &egui::Ui, pointer: egui::Pos2, vertical: bool) -> b
     }
     let band = Tokens::get().space_24;
     let view = ui.clip_rect();
-    let (at, start, end) = if vertical { (pointer.y, view.top(), view.bottom()) } else { (pointer.x, view.left(), view.right()) };
+    let (at, start, end) = if vertical {
+        (pointer.y, view.top(), view.bottom())
+    } else {
+        (pointer.x, view.left(), view.right())
+    };
     let near = |depth: f32| (depth / band).clamp(0.0, 1.0);
     let pull = near(start + band - at) - near(at - (end - band));
     if pull == 0.0 || !pull.is_finite() {
         return false;
     }
     let step = pull * HELD_DRAG_SCROLL_SPEED * ui.input(|i| i.stable_dt).min(0.1);
-    let delta = if vertical { egui::vec2(0.0, step) } else { egui::vec2(step, 0.0) };
+    let delta = if vertical {
+        egui::vec2(0.0, step)
+    } else {
+        egui::vec2(step, 0.0)
+    };
     ui.scroll_with_delta_animation(delta, egui::style::ScrollAnimation::none());
     ui.ctx().request_repaint();
     true
@@ -52,7 +66,9 @@ pub fn held_drag_scroll(ui: &egui::Ui, pointer: egui::Pos2, vertical: bool) -> b
 /// its bottom (a drag that overshoots the edge a little still scrolls), so a drag carried on farther,
 /// to another panel, leaves the list where it is.
 pub fn in_held_drag_reach(ui: &egui::Ui, pointer: egui::Pos2) -> bool {
-    ui.clip_rect().expand2(egui::vec2(0.0, Tokens::get().space_24)).contains(pointer)
+    ui.clip_rect()
+        .expand2(egui::vec2(0.0, Tokens::get().space_24))
+        .contains(pointer)
 }
 
 /// A gap before the first centre to the right of the pointer; hostile coordinates append.

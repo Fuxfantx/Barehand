@@ -32,7 +32,7 @@ pub(super) fn newest_first(sessions: &[SessionMeta]) -> impl Iterator<Item = &Se
     let mut pinned = pinned.iter().peekable();
     let mut rest = rest.iter().peekable();
     std::iter::from_fn(move || match (pinned.peek(), rest.peek()) {
-        (Some(a), Some(b)) if a.updated.total_cmp(&b.updated).is_lt() => rest.next(),
+        (Some(a), Some(b)) if a.asked_at().total_cmp(&b.asked_at()).is_lt() => rest.next(),
         (Some(_), _) => pinned.next(),
         _ => rest.next(),
     })

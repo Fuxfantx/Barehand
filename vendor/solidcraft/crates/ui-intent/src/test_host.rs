@@ -1,8 +1,8 @@
 use std::collections::BTreeSet;
 
 use crate::{
-    ActKind, Dimensions, Effect, Frame, Host, HostCaps, InputSource, Intent, IntentSink, ModuleId, Node, NodeId, PointerPrecision, PostError, Screen,
-    TextEntry,
+    ActKind, Dimensions, Effect, Frame, Host, HostCaps, InputSource, Intent, IntentSink, ModuleId, Node, NodeId,
+    PointerPrecision, PostError, Screen, TextEntry,
 };
 
 /// A headless host that posts its script on the next presentation.
@@ -24,7 +24,11 @@ impl TestHost {
     }
 
     pub fn find(&self, id: &NodeId) -> Option<&Node> {
-        let module = self.last_frame()?.modules.iter().find(|module| module.module.as_str() == id.first_segment())?;
+        let module = self
+            .last_frame()?
+            .modules
+            .iter()
+            .find(|module| module.module.as_str() == id.first_segment())?;
         let mut pending = vec![&module.root];
         while let Some(node) = pending.pop() {
             if &node.id == id {
@@ -48,7 +52,9 @@ impl Host for TestHost {
             hover: true,
             pointer_precision: PointerPrecision::Fine,
             text_entry: TextEntry::Cheap,
-            producible: BTreeSet::from([Activate, Set, Select, Pick, Move, Drop, Rename, Expand, Focus, Hover, Dismiss, Gesture, Canvas]),
+            producible: BTreeSet::from([
+                Activate, Set, Select, Pick, Move, Drop, Rename, Expand, Focus, Hover, Dismiss, Gesture, Canvas,
+            ]),
             dimensions: Dimensions::Flat,
             screen: Screen::Desktop,
         }

@@ -8,7 +8,7 @@ entry: `barehand -h` (or `--help`).
 
 ```text
 barehand
-barehand -d <TRANSCRIPT> [-m <CONNECTION>/<MODEL>] [-e <LEVEL>]    (also --delegate)
+barehand -d <TRANSCRIPT> [-i <ID>] [-m <CONNECTION>/<MODEL>] [-e <LEVEL>]  (also --delegate)
 barehand --acp [-m <CONNECTION>/<MODEL>] [-e <LEVEL>]              (also -a)
 barehand -u <SERVER> [TOOL] [JSON] [-t <SECONDS>]                  (also --use)
 barehand -h                                                        (also --help)
@@ -21,9 +21,18 @@ Rules enforced by the parser (`crates/barehand-app/src/cli.rs`):
   `-m` and `-e`. `-u` must be the first argument and does not accept its own `-h` — run `barehand -h`.
 - `--model` must be `<CONNECTION>/<MODEL>` (for example `ollama/llama3.2` or `chatgpt/<model-id>`). Use
   `barehand -h` to print the connections and models Barehand currently resolves, including saved and
-  fetched catalogues. A connected provider with no local catalogue is listed separately with a hint to pass an explicit model ID.
+  fetched catalogues, excluding models with **Delegate Allowed** turned off. A connected provider with no local catalogue is listed separately with a hint to pass an explicit model ID.
 
 ## Headless delegate: `barehand -d`
+
+### Delegate attribution and model policy
+
+Pass `-i <SESSION-ID>` (or `--id`) to show the delegate under its parent in Activity. Use a session ID,
+not a path. This does not make an arbitrary transcript a managed session or change transcript ownership.
+
+**Delegate Allowed** defaults to on. Turn it off in the model editor to omit that model from `barehand -h`.
+If `-d` selects it explicitly or as the default, Barehand reports a configuration error (exit `4`). The
+model remains available for interactive use.
 
 `barehand -d <TRANSCRIPT>` runs **one headless turn** with the same agent runtime as the GUI, but without
 a window or a sidebar session. It is intended for orchestrators (including another Barehand conversation).
@@ -53,6 +62,8 @@ The instruction not to change files is a request to the model, not an access res
 4. Runs in the **current working directory** (the shell starts in `cwd` of the caller's process). A `<context>` block (environment, transcript-adjacent journal path, `AGENTS.md` presence for a containing configured project, date) is added to the first user message if it does not already have one.
 5. Writes progress/activity to the Barehand lease registry (`delegate.instances.json` under the data root, reflected in the GUI's Activity view) and streams results into the transcript and `log/journal.jsonl` **beside the transcript**. Stdout stays **empty** on success; the final model reply is in the transcript (and journal).
 6. Loads global `hooks` and `shell_environment_policy` from `config.json` (see [Data, backup and security](data-and-security.md)).
+
+For a fresh transcript with one user task, Barehand records the task before adding its environment context to the model input. The journal entry and file checkpoint share a timestamp for rewind. Resuming the same transcript does not add a second copy of the task.
 
 ### Exit codes
 

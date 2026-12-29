@@ -20,7 +20,10 @@ pub enum IdError {
 }
 
 fn valid_segment(segment: &str) -> bool {
-    !segment.is_empty() && segment.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"_.:-".contains(&b))
+    !segment.is_empty()
+        && segment
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"_.:-".contains(&b))
 }
 
 impl NodeId {
@@ -74,7 +77,10 @@ mod tests {
     #[test]
     fn path_boundaries_apply_to_construction_children_and_json() -> Result<(), Box<dyn std::error::Error>> {
         let parent = NodeId::new("browser/row")?;
-        assert_eq!(parent.child("feature:42.a_b-c")?.as_str(), "browser/row/feature:42.a_b-c");
+        assert_eq!(
+            parent.child("feature:42.a_b-c")?.as_str(),
+            "browser/row/feature:42.a_b-c"
+        );
         for bad in ["", "/", "/x", "x/", "x//y", "x y", "X", "é", "x\\y"] {
             assert_eq!(NodeId::new(bad), Err(IdError::InvalidSegment));
             assert!(serde_json::from_value::<NodeId>(serde_json::json!(bad)).is_err());

@@ -86,7 +86,9 @@ pub fn shared_catalogue(language: &str) -> Option<&'static str> {
 /// each id once, so a host's test can check the list is empty. An invalid shared catalogue (which
 /// this crate's tests rule out) adds nothing.
 pub fn merge_shared(language: &str, messages: &mut Messages) -> Vec<String> {
-    let shared: Messages = shared_catalogue(language).and_then(|json| serde_json::from_str(json).ok()).unwrap_or_default();
+    let shared: Messages = shared_catalogue(language)
+        .and_then(|json| serde_json::from_str(json).ok())
+        .unwrap_or_default();
     let mut both = Vec::new();
     for (id, text) in shared {
         match messages.entry(id) {
@@ -143,7 +145,12 @@ impl Catalog {
     /// the labels that are found by their English text): the others may give an empty `source`.
     /// The table is inflated when the catalog is first read, so a program that embeds many
     /// languages carries each at a fraction of its size and unpacks only the ones it shows.
-    pub const fn numbered(id: &'static str, name: &'static str, source: &'static str, packed_table: &'static [u8]) -> Self {
+    pub const fn numbered(
+        id: &'static str,
+        name: &'static str,
+        source: &'static str,
+        packed_table: &'static [u8],
+    ) -> Self {
         Self {
             id,
             name,
@@ -161,11 +168,13 @@ impl Catalog {
     /// The messages in reading order, as the catalog holds them. An invalid catalog is logged and
     /// reads as empty.
     pub fn messages(&'static self) -> &'static Messages {
-        self.messages.get_or_init(|| match serde_json::from_str(if self.source.is_empty() { "{}" } else { self.source }) {
-            Ok(messages) => messages,
-            Err(error) => {
-                log::error!("invalid embedded {} message catalog: {error}", self.id);
-                Messages::new()
+        self.messages.get_or_init(|| {
+            match serde_json::from_str(if self.source.is_empty() { "{}" } else { self.source }) {
+                Ok(messages) => messages,
+                Err(error) => {
+                    log::error!("invalid embedded {} message catalog: {error}", self.id);
+                    Messages::new()
+                }
             }
         })
     }
@@ -176,10 +185,12 @@ impl Catalog {
     fn shown(&'static self) -> &'static Messages {
         let shown = self.shown.get_or_init(|| {
             let messages = self.messages();
-            messages
-                .values()
-                .any(|text| bidi::has_rtl(text))
-                .then(|| messages.iter().map(|(id, text)| (id.clone(), bidi::visual_template(text).into_owned())).collect())
+            messages.values().any(|text| bidi::has_rtl(text)).then(|| {
+                messages
+                    .iter()
+                    .map(|(id, text)| (id.clone(), bidi::visual_template(text).into_owned()))
+                    .collect()
+            })
         });
         match shown {
             Some(shown) => shown,
@@ -192,7 +203,10 @@ impl Catalog {
     fn label_ids(&'static self) -> &'static BTreeMap<&'static str, Vec<&'static str>> {
         self.label_ids.get_or_init(|| {
             let mut ids: BTreeMap<_, Vec<_>> = BTreeMap::new();
-            let labels = self.messages().iter().filter(|(id, text)| !text.contains('{') && !is_read_by_id_only(id));
+            let labels = self
+                .messages()
+                .iter()
+                .filter(|(id, text)| !text.contains('{') && !is_read_by_id_only(id));
             for (id, text) in labels {
                 ids.entry(text.as_str()).or_default().push(id.as_str());
             }
@@ -202,12 +216,15 @@ impl Catalog {
 
     /// The ids, sorted by their bytes.
     pub(crate) fn ids(&'static self) -> &'static [&'static str] {
-        self.ids.get_or_init(|| self.messages().keys().map(String::as_str).collect())
+        self.ids
+            .get_or_init(|| self.messages().keys().map(String::as_str).collect())
     }
 
     /// The [`numbered::fingerprint`] of the ids.
     pub(crate) fn ids_fingerprint(&'static self) -> u32 {
-        *self.ids_fingerprint.get_or_init(|| numbered::fingerprint(self.ids().iter().copied()))
+        *self
+            .ids_fingerprint
+            .get_or_init(|| numbered::fingerprint(self.ids().iter().copied()))
     }
 
     /// The table of numbered texts, inflated the first time it is read; empty when the catalog has
@@ -267,7 +284,13 @@ const READ_BY_ID_ONLY: &[&str] = &[
 ];
 
 fn is_read_by_id_only(id: &str) -> bool {
-    READ_BY_ID_ONLY.iter().any(|entry| if entry.ends_with('.') { id.starts_with(entry) } else { id == *entry })
+    READ_BY_ID_ONLY.iter().any(|entry| {
+        if entry.ends_with('.') {
+            id.starts_with(entry)
+        } else {
+            id == *entry
+        }
+    })
 }
 
 /// The installed catalogs, and the English one among them.
@@ -288,7 +311,9 @@ pub fn install(locales: &'static [&'static Catalog]) {
     let english = match locales.iter().copied().find(|catalog| catalog.id == ENGLISH_ID) {
         Some(english) => english,
         None => {
-            log::warn!("the installed message catalogs have no `{ENGLISH_ID}` catalog: untranslated ids read as themselves");
+            log::warn!(
+                "the installed message catalogs have no `{ENGLISH_ID}` catalog: untranslated ids read as themselves"
+            );
             &NO_MESSAGES
         }
     };
@@ -362,13 +387,16 @@ fn match_system_tags_for(tags: &[String], web: bool) -> &'static str {
         if let Some(catalog) = chinese_catalog(&tag) {
             return catalog;
         }
-        if let Some(catalog) =
-            locales().iter().find(|catalog| catalog.id.eq_ignore_ascii_case(&tag) && !CHOSEN_BY_HAND.contains(&catalog.id) && allowed(catalog.id))
-        {
+        if let Some(catalog) = locales().iter().find(|catalog| {
+            catalog.id.eq_ignore_ascii_case(&tag) && !CHOSEN_BY_HAND.contains(&catalog.id) && allowed(catalog.id)
+        }) {
             return catalog.id;
         }
         let base = tag.split('-').next().unwrap_or(&tag);
-        if let Some(catalog) = locales().iter().find(|catalog| catalog.id.eq_ignore_ascii_case(base) && allowed(catalog.id)) {
+        if let Some(catalog) = locales()
+            .iter()
+            .find(|catalog| catalog.id.eq_ignore_ascii_case(base) && allowed(catalog.id))
+        {
             return catalog.id;
         }
     }
@@ -387,10 +415,17 @@ fn chinese_catalog(tag: &str) -> Option<&'static str> {
     let rest: Vec<&str> = parts.collect();
     let traditional = match rest.iter().find(|part| part.len() == 4) {
         Some(script) => script.eq_ignore_ascii_case("Hant"),
-        None => rest.iter().any(|part| ["TW", "HK", "MO"].iter().any(|region| part.eq_ignore_ascii_case(region))),
+        None => rest.iter().any(|part| {
+            ["TW", "HK", "MO"]
+                .iter()
+                .any(|region| part.eq_ignore_ascii_case(region))
+        }),
     };
     let id = if traditional { "zh-TW" } else { "zh" };
-    locales().iter().find(|catalog| catalog.id == id).map(|catalog| catalog.id)
+    locales()
+        .iter()
+        .find(|catalog| catalog.id == id)
+        .map(|catalog| catalog.id)
 }
 
 /// The catalog id the system asks for, read once per process after [`install`]: the OS locale on
@@ -402,7 +437,11 @@ pub fn system_language() -> &'static str {
     }
     SYSTEM_LANGUAGE.get_or_init(|| {
         // Tests read the same words on every PC, whatever its language.
-        if cfg!(test) { ENGLISH_ID } else { match_system_tags(&sys_locale::get_locales().collect::<Vec<_>>()) }
+        if cfg!(test) {
+            ENGLISH_ID
+        } else {
+            match_system_tags(&sys_locale::get_locales().collect::<Vec<_>>())
+        }
     })
 }
 
@@ -431,8 +470,16 @@ impl Locale {
     }
 
     pub fn for_language(id: &str) -> Self {
-        let id = if id == SYSTEM { system_language().to_string() } else { normalize_legacy_id(id.trim()).replace('_', "-") };
-        let catalog = locales().iter().copied().find(|catalog| catalog.id.eq_ignore_ascii_case(&id)).unwrap_or_else(english);
+        let id = if id == SYSTEM {
+            system_language().to_string()
+        } else {
+            normalize_legacy_id(id.trim()).replace('_', "-")
+        };
+        let catalog = locales()
+            .iter()
+            .copied()
+            .find(|catalog| catalog.id.eq_ignore_ascii_case(&id))
+            .unwrap_or_else(english);
         if cfg!(target_arch = "wasm32") && NO_WEB_FONT.contains(&catalog.id) {
             return Self(english());
         }
@@ -477,7 +524,9 @@ impl Locale {
     /// The message with the id `id`: in this language, then in English, then the id itself. For
     /// an id built at run time; one written in the code is `tr!("id")`, which checks it.
     pub fn text(self, id: &str) -> &str {
-        self.own(id).or_else(|| english().messages().get(id).map(String::as_str)).unwrap_or(id)
+        self.own(id)
+            .or_else(|| english().messages().get(id).map(String::as_str))
+            .unwrap_or(id)
     }
 
     /// Translate source labels from engine/UI tables, preserving unknown labels.
@@ -486,7 +535,11 @@ impl Locale {
         let english = english();
         // Stable IDs are authoritative. An untranslated legacy ID identical to its
         // English caption can still use another translated ID for that source label.
-        if english.messages().get(label).is_some_and(|text| text != label || self.own(label).is_some()) {
+        if english
+            .messages()
+            .get(label)
+            .is_some_and(|text| text != label || self.own(label).is_some())
+        {
             return self.text(label);
         }
         if let Some(candidates) = english.label_ids().get(label) {
@@ -618,7 +671,10 @@ pub fn catalog_labels() -> ResolvedLabels {
 
 fn label_scope(resolved: bool) -> ResolvedLabels {
     let previous = RESOLVED_LABELS.with(|labels| labels.replace(resolved));
-    ResolvedLabels { previous, _thread: std::marker::PhantomData }
+    ResolvedLabels {
+        previous,
+        _thread: std::marker::PhantomData,
+    }
 }
 
 impl Drop for ResolvedLabels {
@@ -636,7 +692,10 @@ pub struct LanguageScope {
 
 pub fn scope(id: &str) -> LanguageScope {
     let previous = CURRENT.with(|current| current.replace(Some(Locale::for_language(id))));
-    LanguageScope { previous, _thread: std::marker::PhantomData }
+    LanguageScope {
+        previous,
+        _thread: std::marker::PhantomData,
+    }
 }
 
 impl Drop for LanguageScope {
@@ -696,12 +755,20 @@ pub fn tr_by_id(id: &str) -> &str {
 }
 
 pub fn tr_label(label: &str) -> &str {
-    if RESOLVED_LABELS.with(Cell::get) { label } else { locale().label(label) }
+    if RESOLVED_LABELS.with(Cell::get) {
+        label
+    } else {
+        locale().label(label)
+    }
 }
 
 /// The label of the command `id` in this thread's language ([`Locale::command`]).
 pub fn tr_command<'a>(id: &str, label: &'a str) -> &'a str {
-    if RESOLVED_LABELS.with(Cell::get) { label } else { locale().command(id, label) }
+    if RESOLVED_LABELS.with(Cell::get) {
+        label
+    } else {
+        locale().command(id, label)
+    }
 }
 
 /// Every English catalog entry `(id, text)`, for Preferences search to match a translation
@@ -720,7 +787,11 @@ pub fn format(id: &str, args: &[(&str, &str)]) -> String {
 pub fn format_with_shared_english(id: &str, args: &[(&str, &str)]) -> String {
     static SHARED: Catalog = Catalog::new(ENGLISH_ID, "English", SHARED_ENGLISH);
     let text = tr_by_id(id);
-    let template = if text == id { SHARED.messages().get(id).map_or(id, String::as_str) } else { text };
+    let template = if text == id {
+        SHARED.messages().get(id).map_or(id, String::as_str)
+    } else {
+        text
+    };
     interpolate(template, args)
 }
 
@@ -734,14 +805,29 @@ mod tests {
         r#"{"ui.cancel":"Cancel","ui.open":"Open","Pitch":"Pitch","coupling.pitch":"Pitch","ui.profile":"Profile",
             "dialog.selected_count":"↖ {count} selected","ui.only_english":"Only in English"}"#,
     );
-    static GERMAN: Catalog =
-        Catalog::new("de", "Deutsch", r#"{"ui.cancel":"Abbrechen","ui.profile":"Profil","dialog.selected_count":"{count} ausgewählt"}"#);
-    static JAPANESE: Catalog = Catalog::new("ja", "日本語", r#"{"document.save_changes":"{name} への変更を保存しますか？"}"#);
+    static GERMAN: Catalog = Catalog::new(
+        "de",
+        "Deutsch",
+        r#"{"ui.cancel":"Abbrechen","ui.profile":"Profil","dialog.selected_count":"{count} ausgewählt"}"#,
+    );
+    static JAPANESE: Catalog = Catalog::new(
+        "ja",
+        "日本語",
+        r#"{"document.save_changes":"{name} への変更を保存しますか？"}"#,
+    );
     static HEBREW: Catalog = Catalog::new("he", "עברית", r#"{"ui.cancel":"ביטול חלון"}"#);
     static HINDI: Catalog = Catalog::new("hi", "हिन्दी", r#"{"ui.cancel":"रद्द करें"}"#);
     static CHINESE: Catalog = Catalog::new("zh", "中文", "{}");
     static CHINESE_TRADITIONAL: Catalog = Catalog::new("zh-TW", "繁體中文", "{}");
-    static LOCALES: &[&Catalog] = &[&ENGLISH, &GERMAN, &JAPANESE, &HEBREW, &HINDI, &CHINESE, &CHINESE_TRADITIONAL];
+    static LOCALES: &[&Catalog] = &[
+        &ENGLISH,
+        &GERMAN,
+        &JAPANESE,
+        &HEBREW,
+        &HINDI,
+        &CHINESE,
+        &CHINESE_TRADITIONAL,
+    ];
 
     fn installed() {
         install(LOCALES);
@@ -768,7 +854,13 @@ mod tests {
         let ja = Locale::new(catalog);
         assert_eq!(ja.text("ui.cancel"), "キャンセル");
         assert_eq!(ja.tr(Msg::of("ui.cancel").unwrap()), "キャンセル");
-        assert_eq!(ja.fill(Filled::checked(Msg::of("dialog.selected_count").unwrap(), [("count", "2")])), "2 件を選択");
+        assert_eq!(
+            ja.fill(Filled::checked(
+                Msg::of("dialog.selected_count").unwrap(),
+                [("count", "2")]
+            )),
+            "2 件を選択"
+        );
         assert_eq!(ja.text("ui.open"), "Open");
     }
 
@@ -797,7 +889,11 @@ mod tests {
         assert_eq!(Locale::for_language("de").text("ui.cancel"), "Abbrechen");
         assert_eq!(Locale::for_language("ja").name(), "日本語");
         assert_eq!(effective_language("de"), "de");
-        assert_eq!(effective_language(SYSTEM), "en", "tests take English as the system language");
+        assert_eq!(
+            effective_language(SYSTEM),
+            "en",
+            "tests take English as the system language"
+        );
         // Installing the same list again changes nothing.
         installed();
         assert_eq!(Locale::for_language("de").text("ui.cancel"), "Abbrechen");
@@ -825,8 +921,14 @@ mod tests {
     #[test]
     fn a_missing_id_reads_as_itself() {
         installed();
-        assert_eq!(Locale::for_language("de").text("ui.no_such_message"), "ui.no_such_message");
-        assert_eq!(Locale::for_language("de").label("original unknown caption"), "original unknown caption");
+        assert_eq!(
+            Locale::for_language("de").text("ui.no_such_message"),
+            "ui.no_such_message"
+        );
+        assert_eq!(
+            Locale::for_language("de").label("original unknown caption"),
+            "original unknown caption"
+        );
         assert_eq!(tr_by_id("ui.no_such_message"), "ui.no_such_message");
     }
 
@@ -839,7 +941,10 @@ mod tests {
         let msg = |id| Msg::of(id).unwrap();
         assert_eq!(de.tr(msg("ui.cancel")), "Abbrechen");
         assert_eq!(de.tr(msg("ui.only_english")), "Only in English");
-        assert_eq!(de.fill(Filled::checked(msg("dialog.selected_count"), [("count", "2")])), "2 ausgewählt");
+        assert_eq!(
+            de.fill(Filled::checked(msg("dialog.selected_count"), [("count", "2")])),
+            "2 ausgewählt"
+        );
         assert!(Msg::of("ui.no_such_message").is_none());
         // Numbered among other ids: nothing says which message it is but the id the build kept.
         assert_eq!(de.tr(Msg::checked(0, 1, "ui.kept")), "ui.kept");
@@ -849,10 +954,19 @@ mod tests {
     #[test]
     fn templates_allow_reordering_and_literal_braces_in_values() {
         installed();
-        assert_eq!(interpolate("{second} then {first}", &[("first", "{second}"), ("second", "B")]), "B then {second}");
+        assert_eq!(
+            interpolate("{second} then {first}", &[("first", "{second}"), ("second", "B")]),
+            "B then {second}"
+        );
         assert_eq!(interpolate("{missing} / {", &[]), "{missing} / {");
-        assert_eq!(Locale::for_language("ja").format("document.save_changes", &[("name", "My {design}")]), "My {design} への変更を保存しますか？");
-        assert_eq!(Locale::for_language("en").format("dialog.selected_count", &[("count", "2")]), "↖ 2 selected");
+        assert_eq!(
+            Locale::for_language("ja").format("document.save_changes", &[("name", "My {design}")]),
+            "My {design} への変更を保存しますか？"
+        );
+        assert_eq!(
+            Locale::for_language("en").format("dialog.selected_count", &[("count", "2")]),
+            "↖ 2 selected"
+        );
     }
 
     #[test]
@@ -883,7 +997,11 @@ mod tests {
             {
                 let _labels = resolved_labels();
                 assert_eq!(tr_label("Profile"), "Profile");
-                assert_eq!(tr_by_id("ui.cancel"), "Abbrechen", "stable catalog messages remain translated");
+                assert_eq!(
+                    tr_by_id("ui.cancel"),
+                    "Abbrechen",
+                    "stable catalog messages remain translated"
+                );
             }
             assert_eq!(tr_label("Profile"), "Profil");
             {
@@ -900,7 +1018,10 @@ mod tests {
     #[test]
     fn right_to_left_messages_come_back_in_display_order() {
         installed();
-        assert_eq!(Locale::for_language("he").text("ui.cancel"), bidi::visual_template("ביטול חלון"));
+        assert_eq!(
+            Locale::for_language("he").text("ui.cancel"),
+            bidi::visual_template("ביטול חלון")
+        );
         assert_ne!(Locale::for_language("he").text("ui.cancel"), "ביטול חלון");
     }
 
@@ -922,9 +1043,21 @@ mod tests {
         assert_eq!(Locale::for_language("iw_IL").catalog().id, "en");
         assert_eq!(match_system_tags_for(&tags(&["hi-IN"]), false), "hi");
         assert_eq!(match_system_tags_for(&tags(&["hi"]), false), "hi");
-        assert_eq!(match_system_tags_for(&tags(&["hi-IN"]), true), "en", "web has no Devanagari font yet");
-        assert_eq!(match_system_tags_for(&tags(&["hi"]), true), "en", "web has no Devanagari font yet");
-        assert_eq!(match_system_tags_for(&tags(&["hi-IN", "de-DE"]), true), "de", "web falls through to the next supported tag");
+        assert_eq!(
+            match_system_tags_for(&tags(&["hi-IN"]), true),
+            "en",
+            "web has no Devanagari font yet"
+        );
+        assert_eq!(
+            match_system_tags_for(&tags(&["hi"]), true),
+            "en",
+            "web has no Devanagari font yet"
+        );
+        assert_eq!(
+            match_system_tags_for(&tags(&["hi-IN", "de-DE"]), true),
+            "de",
+            "web falls through to the next supported tag"
+        );
     }
 
     #[test]
@@ -944,7 +1077,14 @@ mod tests {
         let mut files: Vec<String> = std::fs::read_dir(&dir)
             .unwrap()
             .filter_map(Result::ok)
-            .filter_map(|entry| entry.path().file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_suffix(".json")).map(str::to_owned))
+            .filter_map(|entry| {
+                entry
+                    .path()
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .and_then(|n| n.strip_suffix(".json"))
+                    .map(str::to_owned)
+            })
             .collect();
         files.sort();
         let listed: Vec<String> = SHARED.iter().map(|(id, _)| (*id).to_owned()).collect();
@@ -955,7 +1095,12 @@ mod tests {
         for (id, json) in SHARED {
             let messages: Messages = serde_json::from_str(json).unwrap_or_else(|e| panic!("locales/{id}.json: {e}"));
             assert!(!messages.is_empty(), "locales/{id}.json has messages");
-            assert_eq!(std::fs::read_to_string(dir.join(format!("{id}.json"))).unwrap().replace("\r\n", "\n"), json.replace("\r\n", "\n"));
+            assert_eq!(
+                std::fs::read_to_string(dir.join(format!("{id}.json")))
+                    .unwrap()
+                    .replace("\r\n", "\n"),
+                json.replace("\r\n", "\n")
+            );
         }
         assert_eq!(shared_catalogue("en"), Some(SHARED_ENGLISH));
         assert_eq!(shared_catalogue("xx"), None);
@@ -966,7 +1111,10 @@ mod tests {
     fn merge_shared_adds_the_shared_messages_and_names_the_repeats() {
         let english: Messages = serde_json::from_str(SHARED_ENGLISH).unwrap();
         let (repeated, _) = english.iter().next().unwrap();
-        let mut host = Messages::from([(repeated.clone(), "the host's".to_owned()), ("host.own".to_owned(), "Own".to_owned())]);
+        let mut host = Messages::from([
+            (repeated.clone(), "the host's".to_owned()),
+            ("host.own".to_owned(), "Own".to_owned()),
+        ]);
         assert_eq!(merge_shared("en", &mut host), vec![repeated.clone()]);
         assert_eq!(host[repeated], "the host's");
         assert_eq!(host.len(), english.len() + 1);

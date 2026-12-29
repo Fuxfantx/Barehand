@@ -67,6 +67,9 @@ pub mod render;
 pub mod screen;
 pub mod sys;
 pub mod theme;
+mod transcript;
+
+pub use transcript::Transcript;
 
 pub use pty::{Pty, PtyOpts, PtySubscription};
 

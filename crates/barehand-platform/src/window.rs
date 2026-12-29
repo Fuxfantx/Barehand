@@ -7,7 +7,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use windows::Win32::Foundation::{ERROR_SUCCESS, GetLastError, HWND, LPARAM, LRESULT, POINT, SetLastError, WPARAM};
-use windows::Win32::Graphics::Dwm::{DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute};
+use windows::Win32::Graphics::Dwm::{DWMWA_CLOAK, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{InvalidateRect, ScreenToClient};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -89,6 +89,26 @@ fn set_maximize_hover(hwnd: HWND, hover: bool) {
     // Coalesce WM_PAINT instead of synchronously repainting the whole child tree
     // (which can include a WebView2 controller on another STA) in a mouse handler.
     let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+}
+
+/// Keep a top-level HWND out of the compositor while Win32 changes its show state.
+pub fn cloak(hwnd: isize, hidden: bool) -> Result<(), String> {
+    let value = windows::core::BOOL::from(hidden);
+    // SAFETY: DWM copies this BOOL synchronously and validates the window handle.
+    unsafe {
+        if !hidden {
+            // Present queues work. Let the compositor consume the first swap-chain frame
+            // before revealing it. A lost compositor must not leave the window cloaked.
+            let _ = windows::Win32::Graphics::Dwm::DwmFlush();
+        }
+        DwmSetWindowAttribute(
+            HWND(hwnd as *mut c_void),
+            DWMWA_CLOAK,
+            &value as *const _ as *const c_void,
+            size_of_val(&value) as u32,
+        )
+        .map_err(|error| error.to_string())
+    }
 }
 
 /// Keep a frameless window resizable, snappable and shadowed, with the contemporary rounded corners.

@@ -292,6 +292,7 @@ impl Shell {
     fn create_window(&mut self, event_loop: &ActiveEventLoop) -> Result<(), String> {
         let app = self.app.as_ref().ok_or("the application is not ready")?;
         let window_state = &app.config().window;
+        let maximized = window_state.maximized;
         // winit's initial `LogicalSize` conversion can use a stale scale factor when the
         // process first attaches to a monitor. Convert explicitly with the monitor the window
         // will appear on, so the saved logical size stays logical at every DPI.
@@ -325,7 +326,6 @@ impl Shell {
             .with_decorations(false)
             .with_inner_size(inner)
             .with_min_inner_size(minimum)
-            .with_maximized(window_state.maximized)
             .with_visible(false);
         if let Some((width, height, rgba)) = barehand_ui::brand::icon_rgba(256)
             && let Ok(icon) = winit::window::Icon::from_rgba(rgba, width, height)
@@ -343,6 +343,17 @@ impl Shell {
         if let Some(hwnd) = window_hwnd(&window) {
             let _ = barehand_platform::window::prepare_frameless(hwnd);
             let _ = barehand_platform::window::install_custom_titlebar(hwnd);
+        }
+        // SW_MAXIMIZE shows even a hidden HWND. Let Windows compute the maximized client
+        // and normal restore bounds before sizing the swap chain, but do not let DWM expose
+        // that implicit show (or the subsequent SW_SHOW) until the first present.
+        let cloaked =
+            window_hwnd(&window).filter(|&hwnd| maximized && barehand_platform::window::cloak(hwnd, true).is_ok());
+        if cloaked.is_some() {
+            window.set_maximized(true);
+            // winit reapplies SW_MAXIMIZE when visibility changes. Finish *both* show
+            // transitions before attaching the surface, never between present and reveal.
+            window.set_visible(true);
         }
         // Passing a fixed theme at creation suppresses winit's WM_SETTINGCHANGE listener,
         // including after a later switch back to System. Keep that listener subscribed.
@@ -370,7 +381,15 @@ impl Shell {
         // Paint while still hidden, then show the window, so the first visible frame is a fully
         // composed splash instead of the unpainted client area.
         self.redraw(event_loop);
-        window.set_visible(true);
+        if let Some(hwnd) = cloaked {
+            barehand_platform::window::cloak(hwnd, false)?;
+        } else {
+            window.set_visible(true);
+            if maximized {
+                // If cloaking was unavailable, at least show a painted normal window first.
+                window.set_maximized(true);
+            }
+        }
         window.request_redraw();
         Ok(())
     }

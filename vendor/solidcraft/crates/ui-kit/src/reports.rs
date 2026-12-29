@@ -29,7 +29,10 @@ pub fn report_list<'a, R>(
         });
     solidcraft_ui_registry::publish_rect(&format!("dialog:list:{key}"), output.inner_rect);
     solidcraft_ui_registry::publish_rect(&format!("dialog:list:{key}:viewport"), output.inner_rect);
-    solidcraft_ui_registry::publish_count(&format!("dialog:list:{key}:content_width"), f64::from(output.content_size.x));
+    solidcraft_ui_registry::publish_count(
+        &format!("dialog:list:{key}:content_width"),
+        f64::from(output.content_size.x),
+    );
     output.inner
 }
 
@@ -43,7 +46,13 @@ pub fn list_frame<R>(ui: &mut Ui, key: &str, add: impl FnOnce(&mut Ui) -> R) -> 
     list_frame_filled(ui, key, egui::Color32::TRANSPARENT, 0.0, add)
 }
 
-pub(super) fn list_frame_filled<R>(ui: &mut Ui, key: &str, fill: egui::Color32, vertical: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
+pub(super) fn list_frame_filled<R>(
+    ui: &mut Ui,
+    key: &str,
+    fill: egui::Color32,
+    vertical: f32,
+    add: impl FnOnce(&mut Ui) -> R,
+) -> R {
     let t = Tokens::get();
     let response = crate::Container::show_backing(
         ui,
@@ -73,9 +82,25 @@ pub fn path_chip(ui: &mut Ui, path: &str, add: impl FnOnce(&mut Ui)) {
         ui.spacing_mut().item_spacing.x = t.space_8;
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             add(ui);
-            let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width().max(0.0), t.control_height), egui::Sense::hover());
-            ui.painter().rect(rect, t.control_radius, t.dialog_footer, t.tertiary_border(t.dialog_rule), egui::StrokeKind::Inside);
-            super::text::paint_text(ui, rect.shrink2(vec2(t.space_8, 0.0)), path, egui::FontId::monospace(t.font_small), t.form_dim, false);
+            let (rect, response) = ui.allocate_exact_size(
+                vec2(ui.available_width().max(0.0), t.control_height),
+                egui::Sense::hover(),
+            );
+            ui.painter().rect(
+                rect,
+                t.control_radius,
+                t.dialog_footer,
+                t.tertiary_border(t.dialog_rule),
+                egui::StrokeKind::Inside,
+            );
+            super::text::paint_text(
+                ui,
+                rect.shrink2(vec2(t.space_8, 0.0)),
+                path,
+                egui::FontId::monospace(t.font_small),
+                t.form_dim,
+                false,
+            );
             response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), path));
             response.backing_on_hover_text(path);
             let key = format!("dialog:cell:{path}");
@@ -95,14 +120,28 @@ pub fn empty_box(ui: &mut Ui, key: &str, message: &str) {
         }
     }
     let t = Tokens::get();
-    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width().max(0.0), t.control_height * 3.0), egui::Sense::hover());
+    let (rect, response) = ui.allocate_exact_size(
+        vec2(ui.available_width().max(0.0), t.control_height * 3.0),
+        egui::Sense::hover(),
+    );
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), message));
     let mut points = super::preferences::rounded_perimeter(rect.shrink(0.5), f32::from(t.radius_lg));
     if let Some(first) = points.first().copied() {
         points.push(first);
     }
-    ui.painter().extend(egui::Shape::dashed_line(&points, t.control_border_stroke(t.control_border), t.space_4, t.space_3));
-    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, message, egui::FontId::proportional(t.font_label), t.form_dim);
+    ui.painter().extend(egui::Shape::dashed_line(
+        &points,
+        t.control_border_stroke(t.control_border),
+        t.space_4,
+        t.space_3,
+    ));
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        message,
+        egui::FontId::proportional(t.font_label),
+        t.form_dim,
+    );
     solidcraft_ui_registry::publish_rect(&format!("dialog:note:{key}"), rect);
 }
 
@@ -162,7 +201,8 @@ pub fn report_card(
             ui.push_id(key, |ui| {
                 ui.horizontal(|ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let (rect, _) = ui.allocate_exact_size(vec2(t.control_height, t.control_height), egui::Sense::hover());
+                        let (rect, _) =
+                            ui.allocate_exact_size(vec2(t.control_height, t.control_height), egui::Sense::hover());
                         let delete = crate::button_at(ui, "delete", rect, "", crate::Button::Normal);
                         crate::icons::paint_ink(ui.painter(), rect.shrink(t.form_icon_inset), "delete", t.form_error);
                         let label = solidcraft_ui_text::tr_by_id("ui.delete");
@@ -170,17 +210,33 @@ pub fn report_card(
                         actions(ReportCardAction::Delete, &delete);
                         solidcraft_ui_registry::publish_target(&format!("dialog:card:{key}:delete"), delete.rect);
                         delete.backing_on_hover_text(label);
-                        let report = crate::icon_label_button(ui, solidcraft_ui_text::tr_by_id("ui.crash_card.report"), "bug_report", true, false);
+                        let report = crate::icon_label_button(
+                            ui,
+                            solidcraft_ui_text::tr_by_id("ui.crash_card.report"),
+                            "bug_report",
+                            true,
+                            false,
+                        );
                         actions(ReportCardAction::Report, &report);
                         solidcraft_ui_registry::publish_target(&format!("dialog:card:{key}:report"), report.rect);
-                        let (rect, response) =
-                            ui.allocate_exact_size(vec2(ui.available_width().max(0.0), t.control_height + t.space_4), egui::Sense::click());
+                        let (rect, response) = ui.allocate_exact_size(
+                            vec2(ui.available_width().max(0.0), t.control_height + t.space_4),
+                            egui::Sense::click(),
+                        );
                         if response.clicked() {
                             *expanded = !*expanded;
                             response.request_focus();
                         }
                         if *expanded || response.hovered() {
-                            ui.painter().rect_filled(rect, t.control_radius, if *expanded { t.form_primary.gamma_multiply(0.10) } else { t.hover });
+                            ui.painter().rect_filled(
+                                rect,
+                                t.control_radius,
+                                if *expanded {
+                                    t.form_primary.gamma_multiply(0.10)
+                                } else {
+                                    t.hover
+                                },
+                            );
                         }
                         let chevron = egui::Rect::from_min_size(rect.min, vec2(t.space_16, rect.height()));
                         crate::disclosure(ui.painter(), chevron.center(), *expanded, t.form_dim);
@@ -188,29 +244,60 @@ pub fn report_card(
                             egui::pos2(chevron.right() + t.space_8 + t.control_height / 2.0, rect.center().y),
                             vec2(t.control_height, t.control_height),
                         );
-                        ui.painter().rect_filled(tile, t.control_radius, t.card_fill.lerp_to_gamma(summary.ink, 0.14));
+                        ui.painter()
+                            .rect_filled(tile, t.control_radius, t.card_fill.lerp_to_gamma(summary.ink, 0.14));
                         if summary.icon == "warning" {
                             // The warning master has a filled face: a flat mask loses its exclamation mark.
                             crate::icons::paint_danger(ui.painter(), tile.shrink(t.space_6), summary.icon, 1.0);
                         } else {
                             crate::icons::paint_ink(ui.painter(), tile.shrink(t.space_6), summary.icon, summary.ink);
                         }
-                        let text = egui::Rect::from_min_max(egui::pos2((tile.right() + t.space_8).min(rect.right()), rect.top()), rect.max);
+                        let text = egui::Rect::from_min_max(
+                            egui::pos2((tile.right() + t.space_8).min(rect.right()), rect.top()),
+                            rect.max,
+                        );
                         let title = egui::Rect::from_min_max(text.min, egui::pos2(text.right(), text.center().y));
                         let subtitle = egui::Rect::from_min_max(egui::pos2(text.left(), text.center().y), text.max);
-                        super::text::paint_text(ui, title, summary.title, crate::type_face::semibold(t.font_label), t.form_ink, false);
-                        super::text::paint_text(ui, subtitle, summary.subtitle, egui::FontId::proportional(t.font_small), t.form_dim, false);
-                        response
-                            .widget_info(|| egui::WidgetInfo::selected(egui::Role::DisclosureTriangle, ui.is_enabled(), *expanded, summary.title));
+                        super::text::paint_text(
+                            ui,
+                            title,
+                            summary.title,
+                            crate::type_face::semibold(t.font_label),
+                            t.form_ink,
+                            false,
+                        );
+                        super::text::paint_text(
+                            ui,
+                            subtitle,
+                            summary.subtitle,
+                            egui::FontId::proportional(t.font_small),
+                            t.form_dim,
+                            false,
+                        );
+                        response.widget_info(|| {
+                            egui::WidgetInfo::selected(
+                                egui::Role::DisclosureTriangle,
+                                ui.is_enabled(),
+                                *expanded,
+                                summary.title,
+                            )
+                        });
                         ui.ctx().accesskit_node_builder(response.id, |node| {
                             node.set_expanded(*expanded);
                             node.set_description(summary.subtitle);
                         });
                         ui.interact(subtitle, ui.make_persistent_id("subtitle"), egui::Sense::hover())
-                            .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), summary.subtitle));
-                        for (part, rect) in
-                            [("toggle", rect), ("chevron", chevron), ("tile", tile), ("title", title), ("subtitle", subtitle), ("meta", subtitle)]
-                        {
+                            .widget_info(|| {
+                                egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), summary.subtitle)
+                            });
+                        for (part, rect) in [
+                            ("toggle", rect),
+                            ("chevron", chevron),
+                            ("tile", tile),
+                            ("title", title),
+                            ("subtitle", subtitle),
+                            ("meta", subtitle),
+                        ] {
                             solidcraft_ui_registry::publish_target(&format!("dialog:card:{key}:{part}"), rect);
                         }
                         response
@@ -221,25 +308,47 @@ pub fn report_card(
                 if *expanded {
                     crate::divider(ui, "details");
                     let fields = details.fields.iter().filter(|(_, _, value)| !value.is_empty());
-                    let columns = if ui.available_width() >= (t.form_label_width * 2.0 + t.space_8) * 3.0 + t.space_14 * 2.0 { 3 } else { 1 };
+                    let columns =
+                        if ui.available_width() >= (t.form_label_width * 2.0 + t.space_8) * 3.0 + t.space_14 * 2.0 {
+                            3
+                        } else {
+                            1
+                        };
                     let width = ((ui.available_width() - t.space_14 * (columns - 1) as f32) / columns as f32).max(0.0);
-                    egui::Grid::new("fields").num_columns(columns).spacing(vec2(t.space_14, t.space_6)).show(ui, |ui| {
-                        for (index, (field, label, value)) in fields.enumerate() {
-                            ui.vertical(|ui| {
-                                ui.set_width(width);
-                                ui.add(egui::Label::new(egui::RichText::new(*label).size(t.font_small).color(t.form_dim)).truncate());
-                                let font =
-                                    if *field == "system" { egui::FontId::proportional(t.font_small) } else { egui::FontId::monospace(t.font_small) };
-                                let response =
-                                    ui.add(egui::Label::new(egui::RichText::new(*value).font(font).color(t.form_ink)).selectable(true).truncate());
-                                solidcraft_ui_registry::publish_target(&format!("dialog:card:{key}:{field}"), response.rect);
-                                response.backing_on_hover_text(*value);
-                            });
-                            if (index + 1) % columns == 0 {
-                                ui.end_row();
+                    egui::Grid::new("fields")
+                        .num_columns(columns)
+                        .spacing(vec2(t.space_14, t.space_6))
+                        .show(ui, |ui| {
+                            for (index, (field, label, value)) in fields.enumerate() {
+                                ui.vertical(|ui| {
+                                    ui.set_width(width);
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(*label).size(t.font_small).color(t.form_dim),
+                                        )
+                                        .truncate(),
+                                    );
+                                    let font = if *field == "system" {
+                                        egui::FontId::proportional(t.font_small)
+                                    } else {
+                                        egui::FontId::monospace(t.font_small)
+                                    };
+                                    let response = ui.add(
+                                        egui::Label::new(egui::RichText::new(*value).font(font).color(t.form_ink))
+                                            .selectable(true)
+                                            .truncate(),
+                                    );
+                                    solidcraft_ui_registry::publish_target(
+                                        &format!("dialog:card:{key}:{field}"),
+                                        response.rect,
+                                    );
+                                    response.backing_on_hover_text(*value);
+                                });
+                                if (index + 1) % columns == 0 {
+                                    ui.end_row();
+                                }
                             }
-                        }
-                    });
+                        });
                     crate::Container::show_backing(
                         ui,
                         egui::Frame::NONE
@@ -252,9 +361,19 @@ pub fn report_card(
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                     let copy_path = crate::StageBar::icon_action(ui, "copy", copy_path_label);
                                     actions(ReportCardAction::CopyPath, &copy_path);
-                                    solidcraft_ui_registry::publish_target(&format!("dialog:card:{key}:copy"), copy_path.rect);
-                                    let copy = crate::StageBar::icon_action(ui, "copy", solidcraft_ui_text::tr_by_id("ui.crash_card.copy_details"));
-                                    solidcraft_ui_registry::publish_target(&format!("dialog:card:{key}:copy_details"), copy.rect);
+                                    solidcraft_ui_registry::publish_target(
+                                        &format!("dialog:card:{key}:copy"),
+                                        copy_path.rect,
+                                    );
+                                    let copy = crate::StageBar::icon_action(
+                                        ui,
+                                        "copy",
+                                        solidcraft_ui_text::tr_by_id("ui.crash_card.copy_details"),
+                                    );
+                                    solidcraft_ui_registry::publish_target(
+                                        &format!("dialog:card:{key}:copy_details"),
+                                        copy.rect,
+                                    );
                                     if copy.clicked() {
                                         ui.ctx().copy_text(details.code.to_owned());
                                     }
@@ -262,15 +381,23 @@ pub fn report_card(
                                         ui.set_width(ui.available_width().max(0.0));
                                         for line in details.code.lines().take(3) {
                                             ui.add(
-                                                egui::Label::new(egui::RichText::new(line).monospace().size(t.font_small).color(t.form_ink))
-                                                    .selectable(true)
-                                                    .truncate(),
+                                                egui::Label::new(
+                                                    egui::RichText::new(line)
+                                                        .monospace()
+                                                        .size(t.font_small)
+                                                        .color(t.form_ink),
+                                                )
+                                                .selectable(true)
+                                                .truncate(),
                                             )
                                             .backing_on_hover_text(details.code);
                                         }
                                     });
                                     for part in ["code", "preview", "location"] {
-                                        solidcraft_ui_registry::publish_target(&format!("dialog:card:{key}:{part}"), code.response.rect);
+                                        solidcraft_ui_registry::publish_target(
+                                            &format!("dialog:card:{key}:{part}"),
+                                            code.response.rect,
+                                        );
                                     }
                                 });
                             });

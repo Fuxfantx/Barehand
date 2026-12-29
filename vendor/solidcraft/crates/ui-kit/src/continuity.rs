@@ -16,7 +16,11 @@ pub fn help(levels: Levels, note: Option<&str>) -> String {
 /// its place on screen; its `changed()` says whether the level changed. Tokens: `row, dropdown`.
 pub fn row_ui(ui: &mut egui::Ui, label: &str, id: &str, level: &mut usize, levels: Levels) -> egui::Response {
     use crate::BackingTooltipExt;
-    let labels: Vec<&str> = levels.labels().iter().map(|label| solidcraft_ui_text::tr_label(label)).collect();
+    let labels: Vec<&str> = levels
+        .labels()
+        .iter()
+        .map(|label| solidcraft_ui_text::tr_label(label))
+        .collect();
     let mut index = levels.index(*level);
     let before = index;
     let mut response = crate::choice_row(ui, label, id, &mut index, &labels).backing_on_hover_text(help(levels, None));

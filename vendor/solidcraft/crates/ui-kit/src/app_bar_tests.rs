@@ -4,17 +4,33 @@ use super::*;
 #[test]
 fn app_bar_cursor_policy_and_done_use_the_shared_native_controls() {
     assert_eq!(drag_cursor(true), egui::CursorIcon::Grabbing);
-    assert_eq!(drag_cursor(false), if cfg!(target_os = "windows") { egui::CursorIcon::PointingHand } else { egui::CursorIcon::Grab });
+    assert_eq!(
+        drag_cursor(false),
+        if cfg!(target_os = "windows") {
+            egui::CursorIcon::PointingHand
+        } else {
+            egui::CursorIcon::Grab
+        }
+    );
     let ctx = crate::test_support::context();
     // Exercise the active primary-label palette and its shared contrast correction,
     // rather than the formerly forced dark-theme ink.
-    let t = Tokens { on_accent: Tokens::light().form_ink, ..Tokens::dark() };
+    let t = Tokens {
+        on_accent: Tokens::light().form_ink,
+        ..Tokens::dark()
+    };
     let _theme = solidcraft_theme::scoped_panel_tokens(t);
     let rect = Rect::from_min_size(pos2(20.0, 20.0), vec2(90.0, 32.0));
     let render = || {
         crate::test_support::raw_frame(&ctx, egui::RawInput::default(), |ui| {
             assert_eq!(tray_done(ui, rect, "Done").rect, rect);
-            crate::button_at(ui, "panel_apply_reference", rect.translate(vec2(0.0, 50.0)), "Apply", crate::Button::Primary);
+            crate::button_at(
+                ui,
+                "panel_apply_reference",
+                rect.translate(vec2(0.0, 50.0)),
+                "Apply",
+                crate::Button::Primary,
+            );
         })
     };
     render();
@@ -31,21 +47,34 @@ fn app_bar_cursor_policy_and_done_use_the_shared_native_controls() {
                     .iter()
                     .filter(|section| !section.byte_range.is_empty())
                     .map(|section| {
-                        text.override_text_color.unwrap_or(if section.format.color == egui::Color32::PLACEHOLDER {
-                            text.fallback_color
-                        } else {
-                            section.format.color
-                        })
+                        text.override_text_color
+                            .unwrap_or(if section.format.color == egui::Color32::PLACEHOLDER {
+                                text.fallback_color
+                            } else {
+                                section.format.color
+                            })
                     })
                     .collect();
                 labels.push((text.galley.job.text.clone(), colors));
             }
         });
     }
-    let done = labels.iter().find(|(label, _)| label == "Done").map(|(_, colors)| colors);
-    let apply = labels.iter().find(|(label, _)| label == "Apply").map(|(_, colors)| colors);
-    assert!(done.is_some_and(|colors| !colors.is_empty()), "Done paints a label: {labels:?}");
-    assert_eq!(done, apply, "Done uses the panel primary-label palette including contrast correction");
+    let done = labels
+        .iter()
+        .find(|(label, _)| label == "Done")
+        .map(|(_, colors)| colors);
+    let apply = labels
+        .iter()
+        .find(|(label, _)| label == "Apply")
+        .map(|(_, colors)| colors);
+    assert!(
+        done.is_some_and(|colors| !colors.is_empty()),
+        "Done paints a label: {labels:?}"
+    );
+    assert_eq!(
+        done, apply,
+        "Done uses the panel primary-label palette including contrast correction"
+    );
 }
 
 #[test]
@@ -67,14 +96,36 @@ fn app_bar_minimal_is_exact_and_object_identity_does_not_affect_selection() {
     layout.set_preset(Preset::Minimal, &defaults);
     assert!(objects(&layout).is_disjoint(&previous));
     for (zone, expected) in [
-        (Zone::Start, vec!["space", "file", "separator", "save", "undo", "redo", "separator", "space"]),
+        (
+            Zone::Start,
+            vec![
+                "space",
+                "file",
+                "separator",
+                "save",
+                "undo",
+                "redo",
+                "separator",
+                "space",
+            ],
+        ),
         (Zone::End, vec!["space", "help", "settings"]),
     ] {
-        let rows: Vec<_> =
-            layout.items.iter().filter(|p| p.shown && p.zone == zone).map(|p| p.id.split_once(':').map_or(p.id.as_str(), |(kind, _)| kind)).collect();
+        let rows: Vec<_> = layout
+            .items
+            .iter()
+            .filter(|p| p.shown && p.zone == zone)
+            .map(|p| p.id.split_once(':').map_or(p.id.as_str(), |(kind, _)| kind))
+            .collect();
         assert_eq!(rows, expected);
     }
-    assert!(layout.items.iter().filter(|p| p.id.starts_with("quick:")).all(|p| !p.shown));
+    assert!(
+        layout
+            .items
+            .iter()
+            .filter(|p| p.id.starts_with("quick:"))
+            .all(|p| !p.shown)
+    );
     assert_eq!(layout.preset(&defaults), Preset::Minimal);
     assert!(!layout.set_shown("file", false, &defaults));
     let mut renamed = layout.clone();
@@ -118,9 +169,15 @@ fn app_bar_layout_background_is_quiet_but_assistant_and_focus_keep_full_ink() {
     // Kit contexts deliberately have no host icon artwork. The real status mark shares
     // the base SVG's passive painter, so its token colour verifies that disabling the
     // interaction did not multiply either mark or icon opacity.
-    let assistant = render(Control::Assistant { state: crate::AssistantEntryState::Ready, open: false });
+    let assistant = render(Control::Assistant {
+        state: crate::AssistantEntryState::Ready,
+        open: false,
+    });
     assert!(
-        assistant.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Circle(c) if c.radius == 4.0 && c.fill == Tokens::get().agent_ok)),
+        assistant
+            .shapes
+            .iter()
+            .any(|s| matches!(&s.shape, egui::Shape::Circle(c) if c.radius == 4.0 && c.fill == Tokens::get().agent_ok)),
         "the Assistant painter preserves full-strength token ink"
     );
     editing(&ctx, true, None);
@@ -146,15 +203,34 @@ fn the_assistant_button_marks_working_counts_and_unread_finishes() {
     };
     let count = render(crate::AssistantEntryState::BusyCount(2));
     assert!(
-        count.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.fill == t.agent_busy)),
+        count
+            .shapes
+            .iter()
+            .any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.fill == t.agent_busy)),
         "a pill on the busy colour carries the count"
     );
     let unread = render(crate::AssistantEntryState::UnreadDone);
-    assert!(unread.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Circle(c) if c.radius == 3.0 && c.fill == t.agent_ok)));
-    assert!(!unread.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Circle(c) if c.radius == 4.0 && c.fill == t.agent_ok)));
+    assert!(
+        unread
+            .shapes
+            .iter()
+            .any(|s| matches!(&s.shape, egui::Shape::Circle(c) if c.radius == 3.0 && c.fill == t.agent_ok))
+    );
+    assert!(
+        !unread
+            .shapes
+            .iter()
+            .any(|s| matches!(&s.shape, egui::Shape::Circle(c) if c.radius == 4.0 && c.fill == t.agent_ok))
+    );
     let size = |state| control_size(&ctx, Control::Assistant { state, open: false });
-    assert_eq!(size(crate::AssistantEntryState::BusyCount(12)), size(crate::AssistantEntryState::Quiet));
-    assert_eq!(size(crate::AssistantEntryState::UnreadDone), size(crate::AssistantEntryState::Quiet));
+    assert_eq!(
+        size(crate::AssistantEntryState::BusyCount(12)),
+        size(crate::AssistantEntryState::Quiet)
+    );
+    assert_eq!(
+        size(crate::AssistantEntryState::UnreadDone),
+        size(crate::AssistantEntryState::Quiet)
+    );
 }
 
 #[test]
@@ -164,11 +240,16 @@ fn app_bar_focus_ring_uses_the_background_geometry_and_theme_accent() {
     for (rect, radius) in [
         (square, ITEM_RADIUS),
         (Rect::from_min_size(square.min, vec2(80.0, ITEM_HEIGHT)), ITEM_RADIUS),
-        (Rect::from_min_size(pos2(10.0, 10.0), vec2(90.0, PILL_HEIGHT)), ITEM_PILL_RADIUS),
+        (
+            Rect::from_min_size(pos2(10.0, 10.0), vec2(90.0, PILL_HEIGHT)),
+            ITEM_PILL_RADIUS,
+        ),
         (Rect::from_min_size(pos2(10.0, 10.0), vec2(74.0, 46.0)), 9),
     ] {
         assert_eq!(focus_ring_geometry(rect, radius), (rect, radius));
-        let out = crate::test_support::raw_frame(&ctx, egui::RawInput::default(), |ui| paint_focus(ui.painter(), rect, radius));
+        let out = crate::test_support::raw_frame(&ctx, egui::RawInput::default(), |ui| {
+            paint_focus(ui.painter(), rect, radius)
+        });
         assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.rect == rect && r.corner_radius == egui::CornerRadius::same(radius) && r.stroke == Stroke::new(1.5, Tokens::get().accent) && r.stroke_kind == egui::StrokeKind::Middle)));
     }
 }
@@ -184,7 +265,14 @@ fn app_bar_spaces_repeat_sanitize_persist_and_have_eleven_point_slots() {
     assert_ne!(a, b);
     assert_eq!(ItemId::parse(&a).unwrap().id(), a);
     assert_eq!(saved.preset(&defaults), Preset::Custom);
-    let spec = spec_with_items((1920.0, 0.0, 0.0), measured_bar(), &saved, &["save", "undo", "redo"], &[], &["donate", "discord"]);
+    let spec = spec_with_items(
+        (1920.0, 0.0, 0.0),
+        measured_bar(),
+        &saved,
+        &["save", "undo", "redo"],
+        &[],
+        &["donate", "discord"],
+    );
     let p = layout(&spec);
     for id in [&a, &b] {
         let item = index_of(&spec, id);
@@ -197,14 +285,39 @@ fn app_bar_spaces_repeat_sanitize_persist_and_have_eleven_point_slots() {
     for preset in [Preset::Default, Preset::Minimal, Preset::Full, Preset::Compact] {
         let mut reset = saved.clone();
         reset.set_preset(preset, &defaults);
-        assert_eq!(reset.items.iter().filter(|p| p.id.starts_with("space:")).count(), if preset == Preset::Minimal { 3 } else { 0 });
+        assert_eq!(
+            reset.items.iter().filter(|p| p.id.starts_with("space:")).count(),
+            if preset == Preset::Minimal { 3 } else { 0 }
+        );
     }
-    saved.items.extend((0..1000).map(|_| Placement { id: b.clone(), zone: SavedZone::End, shown: true }));
-    saved.items.push(Placement { id: "space:NaN".into(), zone: SavedZone::End, shown: true });
+    saved.items.extend((0..1000).map(|_| Placement {
+        id: b.clone(),
+        zone: SavedZone::End,
+        shown: true,
+    }));
+    saved.items.push(Placement {
+        id: "space:NaN".into(),
+        zone: SavedZone::End,
+        shown: true,
+    });
     saved.sanitize(&defaults);
     assert!(saved.items.len() <= 64);
-    assert_eq!(saved.items.iter().map(|p| &p.id).collect::<std::collections::BTreeSet<_>>().len(), saved.items.len());
-    assert!(saved.items.iter().filter(|p| p.id.starts_with("space:")).all(|p| matches!(ItemId::parse(&p.id), Some(ItemId::Space(_)))));
+    assert_eq!(
+        saved
+            .items
+            .iter()
+            .map(|p| &p.id)
+            .collect::<std::collections::BTreeSet<_>>()
+            .len(),
+        saved.items.len()
+    );
+    assert!(
+        saved
+            .items
+            .iter()
+            .filter(|p| p.id.starts_with("space:"))
+            .all(|p| matches!(ItemId::parse(&p.id), Some(ItemId::Space(_))))
+    );
 }
 
 #[test]
@@ -213,14 +326,25 @@ fn app_bar_old_canonical_quick_layout_loses_only_its_automatic_third_divider() {
     let defaults = Layout::default_for(["solid.box"]);
     let mut old = defaults.clone();
     let at = old.items.iter().position(|p| p.id.starts_with("quick:")).unwrap();
-    old.items.insert(at, Placement { id: "separator:3".into(), zone: Zone::Start, shown: true });
+    old.items.insert(
+        at,
+        Placement {
+            id: "separator:3".into(),
+            zone: Zone::Start,
+            shown: true,
+        },
+    );
     let mut value = old.to_value();
     value["version"] = 1.into();
     assert_eq!(Layout::from_value(&value, &defaults), defaults);
     old.items.iter_mut().find(|p| p.id == "home").unwrap().shown = false;
     let mut value = old.to_value();
     value["version"] = 1.into();
-    assert_eq!(Layout::from_value(&value, &defaults), old, "custom layout objects are preserved");
+    assert_eq!(
+        Layout::from_value(&value, &defaults),
+        old,
+        "custom layout objects are preserved"
+    );
 }
 
 /// The kit's own Dark and Light. The look's crate checks its Onyx theme the same way
@@ -235,7 +359,9 @@ fn app_bar_edit_palette_has_three_distinct_levels_and_readable_foreground() {
         let foreground = contrast_ratio(t.app_bar_text, p.hover);
         assert!(a >= 1.25 && b >= 1.25, "{name}: separate levels {a}/{b}");
         assert!(foreground >= 4.5, "{name}: hovered text remains legible {foreground}");
-        eprintln!("app-bar edit contrast {name}: card/item {a:.2}:1, item/hover {b:.2}:1, foreground/hover {foreground:.2}:1");
+        eprintln!(
+            "app-bar edit contrast {name}: card/item {a:.2}:1, item/hover {b:.2}:1, foreground/hover {foreground:.2}:1"
+        );
     }
 }
 
@@ -243,21 +369,56 @@ fn app_bar_edit_palette_has_three_distinct_levels_and_readable_foreground() {
 fn app_bar_default_dividers_migrate_once_and_removal_survives_loading() {
     use crate::app_bar_items::{Layout, Placement, Preset, Zone};
     let defaults = Layout::default();
-    let ids: Vec<_> = defaults.items.iter().filter(|p| p.zone == Zone::Start).map(|p| p.id.as_str()).collect();
-    assert_eq!(ids, ["documents", "home", "separator:1", "file", "save", "undo", "redo", "separator:2"]);
+    let ids: Vec<_> = defaults
+        .items
+        .iter()
+        .filter(|p| p.zone == Zone::Start)
+        .map(|p| p.id.as_str())
+        .collect();
+    assert_eq!(
+        ids,
+        [
+            "documents",
+            "home",
+            "separator:1",
+            "file",
+            "save",
+            "undo",
+            "redo",
+            "separator:2"
+        ]
+    );
     let mut old = defaults.to_value();
     old.as_object_mut().unwrap().remove("version");
-    old["items"].as_array_mut().unwrap().retain(|p| !p["id"].as_str().unwrap().starts_with("separator:"));
+    old["items"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|p| !p["id"].as_str().unwrap().starts_with("separator:"));
     assert_eq!(Layout::from_value(&old, &defaults), defaults);
-    old["items"].as_array_mut().unwrap().push(serde_json::json!({"id":"separator:1","zone":"end","shown":true}));
+    old["items"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({"id":"separator:1","zone":"end","shown":true}));
     let loaded = Layout::from_value(&old, &defaults);
     assert!(
-        loaded.items.iter().any(|p| p.id == "separator:0" && p.zone == Zone::End),
+        loaded
+            .items
+            .iter()
+            .any(|p| p.id == "separator:0" && p.zone == Zone::End),
         "old tray-created separator survives with a non-colliding identity"
     );
-    assert!(loaded.items.iter().any(|p| p.id == "separator:1" && p.zone == Zone::Start));
+    assert!(
+        loaded
+            .items
+            .iter()
+            .any(|p| p.id == "separator:1" && p.zone == Zone::Start)
+    );
     let mut edited = defaults.clone();
-    edited.items.push(Placement { id: "future:item".into(), zone: Zone::Start, shown: true });
+    edited.items.push(Placement {
+        id: "future:item".into(),
+        zone: Zone::Start,
+        shown: true,
+    });
     assert!(edited.move_before("separator:1", Zone::End, Some("settings"), &defaults));
     assert!(edited.set_shown("separator:2", false, &defaults));
     edited.sanitize(&defaults);
@@ -268,7 +429,10 @@ fn app_bar_default_dividers_migrate_once_and_removal_survives_loading() {
     assert!(edited.items.iter().any(|p| p.id == "separator:2"));
     for preset in [Preset::Minimal, Preset::Compact] {
         edited.set_preset(preset, &defaults);
-        assert_eq!(edited.items.iter().filter(|p| p.id.starts_with("separator:")).count(), if preset == Preset::Minimal { 2 } else { 0 });
+        assert_eq!(
+            edited.items.iter().filter(|p| p.id.starts_with("separator:")).count(),
+            if preset == Preset::Minimal { 2 } else { 0 }
+        );
         assert_eq!(Layout::from_value(&edited.to_value(), &defaults), edited);
         assert_eq!(edited.preset(&defaults), preset);
     }
@@ -292,17 +456,42 @@ fn app_bar_shared_control_shapes_have_square_or_pill_height_and_a_common_centre(
         ink: t.on_accent,
     };
     for control in [
-        Control::Icon { icon: "save", size: 18.0, enabled: true },
-        Control::Command { icon: "save", enabled: true },
-        Control::File { label: "File", enabled: true, open: false },
+        Control::Icon {
+            icon: "save",
+            size: 18.0,
+            enabled: true,
+        },
+        Control::Command {
+            icon: "save",
+            enabled: true,
+        },
+        Control::File {
+            label: "File",
+            enabled: true,
+            open: false,
+        },
         Control::Version("v1.0"),
         Control::Documents,
         Control::Separator,
         Control::Space,
-        Control::Assistant { state: crate::AssistantEntryState::Quiet, open: false },
-        Control::Report { label: "Report a bug", labelled: true },
-        Control::Report { label: "Report a bug", labelled: false },
-        Control::Pill { data: pill, lift: 0.0, veil: 0.0, focused: false },
+        Control::Assistant {
+            state: crate::AssistantEntryState::Quiet,
+            open: false,
+        },
+        Control::Report {
+            label: "Report a bug",
+            labelled: true,
+        },
+        Control::Report {
+            label: "Report a bug",
+            labelled: false,
+        },
+        Control::Pill {
+            data: pill,
+            lift: 0.0,
+            veil: 0.0,
+            focused: false,
+        },
     ] {
         let pill = matches!(control, Control::Report { .. } | Control::Pill { .. });
         let expected = if pill { 20.0 } else { 26.0 };
@@ -347,7 +536,11 @@ fn app_bar_hover_paint_keeps_hits_at_rest_and_disables_lift_during_drag() {
         dragging(&ctx, held);
         let output = crate::test_support::raw_frame(
             &ctx,
-            egui::RawInput { time: Some(time), screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 400.0))), ..Default::default() },
+            egui::RawInput {
+                time: Some(time),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 400.0))),
+                ..Default::default()
+            },
             |ui| {
                 let hit = ui.interact(rest, egui::Id::unique("hover_hit"), Sense::hover());
                 paint_hover(ui, "save", rest, ITEM_RADIUS, hover, |ui| {
@@ -359,7 +552,9 @@ fn app_bar_hover_paint_keeps_hits_at_rest_and_disables_lift_during_drag() {
         let body = output
             .shapes
             .iter()
-            .find(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.rect == rest && r.fill == Tokens::get().control_fill))
+            .find(
+                |s| matches!(&s.shape, egui::Shape::Rect(r) if r.rect == rest && r.fill == Tokens::get().control_fill),
+            )
             .unwrap();
         (body.transform_after_tessellation * rest.min, output.shapes.len())
     };
@@ -392,7 +587,12 @@ fn app_bar_shared_native_paint_preserves_interaction_visibility_and_clicks() {
         }
         let output = crate::test_support::raw_frame(
             &ctx,
-            egui::RawInput { events, screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 400.0))), focused: true, ..Default::default() },
+            egui::RawInput {
+                events,
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 400.0))),
+                focused: true,
+                ..Default::default()
+            },
             |ui| {
                 let response = interaction_only(ui, |ui| {
                     assert!(ui.is_visible());
@@ -405,7 +605,10 @@ fn app_bar_shared_native_paint_preserves_interaction_visibility_and_clicks() {
             },
         );
         assert!(
-            !output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.fill == Tokens::get().warning)),
+            !output
+                .shapes
+                .iter()
+                .any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.fill == Tokens::get().warning)),
             "the old paint is discarded, not hidden input"
         );
     }
@@ -424,7 +627,10 @@ fn app_bar_documents_migrate_move_and_hide() {
     assert!(saved.set_shown("documents", false, &defaults));
     assert_eq!(Layout::from_value(&saved.to_value(), &defaults), saved);
     assert!(saved.set_shown("documents", true, &defaults));
-    assert_eq!(saved.items.iter().find(|p| p.id == "documents").unwrap().zone, Zone::End);
+    assert_eq!(
+        saved.items.iter().find(|p| p.id == "documents").unwrap().zone,
+        Zone::End
+    );
 }
 
 #[test]
@@ -437,26 +643,55 @@ fn app_bar_separators_repeat_renumber_remove_and_bound_hostile_input() {
     assert_ne!(first, second);
     assert!(saved.move_before(&first, Zone::End, Some(&second), &defaults));
     assert_eq!(drag_release(&first, true, true, false, false), DragRelease::Remove);
-    assert_eq!(drag_release("separator", false, false, true, false), DragRelease::Insert);
-    assert_eq!(drag_release("separator", false, true, false, false), DragRelease::Return);
+    assert_eq!(
+        drag_release("separator", false, false, true, false),
+        DragRelease::Insert
+    );
+    assert_eq!(
+        drag_release("separator", false, true, false, false),
+        DragRelease::Return
+    );
     assert!(saved.set_shown(&first, false, &defaults));
     assert!(!saved.items.iter().any(|p| p.id == first));
-    saved.items.extend((0..1000).map(|_| Placement { id: second.clone(), zone: Zone::Start, shown: true }));
-    saved.items.push(Placement { id: "separator:hostile".into(), zone: Zone::End, shown: true });
+    saved.items.extend((0..1000).map(|_| Placement {
+        id: second.clone(),
+        zone: Zone::Start,
+        shown: true,
+    }));
+    saved.items.push(Placement {
+        id: "separator:hostile".into(),
+        zone: Zone::End,
+        shown: true,
+    });
     saved.sanitize(&defaults);
     assert_eq!(saved.items.len(), MAX_ITEMS);
     let ids: std::collections::BTreeSet<_> = saved.items.iter().map(|p| &p.id).collect();
     assert_eq!(ids.len(), saved.items.len());
-    assert!(saved.items.iter().filter(|p| p.id.starts_with("separator:")).all(|p| matches!(ItemId::parse(&p.id), Some(ItemId::Separator(_)))));
+    assert!(
+        saved
+            .items
+            .iter()
+            .filter(|p| p.id.starts_with("separator:"))
+            .all(|p| matches!(ItemId::parse(&p.id), Some(ItemId::Separator(_))))
+    );
     assert!(saved.add_separator(Zone::End, None, &defaults).is_none());
     assert_eq!(Layout::from_value(&saved.to_value(), &defaults), saved);
-    let mut malformed = Layout { items: vec![Placement { id: "separator:NaN".into(), zone: Zone::Start, shown: true }] };
+    let mut malformed = Layout {
+        items: vec![Placement {
+            id: "separator:NaN".into(),
+            zone: Zone::Start,
+            shown: true,
+        }],
+    };
     malformed.sanitize(&defaults);
     assert!(malformed.items.iter().any(|p| p.id == "separator:0"));
     for preset in [Preset::Default, Preset::Minimal, Preset::Full, Preset::Compact] {
         let mut reset = saved.clone();
         reset.set_preset(preset, &defaults);
-        assert_eq!(reset.items.iter().filter(|p| p.id.starts_with("separator:")).count(), if preset == Preset::Compact { 0 } else { 2 });
+        assert_eq!(
+            reset.items.iter().filter(|p| p.id.starts_with("separator:")).count(),
+            if preset == Preset::Compact { 0 } else { 2 }
+        );
     }
 }
 
@@ -469,12 +704,25 @@ fn app_bar_full_separator_inventory_keeps_file_and_overflows_separators_first() 
     while saved.add_separator(Zone::Start, Some("file"), &defaults).is_some() {}
     saved.move_before("file", Zone::End, None, &defaults);
     for width in [480.0, 1280.0, 3840.0] {
-        let spec = spec_with_items((width, 0.0, 138.0), measured_bar(), &saved, &["save", "undo", "redo"], &[], &["donate", "discord"]);
+        let spec = spec_with_items(
+            (width, 0.0, 138.0),
+            measured_bar(),
+            &saved,
+            &["save", "undo", "redo"],
+            &[],
+            &["donate", "discord"],
+        );
         let placed = layout(&spec);
         assert_sound(&spec, &placed);
         assert!(placed.placements[index_of(&spec, "file")].is_some());
         if placed.overflow.iter().any(|id| !id.starts_with("separator:")) {
-            assert!(spec.items.iter().zip(&placed.placements).filter(|(item, _)| item.id.starts_with("separator:")).all(|(_, p)| p.is_none()));
+            assert!(
+                spec.items
+                    .iter()
+                    .zip(&placed.placements)
+                    .filter(|(item, _)| item.id.starts_with("separator:"))
+                    .all(|(_, p)| p.is_none())
+            );
         }
     }
 }
@@ -489,9 +737,17 @@ fn app_bar_preset_selection_is_derived_with_first_match_winning() {
         for value in [Preset::Default, Preset::Minimal, Preset::Full, Preset::Compact] {
             let mut current = defaults.clone();
             current.set_preset(value, &defaults);
-            let expected = if value == Preset::Full && !hidden_default { Preset::Default } else { value };
+            let expected = if value == Preset::Full && !hidden_default {
+                Preset::Default
+            } else {
+                value
+            };
             assert_eq!(current.preset(&defaults), expected);
-            current.items.push(Placement { id: "future:item".into(), zone: Zone::End, shown: true });
+            current.items.push(Placement {
+                id: "future:item".into(),
+                zone: Zone::End,
+                shown: true,
+            });
             assert_eq!(current.preset(&defaults), expected);
             let before = current.clone();
             current.set_preset(Preset::Custom, &defaults);
@@ -510,8 +766,15 @@ fn app_bar_preset_selection_is_derived_with_first_match_winning() {
 #[test]
 fn app_bar_edit_mode_changes_only_separator_widths() {
     let rig = BarRig::new(1280.0);
-    let snapshot =
-        |out: &BarOut| (out.edit_items.iter().map(|p| (p.id.clone(), p.zone, p.left, p.right, p.locked)).collect::<Vec<_>>(), out.overflow.clone());
+    let snapshot = |out: &BarOut| {
+        (
+            out.edit_items
+                .iter()
+                .map(|p| (p.id.clone(), p.zone, p.left, p.right, p.locked))
+                .collect::<Vec<_>>(),
+            out.overflow.clone(),
+        )
+    };
     rig.frame(Vec::new());
     let before = snapshot(rig.out.borrow().as_ref().unwrap());
     editing(&rig.ctx, true, None);
@@ -535,7 +798,12 @@ fn app_bar_separator_mode_changes_glide_and_resize_still_snaps() {
     // The bar's helpers and these checks never lock the context inside its own lock: a worker's
     // repaint between the two reads froze the window (#21091).
     let ((), nested) = egui::Context::record_nested_locks(separator_mode_changes_glide_and_resize_still_snaps);
-    assert!(nested.is_empty(), "{} nested context locks, the first:\n{}", nested.len(), nested.first().map_or("", String::as_str));
+    assert!(
+        nested.is_empty(),
+        "{} nested context locks, the first:\n{}",
+        nested.len(),
+        nested.first().map_or("", String::as_str)
+    );
 }
 
 fn separator_mode_changes_glide_and_resize_still_snaps() {
@@ -545,13 +813,28 @@ fn separator_mode_changes_glide_and_resize_still_snaps() {
     rig.ctx.set_global_style(style);
     let snapshot = |rig: &BarRig| {
         let out = rig.out.borrow();
-        let item = out.as_ref().unwrap().edit_items.iter().find(|p| p.id == "save").unwrap();
-        let final_rect =
-            Rect::from_min_size(pos2(item.left, (height(editing_active(&rig.ctx)) - ITEM_HEIGHT) / 2.0), vec2(item.right - item.left, ITEM_HEIGHT));
+        let item = out
+            .as_ref()
+            .unwrap()
+            .edit_items
+            .iter()
+            .find(|p| p.id == "save")
+            .unwrap();
+        let final_rect = Rect::from_min_size(
+            pos2(item.left, (height(editing_active(&rig.ctx)) - ITEM_HEIGHT) / 2.0),
+            vec2(item.right - item.left, ITEM_HEIGHT),
+        );
         // Outside a frame cumulative_frame_nr already points to the next frame, so
         // inspect the completed paint state rather than calling the in-frame helper.
         let key = motion_key(&rig.ctx);
-        let painted = rig.ctx.data(|data| data.get_temp::<BarMotion>(key).unwrap().items.get("save").unwrap().drawn);
+        let painted = rig.ctx.data(|data| {
+            data.get_temp::<BarMotion>(key)
+                .unwrap()
+                .items
+                .get("save")
+                .unwrap()
+                .drawn
+        });
         (final_rect, Rect::from_min_size(painted, final_rect.size()))
     };
     let separator_gap = |rig: &BarRig| {
@@ -567,10 +850,23 @@ fn separator_mode_changes_glide_and_resize_still_snaps() {
             rig.ctx.data(|data| {
                 let state = data.get_temp::<BarMotion>(key).unwrap();
                 let item = state.items.get(id).unwrap();
-                Rect::from_min_size(item.drawn, vec2(if id.starts_with("separator:") { item.drawn_width } else { rect.width() }, rect.height()))
+                Rect::from_min_size(
+                    item.drawn,
+                    vec2(
+                        if id.starts_with("separator:") {
+                            item.drawn_width
+                        } else {
+                            rect.width()
+                        },
+                        rect.height(),
+                    ),
+                )
             })
         };
-        assert!(painted("separator:1").right() <= painted("file").left(), "a growing or shrinking separator cannot overlap its gliding neighbour");
+        assert!(
+            painted("separator:1").right() <= painted("file").left(),
+            "a growing or shrinking separator cannot overlap its gliding neighbour"
+        );
     };
     rig.frame(Vec::new());
     for active in [true, false] {
@@ -580,13 +876,18 @@ fn separator_mode_changes_glide_and_resize_still_snaps() {
         let (target, initial) = snapshot(&rig);
         separator_gap(&rig);
         assert_ne!(target.min, previous.min);
-        assert_eq!(initial.min, previous.min, "mode changes retain the previous painted position");
+        assert_eq!(
+            initial.min, previous.min,
+            "mode changes retain the previous painted position"
+        );
         for _ in 0..4 {
             rig.frame(Vec::new());
             separator_gap(&rig);
         }
         let middle = snapshot(&rig).1;
-        assert!(middle.left() > target.left().min(previous.left()) && middle.left() < target.left().max(previous.left()));
+        assert!(
+            middle.left() > target.left().min(previous.left()) && middle.left() < target.left().max(previous.left())
+        );
         for _ in 0..16 {
             rig.frame(Vec::new());
             separator_gap(&rig);
@@ -597,7 +898,10 @@ fn separator_mode_changes_glide_and_resize_still_snaps() {
     rig.width += 100.0;
     rig.frame(Vec::new());
     let (target, drawn) = snapshot(&rig);
-    assert_eq!(target, drawn, "a resize cancels the simultaneous edit-mode displacement");
+    assert_eq!(
+        target, drawn,
+        "a resize cancels the simultaneous edit-mode displacement"
+    );
 }
 
 #[test]
@@ -633,7 +937,11 @@ fn app_bar_displacement_changes_paint_only_and_skips_resizing_and_appearing_item
         let mut drawn = final_rect;
         let output = crate::test_support::raw_frame(
             &ctx,
-            egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 400.0))), time: Some(time), ..Default::default() },
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 400.0))),
+                time: Some(time),
+                ..Default::default()
+            },
             |ui| {
                 begin_motion(&ctx, width);
                 if present {
@@ -659,10 +967,21 @@ fn app_bar_displacement_changes_paint_only_and_skips_resizing_and_appearing_item
     let _ = render(0.27, 210.0, 900.0, false);
     assert_eq!(render(0.28, 310.0, 900.0, true).0.left(), 310.0, "appearing items snap");
     let previous = render(0.30, 410.0, 900.0, true).0;
-    assert_eq!(render(0.35, 510.0, 900.0, true).0.min, previous.min, "retargeting starts where the last frame was painted");
+    assert_eq!(
+        render(0.35, 510.0, 900.0, true).0.min,
+        previous.min,
+        "retargeting starts where the last frame was painted"
+    );
     assert_eq!(render(0.55, 510.0, 900.0, true).0.left(), 510.0);
     let key = motion_key(&ctx);
-    assert!(!ctx.data(|data| { data.get_temp::<BarMotion>(key).unwrap().items.get("save").unwrap().active }));
+    assert!(!ctx.data(|data| {
+        data.get_temp::<BarMotion>(key)
+            .unwrap()
+            .items
+            .get("save")
+            .unwrap()
+            .active
+    }));
 }
 
 #[test]
@@ -727,14 +1046,32 @@ fn app_bar_edit_moves_before_after_and_between_zones() {
     let mut layout = defaults.clone();
     assert!(layout.move_before("redo", Zone::Start, Some("save"), &defaults));
     assert_eq!(
-        layout.items.iter().filter(|p| p.zone == Zone::Start).map(|p| p.id.as_str()).collect::<Vec<_>>(),
-        ["documents", "home", "separator:1", "file", "redo", "save", "undo", "quick:solid.box", "separator:2"]
+        layout
+            .items
+            .iter()
+            .filter(|p| p.zone == Zone::Start)
+            .map(|p| p.id.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "documents",
+            "home",
+            "separator:1",
+            "file",
+            "redo",
+            "save",
+            "undo",
+            "quick:solid.box",
+            "separator:2"
+        ]
     );
     assert!(layout.move_after("redo", "undo", &defaults));
     assert!(layout.move_before("save", Zone::End, Some("settings"), &defaults));
     assert_eq!(layout.items.iter().find(|p| p.id == "save").unwrap().zone, Zone::End);
     assert!(layout.move_before("quick:solid.box", Zone::End, None, &defaults));
-    assert_eq!(layout.items.iter().rfind(|p| p.zone == Zone::End).unwrap().id, "quick:solid.box");
+    assert_eq!(
+        layout.items.iter().rfind(|p| p.zone == Zone::End).unwrap().id,
+        "quick:solid.box"
+    );
     assert!(layout.move_step("settings", true, &defaults));
     assert!(layout.move_step("settings", false, &defaults));
     assert!(layout.set_shown("undo", false, &defaults));
@@ -749,10 +1086,37 @@ fn app_bar_edit_presets_and_hostile_operations_keep_sanitize_guarantees() {
     use crate::app_bar_items::{Layout, MAX_ITEMS, Placement, Preset, Zone};
     let defaults = Layout::default_for(["solid.box"]);
     let mut layout = defaults.clone();
-    layout.items.extend((0..5000).map(|i| Placement { id: format!("future:{i}"), zone: Zone::End, shown: false }));
-    layout.items.insert(0, Placement { id: "file".into(), zone: Zone::End, shown: false });
-    layout.items.push(Placement { id: "save".into(), zone: Zone::End, shown: false });
-    for id in ["logo", "tabs", "more", "update", "managed", "leading", "captions", "unknown", "", "\n", &"x".repeat(10000)] {
+    layout.items.extend((0..5000).map(|i| Placement {
+        id: format!("future:{i}"),
+        zone: Zone::End,
+        shown: false,
+    }));
+    layout.items.insert(
+        0,
+        Placement {
+            id: "file".into(),
+            zone: Zone::End,
+            shown: false,
+        },
+    );
+    layout.items.push(Placement {
+        id: "save".into(),
+        zone: Zone::End,
+        shown: false,
+    });
+    for id in [
+        "logo",
+        "tabs",
+        "more",
+        "update",
+        "managed",
+        "leading",
+        "captions",
+        "unknown",
+        "",
+        "\n",
+        &"x".repeat(10000),
+    ] {
         assert!(!layout.move_before(id, Zone::End, None, &defaults));
         assert!(!layout.set_shown(id, false, &defaults));
         assert!(!layout.move_after("save", id, &defaults));
@@ -760,19 +1124,46 @@ fn app_bar_edit_presets_and_hostile_operations_keep_sanitize_guarantees() {
     assert!(layout.items.len() <= MAX_ITEMS);
     assert_eq!(layout.items.iter().filter(|p| p.id == "save").count(), 1);
     let clean = layout.clone();
-    assert!(!layout.move_before("save", Zone::Start, Some("settings"), &defaults), "wrong-zone target is stale");
-    assert!(!layout.move_before("save", Zone::Start, Some("file"), &defaults), "File was saved in End");
+    assert!(
+        !layout.move_before("save", Zone::Start, Some("settings"), &defaults),
+        "wrong-zone target is stale"
+    );
+    assert!(
+        !layout.move_before("save", Zone::Start, Some("file"), &defaults),
+        "File was saved in End"
+    );
     assert_eq!(layout, clean);
     for preset in [Preset::Minimal, Preset::Full, Preset::Compact, Preset::Default] {
         layout.set_preset(preset, &defaults);
         let shown: Vec<_> = layout.items.iter().filter(|p| p.shown).map(|p| p.id.as_str()).collect();
         match preset {
             Preset::Minimal => assert_eq!(
-                shown.iter().map(|id| id.split_once(':').map_or(*id, |(kind, _)| kind)).collect::<Vec<_>>(),
-                ["space", "file", "separator", "save", "undo", "redo", "separator", "space", "space", "help", "settings"]
+                shown
+                    .iter()
+                    .map(|id| id.split_once(':').map_or(*id, |(kind, _)| kind))
+                    .collect::<Vec<_>>(),
+                [
+                    "space",
+                    "file",
+                    "separator",
+                    "save",
+                    "undo",
+                    "redo",
+                    "separator",
+                    "space",
+                    "space",
+                    "help",
+                    "settings"
+                ]
             ),
-            Preset::Full | Preset::Default | Preset::Custom => assert!(defaults.items.iter().all(|p| shown.contains(&p.id.as_str()))),
-            Preset::Compact => assert!(["donate", "discord", "report", "version"].iter().all(|id| !shown.contains(id))),
+            Preset::Full | Preset::Default | Preset::Custom => {
+                assert!(defaults.items.iter().all(|p| shown.contains(&p.id.as_str())))
+            }
+            Preset::Compact => assert!(
+                ["donate", "discord", "report", "version"]
+                    .iter()
+                    .all(|id| !shown.contains(id))
+            ),
         }
         assert!(layout.items.iter().any(|p| p.id == "future:0" && !p.shown));
         let mut sanitized = layout.clone();
@@ -784,7 +1175,13 @@ fn app_bar_edit_presets_and_hostile_operations_keep_sanitize_guarantees() {
 #[test]
 fn app_bar_drop_slots_cross_zones_reject_locked_parts_and_ignore_tiny_drags() {
     use crate::app_bar_items::{DropItem, Zone, drop_slot, is_drag};
-    let row = |id: &str, zone, left, right, locked| DropItem { id: id.into(), zone, left, right, locked };
+    let row = |id: &str, zone, left, right, locked| DropItem {
+        id: id.into(),
+        zone,
+        left,
+        right,
+        locked,
+    };
     let items = vec![
         row("logo", Zone::Start, 0.0, 30.0, true),
         row("save", Zone::Start, 35.0, 65.0, false),
@@ -798,12 +1195,21 @@ fn app_bar_drop_slots_cross_zones_reject_locked_parts_and_ignore_tiny_drags() {
     assert!(is_drag(3.0, 4.0));
     assert!(!is_drag(f32::NAN, f32::INFINITY));
     let before = drop_slot(72.0, 155.0, &items, "save").unwrap();
-    assert_eq!((before.zone, before.before.as_deref(), before.x), (Zone::Start, Some("undo"), 70.0));
+    assert_eq!(
+        (before.zone, before.before.as_deref(), before.x),
+        (Zone::Start, Some("undo"), 70.0)
+    );
     let across = drop_slot(211.0, 155.0, &items, "save").unwrap();
-    assert_eq!((across.zone, across.before.as_deref(), across.x), (Zone::End, Some("settings"), 210.0));
+    assert_eq!(
+        (across.zone, across.before.as_deref(), across.x),
+        (Zone::End, Some("settings"), 210.0)
+    );
     let end = drop_slot(276.0, 155.0, &items, "save").unwrap();
     assert_eq!((end.zone, end.before, end.x), (Zone::End, None, 275.0));
-    assert_eq!(drop_slot(31.0, 155.0, &items, "file").unwrap().before.as_deref(), Some("save"));
+    assert_eq!(
+        drop_slot(31.0, 155.0, &items, "file").unwrap().before.as_deref(),
+        Some("save")
+    );
     assert_eq!(drop_slot(105.0, 155.0, &items, "file").unwrap().before, None);
     for x in [10.0, 155.0, 295.0, f32::NAN, f32::INFINITY] {
         assert!(drop_slot(x, 155.0, &items, "save").is_none());
@@ -828,7 +1234,14 @@ const HANDLES: Handles<'static> = Handles {
 };
 
 fn button(id: &'static str, enabled: bool, wide_only: bool) -> BarButton<'static> {
-    BarButton { id, icon: "save", tip: id, enabled, narrow: true, wide_only }
+    BarButton {
+        id,
+        icon: "save",
+        tip: id,
+        enabled,
+        narrow: true,
+        wide_only,
+    }
 }
 
 /// A bar `width` wide: Save, a disabled Undo (left out of a compact bar), Help, Settings.
@@ -847,7 +1260,13 @@ impl BarRig {
 
     /// The bar with the app's name `name`.
     fn named(width: f32, name: &'static str) -> BarRig {
-        let rig = BarRig { ctx: crate::test_support::context(), width, name, time: std::cell::Cell::new(0.0), out: Default::default() };
+        let rig = BarRig {
+            ctx: crate::test_support::context(),
+            width,
+            name,
+            time: std::cell::Cell::new(0.0),
+            out: Default::default(),
+        };
         rig.frame(Vec::new());
         rig
     }
@@ -873,19 +1292,47 @@ impl BarRig {
             mark: &|_, _| {},
             name: self.name,
             leading: None,
-            home: BarButton { id: "home", icon: "home", tip: "Home", enabled: true, narrow: false, wide_only: false },
+            home: BarButton {
+                id: "home",
+                icon: "home",
+                tip: "Home",
+                enabled: true,
+                narrow: false,
+                wide_only: false,
+            },
             file: "File",
             file_open: false,
             actions: vec![button("save", true, false), button("undo", false, true)],
             quick: 2,
-            help: BarButton { id: "help", icon: "help", tip: "Help", enabled: true, narrow: false, wide_only: false },
-            settings: BarButton { id: "settings", icon: "settings", tip: "Settings", enabled: true, narrow: false, wide_only: false },
-            report: Report { label: "Report", tip: "Report a problem", icon_only: false },
+            help: BarButton {
+                id: "help",
+                icon: "help",
+                tip: "Help",
+                enabled: true,
+                narrow: false,
+                wide_only: false,
+            },
+            settings: BarButton {
+                id: "settings",
+                icon: "settings",
+                tip: "Settings",
+                enabled: true,
+                narrow: false,
+                wide_only: false,
+            },
+            report: Report {
+                label: "Report",
+                tip: "Report a problem",
+                icon_only: false,
+            },
             pills: vec![],
             search: false,
             search_shortcut: Some("S"),
             assistant: true,
-            version: Some(Version { text: "v1.0", url: "https://example.invalid/notes" }),
+            version: Some(Version {
+                text: "v1.0",
+                url: "https://example.invalid/notes",
+            }),
             handles: HANDLES,
         };
         let mut actions = Vec::new();
@@ -900,10 +1347,16 @@ impl BarRig {
     }
 
     fn click(&self, name: &str) -> Vec<BarAction> {
-        let at = solidcraft_ui_registry::handle_at(name).or_else(|| solidcraft_ui_registry::rect_of(name).map(|r| r.center()));
+        let at = solidcraft_ui_registry::handle_at(name)
+            .or_else(|| solidcraft_ui_registry::rect_of(name).map(|r| r.center()));
         let at = at.unwrap_or_else(|| panic!("{name} is drawn"));
         self.time.set(self.time.get() + 1.0);
-        let press = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        let press = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
         let mut actions = self.frame(vec![egui::Event::PointerMoved(at)]);
         actions.extend(self.frame(vec![egui::Event::PointerMoved(at), press(true)]));
         actions.extend(self.frame(vec![egui::Event::PointerMoved(at), press(false)]));
@@ -921,7 +1374,10 @@ fn the_bar_returns_what_was_clicked() {
     assert_eq!(rig.click("t:file"), vec![BarAction::File { rect: file }]);
     assert_eq!(rig.click("t:save"), vec![BarAction::Button { id: "save".into() }]);
     assert_eq!(rig.click("t:undo"), Vec::new(), "a disabled button runs nothing");
-    assert_eq!(rig.click("t:settings"), vec![BarAction::Button { id: "settings".into() }]);
+    assert_eq!(
+        rig.click("t:settings"),
+        vec![BarAction::Button { id: "settings".into() }]
+    );
     assert!(matches!(rig.click("t:help").as_slice(), [BarAction::Help { .. }]));
     assert_eq!(rig.click("t:report"), vec![BarAction::Report]);
     assert_eq!(rig.click("t:version"), vec![BarAction::Version]);
@@ -929,8 +1385,14 @@ fn the_bar_returns_what_was_clicked() {
     let out = out.as_ref().expect("drawn");
     let (first, step) = out.quick.expect("room for the quick-access buttons");
     assert!(first > file.right() && step > 0.0);
-    assert!(out.tabs_start > first + step, "the tabs follow the quick-access buttons");
-    assert!(out.assistant.is_some_and(|a| a.left() == out.controls_left), "the assistant starts the End stack without a special leading gap");
+    assert!(
+        out.tabs_start > first + step,
+        "the tabs follow the quick-access buttons"
+    );
+    assert!(
+        out.assistant.is_some_and(|a| a.left() == out.controls_left),
+        "the assistant starts the End stack without a special leading gap"
+    );
 }
 
 /// At 600 points the name and lower priority End controls yield before Undo and quick access.
@@ -938,11 +1400,27 @@ fn the_bar_returns_what_was_clicked() {
 fn a_compact_bar_keeps_only_what_fits() {
     let rig = BarRig::new(480.0);
     assert!(solidcraft_ui_registry::rect_of("t:save").is_some());
-    assert!(solidcraft_ui_registry::rect_of("t:undo").is_some(), "Undo fits after lower priorities give way");
-    assert!(rig.out.borrow().as_ref().is_some_and(|out| out.quick.is_some() && out.quick_count == 2));
-    assert!(rig.out.borrow().as_ref().is_some_and(|out| out.overflow.contains(&"version".to_string())));
+    assert!(
+        solidcraft_ui_registry::rect_of("t:undo").is_some(),
+        "Undo fits after lower priorities give way"
+    );
+    assert!(
+        rig.out
+            .borrow()
+            .as_ref()
+            .is_some_and(|out| out.quick.is_some() && out.quick_count == 2)
+    );
+    assert!(
+        rig.out
+            .borrow()
+            .as_ref()
+            .is_some_and(|out| out.overflow.contains(&"version".to_string()))
+    );
     assert!(solidcraft_ui_registry::rect_of("appbar:overflow").is_some());
-    assert!(solidcraft_ui_registry::handle_at("t:version").is_none(), "no version on a narrow bar");
+    assert!(
+        solidcraft_ui_registry::handle_at("t:version").is_none(),
+        "no version on a narrow bar"
+    );
 }
 
 /// A long app name ends before Home: Home follows the name as drawn, not a place sized for one
@@ -957,7 +1435,12 @@ fn home_follows_a_long_app_name() {
         .map(|shape| shape.visual_bounding_rect())
         .expect("the name is drawn");
     let home = solidcraft_ui_registry::rect_of("t:home").expect("Home is drawn");
-    assert!(text.right() < home.left(), "the name ends at {}, Home starts at {}", text.right(), home.left());
+    assert!(
+        text.right() < home.left(),
+        "the name ends at {}, Home starts at {}",
+        text.right(),
+        home.left()
+    );
 }
 
 /// Geometry re-captured because spacing was simplified to uniform four-point stacks.
@@ -976,23 +1459,37 @@ fn app_bar_old_show_golden() {
     let mut case = 0;
 
     for width in [480.0, 640.0, 1000.0, 1280.0, 1920.0] {
-        for bits in [0, 1, 2, 4, 8, 16, 32, 64, 128, 255, 28, 3, 5, 6, 9, 17, 24, 33, 65, 96, 129, 160, 188, 254] {
+        for bits in [
+            0, 1, 2, 4, 8, 16, 32, 64, 128, 255, 28, 3, 5, 6, 9, 17, 24, 33, 65, 96, 129, 160, 188, 254,
+        ] {
             let ctx = crate::test_support::context();
             let has = |bit| bits & (1 << bit) != 0;
             let bar = AppBar {
                 items: None,
                 quick_ids: &[],
                 mark: &|_, _| {},
-                name: if has(6) { "A Considerably Longer Application" } else { "App" },
+                name: if has(6) {
+                    "A Considerably Longer Application"
+                } else {
+                    "App"
+                },
                 leading: None,
                 home: button("home", true, false),
                 file: "File",
                 file_open: false,
-                actions: vec![button("save", true, false), button("undo", false, true), button("redo", true, true)],
+                actions: vec![
+                    button("save", true, false),
+                    button("undo", false, true),
+                    button("redo", true, true),
+                ],
                 quick: if has(5) { 5 } else { 0 },
                 help: button("help", true, false),
                 settings: button("settings", true, false),
-                report: Report { label: "Report a bug", tip: "Report a problem", icon_only: has(1) },
+                report: Report {
+                    label: "Report a bug",
+                    tip: "Report a problem",
+                    icon_only: has(1),
+                },
                 pills: if has(3) {
                     ["donate", "discord"]
                         .into_iter()
@@ -1015,14 +1512,24 @@ fn app_bar_old_show_golden() {
                 search: has(0),
                 search_shortcut: Some("Ctrl+K"),
                 assistant: has(4),
-                version: has(2).then_some(Version { text: "v1.0", url: "https://example.invalid/notes" }),
+                version: has(2).then_some(Version {
+                    text: "v1.0",
+                    url: "https://example.invalid/notes",
+                }),
                 handles: HANDLES,
             };
             solidcraft_ui_registry::clear_handles();
             let mut snapshot = Vec::new();
             let number = |v: f32| (v * 1000.0).round() as i32;
-            let rect = |r: Option<Rect>| r.map_or_else(Vec::new, |r| vec![number(r.min.x), number(r.min.y), number(r.max.x), number(r.max.y)]);
-            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 400.0))), ..Default::default() };
+            let rect = |r: Option<Rect>| {
+                r.map_or_else(Vec::new, |r| {
+                    vec![number(r.min.x), number(r.min.y), number(r.max.x), number(r.max.y)]
+                })
+            };
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 400.0))),
+                ..Default::default()
+            };
             crate::test_support::raw_frame(&ctx, input, |ui| {
                 let r = Rect::from_min_size(Pos2::ZERO, vec2(width, HEIGHT));
                 let content = Rect::from_min_max(r.min, r.max - vec2(if has(7) { 138.0 } else { 0.0 }, 0.0));
@@ -1048,9 +1555,15 @@ fn app_bar_old_show_golden() {
                 ] {
                     let name = format!("t:{name}");
                     snapshot.push(rect(solidcraft_ui_registry::rect_of(&name)));
-                    snapshot.push(solidcraft_ui_registry::handle_at(&name).map_or_else(Vec::new, |p| vec![number(p.x), number(p.y)]));
+                    snapshot.push(
+                        solidcraft_ui_registry::handle_at(&name)
+                            .map_or_else(Vec::new, |p| vec![number(p.x), number(p.y)]),
+                    );
                 }
-                snapshot.push(out.quick.map_or_else(Vec::new, |(x, step)| vec![number(x), number(step)]));
+                snapshot.push(
+                    out.quick
+                        .map_or_else(Vec::new, |(x, step)| vec![number(x), number(step)]),
+                );
                 snapshot.push(rect(Some(out.offer)));
                 snapshot.push(vec![i32::from(out.offer_labeled)]);
                 snapshot.push(vec![number(out.tabs_start), number(out.controls_left)]);
@@ -1058,21 +1571,38 @@ fn app_bar_old_show_golden() {
                 snapshot.push(rect(out.assistant));
                 snapshot.push(rect(out.leading));
                 snapshot.push(rect(Some(out.file)));
-                assert!(out.actions.is_empty(), "idle bar returned actions at {width}, variant {bits}: {:?}", out.actions);
+                assert!(
+                    out.actions.is_empty(),
+                    "idle bar returned actions at {width}, variant {bits}: {:?}",
+                    out.actions
+                );
             });
             if recapture {
-                let values: Vec<_> = snapshot.iter().flat_map(|field| std::iter::once(field.len() as i32).chain(field.iter().copied())).collect();
-                rows.push(format!("    &[{}], // {width} / {bits}", values.iter().map(i32::to_string).collect::<Vec<_>>().join(", ")));
+                let values: Vec<_> = snapshot
+                    .iter()
+                    .flat_map(|field| std::iter::once(field.len() as i32).chain(field.iter().copied()))
+                    .collect();
+                rows.push(format!(
+                    "    &[{}], // {width} / {bits}",
+                    values.iter().map(i32::to_string).collect::<Vec<_>>().join(", ")
+                ));
                 case += 1;
                 continue;
             }
             let mut expected = APP_BAR_ROWS[case];
             for (field, actual) in snapshot.iter().enumerate() {
                 let (&len, rest) = expected.split_first().expect("recorded field length");
-                assert_eq!(actual.len(), len as usize, "width {width}, variant {bits}, field {field}: presence");
+                assert_eq!(
+                    actual.len(),
+                    len as usize,
+                    "width {width}, variant {bits}, field {field}: presence"
+                );
                 let (values, rest) = rest.split_at(actual.len());
                 for (&a, &e) in actual.iter().zip(values) {
-                    assert!((a - e).abs() <= 1, "width {width}, variant {bits}, field {field}: {actual:?} != {values:?}");
+                    assert!(
+                        (a - e).abs() <= 1,
+                        "width {width}, variant {bits}, field {field}: {actual:?} != {values:?}"
+                    );
                 }
                 expected = rest;
             }
@@ -1088,7 +1618,10 @@ fn app_bar_old_show_golden() {
         let end = at + source.get(at..).unwrap().find("\n];").unwrap() + "\n];".len();
         let table = format!("const APP_BAR_ROWS: &[&[i32]] = &[\n{}\n];", rows.join("\n"));
         std::fs::write(path, format!("{}{}{}", &source[..at], table, &source[end..])).unwrap();
-        eprintln!("re-captured {} application-bar golden rows from the uniform application spec", rows.len());
+        eprintln!(
+            "re-captured {} application-bar golden rows from the uniform application spec",
+            rows.len()
+        );
     }
 }
 const TAB_HANDLES: TabHandles<'static> = TabHandles {
@@ -1110,12 +1643,19 @@ const TAB_HANDLES: TabHandles<'static> = TabHandles {
 
 static VIEW_MENU: std::sync::LazyLock<Vec<crate::Item>> = std::sync::LazyLock::new(|| {
     vec![
-        crate::Item::submenu("move_to_window", "Move to window", "", vec![crate::Item::action("move_new", "New window", "")])
-            .with(serde_json::json!({"_tab_menu":{"needs_local_view":true}})),
+        crate::Item::submenu(
+            "move_to_window",
+            "Move to window",
+            "",
+            vec![crate::Item::action("move_new", "New window", "")],
+        )
+        .with(serde_json::json!({"_tab_menu":{"needs_local_view":true}})),
         crate::Item::action("vclose", "Close view", "").key("Ctrl+W"),
         crate::Item::sep(),
-        crate::Item::action("vothers", "Close other views", "").with(serde_json::json!({"_tab_menu":{"needs_others":true}})),
-        crate::Item::action("vright", "Close views to the right", "").with(serde_json::json!({"_tab_menu":{"needs_others":true}})),
+        crate::Item::action("vothers", "Close other views", "")
+            .with(serde_json::json!({"_tab_menu":{"needs_others":true}})),
+        crate::Item::action("vright", "Close views to the right", "")
+            .with(serde_json::json!({"_tab_menu":{"needs_others":true}})),
         crate::Item::action("view.compass", "Compass", ""),
     ]
 });
@@ -1313,8 +1853,16 @@ impl TabsRig {
         } else {
             &[]
         };
-        let first = DocTab { views, collapsed: self.collapsed.get(), dirty: self.dirty, agent: self.agent, ..tab(self.name) };
-        let mut layout = self.layout.map(|(visible, window_count)| layout_test_data(visible, window_count));
+        let first = DocTab {
+            views,
+            collapsed: self.collapsed.get(),
+            dirty: self.dirty,
+            agent: self.agent,
+            ..tab(self.name)
+        };
+        let mut layout = self
+            .layout
+            .map(|(visible, window_count)| layout_test_data(visible, window_count));
         if self.layout_details
             && let Some(data) = &mut layout
         {
@@ -1332,7 +1880,11 @@ impl TabsRig {
         }
         let (mut text, mut focused) = (self.text.borrow().clone(), self.focused.get());
         let mut strip = TabStrip {
-            tabs: if self.pop_out { vec![first] } else { vec![first, tab("Two"), tab("Three")] },
+            tabs: if self.pop_out {
+                vec![first]
+            } else {
+                vec![first, tab("Two"), tab("Three")]
+            },
             selected: 0,
             shown_selected: Some(0),
             pop_out: self.pop_out,
@@ -1361,7 +1913,16 @@ impl TabsRig {
             view_menu: &VIEW_MENU,
             view_right_row: "vright",
             view_rename_row: "vrename",
-            view_rename: self.rename.map(|k| (k, TabRename { text: &mut text, focused: &mut focused, max: 8 })),
+            view_rename: self.rename.map(|k| {
+                (
+                    k,
+                    TabRename {
+                        text: &mut text,
+                        focused: &mut focused,
+                        max: 8,
+                    },
+                )
+            }),
             plus_menu: if self.plus { self.plus_rows } else { &[] },
             layout_menu: if layout.is_some() { &LAYOUT_MENU } else { &[] },
             view_layout: layout.as_ref(),
@@ -1372,11 +1933,21 @@ impl TabsRig {
             switcher_menu: &SWITCHER_MENU,
             tear_off_below: 40.0,
         };
-        let (x0, x1) = if self.views.is_some() { (20.0, 780.0) } else { (100.0, 700.0) };
+        let (x0, x1) = if self.views.is_some() {
+            (20.0, 780.0)
+        } else {
+            (100.0, 700.0)
+        };
         let x1 = self.room.map_or(x1, |room| x0 + room);
         let mut actions = Vec::new();
         let output = crate::test_support::raw_frame(&self.ctx, input, |ui| {
-            actions = tabs(ui, &mut strip, Rect::from_min_size(Pos2::ZERO, vec2(800.0, HEIGHT)), x0, x1);
+            actions = tabs(
+                ui,
+                &mut strip,
+                Rect::from_min_size(Pos2::ZERO, vec2(800.0, HEIGHT)),
+                x0,
+                x1,
+            );
         });
         *self.text.borrow_mut() = text;
         self.focused.set(focused);
@@ -1385,7 +1956,12 @@ impl TabsRig {
 
     fn press(&self, at: Pos2, button: egui::PointerButton) -> Vec<TabAction> {
         self.time.set(self.time.get() + 1.0);
-        let event = |pressed| egui::Event::PointerButton { pos: at, button, pressed, modifiers: egui::Modifiers::NONE };
+        let event = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
         let mut actions = self.frame(vec![egui::Event::PointerMoved(at)]);
         actions.extend(self.frame(vec![egui::Event::PointerMoved(at), event(true)]));
         actions.extend(self.frame(vec![egui::Event::PointerMoved(at), event(false)]));
@@ -1395,7 +1971,12 @@ impl TabsRig {
     /// Two clicks at `at` close enough together to be a double-click.
     fn double_press(&self, at: Pos2) -> Vec<TabAction> {
         self.time.set(self.time.get() + 1.0);
-        let event = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        let event = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
         let mut actions = self.frame(vec![egui::Event::PointerMoved(at)]);
         for _ in 0..2 {
             actions.extend(self.frame(vec![egui::Event::PointerMoved(at), event(true)]));
@@ -1421,7 +2002,12 @@ fn app_bar_document_and_view_tabs_use_the_shared_hover_and_held_cursors() {
             let (_, output) = rig.frame_output(vec![egui::Event::PointerMoved(at)]);
             assert_eq!(output.platform_output.cursor_icon, drag_cursor(false));
         }
-        let event = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        let event = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
         let (_, held) = rig.frame_output(vec![event(true)]);
         assert_eq!(held.platform_output.cursor_icon, drag_cursor(true));
         let (_, dragged) = rig.frame_output(vec![egui::Event::PointerMoved(at + vec2(20.0, 0.0))]);
@@ -1449,16 +2035,38 @@ fn a_design_tabs_close_button_shows_the_arrow_not_the_drag_hand() {
 #[test]
 fn the_tab_strip_returns_what_was_clicked_and_dragged() {
     let rig = TabsRig::new();
-    assert_eq!(rig.press(rig.at("t:tab:1"), egui::PointerButton::Primary), vec![TabAction::Select(1)]);
-    assert_eq!(rig.press(rig.at("t:close:0"), egui::PointerButton::Primary), vec![TabAction::Close(0)]);
-    assert_eq!(rig.press(rig.at("t:new"), egui::PointerButton::Primary), vec![TabAction::New]);
+    assert_eq!(
+        rig.press(rig.at("t:tab:1"), egui::PointerButton::Primary),
+        vec![TabAction::Select(1)]
+    );
+    assert_eq!(
+        rig.press(rig.at("t:close:0"), egui::PointerButton::Primary),
+        vec![TabAction::Close(0)]
+    );
+    assert_eq!(
+        rig.press(rig.at("t:new"), egui::PointerButton::Primary),
+        vec![TabAction::New]
+    );
     rig.press(rig.at("t:tab:2"), egui::PointerButton::Secondary);
     rig.frame(Vec::new());
-    assert_eq!(rig.press(rig.at("t:menu:others"), egui::PointerButton::Primary), vec![TabAction::Menu { tab: 2, id: "others".into() }]);
+    assert_eq!(
+        rig.press(rig.at("t:menu:others"), egui::PointerButton::Primary),
+        vec![TabAction::Menu {
+            tab: 2,
+            id: "others".into()
+        }]
+    );
     // Drag the first tab past the last.
     let from = rig.at("t:tab:0");
-    let to = solidcraft_ui_registry::rect_of("t:tab:2").map(|r| r.right_center() - vec2(4.0, 0.0)).expect("tab 2 is drawn");
-    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    let to = solidcraft_ui_registry::rect_of("t:tab:2")
+        .map(|r| r.right_center() - vec2(4.0, 0.0))
+        .expect("tab 2 is drawn");
+    let button = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
     let mut actions = rig.frame(vec![egui::Event::PointerMoved(from)]);
     actions.extend(rig.frame(vec![button(from, true)]));
     actions.extend(rig.frame(vec![egui::Event::PointerMoved(from + vec2(10.0, 0.0))]));
@@ -1469,11 +2077,21 @@ fn the_tab_strip_returns_what_was_clicked_and_dragged() {
 }
 
 fn file_item(id: &str, enabled: bool) -> FileItem {
-    FileItem { id: id.to_string(), label: format!("Item {id}"), icon: "open".into(), enabled, ..Default::default() }
+    FileItem {
+        id: id.to_string(),
+        label: format!("Item {id}"),
+        icon: "open".into(),
+        enabled,
+        ..Default::default()
+    }
 }
 
 /// The File menu drawn for a frame with `events`: what it returned, and where each text was.
-fn file_menu_frame(ctx: &egui::Context, time: f64, events: Vec<egui::Event>) -> (crate::MenuOutput, Vec<(String, Pos2)>) {
+fn file_menu_frame(
+    ctx: &egui::Context,
+    time: f64,
+    events: Vec<egui::Event>,
+) -> (crate::MenuOutput, Vec<(String, Pos2)>) {
     let rows = vec![file_item("new", true), file_item("save", false), crate::Item::sep()];
     file_menu_frame_of(ctx, &rows, 600.0, time, events)
 }
@@ -1495,9 +2113,17 @@ fn file_menu_frame_of(
     };
     let mut out = crate::MenuOutput::default();
     let output = crate::test_support::raw_frame(ctx, input, |ui| {
-        out = crate::Menu::popup(ui.ctx(), egui::Id::unique("test_file_menu"), crate::MenuAnchor::Point(pos2(100.0, HEIGHT)), rows, false);
+        out = crate::Menu::popup(
+            ui.ctx(),
+            egui::Id::unique("test_file_menu"),
+            crate::MenuAnchor::Point(pos2(100.0, HEIGHT)),
+            rows,
+            false,
+        );
     });
-    let texts = crate::test_support::text_shapes(&output).map(|s| (s.galley.text().to_string(), s.visual_bounding_rect().center())).collect();
+    let texts = crate::test_support::text_shapes(&output)
+        .map(|s| (s.galley.text().to_string(), s.visual_bounding_rect().center()))
+        .collect();
     (out, texts)
 }
 
@@ -1510,7 +2136,11 @@ fn a_file_menu_taller_than_the_window_scrolls_its_rows() {
     file_menu_frame_of(&ctx, &rows, height, 0.0, Vec::new());
     let (out, _) = file_menu_frame_of(&ctx, &rows, height, 0.1, Vec::new());
     let menu = out.rect.expect("the menu is laid out");
-    assert!(menu.bottom() <= height, "the menu ends at {} inside a {height} high window", menu.bottom());
+    assert!(
+        menu.bottom() <= height,
+        "the menu ends at {} inside a {height} high window",
+        menu.bottom()
+    );
     let shown = |texts: &[(String, Pos2)], text: &str| texts.iter().any(|(t, p)| t == text && menu.contains(*p));
     let over = menu.center();
     let mut texts = Vec::new();
@@ -1522,7 +2152,13 @@ fn a_file_menu_taller_than_the_window_scrolls_its_rows() {
             modifiers: egui::Modifiers::NONE,
             phase: egui::TouchPhase::Move,
         };
-        (_, texts) = file_menu_frame_of(&ctx, &rows, height, 0.2 + f64::from(i) * 0.1, vec![egui::Event::PointerMoved(over), wheel]);
+        (_, texts) = file_menu_frame_of(
+            &ctx,
+            &rows,
+            height,
+            0.2 + f64::from(i) * 0.1,
+            vec![egui::Event::PointerMoved(over), wheel],
+        );
     }
     assert!(shown(&texts, "Item r39"), "scrolling shows the last row");
     assert!(!shown(&texts, "Item r0"), "and the first has scrolled out");
@@ -1535,9 +2171,18 @@ fn the_file_menu_returns_the_row_chosen() {
     let ctx = crate::test_support::context();
     let mut time = 0.0;
     let mut click = |at: Pos2| {
-        let press = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        let press = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
         let mut last = crate::MenuOutput::default();
-        for events in [vec![egui::Event::PointerMoved(at)], vec![egui::Event::PointerMoved(at), press(true)], vec![press(false)]] {
+        for events in [
+            vec![egui::Event::PointerMoved(at)],
+            vec![egui::Event::PointerMoved(at), press(true)],
+            vec![press(false)],
+        ] {
             time += 0.5;
             let (out, _) = file_menu_frame(&ctx, time, events);
             if out.picked.is_some() || out.close {
@@ -1549,10 +2194,19 @@ fn the_file_menu_returns_the_row_chosen() {
     // An area is laid out on its first frame and painted from the next.
     file_menu_frame(&ctx, 0.0, Vec::new());
     let (_, texts) = file_menu_frame(&ctx, 0.1, Vec::new());
-    let at = |text: &str| texts.iter().find(|(t, _)| t == text).map(|(_, p)| *p).unwrap_or_else(|| panic!("{text} is painted"));
+    let at = |text: &str| {
+        texts
+            .iter()
+            .find(|(t, _)| t == text)
+            .map(|(_, p)| *p)
+            .unwrap_or_else(|| panic!("{text} is painted"))
+    };
     let (new, save) = (at("Item new"), at("Item save"));
     let disabled = click(save);
-    assert!(disabled.picked.is_none() && !disabled.close, "a disabled row chooses nothing and the menu stays");
+    assert!(
+        disabled.picked.is_none() && !disabled.close,
+        "a disabled row chooses nothing and the menu stays"
+    );
     let picked = click(new);
     assert_eq!(picked.picked.as_ref().map(|item| item.id.as_str()), Some("new"));
     assert!(picked.close);
@@ -1580,14 +2234,30 @@ fn the_workspace_switcher_returns_its_click() {
         handle_target: "t:ws_target",
     };
     let mut clicked = Vec::new();
-    for (i, events) in
-        [vec![egui::Event::PointerMoved(ws.center())], vec![press(ws.center(), true)], vec![press(ws.center(), false)]].into_iter().enumerate()
+    for (i, events) in [
+        vec![egui::Event::PointerMoved(ws.center())],
+        vec![press(ws.center(), true)],
+        vec![press(ws.center(), false)],
+    ]
+    .into_iter()
+    .enumerate()
     {
-        let input = egui::RawInput { time: Some(i as f64 * 0.1), events, focused: true, ..Default::default() };
+        let input = egui::RawInput {
+            time: Some(i as f64 * 0.1),
+            events,
+            focused: true,
+            ..Default::default()
+        };
         crate::test_support::raw_frame(&ctx, input, |ui| clicked.push(switcher(ui, &data, ws)));
     }
-    assert_eq!(clicked.iter().map(|c| c.picked).collect::<Vec<_>>(), [false, false, true]);
-    assert!(clicked.iter().all(|c| c.options.is_none()), "a left click never asks for the options");
+    assert_eq!(
+        clicked.iter().map(|c| c.picked).collect::<Vec<_>>(),
+        [false, false, true]
+    );
+    assert!(
+        clicked.iter().all(|c| c.options.is_none()),
+        "a left click never asks for the options"
+    );
     assert_eq!(solidcraft_ui_registry::rect_of("t:ws"), Some(ws));
     // A right click asks for the workspace's options where it was, and picks nothing.
     let at = ws.center() + vec2(5.0, 9.0);
@@ -1600,10 +2270,18 @@ fn the_workspace_switcher_returns_its_click() {
     .into_iter()
     .enumerate()
     {
-        let input = egui::RawInput { time: Some(1.0 + i as f64 * 0.1), events, focused: true, ..Default::default() };
+        let input = egui::RawInput {
+            time: Some(1.0 + i as f64 * 0.1),
+            events,
+            focused: true,
+            ..Default::default()
+        };
         crate::test_support::raw_frame(&ctx, input, |ui| right.push(switcher(ui, &data, ws)));
     }
-    assert!(right.iter().all(|c| !c.picked), "a right click does not open the workspace menu");
+    assert!(
+        right.iter().all(|c| !c.picked),
+        "a right click does not open the workspace menu"
+    );
     assert_eq!(right.last().and_then(|c| c.options), Some(at));
 }
 
@@ -1612,7 +2290,12 @@ fn press(pos: Pos2, pressed: bool) -> egui::Event {
 }
 
 fn press_with(pos: Pos2, pressed: bool, button: egui::PointerButton) -> egui::Event {
-    egui::Event::PointerButton { pos, button, pressed, modifiers: egui::Modifiers::NONE }
+    egui::Event::PointerButton {
+        pos,
+        button,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    }
 }
 
 /// A design with several views is a pill where the app asks for sub-tabs and the bar has room for
@@ -1680,28 +2363,72 @@ fn a_view_dragged_along_its_design_lands_in_the_nearest_slot() {
 #[test]
 fn the_sub_tabs_return_what_was_clicked_and_dragged() {
     let rig = TabsRig::with(Some(true));
-    assert_eq!(rig.press(rig.at("t:view:1"), egui::PointerButton::Primary), vec![TabAction::SelectView(1)]);
-    assert_eq!(rig.press(rig.at("t:vclose:0"), egui::PointerButton::Primary), vec![TabAction::CloseView(0)]);
-    assert_eq!(rig.press(rig.at("t:vnew"), egui::PointerButton::Primary), vec![TabAction::NewView]);
-    assert_eq!(rig.press(rig.at("t:close:0"), egui::PointerButton::Primary), vec![TabAction::Close(0)]);
+    assert_eq!(
+        rig.press(rig.at("t:view:1"), egui::PointerButton::Primary),
+        vec![TabAction::SelectView(1)]
+    );
+    assert_eq!(
+        rig.press(rig.at("t:vclose:0"), egui::PointerButton::Primary),
+        vec![TabAction::CloseView(0)]
+    );
+    assert_eq!(
+        rig.press(rig.at("t:vnew"), egui::PointerButton::Primary),
+        vec![TabAction::NewView]
+    );
+    assert_eq!(
+        rig.press(rig.at("t:close:0"), egui::PointerButton::Primary),
+        vec![TabAction::Close(0)]
+    );
     rig.press(rig.at("t:view:2"), egui::PointerButton::Secondary);
     rig.frame(Vec::new());
     rig.frame(Vec::new());
-    assert_eq!(rig.press(rig.at("t:menu:vclose"), egui::PointerButton::Primary), vec![TabAction::ViewMenu { view: 2, id: "vclose".into() }]);
+    assert_eq!(
+        rig.press(rig.at("t:menu:vclose"), egui::PointerButton::Primary),
+        vec![TabAction::ViewMenu {
+            view: 2,
+            id: "vclose".into()
+        }]
+    );
     // Drag the first sub-tab past the last.
     let origin = solidcraft_ui_registry::rect_of("t:view:0").expect("view 0 is drawn");
     let from = origin.center();
-    let to = solidcraft_ui_registry::rect_of("t:view:2").map(|r| r.right_center() - vec2(4.0, 0.0)).expect("view 2 is drawn");
+    let to = solidcraft_ui_registry::rect_of("t:view:2")
+        .map(|r| r.right_center() - vec2(4.0, 0.0))
+        .expect("view 2 is drawn");
     let mut actions = rig.frame(vec![egui::Event::PointerMoved(from)]);
     actions.extend(rig.frame(vec![press(from, true)]));
     actions.extend(rig.frame(vec![egui::Event::PointerMoved(from + vec2(3.0, 0.0))]));
     assert!(actions.is_empty(), "three pixels stay a click");
     let pointer = from + vec2(4.0, 0.0);
-    assert_eq!(rig.frame(vec![egui::Event::PointerMoved(pointer)]), vec![TabAction::DockView { view: 0, origin, pointer, released: false }]);
-    assert_eq!(rig.frame(vec![egui::Event::PointerMoved(to)]), vec![TabAction::DockView { view: 0, origin, pointer: to, released: false }]);
+    assert_eq!(
+        rig.frame(vec![egui::Event::PointerMoved(pointer)]),
+        vec![TabAction::DockView {
+            view: 0,
+            origin,
+            pointer,
+            released: false
+        }]
+    );
+    assert_eq!(
+        rig.frame(vec![egui::Event::PointerMoved(to)]),
+        vec![TabAction::DockView {
+            view: 0,
+            origin,
+            pointer: to,
+            released: false
+        }]
+    );
     assert_eq!(
         rig.frame(vec![press(to, false)]),
-        vec![TabAction::DockView { view: 0, origin, pointer: to, released: true }, TabAction::ReorderView { from: 0, to: 2 }]
+        vec![
+            TabAction::DockView {
+                view: 0,
+                origin,
+                pointer: to,
+                released: true
+            },
+            TabAction::ReorderView { from: 0, to: 2 }
+        ]
     );
 }
 
@@ -1711,23 +2438,44 @@ fn a_view_drag_reports_release_outside_the_client_and_escape_cancels_it() {
     let origin = solidcraft_ui_registry::rect_of("t:view:0").expect("view 0 is drawn");
     let from = origin.center();
     let outside = pos2(850.0, from.y);
-    let escape = egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+    let escape = egui::Event::Key {
+        key: egui::Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    };
     for cancel in [false, true] {
         rig.frame(vec![egui::Event::PointerMoved(from)]);
         rig.frame(vec![press(from, true)]);
         rig.frame(vec![egui::Event::PointerMoved(from + vec2(10.0, 0.0))]);
-        assert!(rig.frame(vec![egui::Event::PointerMoved(outside)]).contains(&TabAction::DockView {
-            view: 0,
-            origin,
-            pointer: outside,
-            released: false
-        }));
+        assert!(
+            rig.frame(vec![egui::Event::PointerMoved(outside)])
+                .contains(&TabAction::DockView {
+                    view: 0,
+                    origin,
+                    pointer: outside,
+                    released: false
+                })
+        );
         if cancel {
             assert!(rig.frame(vec![escape.clone()]).is_empty());
-            assert!(rig.frame(vec![egui::Event::PointerMoved(outside + vec2(4.0, 0.0))]).is_empty(), "a cancelled press stays cancelled");
+            assert!(
+                rig.frame(vec![egui::Event::PointerMoved(outside + vec2(4.0, 0.0))])
+                    .is_empty(),
+                "a cancelled press stays cancelled"
+            );
         }
         let actions = rig.frame(vec![press(outside, false)]);
-        assert_eq!(actions.contains(&TabAction::DockView { view: 0, origin, pointer: outside, released: true }), !cancel);
+        assert_eq!(
+            actions.contains(&TabAction::DockView {
+                view: 0,
+                origin,
+                pointer: outside,
+                released: true
+            }),
+            !cancel
+        );
     }
 }
 
@@ -1736,16 +2484,38 @@ fn touch_lifts_a_view_tab_only_after_the_hold_threshold() {
     let rig = TabsRig::with(Some(true));
     let origin = solidcraft_ui_registry::rect_of("t:view:0").expect("view 0 is drawn");
     let pointer = origin.center();
-    let touch = |phase| egui::Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(1), phase, pos: pointer, force: None };
+    let touch = |phase| egui::Event::Touch {
+        device_id: egui::TouchDeviceId(1),
+        id: egui::TouchId(1),
+        phase,
+        pos: pointer,
+        force: None,
+    };
     rig.frame(vec![egui::Event::PointerMoved(pointer)]);
-    assert!(rig.frame(vec![touch(egui::TouchPhase::Start), press(pointer, true)]).is_empty());
+    assert!(
+        rig.frame(vec![touch(egui::TouchPhase::Start), press(pointer, true)])
+            .is_empty()
+    );
     rig.time.set(rig.time.get() + 0.200);
     assert!(rig.frame(Vec::new()).is_empty());
     rig.time.set(rig.time.get() + 0.025);
-    assert_eq!(rig.frame(Vec::new()), vec![TabAction::DockView { view: 0, origin, pointer, released: false }]);
+    assert_eq!(
+        rig.frame(Vec::new()),
+        vec![TabAction::DockView {
+            view: 0,
+            origin,
+            pointer,
+            released: false
+        }]
+    );
     assert_eq!(
         rig.frame(vec![touch(egui::TouchPhase::End), press(pointer, false)]),
-        vec![TabAction::DockView { view: 0, origin, pointer, released: true }]
+        vec![TabAction::DockView {
+            view: 0,
+            origin,
+            pointer,
+            released: true
+        }]
     );
 }
 
@@ -1753,8 +2523,17 @@ fn touch_lifts_a_view_tab_only_after_the_hold_threshold() {
 fn space_lifts_a_focused_local_view_tab_without_selecting_it() {
     let rig = TabsRig::with(Some(true));
     let origin = solidcraft_ui_registry::rect_of("t:view:1").expect("view 1 is drawn");
-    assert_eq!(rig.press(origin.center(), egui::PointerButton::Primary), vec![TabAction::SelectView(1)]);
-    let space = egui::Event::Key { key: egui::Key::Space, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+    assert_eq!(
+        rig.press(origin.center(), egui::PointerButton::Primary),
+        vec![TabAction::SelectView(1)]
+    );
+    let space = egui::Event::Key {
+        key: egui::Key::Space,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    };
     assert_eq!(rig.frame(vec![space]), vec![TabAction::LiftView { view: 1, origin }]);
 }
 
@@ -1793,17 +2572,33 @@ fn the_chevron_folds_a_designs_sub_tabs_into_its_tab() {
         rig.frame(Vec::new());
         let plus = solidcraft_ui_registry::rect_of("t:vnew").expect("the + is drawn");
         let chevron = solidcraft_ui_registry::rect_of("t:vcollapse").expect("clear={clear}: the chevron is drawn");
-        assert!(chevron.left() >= plus.right() - 0.5, "clear={clear}: the chevron is right after the +");
-        assert_eq!(rig.press(chevron.center(), egui::PointerButton::Primary), vec![TabAction::CollapseViews(true)]);
+        assert!(
+            chevron.left() >= plus.right() - 0.5,
+            "clear={clear}: the chevron is right after the +"
+        );
+        assert_eq!(
+            rig.press(chevron.center(), egui::PointerButton::Primary),
+            vec![TabAction::CollapseViews(true)]
+        );
         rig.collapsed.set(true);
         rig.frame(Vec::new());
-        assert!(solidcraft_ui_registry::rect_of("t:view:0").is_none(), "clear={clear}: folded, no sub-tabs");
+        assert!(
+            solidcraft_ui_registry::rect_of("t:view:0").is_none(),
+            "clear={clear}: folded, no sub-tabs"
+        );
         let tab = solidcraft_ui_registry::rect_of("t:tab:0").expect("the design's tab");
-        let chevron = solidcraft_ui_registry::rect_of("t:vcollapse").expect("folded, the chevron stays to show them again");
+        let chevron =
+            solidcraft_ui_registry::rect_of("t:vcollapse").expect("folded, the chevron stays to show them again");
         let plus = solidcraft_ui_registry::rect_of("t:vnew").expect("and its +");
         let close = solidcraft_ui_registry::rect_of("t:close:0").expect("and its ×");
-        assert!(tab.contains_rect(chevron) && plus.right() <= chevron.left() + 0.5 && chevron.right() <= close.left() + 0.5, "between the + and ×");
-        assert_eq!(rig.press(chevron.center(), egui::PointerButton::Primary), vec![TabAction::CollapseViews(false)]);
+        assert!(
+            tab.contains_rect(chevron) && plus.right() <= chevron.left() + 0.5 && chevron.right() <= close.left() + 0.5,
+            "between the + and ×"
+        );
+        assert_eq!(
+            rig.press(chevron.center(), egui::PointerButton::Primary),
+            vec![TabAction::CollapseViews(false)]
+        );
     }
     // In a narrow strip the folded tab keeps the room for its +, chevron and ×.
     let mut rig = TabsRig::with(Some(true));
@@ -1813,12 +2608,18 @@ fn the_chevron_folds_a_designs_sub_tabs_into_its_tab() {
     let tab = solidcraft_ui_registry::rect_of("t:tab:0").expect("the design's tab");
     for handle in ["t:vnew", "t:vcollapse", "t:close:0"] {
         let rect = solidcraft_ui_registry::rect_of(handle).unwrap_or_else(|| panic!("{handle} is drawn"));
-        assert!(tab.contains_rect(rect), "{handle} fits in the folded tab {tab:?}: {rect:?}");
+        assert!(
+            tab.contains_rect(rect),
+            "{handle} fits in the folded tab {tab:?}: {rect:?}"
+        );
     }
     let mut rig = TabsRig::with(Some(true));
     rig.pop_out = true;
     rig.frame(Vec::new());
-    assert!(solidcraft_ui_registry::rect_of("t:vcollapse").is_none(), "a pop-out's strip has no chevron");
+    assert!(
+        solidcraft_ui_registry::rect_of("t:vcollapse").is_none(),
+        "a pop-out's strip has no chevron"
+    );
 }
 
 /// A double-click on a sub-tab shows the view (its first click) and then asks to rename it through
@@ -1832,8 +2633,19 @@ fn a_double_click_on_a_sub_tab_renames_its_view() {
             rig.clear = clear;
             rig.renames.set(renames);
             rig.frame(Vec::new());
-            let second = if renames { TabAction::ViewMenu { view: 1, id: "vrename".into() } } else { TabAction::SelectView(1) };
-            assert_eq!(rig.double_press(rig.at("t:view:1")), vec![TabAction::SelectView(1), second], "clear={clear}, renames={renames}");
+            let second = if renames {
+                TabAction::ViewMenu {
+                    view: 1,
+                    id: "vrename".into(),
+                }
+            } else {
+                TabAction::SelectView(1)
+            };
+            assert_eq!(
+                rig.double_press(rig.at("t:view:1")),
+                vec![TabAction::SelectView(1), second],
+                "clear={clear}, renames={renames}"
+            );
         }
     }
 }
@@ -1852,17 +2664,26 @@ fn a_folded_tab_with_room_keeps_its_names_full_room() {
     crate::test_support::raw_frame(&rig.ctx, egui::RawInput::default(), |ui| {
         needed = TAB_NAME_MAX + 30.0 + SMALL_PLUS + CHEVRON + 7.0 + badge_width(ui, VIEWS.len());
     });
-    assert!(tab.width() >= needed, "the folded tab {tab:?} keeps the name's room beside its count, +, chevron and × ({needed})");
+    assert!(
+        tab.width() >= needed,
+        "the folded tab {tab:?} keeps the name's room beside its count, +, chevron and × ({needed})"
+    );
     // In a strip without that room the name gives way: the tabs and the strip's + stay inside
     // the strip, and the folded tab's buttons stay inside the tab.
     rig.room = Some(394.0);
     rig.frame(Vec::new());
     let tab = solidcraft_ui_registry::rect_of("t:tab:0").expect("the design's tab");
     assert!(tab.width() < needed, "the name gives way in a narrow strip: {tab:?}");
-    assert!(rig.at("t:new").x <= 20.0 + 394.0, "the strip's + stays inside the strip");
+    assert!(
+        rig.at("t:new").x <= 20.0 + 394.0,
+        "the strip's + stays inside the strip"
+    );
     for handle in ["t:vnew", "t:vcollapse", "t:close:0"] {
         let rect = solidcraft_ui_registry::rect_of(handle).unwrap_or_else(|| panic!("{handle} is drawn"));
-        assert!(tab.contains_rect(rect), "{handle} fits in the folded tab {tab:?}: {rect:?}");
+        assert!(
+            tab.contains_rect(rect),
+            "{handle} fits in the folded tab {tab:?}: {rect:?}"
+        );
     }
 }
 
@@ -1872,13 +2693,23 @@ fn shown_text(output: &egui::FullOutput, text: &str) -> Option<String> {
         match shape {
             egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| find(shape, text, found)),
             egui::Shape::Text(shape) if shape.galley.job.text == text => {
-                *found = Some(shape.galley.rows.iter().flat_map(|row| row.glyphs.iter().map(|glyph| glyph.chr)).collect());
+                *found = Some(
+                    shape
+                        .galley
+                        .rows
+                        .iter()
+                        .flat_map(|row| row.glyphs.iter().map(|glyph| glyph.chr))
+                        .collect(),
+                );
             }
             _ => {}
         }
     }
     let mut found = None;
-    output.shapes.iter().for_each(|clipped| find(&clipped.shape, text, &mut found));
+    output
+        .shapes
+        .iter()
+        .for_each(|clipped| find(&clipped.shape, text, &mut found));
     found
 }
 
@@ -1892,7 +2723,10 @@ fn text_left(output: &egui::FullOutput, prefix: &str) -> Option<f32> {
         }
     }
     let mut found = None;
-    output.shapes.iter().for_each(|clipped| find(&clipped.shape, prefix, &mut found));
+    output
+        .shapes
+        .iter()
+        .for_each(|clipped| find(&clipped.shape, prefix, &mut found));
     found
 }
 
@@ -1901,22 +2735,43 @@ fn circle_at(output: &egui::FullOutput, radius: f32, fill: egui::Color32) -> Opt
     fn find(shape: &egui::Shape, radius: f32, fill: egui::Color32, found: &mut Option<Pos2>) {
         match shape {
             egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| find(shape, radius, fill, found)),
-            egui::Shape::Circle(circle) if circle.radius == radius && circle.fill == fill => *found = Some(circle.center),
+            egui::Shape::Circle(circle) if circle.radius == radius && circle.fill == fill => {
+                *found = Some(circle.center)
+            }
             _ => {}
         }
     }
     let mut found = None;
-    output.shapes.iter().for_each(|clipped| find(&clipped.shape, radius, fill, &mut found));
+    output
+        .shapes
+        .iter()
+        .for_each(|clipped| find(&clipped.shape, radius, fill, &mut found));
     found
 }
 
 #[test]
 fn the_agent_slot_is_only_taken_with_a_status() {
-    let tab = DocTab { name: "A", ..Default::default() };
+    let tab = DocTab {
+        name: "A",
+        ..Default::default()
+    };
     assert_eq!(lead_width(&tab), 0.0);
     assert_eq!(lead_width(&DocTab { dirty: true, ..tab }), 14.0);
-    assert_eq!(lead_width(&DocTab { agent: Some(TabAgentStatus::Working), ..tab }), AGENT_SLOT);
-    assert_eq!(lead_width(&DocTab { dirty: true, agent: Some(TabAgentStatus::Done), ..tab }), 14.0 + AGENT_SLOT);
+    assert_eq!(
+        lead_width(&DocTab {
+            agent: Some(TabAgentStatus::Working),
+            ..tab
+        }),
+        AGENT_SLOT
+    );
+    assert_eq!(
+        lead_width(&DocTab {
+            dirty: true,
+            agent: Some(TabAgentStatus::Done),
+            ..tab
+        }),
+        14.0 + AGENT_SLOT
+    );
 }
 
 /// The Assistant's dot comes before the name in each tab layout, with or without the unsaved dot:
@@ -1936,32 +2791,58 @@ fn an_agent_dot_takes_its_slot_before_the_name_in_every_tab_layout() {
             let handles = ["t:tab:0", "t:view:0", "t:switcher", "t:close:0"];
             let before: Vec<_> = handles.map(solidcraft_ui_registry::rect_of).to_vec();
             let name_before = text_left(&bare, "Bracket").unwrap_or_else(|| panic!("{case}: the name is drawn"));
-            assert!(circle_at(&bare, AGENT_DOT_RADIUS, t.agent_ok).is_none(), "{case}: no dot without a status");
+            assert!(
+                circle_at(&bare, AGENT_DOT_RADIUS, t.agent_ok).is_none(),
+                "{case}: no dot without a status"
+            );
             rig.agent = Some(TabAgentStatus::Done);
             rig.frame(Vec::new());
             let (_, lit) = rig.frame_output(Vec::new());
             let name_after = text_left(&lit, "Bracket").unwrap_or_else(|| panic!("{case}: the name is drawn"));
-            assert!((name_after - name_before - AGENT_SLOT).abs() < 0.01, "{case}: the name moves by the dot's slot: {name_before} -> {name_after}");
+            assert!(
+                (name_after - name_before - AGENT_SLOT).abs() < 0.01,
+                "{case}: the name moves by the dot's slot: {name_before} -> {name_after}"
+            );
             let hit = solidcraft_ui_registry::rect_of("t:tab:0").unwrap_or_else(|| panic!("{case}: the tab is drawn"));
             let hit_before = before[0].unwrap_or_else(|| panic!("{case}: the tab was drawn"));
-            assert!((hit.left() - hit_before.left()).abs() < 0.01, "{case}: the tab starts where it did");
+            assert!(
+                (hit.left() - hit_before.left()).abs() < 0.01,
+                "{case}: the tab starts where it did"
+            );
             assert!(
                 (hit.width() - hit_before.width() - AGENT_SLOT).abs() < 0.01,
                 "{case}: the hit rect grows by the slot: {hit_before:?} -> {hit:?}"
             );
             for (name, was) in handles.iter().zip(&before).skip(1) {
                 if let (Some(was), Some(now)) = (was, solidcraft_ui_registry::rect_of(name)) {
-                    assert!((now.left() - was.left() - AGENT_SLOT).abs() < 0.01, "{case}: {name} moves by the slot: {was:?} -> {now:?}");
+                    assert!(
+                        (now.left() - was.left() - AGENT_SLOT).abs() < 0.01,
+                        "{case}: {name} moves by the slot: {was:?} -> {now:?}"
+                    );
                 }
             }
-            let dot = circle_at(&lit, AGENT_DOT_RADIUS, t.agent_ok).unwrap_or_else(|| panic!("{case}: the dot is drawn"));
+            let dot =
+                circle_at(&lit, AGENT_DOT_RADIUS, t.agent_ok).unwrap_or_else(|| panic!("{case}: the dot is drawn"));
             let first = if layout == "plain" { 10.0 } else { 13.0 };
-            assert!((dot.x - hit.left() - first - AGENT_DOT_RADIUS).abs() < 0.01, "{case}: the dot starts the tab: {dot:?} in {hit:?}");
-            assert!((dot.y - hit.center().y).abs() < 0.5, "{case}: the dot is centred on the tab: {dot:?} in {hit:?}");
-            assert!(dot.x + AGENT_DOT_RADIUS < name_after, "{case}: the dot is before the name");
+            assert!(
+                (dot.x - hit.left() - first - AGENT_DOT_RADIUS).abs() < 0.01,
+                "{case}: the dot starts the tab: {dot:?} in {hit:?}"
+            );
+            assert!(
+                (dot.y - hit.center().y).abs() < 0.5,
+                "{case}: the dot is centred on the tab: {dot:?} in {hit:?}"
+            );
+            assert!(
+                dot.x + AGENT_DOT_RADIUS < name_after,
+                "{case}: the dot is before the name"
+            );
             if dirty && layout != "plain" {
-                let unsaved = circle_at(&lit, 3.5, t.warning).unwrap_or_else(|| panic!("{case}: the unsaved dot is drawn"));
-                assert!(unsaved.x - 3.5 >= dot.x + AGENT_DOT_RADIUS && unsaved.x + 3.5 <= name_after, "{case}: both dots fit before the name");
+                let unsaved =
+                    circle_at(&lit, 3.5, t.warning).unwrap_or_else(|| panic!("{case}: the unsaved dot is drawn"));
+                assert!(
+                    unsaved.x - 3.5 >= dot.x + AGENT_DOT_RADIUS && unsaved.x + 3.5 <= name_after,
+                    "{case}: both dots fit before the name"
+                );
             }
         }
     }
@@ -1983,7 +2864,10 @@ fn a_working_agent_dot_keeps_to_its_repaint_budget() {
             }
         }
         let mut found = Vec::new();
-        output.shapes.iter().for_each(|clipped| find(&clipped.shape, &mut found));
+        output
+            .shapes
+            .iter()
+            .for_each(|clipped| find(&clipped.shape, &mut found));
         found
     }
     let mut rig = TabsRig::with(None);
@@ -2005,12 +2889,22 @@ fn a_working_agent_dot_keeps_to_its_repaint_budget() {
         assert!(!drawn.is_empty(), "the working dot is drawn");
         fills.extend(drawn);
         let delay = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
-        assert!(delay < std::time::Duration::from_secs(1), "a working dot keeps the window repainting: {delay:?}");
+        assert!(
+            delay < std::time::Duration::from_secs(1),
+            "a working dot keeps the window repainting: {delay:?}"
+        );
         at += delay.as_secs_f64();
     }
     eprintln!("agent dot: {frames} frames in 10 s of a working turn");
-    assert!(frames <= 150, "a working dot repaints the window at most 15 times a second: {frames} frames in 10 s");
-    assert!(fills.len() >= 20, "the dot still pulses: {} distinct inks in {frames} frames", fills.len());
+    assert!(
+        frames <= 150,
+        "a working dot repaints the window at most 15 times a second: {frames} frames in 10 s"
+    );
+    assert!(
+        fills.len() >= 20,
+        "the dot still pulses: {} distinct inks in {frames} frames",
+        fills.len()
+    );
 }
 
 /// A design's name that fits its tab shows whole; one cut to the tab's room ends in "…" rather
@@ -2021,18 +2915,32 @@ fn a_cut_tab_name_ends_in_an_ellipsis_and_keeps_its_unsaved_mark() {
     rig.collapsed.set(true);
     rig.name = "Plastic Enclosure";
     let (_, output) = rig.frame_output(Vec::new());
-    assert_eq!(shown_text(&output, rig.name).as_deref(), Some("Plastic Enclosure"), "a name that fits shows whole");
+    assert_eq!(
+        shown_text(&output, rig.name).as_deref(),
+        Some("Plastic Enclosure"),
+        "a name that fits shows whole"
+    );
     rig.name = Box::leak("W".repeat(128).into_boxed_str());
     for room in [None, Some(394.0)] {
         rig.room = room;
         let (_, output) = rig.frame_output(Vec::new());
         let shown = shown_text(&output, rig.name).unwrap_or_else(|| panic!("room {room:?}: the name is drawn"));
-        assert!(shown.ends_with('\u{2026}') && shown.starts_with('W') && shown.chars().count() < 128, "room {room:?}: cut with an ellipsis: {shown}");
+        assert!(
+            shown.ends_with('\u{2026}') && shown.starts_with('W') && shown.chars().count() < 128,
+            "room {room:?}: cut with an ellipsis: {shown}"
+        );
     }
     rig.dirty = true;
     let (_, output) = rig.frame_output(Vec::new());
-    assert!(shown_text(&output, rig.name).is_some_and(|shown| shown.ends_with('\u{2026}')), "the cut name still ends in an ellipsis");
-    assert_eq!(shown_text(&output, " •").as_deref(), Some(" •"), "the unsaved mark stays after it");
+    assert!(
+        shown_text(&output, rig.name).is_some_and(|shown| shown.ends_with('\u{2026}')),
+        "the cut name still ends in an ellipsis"
+    );
+    assert_eq!(
+        shown_text(&output, " •").as_deref(),
+        Some(" •"),
+        "the unsaved mark stays after it"
+    );
 }
 
 /// In a bar too crowded for every design, the other designs go behind the » button before the
@@ -2043,7 +2951,11 @@ fn a_crowded_bar_keeps_the_selected_tab_whole() {
     for single_view in [true, false] {
         // Below 300 points a design with several views has no room even alone for its shown
         // view and its "N more" button side by side.
-        let rooms: &[f32] = if single_view { &[260.0, 300.0, 360.0, 420.0] } else { &[300.0, 360.0, 420.0] };
+        let rooms: &[f32] = if single_view {
+            &[260.0, 300.0, 360.0, 420.0]
+        } else {
+            &[300.0, 360.0, 420.0]
+        };
         for &room in rooms {
             let mut rig = TabsRig::with(Some(true));
             rig.clear = true;
@@ -2053,7 +2965,8 @@ fn a_crowded_bar_keeps_the_selected_tab_whole() {
             let (_, output) = rig.frame_output(Vec::new());
             let case = format!("{} view(s), room {room}", if single_view { 1 } else { 3 });
             // The selected tab's name block (what selects and drags it) and its pieces after it.
-            let block = solidcraft_ui_registry::rect_of("t:tab:0").unwrap_or_else(|| panic!("{case}: the selected tab is drawn"));
+            let block = solidcraft_ui_registry::rect_of("t:tab:0")
+                .unwrap_or_else(|| panic!("{case}: the selected tab is drawn"));
             let mut pieces: Vec<_> = ["t:view:", "t:vnew", "t:vcollapse", "t:vmore", "t:close:0"]
                 .into_iter()
                 .flat_map(solidcraft_ui_registry::rects)
@@ -2061,11 +2974,20 @@ fn a_crowded_bar_keeps_the_selected_tab_whole() {
                 .collect();
             assert!(!pieces.is_empty(), "{case}: the tab's pieces are drawn");
             pieces.push(("t:tab:0".to_string(), block));
-            let others: Vec<_> = solidcraft_ui_registry::rects("t:tab:").into_iter().filter(|(name, _)| name != "t:tab:0").collect();
+            let others: Vec<_> = solidcraft_ui_registry::rects("t:tab:")
+                .into_iter()
+                .filter(|(name, _)| name != "t:tab:0")
+                .collect();
             for (k, (name, rect)) in pieces.iter().enumerate() {
-                assert!(rect.left() >= 20.0 - 0.5 && rect.right() <= 20.0 + room + 0.5, "{case}: {name} {rect:?} stays in the strip");
+                assert!(
+                    rect.left() >= 20.0 - 0.5 && rect.right() <= 20.0 + room + 0.5,
+                    "{case}: {name} {rect:?} stays in the strip"
+                );
                 for (other, other_rect) in pieces.iter().skip(k + 1).chain(&others) {
-                    assert!(rect.intersect(*other_rect).width() <= 0.5, "{case}: {name} {rect:?} is not drawn over {other} {other_rect:?}");
+                    assert!(
+                        rect.intersect(*other_rect).width() <= 0.5,
+                        "{case}: {name} {rect:?} is not drawn over {other} {other_rect:?}"
+                    );
                 }
             }
             // Narrower, the tab's pieces alone take the room the strip has once every other design
@@ -2086,15 +3008,24 @@ fn a_crowded_bar_keeps_the_selected_tab_whole() {
 #[test]
 fn the_view_switcher_lists_every_view() {
     let rig = TabsRig::with(Some(false));
-    assert!(solidcraft_ui_registry::rect_of("t:view:0").is_none(), "no sub-tabs behind a switcher");
+    assert!(
+        solidcraft_ui_registry::rect_of("t:view:0").is_none(),
+        "no sub-tabs behind a switcher"
+    );
     rig.press(rig.at("t:switcher"), egui::PointerButton::Primary);
     rig.frame(Vec::new());
     rig.frame(Vec::new());
-    assert_eq!(rig.press(rig.at("t:switcher:row:2"), egui::PointerButton::Primary), vec![TabAction::SelectView(2)]);
+    assert_eq!(
+        rig.press(rig.at("t:switcher:row:2"), egui::PointerButton::Primary),
+        vec![TabAction::SelectView(2)]
+    );
     rig.press(rig.at("t:switcher"), egui::PointerButton::Primary);
     rig.frame(Vec::new());
     rig.frame(Vec::new());
-    assert_eq!(rig.press(rig.at("t:menu:as_tabs"), egui::PointerButton::Primary), vec![TabAction::SwitcherMenu { id: "as_tabs".into() }]);
+    assert_eq!(
+        rig.press(rig.at("t:menu:as_tabs"), egui::PointerButton::Primary),
+        vec![TabAction::SwitcherMenu { id: "as_tabs".into() }]
+    );
 }
 
 /// The first extra view is reachable from a one-view design, including the default switcher preference.
@@ -2108,13 +3039,19 @@ fn a_single_view_tab_opens_the_add_view_menu_with_either_tab_preference() {
             rig.frame(Vec::new());
             let plus = solidcraft_ui_registry::rect_of("t:vnew").expect("a single-view design has an add-view button");
             if !as_tabs || !clear {
-                let close = solidcraft_ui_registry::rect_of("t:close:0").expect("the plain tab retains its close button");
+                let close =
+                    solidcraft_ui_registry::rect_of("t:close:0").expect("the plain tab retains its close button");
                 assert!(!plus.intersects(close), "add-view and close keep separate hit targets");
             }
             assert!(rig.press(plus.center(), egui::PointerButton::Primary).is_empty());
             rig.frame(Vec::new());
             rig.frame(Vec::new());
-            assert_eq!(rig.press(rig.at("t:menu:plus_render"), egui::PointerButton::Primary), vec![TabAction::PlusMenu { id: "plus_render".into() }]);
+            assert_eq!(
+                rig.press(rig.at("t:menu:plus_render"), egui::PointerButton::Primary),
+                vec![TabAction::PlusMenu {
+                    id: "plus_render".into()
+                }]
+            );
         }
     }
 }
@@ -2130,11 +3067,24 @@ fn the_plus_menu_stays_open_after_its_click() {
     rig.frame(Vec::new());
     rig.frame(Vec::new());
     let row = solidcraft_ui_registry::handle_at("t:menu:plus_render").expect("the menu's row is drawn");
-    assert!(row.y > HEIGHT && row.x >= plus.left(), "the menu opens under the + at {row:?}");
-    assert_eq!(rig.press(row, egui::PointerButton::Primary), vec![TabAction::PlusMenu { id: "plus_render".into() }]);
+    assert!(
+        row.y > HEIGHT && row.x >= plus.left(),
+        "the menu opens under the + at {row:?}"
+    );
+    assert_eq!(
+        rig.press(row, egui::PointerButton::Primary),
+        vec![TabAction::PlusMenu {
+            id: "plus_render".into()
+        }]
+    );
     // A press and release in one frame (a click driven by a script) leaves the menu open too.
     let at = rig.at("t:vnew");
-    let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    let button = |pressed| egui::Event::PointerButton {
+        pos: at,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
     rig.frame(vec![button(true), button(false)]);
     rig.frame(Vec::new());
     assert!(solidcraft_ui_registry::handle_at("t:menu:plus_render").is_some());
@@ -2148,14 +3098,28 @@ fn the_plus_menu_has_a_header_icon_rows_and_a_separator() {
     rig.press(rig.at("t:vnew"), egui::PointerButton::Primary);
     rig.frame(Vec::new());
     rig.frame(Vec::new());
-    assert!(solidcraft_ui_registry::handle_at("t:menu:Open as a view").is_none(), "the header is not a row");
+    assert!(
+        solidcraft_ui_registry::handle_at("t:menu:Open as a view").is_none(),
+        "the header is not a row"
+    );
     let (render, dup) = (rig.at("t:menu:plus_render"), rig.at("t:menu:plus_dup"));
-    assert!(dup.y - render.y > 32.0, "a separator sits above Duplicate: {render:?} {dup:?}");
-    assert_eq!(rig.press(dup, egui::PointerButton::Primary), vec![TabAction::PlusMenu { id: "plus_dup".into() }]);
+    assert!(
+        dup.y - render.y > 32.0,
+        "a separator sits above Duplicate: {render:?} {dup:?}"
+    );
+    assert_eq!(
+        rig.press(dup, egui::PointerButton::Primary),
+        vec![TabAction::PlusMenu { id: "plus_dup".into() }]
+    );
     rig.press(rig.at("t:vnew"), egui::PointerButton::Primary);
     rig.frame(Vec::new());
     rig.frame(Vec::new());
-    assert_eq!(rig.press(rig.at("t:menu:plus_reopen"), egui::PointerButton::Primary), vec![TabAction::PlusMenu { id: "plus_reopen".into() }]);
+    assert_eq!(
+        rig.press(rig.at("t:menu:plus_reopen"), egui::PointerButton::Primary),
+        vec![TabAction::PlusMenu {
+            id: "plus_reopen".into()
+        }]
+    );
 }
 
 static SHEET_PLUS_MENU: std::sync::LazyLock<Vec<crate::Item>> = std::sync::LazyLock::new(|| {
@@ -2163,7 +3127,10 @@ static SHEET_PLUS_MENU: std::sync::LazyLock<Vec<crate::Item>> = std::sync::LazyL
         "sheet",
         "Sheet",
         "",
-        vec![crate::Item::action("sheet.new", "New sheet", ""), crate::Item::action("sheet.open:drawing/sheet", "Drawing / Sheet 1", "")],
+        vec![
+            crate::Item::action("sheet.new", "New sheet", ""),
+            crate::Item::action("sheet.open:drawing/sheet", "Drawing / Sheet 1", ""),
+        ],
     )]
 });
 
@@ -2175,24 +3142,42 @@ fn plus_sheet_submenu_hover_survives_the_gap_and_returns_the_child_action() {
     rig.frame(Vec::new());
     rig.frame(Vec::new());
     let parent = rig.at("t:menu:sheet");
-    assert!(rig.frame(vec![egui::Event::PointerMoved(parent)]).is_empty(), "hovering Sheet opens its children without choosing the parent");
+    assert!(
+        rig.frame(vec![egui::Event::PointerMoved(parent)]).is_empty(),
+        "hovering Sheet opens its children without choosing the parent"
+    );
     rig.frame(Vec::new());
     rig.frame(Vec::new());
     let parent_rect = solidcraft_ui_registry::rect_of("t:menu:sheet").expect("Sheet parent stays drawn");
-    let child_rect = solidcraft_ui_registry::rect_of("t:menu:sheet.open:drawing/sheet").expect("the existing Sheet child is drawn");
+    let child_rect =
+        solidcraft_ui_registry::rect_of("t:menu:sheet.open:drawing/sheet").expect("the existing Sheet child is drawn");
     let gap_x = if child_rect.left() > parent_rect.right() {
         (parent_rect.right() + child_rect.left()) * 0.5
     } else {
-        assert!(child_rect.right() < parent_rect.left(), "the flyout opens beside the parent");
+        assert!(
+            child_rect.right() < parent_rect.left(),
+            "the flyout opens beside the parent"
+        );
         (child_rect.right() + parent_rect.left()) * 0.5
     };
     let gap = pos2(gap_x, parent_rect.center().y);
     assert!(rig.frame(vec![egui::Event::PointerMoved(gap)]).is_empty());
-    assert!(solidcraft_ui_registry::rect_of("t:menu:sheet.open:drawing/sheet").is_some(), "crossing the gap keeps the same flyout open");
+    assert!(
+        solidcraft_ui_registry::rect_of("t:menu:sheet.open:drawing/sheet").is_some(),
+        "crossing the gap keeps the same flyout open"
+    );
     let child = rig.at("t:menu:sheet.open:drawing/sheet");
-    assert_eq!(rig.press(child, egui::PointerButton::Primary), vec![TabAction::PlusMenu { id: "sheet.open:drawing/sheet".into() }]);
+    assert_eq!(
+        rig.press(child, egui::PointerButton::Primary),
+        vec![TabAction::PlusMenu {
+            id: "sheet.open:drawing/sheet".into()
+        }]
+    );
     rig.frame(Vec::new());
-    assert!(solidcraft_ui_registry::rect_of("t:menu:sheet.open:drawing/sheet").is_none(), "choosing a child closes the menu");
+    assert!(
+        solidcraft_ui_registry::rect_of("t:menu:sheet.open:drawing/sheet").is_none(),
+        "choosing a child closes the menu"
+    );
 }
 
 #[test]
@@ -2203,9 +3188,20 @@ fn plus_sheet_submenu_arrow_right_and_enter_choose_the_child_action() {
     rig.frame(Vec::new());
     rig.frame(Vec::new());
     rig.frame(vec![egui::Event::PointerGone]);
-    let key = |key, pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+    let key = |key, pressed| egui::Event::Key {
+        key,
+        physical_key: None,
+        pressed,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    };
     let parent_rect = solidcraft_ui_registry::rect_of("t:menu:sheet").expect("Sheet parent is drawn");
-    let focused_rect = || rig.ctx.memory(|m| m.focused()).and_then(|id| rig.ctx.read_response(id)).map(|response| response.rect);
+    let focused_rect = || {
+        rig.ctx
+            .memory(|m| m.focused())
+            .and_then(|id| rig.ctx.read_response(id))
+            .map(|response| response.rect)
+    };
     for _ in 0..32 {
         if focused_rect() == Some(parent_rect) {
             break;
@@ -2213,15 +3209,26 @@ fn plus_sheet_submenu_arrow_right_and_enter_choose_the_child_action() {
         assert!(rig.frame(vec![key(egui::Key::Tab, true)]).is_empty());
         rig.frame(vec![key(egui::Key::Tab, false)]);
     }
-    assert_eq!(focused_rect(), Some(parent_rect), "Tab reaches the Sheet row before entering its submenu");
+    assert_eq!(
+        focused_rect(),
+        Some(parent_rect),
+        "Tab reaches the Sheet row before entering its submenu"
+    );
     assert!(rig.frame(vec![key(egui::Key::ArrowRight, true)]).is_empty());
     rig.frame(vec![key(egui::Key::ArrowRight, false)]);
     // read_response reports the previous paint; let the flyout's invisible sizing pass
     // settle before comparing its focused response with the published visible row.
     rig.frame(Vec::new());
     let child_rect = solidcraft_ui_registry::rect_of("t:menu:sheet.new").expect("the first Sheet child is drawn");
-    assert_eq!(focused_rect(), Some(child_rect), "ArrowRight transfers keyboard focus to the first child");
-    assert_eq!(rig.frame(vec![key(egui::Key::Enter, true)]), vec![TabAction::PlusMenu { id: "sheet.new".into() }]);
+    assert_eq!(
+        focused_rect(),
+        Some(child_rect),
+        "ArrowRight transfers keyboard focus to the first child"
+    );
+    assert_eq!(
+        rig.frame(vec![key(egui::Key::Enter, true)]),
+        vec![TabAction::PlusMenu { id: "sheet.new".into() }]
+    );
 }
 
 /// The row builders set only what they say, and the glyphs the menus use exist.
@@ -2232,9 +3239,25 @@ fn menu_row_builders_and_glyphs() {
     let head = crate::Item::heading("H");
     assert!(head.is_heading() && head.label == "H");
     let row = crate::Item::action("a", "A", "close").with(serde_json::json!({"_tab_menu":{"needs_others":true}}));
-    assert_eq!(row.params.as_ref().and_then(|params| params.pointer("/_tab_menu/needs_others")).and_then(serde_json::Value::as_bool), Some(true));
+    assert_eq!(
+        row.params
+            .as_ref()
+            .and_then(|params| params.pointer("/_tab_menu/needs_others"))
+            .and_then(serde_json::Value::as_bool),
+        Some(true)
+    );
     assert!(row.icon == "close");
-    for glyph in ["model", "sheet", "render", "animation", "rename", "close", "duplicate", "tiles", "reopen"] {
+    for glyph in [
+        "model",
+        "sheet",
+        "render",
+        "animation",
+        "rename",
+        "close",
+        "duplicate",
+        "tiles",
+        "reopen",
+    ] {
         assert!(!glyph_lines(glyph).is_empty(), "{glyph} has strokes");
     }
 }
@@ -2249,17 +3272,35 @@ fn a_view_menu_opens_under_its_view_and_turns_off_rows_that_do_not_apply() {
     rig.frame(Vec::new());
     rig.frame(Vec::new());
     let close = solidcraft_ui_registry::handle_at("t:menu:vclose").expect("the menu is drawn");
-    assert!(close.y > HEIGHT && close.x >= view.left(), "the menu opens under view 1 at {close:?}");
-    assert_eq!(rig.press(rig.at("t:menu:vright"), egui::PointerButton::Primary), vec![TabAction::ViewMenu { view: 1, id: "vright".into() }]);
+    assert!(
+        close.y > HEIGHT && close.x >= view.left(),
+        "the menu opens under view 1 at {close:?}"
+    );
+    assert_eq!(
+        rig.press(rig.at("t:menu:vright"), egui::PointerButton::Primary),
+        vec![TabAction::ViewMenu {
+            view: 1,
+            id: "vright".into()
+        }]
+    );
     // The last view has no views to its right: that row does nothing.
     rig.press(rig.at("t:view:2"), egui::PointerButton::Secondary);
     rig.frame(Vec::new());
     rig.frame(Vec::new());
-    assert!(rig.press(rig.at("t:menu:vright"), egui::PointerButton::Primary).is_empty());
+    assert!(
+        rig.press(rig.at("t:menu:vright"), egui::PointerButton::Primary)
+            .is_empty()
+    );
     rig.press(rig.at("t:view:2"), egui::PointerButton::Secondary);
     rig.frame(Vec::new());
     rig.frame(Vec::new());
-    assert_eq!(rig.press(rig.at("t:menu:vothers"), egui::PointerButton::Primary), vec![TabAction::ViewMenu { view: 2, id: "vothers".into() }]);
+    assert_eq!(
+        rig.press(rig.at("t:menu:vothers"), egui::PointerButton::Primary),
+        vec![TabAction::ViewMenu {
+            view: 2,
+            id: "vothers".into()
+        }]
+    );
 }
 
 #[test]
@@ -2272,22 +3313,41 @@ fn switcher_context_actions_use_the_target_views_availability_and_compass() {
         rig.press(rig.at("t:switcher"), egui::PointerButton::Primary);
         rig.frame(Vec::new());
         rig.frame(Vec::new());
-        rig.press(rig.at(&format!("t:switcher:row:{index}")), egui::PointerButton::Secondary);
+        rig.press(
+            rig.at(&format!("t:switcher:row:{index}")),
+            egui::PointerButton::Secondary,
+        );
         rig.frame(Vec::new());
         let (_, output) = rig.frame_output(Vec::new());
         let nodes = &output.platform_output.accesskit_update.as_ref().unwrap().nodes;
-        let right = nodes.iter().find(|(_, node)| node.label() == Some("Close views to the right")).unwrap();
+        let right = nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some("Close views to the right"))
+            .unwrap();
         assert_eq!(right.1.is_disabled(), index == 2);
         if let Some(on) = compass {
             let row = nodes.iter().find(|(_, node)| node.label() == Some("Compass")).unwrap();
-            assert_eq!(row.1.toggled(), Some(if on { egui::accesskit::Toggled::True } else { egui::accesskit::Toggled::False }));
+            assert_eq!(
+                row.1.toggled(),
+                Some(if on {
+                    egui::accesskit::Toggled::True
+                } else {
+                    egui::accesskit::Toggled::False
+                })
+            );
             assert_eq!(
                 rig.press(rig.at("t:menu:view.compass"), egui::PointerButton::Primary),
-                vec![TabAction::ViewMenu { view: index, id: "view.compass".into() }]
+                vec![TabAction::ViewMenu {
+                    view: index,
+                    id: "view.compass".into()
+                }]
             );
         } else {
             assert!(solidcraft_ui_registry::rect_of("t:menu:view.compass").is_none());
-            assert!(rig.press(rig.at("t:menu:vright"), egui::PointerButton::Primary).is_empty());
+            assert!(
+                rig.press(rig.at("t:menu:vright"), egui::PointerButton::Primary)
+                    .is_empty()
+            );
         }
     }
 }
@@ -2304,13 +3364,28 @@ fn legacy_layout_rows_keep_their_grid_glyph_and_fill_heading() {
     let row = solidcraft_ui_registry::rect_of("t:menu:layout.grid").unwrap();
     fn cells(shape: &egui::Shape, row: Rect) -> usize {
         match shape {
-            egui::Shape::Rect(rect) => usize::from(row.contains_rect(rect.rect) && rect.rect.right() <= row.left() + Tokens::get().control_height),
+            egui::Shape::Rect(rect) => usize::from(
+                row.contains_rect(rect.rect) && rect.rect.right() <= row.left() + Tokens::get().control_height,
+            ),
             egui::Shape::Vec(shapes) => shapes.iter().map(|shape| cells(shape, row)).sum(),
             _ => 0,
         }
     }
-    assert!(output.shapes.iter().map(|shape| cells(&shape.shape, row)).sum::<usize>() >= 4, "the grid choice retains its four miniature cells");
-    assert!(output.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == "EMPTY CELLS SHOW")));
+    assert!(
+        output
+            .shapes
+            .iter()
+            .map(|shape| cells(&shape.shape, row))
+            .sum::<usize>()
+            >= 4,
+        "the grid choice retains its four miniature cells"
+    );
+    assert!(
+        output
+            .shapes
+            .iter()
+            .any(|shape| matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == "EMPTY CELLS SHOW"))
+    );
 }
 
 #[test]
@@ -2319,7 +3394,13 @@ fn shift_f10_opens_the_menu_of_the_focused_view_tab() {
     rig.clear = true;
     rig.frame(Vec::new());
     rig.press(rig.at("t:view:0"), egui::PointerButton::Primary);
-    rig.frame(vec![egui::Event::Key { key: egui::Key::F10, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::SHIFT }]);
+    rig.frame(vec![egui::Event::Key {
+        key: egui::Key::F10,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::SHIFT,
+    }]);
     rig.frame(Vec::new());
     assert!(solidcraft_ui_registry::rect_of("t:menu:vclose").is_some());
 }
@@ -2335,9 +3416,18 @@ fn detached_view_has_a_window_mark_and_retains_its_own_click_targets() {
     let close = solidcraft_ui_registry::rect_of("t:vclose:1").expect("detached view can still be closed");
     assert!(detached.width() > normal.width());
     assert!(detached.contains_rect(mark) && detached.contains_rect(close));
-    assert!(mark.right() < close.left(), "the window mark does not cover the close button");
-    assert_eq!(rig.press(mark.center(), egui::PointerButton::Primary), vec![TabAction::SelectView(1)]);
-    assert_eq!(rig.press(close.center(), egui::PointerButton::Primary), vec![TabAction::CloseView(1)]);
+    assert!(
+        mark.right() < close.left(),
+        "the window mark does not cover the close button"
+    );
+    assert_eq!(
+        rig.press(mark.center(), egui::PointerButton::Primary),
+        vec![TabAction::SelectView(1)]
+    );
+    assert_eq!(
+        rig.press(close.center(), egui::PointerButton::Primary),
+        vec![TabAction::CloseView(1)]
+    );
     rig.press(mark.center(), egui::PointerButton::Secondary);
     rig.frame(Vec::new());
     rig.frame(Vec::new());
@@ -2369,22 +3459,47 @@ fn view_window_submenu_returns_the_child_action() {
     rig.frame(Vec::new());
     let child = rig.at("t:menu:move_new");
     assert!(child.x > row.x, "the submenu opens beside the parent row");
-    assert_eq!(rig.press(child, egui::PointerButton::Primary), vec![TabAction::ViewMenu { view: 1, id: "move_new".into() }]);
+    assert_eq!(
+        rig.press(child, egui::PointerButton::Primary),
+        vec![TabAction::ViewMenu {
+            view: 1,
+            id: "move_new".into()
+        }]
+    );
 }
 
 /// A view being renamed shows its name field in its sub-tab: Enter keeps the name (cut to the
 /// longest taken), Escape gives it up.
 #[test]
 fn a_view_is_renamed_in_its_sub_tab() {
-    let key = |key| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+    let key = |key| egui::Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    };
     let rig = TabsRig::build(Some(true), false, Some((1, "A much longer name")));
     rig.frame(Vec::new());
-    assert!(solidcraft_ui_registry::rect_of("t:rename").is_some(), "the field is drawn in the sub-tab");
-    assert_eq!(rig.text.borrow().chars().count(), 8, "the name is cut to the longest taken");
-    assert_eq!(rig.frame(vec![key(egui::Key::Enter)]), vec![TabAction::ViewRenameDone { view: 1 }]);
+    assert!(
+        solidcraft_ui_registry::rect_of("t:rename").is_some(),
+        "the field is drawn in the sub-tab"
+    );
+    assert_eq!(
+        rig.text.borrow().chars().count(),
+        8,
+        "the name is cut to the longest taken"
+    );
+    assert_eq!(
+        rig.frame(vec![key(egui::Key::Enter)]),
+        vec![TabAction::ViewRenameDone { view: 1 }]
+    );
     let rig = TabsRig::build(Some(true), false, Some((2, "Sheet 1")));
     rig.frame(Vec::new());
-    assert_eq!(rig.frame(vec![key(egui::Key::Escape)]), vec![TabAction::ViewRenameCancelled]);
+    assert_eq!(
+        rig.frame(vec![key(egui::Key::Escape)]),
+        vec![TabAction::ViewRenameCancelled]
+    );
 }
 
 #[test]
@@ -2400,13 +3515,22 @@ fn a_narrow_switcher_keeps_its_targets_inside_the_tab() {
     let block = solidcraft_ui_registry::rect_of("t:tab:0").expect("the selected tab's name block");
     assert!(switcher.is_positive() && switcher.left() >= block.right() - 0.5 && close.left() >= switcher.right() - 0.5);
     assert!(block.left() >= 20.0 && close.right() <= 20.0 + 304.0);
-    for (name, other) in solidcraft_ui_registry::rects("t:tab:").into_iter().filter(|(name, _)| name != "t:tab:0") {
-        assert!(!other.intersects(switcher) && !other.intersects(close), "{name} {other:?} is drawn over the switcher or ×");
+    for (name, other) in solidcraft_ui_registry::rects("t:tab:")
+        .into_iter()
+        .filter(|(name, _)| name != "t:tab:0")
+    {
+        assert!(
+            !other.intersects(switcher) && !other.intersects(close),
+            "{name} {other:?} is drawn over the switcher or ×"
+        );
     }
     assert!(rig.press(switcher.center(), egui::PointerButton::Primary).is_empty());
     rig.frame(Vec::new());
     rig.frame(Vec::new());
-    assert_eq!(rig.press(rig.at("t:switcher:row:1"), egui::PointerButton::Primary), vec![TabAction::SelectView(1)]);
+    assert_eq!(
+        rig.press(rig.at("t:switcher:row:1"), egui::PointerButton::Primary),
+        vec![TabAction::SelectView(1)]
+    );
 }
 
 /// The text a frame drew for `text`, as it shows, with the rect its letters take and the rect it
@@ -2416,14 +3540,22 @@ fn drawn_text(output: &egui::FullOutput, text: &str) -> Option<(String, Rect, Re
         match shape {
             egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| find(shape, clip, text, found)),
             egui::Shape::Text(shape) if shape.galley.job.text == text => {
-                let shown = shape.galley.rows.iter().flat_map(|row| row.glyphs.iter().map(|glyph| glyph.chr)).collect();
+                let shown = shape
+                    .galley
+                    .rows
+                    .iter()
+                    .flat_map(|row| row.glyphs.iter().map(|glyph| glyph.chr))
+                    .collect();
                 *found = Some((shown, Rect::from_min_size(shape.pos, shape.galley.size()), clip));
             }
             _ => {}
         }
     }
     let mut found = None;
-    output.shapes.iter().for_each(|clipped| find(&clipped.shape, clipped.clip_rect, text, &mut found));
+    output
+        .shapes
+        .iter()
+        .for_each(|clipped| find(&clipped.shape, clipped.clip_rect, text, &mut found));
     found
 }
 
@@ -2436,20 +3568,35 @@ fn the_view_switcher_shows_the_whole_view_name_or_ends_it_in_an_ellipsis() {
     let (_, output) = rig.frame_output(Vec::new());
     let (shown, letters, clip) = drawn_text(&output, "Model").expect("the shown view's name is drawn");
     assert_eq!(shown, "Model");
-    assert!(clip.contains_rect(letters), "the whole name is drawn: {letters:?} in {clip:?}");
+    assert!(
+        clip.contains_rect(letters),
+        "the whole name is drawn: {letters:?} in {clip:?}"
+    );
     // From 420 points down to 380 the switcher narrows step by step: its name ends in "…" and then goes.
     let mut cut = 0;
     for room in (380..=420).step_by(2) {
         rig.room = Some(room as f32);
         let (_, output) = rig.frame_output(Vec::new());
-        let switcher = solidcraft_ui_registry::rect_of("t:switcher").unwrap_or_else(|| panic!("room {room}: the switcher is drawn"));
+        let switcher = solidcraft_ui_registry::rect_of("t:switcher")
+            .unwrap_or_else(|| panic!("room {room}: the switcher is drawn"));
         if let Some((shown, letters, clip)) = drawn_text(&output, "Model") {
-            assert!(shown == "Model" || shown.ends_with('\u{2026}'), "room {room}: whole or with \"…\": {shown:?}");
-            assert!(clip.expand(0.5).contains_rect(letters), "room {room}: {shown:?} is drawn whole: {letters:?} in {clip:?}");
+            assert!(
+                shown == "Model" || shown.ends_with('\u{2026}'),
+                "room {room}: whole or with \"…\": {shown:?}"
+            );
+            assert!(
+                clip.expand(0.5).contains_rect(letters),
+                "room {room}: {shown:?} is drawn whole: {letters:?} in {clip:?}"
+            );
             cut += usize::from(shown != "Model");
         }
-        let badge = drawn_text(&output, "3").unwrap_or_else(|| panic!("room {room}: the count badge is drawn")).1;
-        assert!(switcher.expand(0.5).contains_rect(badge), "room {room}: the count {badge:?} is inside the switcher {switcher:?}");
+        let badge = drawn_text(&output, "3")
+            .unwrap_or_else(|| panic!("room {room}: the count badge is drawn"))
+            .1;
+        assert!(
+            switcher.expand(0.5).contains_rect(badge),
+            "room {room}: the count {badge:?} is inside the switcher {switcher:?}"
+        );
     }
     assert!(cut > 0, "some room cuts the view's name to \"…\"");
 }
@@ -2459,21 +3606,45 @@ fn renaming_a_view_remains_editable_in_the_switcher_fallback() {
     let mut rig = TabsRig::build(Some(true), false, Some((1, "Sketch")));
     rig.room = Some(304.0);
     rig.frame(Vec::new());
-    assert!(solidcraft_ui_registry::rect_of("t:switcher").is_some(), "the narrow strip falls back to its switcher");
+    assert!(
+        solidcraft_ui_registry::rect_of("t:switcher").is_some(),
+        "the narrow strip falls back to its switcher"
+    );
     let field = solidcraft_ui_registry::rect_of("t:rename").expect("the requested editor remains visible");
     let switcher = solidcraft_ui_registry::rect_of("t:switcher").unwrap();
     assert!(switcher.contains_rect(field));
-    let key = |key| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
-    assert_eq!(rig.frame(vec![key(egui::Key::Enter)]), vec![TabAction::ViewRenameDone { view: 1 }]);
+    let key = |key| egui::Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    };
+    assert_eq!(
+        rig.frame(vec![key(egui::Key::Enter)]),
+        vec![TabAction::ViewRenameDone { view: 1 }]
+    );
     let mut single = TabsRig::build(Some(false), false, Some((0, "Model")));
     single.single_view = true;
     single.frame(Vec::new());
-    assert!(solidcraft_ui_registry::rect_of("t:rename").is_some(), "the single-view tab exposes its requested rename field");
-    assert_eq!(single.frame(vec![key(egui::Key::Enter)]), vec![TabAction::ViewRenameDone { view: 0 }]);
+    assert!(
+        solidcraft_ui_registry::rect_of("t:rename").is_some(),
+        "the single-view tab exposes its requested rename field"
+    );
+    assert_eq!(
+        single.frame(vec![key(egui::Key::Enter)]),
+        vec![TabAction::ViewRenameDone { view: 0 }]
+    );
     let rig = TabsRig::build(Some(false), false, Some((2, "Sheet")));
     rig.frame(Vec::new());
-    assert!(solidcraft_ui_registry::rect_of("t:rename").is_some(), "switcher mode can rename too");
-    assert_eq!(rig.frame(vec![key(egui::Key::Escape)]), vec![TabAction::ViewRenameCancelled]);
+    assert!(
+        solidcraft_ui_registry::rect_of("t:rename").is_some(),
+        "switcher mode can rename too"
+    );
+    assert_eq!(
+        rig.frame(vec![key(egui::Key::Escape)]),
+        vec![TabAction::ViewRenameCancelled]
+    );
 }
 
 #[test]
@@ -2489,8 +3660,18 @@ fn changing_the_design_discards_its_open_view_popup() {
     assert!(solidcraft_ui_registry::handle_at("t:menu:vclose").is_none());
     rig.press(rig.at("t:vnew"), egui::PointerButton::Primary);
     let opener = rig.ctx.memory(|memory| memory.focused());
-    rig.frame(vec![egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }]);
-    assert_eq!(rig.ctx.memory(|memory| memory.focused()), opener, "closing Plus cannot restore a previous design's view focus");
+    rig.frame(vec![egui::Event::Key {
+        key: egui::Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    }]);
+    assert_eq!(
+        rig.ctx.memory(|memory| memory.focused()),
+        opener,
+        "closing Plus cannot restore a previous design's view focus"
+    );
 }
 
 // The layout engine: pure arithmetic over a spec, no egui.
@@ -2504,21 +3685,35 @@ fn default_spec(width: f32) -> Spec {
 }
 
 fn index_of(spec: &Spec, id: &str) -> usize {
-    spec.items.iter().position(|item| item.id == id).expect("the item is in the spec")
+    spec.items
+        .iter()
+        .position(|item| item.id == id)
+        .expect("the item is in the spec")
 }
 
 /// Every placement lies in the bar's room, none has a negative or non-finite width, and no two
 /// overlap (the overflow button and the centre item included).
 fn assert_sound(spec: &Spec, placed: &Placed) {
     let clamp = |v: f32| {
-        if v.is_nan() { 0.0 } else { v.clamp(0.0, crate::app_bar_layout::MAX_WIDTH) }
+        if v.is_nan() {
+            0.0
+        } else {
+            v.clamp(0.0, crate::app_bar_layout::MAX_WIDTH)
+        }
     };
-    let (left, right) = (clamp(spec.captions_left), clamp(spec.width) - clamp(spec.captions_right));
+    let (left, right) = (
+        clamp(spec.captions_left),
+        clamp(spec.width) - clamp(spec.captions_right),
+    );
     assert_eq!(placed.placements.len(), spec.items.len());
     let mut spans: Vec<(f32, f32, String)> = Vec::new();
     for (p, item) in placed.placements.iter().zip(&spec.items) {
         if let Some(p) = p {
-            assert!(p.width.is_finite() && p.width >= 0.0 && p.x.is_finite(), "{}: {p:?}", item.id);
+            assert!(
+                p.width.is_finite() && p.width >= 0.0 && p.x.is_finite(),
+                "{}: {p:?}",
+                item.id
+            );
             spans.push((p.x, p.right(), item.id.clone()));
         }
     }
@@ -2531,10 +3726,20 @@ fn assert_sound(spec: &Spec, placed: &Placed) {
     spans.retain(|(x, r, _)| r - x > EPS);
     spans.sort_by(|a, b| a.0.total_cmp(&b.0));
     for (x, r, id) in &spans {
-        assert!(*x >= left - EPS && *r <= right.max(left) + EPS, "{id} spans {x}..{r} outside {left}..{right}");
+        assert!(
+            *x >= left - EPS && *r <= right.max(left) + EPS,
+            "{id} spans {x}..{r} outside {left}..{right}"
+        );
     }
     for pair in spans.windows(2) {
-        assert!(pair[0].1 <= pair[1].0 + EPS, "{} ({}) overlaps {} ({})", pair[0].2, pair[0].1, pair[1].2, pair[1].0);
+        assert!(
+            pair[0].1 <= pair[1].0 + EPS,
+            "{} ({}) overlaps {} ({})",
+            pair[0].2,
+            pair[0].1,
+            pair[1].2,
+            pair[1].0
+        );
     }
 }
 
@@ -2548,27 +3753,40 @@ fn assert_edit_cards(spec: &Spec, placed: &Placed) {
             .iter()
             .zip(&placed.placements)
             .filter_map(|(item, slot)| {
-                (!item.locked && item.zone == zone && !matches!(item.id.as_str(), "managed" | "offered")).then_some(slot.as_ref()).flatten()
+                (!item.locked && item.zone == zone && !matches!(item.id.as_str(), "managed" | "offered"))
+                    .then_some(slot.as_ref())
+                    .flatten()
             })
             .collect();
         let first = slots.iter().map(|p| p.x).fold(f32::INFINITY, f32::min);
         let last = slots.iter().map(|p| p.right()).fold(f32::NEG_INFINITY, f32::max);
         assert!(card.left <= first + EPS && first - card.left <= CARD_PADDING + EPS);
         if first - spec.captions_left >= CARD_PADDING {
-            assert!((first - CARD_PADDING - card.left).abs() <= EPS, "the logo/tabs gap gives the first item full paint padding");
+            assert!(
+                (first - CARD_PADDING - card.left).abs() <= EPS,
+                "the logo/tabs gap gives the first item full paint padding"
+            );
         } else {
             // At an impossibly narrow left boundary the engine may omit even the logo.
             // Paint clips at the traffic-light/screen edge rather than moving File.
             assert!((card.left - spec.captions_left).abs() <= EPS);
         }
-        assert!((last + CARD_PADDING - card.right).abs() <= EPS, "{zone:?} has full right padding at width {}: {card:?}, last {last}", spec.width);
+        assert!(
+            (last + CARD_PADDING - card.right).abs() <= EPS,
+            "{zone:?} has full right padding at width {}: {card:?}, last {last}",
+            spec.width
+        );
         assert!(card.left >= spec.captions_left - EPS);
         assert!(card.right <= (spec.width - spec.captions_right).max(spec.captions_left) + EPS);
         for (item, p) in spec.items.iter().zip(&placed.placements) {
             if (item.locked || matches!(item.id.as_str(), "managed" | "offered"))
                 && let Some(p) = p
             {
-                assert!(card.right <= p.x + EPS || p.right() <= card.left + EPS, "card {card:?} overlaps fixed {} {p:?}", item.id);
+                assert!(
+                    card.right <= p.x + EPS || p.right() <= card.left + EPS,
+                    "card {card:?} overlaps fixed {} {p:?}",
+                    item.id
+                );
             }
         }
         if let Some((x, width)) = placed.overflow_button {
@@ -2580,7 +3798,9 @@ fn assert_edit_cards(spec: &Spec, placed: &Placed) {
 #[test]
 fn app_bar_edit_separator_delta_and_paint_cards_stay_between_chrome_at_every_width() {
     use crate::app_bar_items::{Layout, Zone as SavedZone};
-    use crate::app_bar_layout::application::{EDIT_SEPARATOR_WIDTH, SEPARATOR_WIDTH, SPACE_WIDTH, set_editing, spec_with_items};
+    use crate::app_bar_layout::application::{
+        EDIT_SEPARATOR_WIDTH, SEPARATOR_WIDTH, SPACE_WIDTH, set_editing, spec_with_items,
+    };
     let defaults = Layout::default_for(["a", "b", "c", "d", "e"]);
     for mixed in [false, true] {
         let mut saved = defaults.clone();
@@ -2604,7 +3824,10 @@ fn app_bar_edit_separator_delta_and_paint_cards_stay_between_chrome_at_every_wid
             let plain = layout(&bare);
             set_editing(&mut bare, true);
             let decorated = layout(&bare);
-            assert_eq!(plain.placements, decorated.placements, "paint cards consume no layout space");
+            assert_eq!(
+                plain.placements, decorated.placements,
+                "paint cards consume no layout space"
+            );
             assert_eq!(plain.overflow, decorated.overflow);
             assert_eq!(plain.centre, decorated.centre);
             assert_eq!(plain.overflow_button, decorated.overflow_button);
@@ -2621,7 +3844,8 @@ fn app_bar_edit_separator_delta_and_paint_cards_stay_between_chrome_at_every_wid
                     }
                 }
             }
-            let delta = edited.items.iter().map(|i| i.ladder[0]).sum::<f32>() - normal.items.iter().map(|i| i.ladder[0]).sum::<f32>();
+            let delta = edited.items.iter().map(|i| i.ladder[0]).sum::<f32>()
+                - normal.items.iter().map(|i| i.ladder[0]).sum::<f32>();
             assert_eq!(delta, 2.0 * (EDIT_SEPARATOR_WIDTH - SEPARATOR_WIDTH));
             for spec in [&normal, &edited] {
                 let p = layout(spec);
@@ -2670,7 +3894,11 @@ fn a_wide_bar_shows_everything_in_todays_order() {
             let p = placed.placements[index_of(&spec, &item.id)].expect("placed on a wide bar");
             assert_eq!(p.step, 0, "{} is at its fullest", item.id);
             if zone != Zone::Centre {
-                assert!((p.width - item.ladder[0]).abs() < EPS, "{} keeps its fullest width", item.id);
+                assert!(
+                    (p.width - item.ladder[0]).abs() < EPS,
+                    "{} keeps its fullest width",
+                    item.id
+                );
             }
             assert!(p.x >= last - EPS, "{} is out of order ({} < {last})", item.id, p.x);
             last = p.right();
@@ -2679,11 +3907,27 @@ fn a_wide_bar_shows_everything_in_todays_order() {
     let (x, w) = placed.centre.expect("the tabs have a place");
     assert!(w > 1000.0, "the tabs take the spare room, got {w}");
     let start = spec.items.iter().filter(|i| i.zone == Zone::Start).count();
-    let widths: f32 = spec.items.iter().filter(|i| i.zone == Zone::Start).map(|i| i.ladder[0]).sum();
-    assert!((x - widths - start as f32 * spec.gap).abs() < EPS, "tabs follow the uniform stack: {x}");
+    let widths: f32 = spec
+        .items
+        .iter()
+        .filter(|i| i.zone == Zone::Start)
+        .map(|i| i.ladder[0])
+        .sum();
+    assert!(
+        (x - widths - start as f32 * spec.gap).abs() < EPS,
+        "tabs follow the uniform stack: {x}"
+    );
     assert_eq!(placed.placements[0].expect("the logo").x, 0.0);
-    let end = placed.placements.iter().flatten().map(|p| p.right()).fold(0.0_f32, f32::max);
-    assert!((end - (3840.0 - 138.0)).abs() < EPS, "the stack ends at the caption buttons");
+    let end = placed
+        .placements
+        .iter()
+        .flatten()
+        .map(|p| p.right())
+        .fold(0.0_f32, f32::max);
+    assert!(
+        (end - (3840.0 - 138.0)).abs() < EPS,
+        "the stack ends at the caption buttons"
+    );
 }
 
 /// As the bar narrows the version goes first, then the pills, then the Report a bug label shrinks.
@@ -2695,7 +3939,10 @@ fn items_give_way_in_priority_order() {
         let spec = default_spec(width as f32);
         let placed = layout(&spec);
         let now = placed.overflow.clone();
-        assert!(now.starts_with(&previous), "the overflow only grows as the bar narrows ({width}): {previous:?} then {now:?}");
+        assert!(
+            now.starts_with(&previous),
+            "the overflow only grows as the bar narrows ({width}): {previous:?} then {now:?}"
+        );
         previous = now.clone();
         if version_at == 0 && now.iter().any(|id| id == "version") {
             version_at = width;
@@ -2707,10 +3954,23 @@ fn items_give_way_in_priority_order() {
             report_label_at = width;
         }
     }
-    assert!(version_at > pills_at, "the version leaves at {version_at}, the pills at {pills_at}");
-    assert!(pills_at > report_label_at, "the pills leave at {pills_at}, the report label at {report_label_at}");
+    assert!(
+        version_at > pills_at,
+        "the version leaves at {version_at}, the pills at {pills_at}"
+    );
+    assert!(
+        pills_at > report_label_at,
+        "the pills leave at {pills_at}, the report label at {report_label_at}"
+    );
     assert!(report_label_at > 0, "the report label does collapse on a narrow bar");
-    assert_eq!(layout(&default_spec(version_at as f32)).overflow.last().map(String::as_str), Some("version"), "separators yield before the version");
+    assert_eq!(
+        layout(&default_spec(version_at as f32))
+            .overflow
+            .last()
+            .map(String::as_str),
+        Some("version"),
+        "separators yield before the version"
+    );
 }
 
 /// Locked items and the tabs' least width are kept at every width where they fit at all.
@@ -2720,11 +3980,18 @@ fn locked_items_and_the_tabs_minimum_are_always_kept() {
         let spec = default_spec(width as f32);
         let placed = layout(&spec);
         for item in spec.items.iter().filter(|i| i.locked || i.never_overflow) {
-            assert!(placed.placements[index_of(&spec, &item.id)].is_some(), "{} is kept at {width}", item.id);
+            assert!(
+                placed.placements[index_of(&spec, &item.id)].is_some(),
+                "{} is kept at {width}",
+                item.id
+            );
             assert!(!placed.overflow.contains(&item.id));
         }
         let (_, w) = placed.centre.expect("the tabs are kept");
-        assert!(w >= default_bar::TABS_MIN - EPS, "the tabs keep their least at {width}, got {w}");
+        assert!(
+            w >= default_bar::TABS_MIN - EPS,
+            "the tabs keep their least at {width}, got {w}"
+        );
     }
 }
 
@@ -2736,7 +4003,17 @@ fn hostile_specs_never_panic_or_overlap() {
         let spec = default_spec(width as f32);
         assert_sound(&spec, &layout(&spec));
     }
-    let nasty = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -5.0, 0.0, 1.0e30, -1.0e30, 40.0, f32::MIN_POSITIVE];
+    let nasty = [
+        f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        -5.0,
+        0.0,
+        1.0e30,
+        -1.0e30,
+        40.0,
+        f32::MIN_POSITIVE,
+    ];
     for &w in &nasty {
         for &c in &nasty {
             let mut spec = default_spec(w);
@@ -2751,8 +4028,15 @@ fn hostile_specs_never_panic_or_overlap() {
             assert_sound(&spec, &layout(&spec));
         }
     }
-    let empty =
-        Spec { width: 800.0, captions_left: 0.0, captions_right: 0.0, gap: 4.0, overflow_button_width: 30.0, items: Vec::new(), application: None };
+    let empty = Spec {
+        width: 800.0,
+        captions_left: 0.0,
+        captions_right: 0.0,
+        gap: 4.0,
+        overflow_button_width: 30.0,
+        items: Vec::new(),
+        application: None,
+    };
     let placed = layout(&empty);
     assert!(placed.placements.is_empty() && placed.centre.is_none() && placed.overflow.is_empty());
     // A repeated id and a second centre item are ignored; an empty ladder is a zero width.
@@ -2769,10 +4053,23 @@ fn hostile_specs_never_panic_or_overlap() {
         let items = (0..10_000)
             .map(|i| {
                 let zone = [Zone::Start, Zone::Centre, Zone::End][i % 3];
-                Item::new(&format!("item{i}"), zone, &[30.0 + (i % 7) as f32, 20.0], (i % 251) as u8)
+                Item::new(
+                    &format!("item{i}"),
+                    zone,
+                    &[30.0 + (i % 7) as f32, 20.0],
+                    (i % 251) as u8,
+                )
             })
             .collect();
-        let spec = Spec { width, captions_left: 10.0, captions_right: 10.0, gap: 2.0, overflow_button_width: 24.0, items, application: None };
+        let spec = Spec {
+            width,
+            captions_left: 10.0,
+            captions_right: 10.0,
+            gap: 2.0,
+            overflow_button_width: 24.0,
+            items,
+            application: None,
+        };
         let placed = layout(&spec);
         assert_sound(&spec, &placed);
         assert!(placed.placements.iter().skip(MAX_ITEMS).all(|p| p.is_none()));
@@ -2784,7 +4081,9 @@ fn hostile_specs_never_panic_or_overlap() {
 fn random_specs_never_overlap() {
     let mut state = 0x2545_F491_4F6C_DD1D_u64;
     let mut next = move |n: u64| {
-        state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
         (state >> 33) % n
     };
     for round in 0..2000 {
@@ -2822,8 +4121,15 @@ fn layout_is_deterministic() {
         let spec = default_spec(width);
         assert_eq!(layout(&spec), layout(&spec.clone()));
     }
-    let mut spec =
-        Spec { width: 100.0, captions_left: 0.0, captions_right: 0.0, gap: 0.0, overflow_button_width: 10.0, items: Vec::new(), application: None };
+    let mut spec = Spec {
+        width: 100.0,
+        captions_left: 0.0,
+        captions_right: 0.0,
+        gap: 0.0,
+        overflow_button_width: 10.0,
+        items: Vec::new(),
+        application: None,
+    };
     for id in ["a", "b", "c", "d"] {
         spec.items.push(Item::new(id, Zone::Start, &[40.0], 5));
     }
@@ -2850,7 +4156,11 @@ fn app_bar_projected_pills_return_clicks_and_hide_clicks() {
         quick: 5,
         help: button("help", true, false),
         settings: button("settings", true, false),
-        report: Report { label: "Report a bug", tip: "Report", icon_only: false },
+        report: Report {
+            label: "Report a bug",
+            tip: "Report",
+            icon_only: false,
+        },
         pills: ["donate", "discord"]
             .into_iter()
             .map(|id| Pill {
@@ -2900,7 +4210,14 @@ fn app_bar_projected_pills_return_clicks_and_hide_clicks() {
             frame(vec![egui::Event::PointerMoved(at)]);
             frame(vec![press(at, true)]);
             let actions = frame(vec![press(at, false)]);
-            assert_eq!(actions, vec![if hide { BarAction::HidePill { id: id.into() } } else { BarAction::Pill { id: id.into() } }]);
+            assert_eq!(
+                actions,
+                vec![if hide {
+                    BarAction::HidePill { id: id.into() }
+                } else {
+                    BarAction::Pill { id: id.into() }
+                }]
+            );
         }
     }
 }
@@ -2933,17 +4250,53 @@ fn app_bar_measured_groups_project_their_controls() {
     let placed = layout(&spec);
     let g = placed.application.as_ref().unwrap();
     assert_eq!(spec.gap, GAP);
-    assert_eq!(g.leading, Some(Span { left: 84.0, right: 110.0 }));
-    assert_eq!(g.home, Span { left: 114.0, right: 140.0 });
-    assert_eq!(g.file, Span { left: 149.0, right: 189.0 });
+    assert_eq!(
+        g.leading,
+        Some(Span {
+            left: 84.0,
+            right: 110.0
+        })
+    );
+    assert_eq!(
+        g.home,
+        Span {
+            left: 114.0,
+            right: 140.0
+        }
+    );
+    assert_eq!(
+        g.file,
+        Span {
+            left: 149.0,
+            right: 189.0
+        }
+    );
     assert_eq!(g.actions, [Some(206.0), Some(236.0), Some(266.0)]);
     assert_eq!(g.quick, Some((296.0, 30.0)));
     assert_eq!(g.tabs_start, 438.0);
     // The same gap as between items now also precedes the caption buttons.
-    assert_eq!(g.report, Span { left: 1546.0 - GAP, right: 1640.0 - GAP });
-    assert_eq!(g.version, Some(Span { left: 1644.0 - GAP, right: 1698.0 - GAP }));
+    assert_eq!(
+        g.report,
+        Span {
+            left: 1546.0 - GAP,
+            right: 1640.0 - GAP
+        }
+    );
+    assert_eq!(
+        g.version,
+        Some(Span {
+            left: 1644.0 - GAP,
+            right: 1698.0 - GAP
+        })
+    );
     for zone in [Zone::Start, Zone::End] {
-        let slots: Vec<_> = spec.items.iter().zip(&placed.placements).filter(|(i, _)| i.zone == zone).filter_map(|(_, p)| *p).collect();
+        let slots: Vec<_> = spec
+            .items
+            .iter()
+            .zip(&placed.placements)
+            .filter(|(i, _)| i.zone == zone)
+            .filter_map(|(_, p)| *p)
+            .collect();
         for pair in slots.windows(2) {
             assert!((pair[1].x - pair[0].right() - GAP).abs() < EPS);
         }
@@ -2980,7 +4333,11 @@ fn app_bar_measured_pills_snap_in_window_coordinates() {
     let g = p.application.as_ref().unwrap();
     for (i, span) in g.pills.iter().enumerate() {
         let slot = p.placements[index_of(&spec, &format!("pill:{i}"))].unwrap();
-        assert_eq!((span.left, span.right), (slot.x, slot.right()), "projection adds no per-pill margins or offsets");
+        assert_eq!(
+            (span.left, span.right),
+            (slot.x, slot.right()),
+            "projection adds no per-pill margins or offsets"
+        );
     }
 }
 
@@ -2988,7 +4345,16 @@ fn app_bar_measured_pills_snap_in_window_coordinates() {
 #[test]
 fn app_bar_hostile_measurements_are_finite_and_bounded() {
     use crate::app_bar_layout::application::spec;
-    let nasty = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -5.0, 0.0, f32::MAX, f32::MIN_POSITIVE, 640.0];
+    let nasty = [
+        f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        -5.0,
+        0.0,
+        f32::MAX,
+        f32::MIN_POSITIVE,
+        640.0,
+    ];
     for &width in &nasty {
         for &v in &nasty {
             let mut m = measured_bar();
@@ -3016,7 +4382,16 @@ fn app_bar_hostile_measurements_are_finite_and_bounded() {
             for x in [g.mark, g.name, g.tabs_start, g.controls_left, g.help] {
                 assert!(x.is_finite());
             }
-            let spans = [Some(g.home), Some(g.file), Some(g.report), Some(g.settings), g.leading, g.search, g.assistant, g.version];
+            let spans = [
+                Some(g.home),
+                Some(g.file),
+                Some(g.report),
+                Some(g.settings),
+                g.leading,
+                g.search,
+                g.assistant,
+                g.version,
+            ];
             for s in spans.into_iter().flatten().chain(g.pills) {
                 assert!(s.left.is_finite() && s.right.is_finite() && s.right >= s.left, "{s:?}");
             }
@@ -3093,10 +4468,18 @@ fn application_bar_at(left: f32, quick: usize, bits: u32, width: u32) -> Shown {
     let placed = layout(&spec);
     assert_sound(&spec, &placed);
     for item in spec.items.iter().filter(|i| i.locked || i.never_overflow) {
-        assert!(!placed.overflow.contains(&item.id), "locked {} at {width}/{bits}/{quick}", item.id);
+        assert!(
+            !placed.overflow.contains(&item.id),
+            "locked {} at {width}/{bits}/{quick}",
+            item.id
+        );
         // The same four-point gap also separates the End stack from chrome.
         if spec.width - spec.captions_left - spec.captions_right - spec.gap >= 232.0 {
-            assert!(placed.placements[index_of(&spec, &item.id)].is_some(), "locked {} fits at {width}/{bits}/{quick}", item.id);
+            assert!(
+                placed.placements[index_of(&spec, &item.id)].is_some(),
+                "locked {} fits at {width}/{bits}/{quick}",
+                item.id
+            );
         }
     }
     let g = placed.application.as_ref().expect("geometry");
@@ -3111,7 +4494,11 @@ fn application_bar_at(left: f32, quick: usize, bits: u32, width: u32) -> Shown {
     if placed.overflow.iter().any(|id| id == "offered") {
         assert_eq!(g.offer.left, g.offer.right, "hidden update cannot paint over tabs");
     }
-    (placed.placements.iter().map(Option::is_some).collect(), placed.overflow.clone(), g.quick_count)
+    (
+        placed.placements.iter().map(Option::is_some).collect(),
+        placed.overflow.clone(),
+        g.quick_count,
+    )
 }
 
 #[test]
@@ -3126,7 +4513,10 @@ fn app_bar_overflow_follows_bar_order_and_quick_buttons_leave_from_the_end() {
     m.quick = 24;
     let p = layout(&crate::app_bar_layout::application::spec(1100.0, 0.0, 0.0, m));
     let g = p.application.expect("geometry");
-    assert!(g.quick_count > 0 && g.quick_count < 24, "this case retains a prefix of quick buttons");
+    assert!(
+        g.quick_count > 0 && g.quick_count < 24,
+        "this case retains a prefix of quick buttons"
+    );
     for i in g.quick_count..24 {
         assert!(p.overflow.contains(&format!("quick:{i}")));
     }
@@ -3141,13 +4531,31 @@ fn app_bar_more_menu_returns_the_original_action_and_closes() {
     let report = rows.iter().find(|r| r.id == "report").expect("report overflowed");
     assert_eq!(report.action, BarAction::Report);
     assert_eq!(rig.click("menu:appbar:overflow:report"), [BarAction::Report]);
-    assert!(!rig.ctx.data(|d| { d.get_temp::<bool>(egui::Id::unique("sc_appbar_overflow_open")).unwrap_or(false) }));
+    assert!(!rig.ctx.data(|d| {
+        d.get_temp::<bool>(egui::Id::unique("sc_appbar_overflow_open"))
+            .unwrap_or(false)
+    }));
     rig.click("appbar:overflow");
     rig.frame(Vec::new());
-    assert!(rig.click("menu:appbar:overflow:action:1").is_empty(), "disabled undo cannot run");
-    assert!(rig.ctx.data(|d| { d.get_temp::<bool>(egui::Id::unique("sc_appbar_overflow_open")).unwrap_or(false) }));
-    rig.frame(vec![egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }]);
-    assert!(!rig.ctx.data(|d| { d.get_temp::<bool>(egui::Id::unique("sc_appbar_overflow_open")).unwrap_or(false) }));
+    assert!(
+        rig.click("menu:appbar:overflow:action:1").is_empty(),
+        "disabled undo cannot run"
+    );
+    assert!(rig.ctx.data(|d| {
+        d.get_temp::<bool>(egui::Id::unique("sc_appbar_overflow_open"))
+            .unwrap_or(false)
+    }));
+    rig.frame(vec![egui::Event::Key {
+        key: egui::Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    }]);
+    assert!(!rig.ctx.data(|d| {
+        d.get_temp::<bool>(egui::Id::unique("sc_appbar_overflow_open"))
+            .unwrap_or(false)
+    }));
     rig.click("appbar:overflow");
     rig.frame(Vec::new());
     // The uniform layout may put more rows in this menu, including at its bottom edge.
@@ -3156,10 +4564,18 @@ fn app_bar_more_menu_returns_the_original_action_and_closes() {
     for pressed in [true, false] {
         rig.frame(vec![
             egui::Event::PointerMoved(at),
-            egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE },
+            egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            },
         ]);
     }
-    assert!(!rig.ctx.data(|d| { d.get_temp::<bool>(egui::Id::unique("sc_appbar_overflow_open")).unwrap_or(false) }));
+    assert!(!rig.ctx.data(|d| {
+        d.get_temp::<bool>(egui::Id::unique("sc_appbar_overflow_open"))
+            .unwrap_or(false)
+    }));
 }
 
 mod app_bar_items {
@@ -3169,12 +4585,42 @@ mod app_bar_items {
     #[test]
     fn defaults_match_the_actual_drawing_order() {
         let layout = Layout::default_for(["solid.box", "solid.fillet"]);
-        let ids = |zone| layout.items.iter().filter(|p| p.zone == zone).map(|p| p.id.as_str()).collect::<Vec<_>>();
+        let ids = |zone| {
+            layout
+                .items
+                .iter()
+                .filter(|p| p.zone == zone)
+                .map(|p| p.id.as_str())
+                .collect::<Vec<_>>()
+        };
         assert_eq!(
             ids(Zone::Start),
-            ["documents", "home", "separator:1", "file", "save", "undo", "redo", "quick:solid.box", "quick:solid.fillet", "separator:2"]
+            [
+                "documents",
+                "home",
+                "separator:1",
+                "file",
+                "save",
+                "undo",
+                "redo",
+                "quick:solid.box",
+                "quick:solid.fillet",
+                "separator:2"
+            ]
         );
-        assert_eq!(ids(Zone::End), ["donate", "discord", "assistant", "search", "settings", "help", "report", "version"]);
+        assert_eq!(
+            ids(Zone::End),
+            [
+                "donate",
+                "discord",
+                "assistant",
+                "search",
+                "settings",
+                "help",
+                "report",
+                "version"
+            ]
+        );
         assert!(layout.items.iter().all(|p| p.shown));
         for item in &layout.items {
             assert_eq!(ItemId::parse(&item.id).unwrap().id(), item.id);
@@ -3187,16 +4633,39 @@ mod app_bar_items {
         let defaults = Layout::default();
         let mut layout = Layout {
             items: vec![
-                Placement { id: "save".into(), zone: Zone::End, shown: false },
-                Placement { id: "future:item".into(), zone: Zone::Start, shown: true },
-                Placement { id: "save".into(), zone: Zone::Start, shown: true },
+                Placement {
+                    id: "save".into(),
+                    zone: Zone::End,
+                    shown: false,
+                },
+                Placement {
+                    id: "future:item".into(),
+                    zone: Zone::Start,
+                    shown: true,
+                },
+                Placement {
+                    id: "save".into(),
+                    zone: Zone::Start,
+                    shown: true,
+                },
             ],
         };
         layout.sanitize(&defaults);
         assert_eq!(layout.items.iter().filter(|p| p.id == "save").count(), 1);
-        assert!(layout.items.iter().any(|p| p.id == "save" && p.zone == Zone::End && !p.shown));
+        assert!(
+            layout
+                .items
+                .iter()
+                .any(|p| p.id == "save" && p.zone == Zone::End && !p.shown)
+        );
         assert!(layout.items.iter().any(|p| p.id == "future:item"));
-        assert!(defaults.items.iter().filter(|d| !d.id.starts_with("separator:")).all(|d| layout.items.iter().any(|p| p.id == d.id)));
+        assert!(
+            defaults
+                .items
+                .iter()
+                .filter(|d| !d.id.starts_with("separator:"))
+                .all(|d| layout.items.iter().any(|p| p.id == d.id))
+        );
         let once = layout.clone();
         layout.sanitize(&defaults);
         assert_eq!(layout, once);
@@ -3205,16 +4674,39 @@ mod app_bar_items {
     #[test]
     fn hostile_rows_are_bounded_without_starving_known_items() {
         let defaults = Layout::default();
-        let mut layout = Layout { items: (0..10_000).map(|i| Placement { id: format!("future:{i}"), zone: Zone::Start, shown: true }).collect() };
+        let mut layout = Layout {
+            items: (0..10_000)
+                .map(|i| Placement {
+                    id: format!("future:{i}"),
+                    zone: Zone::Start,
+                    shown: true,
+                })
+                .collect(),
+        };
         layout.items.splice(
             0..0,
-            ["".to_string(), "a".repeat(101), "\0home".to_string(), "🦀".repeat(100)].map(|id| Placement { id, zone: Zone::End, shown: true }),
+            ["".to_string(), "a".repeat(101), "\0home".to_string(), "🦀".repeat(100)].map(|id| Placement {
+                id,
+                zone: Zone::End,
+                shown: true,
+            }),
         );
         layout.sanitize(&defaults);
         assert_eq!(layout.items.len(), 64);
-        assert!(defaults.items.iter().filter(|d| !d.id.starts_with("separator:")).all(|d| layout.items.iter().any(|p| p.id == d.id)));
+        assert!(
+            defaults
+                .items
+                .iter()
+                .filter(|d| !d.id.starts_with("separator:"))
+                .all(|d| layout.items.iter().any(|p| p.id == d.id))
+        );
         assert!(layout.items.iter().any(|p| p.id == "🦀".repeat(100)));
-        assert!(layout.items.iter().all(|p| !p.id.is_empty() && p.id.chars().count() <= 100 && !p.id.chars().any(char::is_control)));
+        assert!(
+            layout
+                .items
+                .iter()
+                .all(|p| !p.id.is_empty() && p.id.chars().count() <= 100 && !p.id.chars().any(char::is_control))
+        );
     }
 
     #[test]
@@ -3223,7 +4715,11 @@ mod app_bar_items {
         let mut layout = defaults.clone();
         layout.items.reverse();
         layout.items[0].shown = false;
-        layout.items.push(Placement { id: "future".into(), zone: Zone::End, shown: false });
+        layout.items.push(Placement {
+            id: "future".into(),
+            zone: Zone::End,
+            shown: false,
+        });
         assert_eq!(Layout::from_value(&layout.to_value(), &defaults), layout);
         for value in [
             json!(null),
@@ -3243,7 +4739,14 @@ fn app_bar_saved_defaults_use_the_unchanged_geometry_path() {
     for width in [200.0, 480.0, 640.0, 1280.0, 1920.0, 3840.0] {
         assert_eq!(
             spec(width, 0.0, 138.0, measured_bar()),
-            spec_with_items((width, 0.0, 138.0), measured_bar(), &defaults, &["save", "undo", "redo"], &quick, &["donate", "discord"])
+            spec_with_items(
+                (width, 0.0, 138.0),
+                measured_bar(),
+                &defaults,
+                &["save", "undo", "redo"],
+                &quick,
+                &["donate", "discord"]
+            )
         );
     }
 }
@@ -3255,7 +4758,14 @@ fn app_bar_saved_items_move_hide_and_overflow_independently() {
     let quick = ["a", "b", "c", "d", "e"];
     let mut saved = Layout::default_for(quick);
     saved.items.iter_mut().find(|p| p.id == "version").unwrap().shown = false;
-    let minor = spec_with_items((3840.0, 0.0, 0.0), measured_bar(), &saved, &["save", "undo", "redo"], &quick, &["donate", "discord"]);
+    let minor = spec_with_items(
+        (3840.0, 0.0, 0.0),
+        measured_bar(),
+        &saved,
+        &["save", "undo", "redo"],
+        &quick,
+        &["donate", "discord"],
+    );
     assert!(index_of(&minor, "home") < index_of(&minor, "file"));
     assert!(index_of(&minor, "pill:1") < index_of(&minor, "assistant"));
     assert!(index_of(&minor, "assistant") < index_of(&minor, "offered"));
@@ -3268,7 +4778,16 @@ fn app_bar_saved_items_move_hide_and_overflow_independently() {
             p.zone = SavedZone::End;
         }
     }
-    let spec = |width| spec_with_items((width, 0.0, 0.0), measured_bar(), &saved, &["save", "undo", "redo"], &quick, &["donate", "discord"]);
+    let spec = |width| {
+        spec_with_items(
+            (width, 0.0, 0.0),
+            measured_bar(),
+            &saved,
+            &["save", "undo", "redo"],
+            &quick,
+            &["donate", "discord"],
+        )
+    };
     let wide = spec(3840.0);
     let placed = layout(&wide);
     let g = placed.application.as_ref().unwrap();
@@ -3276,7 +4795,9 @@ fn app_bar_saved_items_move_hide_and_overflow_independently() {
     assert!(g.actions[0].unwrap() > g.tabs_end);
     assert_eq!(g.quick_slots.len(), 5);
     assert!(g.quick_slots.iter().find(|(i, _)| *i == 0).unwrap().1 > g.tabs_end);
-    assert!(g.quick_slots.iter().find(|(i, _)| *i == 4).unwrap().1 < g.quick_slots.iter().find(|(i, _)| *i == 3).unwrap().1);
+    assert!(
+        g.quick_slots.iter().find(|(i, _)| *i == 4).unwrap().1 < g.quick_slots.iter().find(|(i, _)| *i == 3).unwrap().1
+    );
     let narrow = spec(300.0);
     let placed = layout(&narrow);
     assert!(!placed.overflow.is_empty());
@@ -3303,10 +4824,18 @@ fn app_bar_random_sanitized_layouts_never_overlap() {
             saved.items.swap(i, j);
         }
         for p in &mut saved.items {
-            p.zone = if random() & 1 == 0 { SavedZone::Start } else { SavedZone::End };
+            p.zone = if random() & 1 == 0 {
+                SavedZone::Start
+            } else {
+                SavedZone::End
+            };
             p.shown = !random().is_multiple_of(3);
         }
-        saved.items.push(Placement { id: "future:item".into(), zone: SavedZone::End, shown: true });
+        saved.items.push(Placement {
+            id: "future:item".into(),
+            zone: SavedZone::End,
+            shown: true,
+        });
         saved.items.push(saved.items[0].clone());
         saved.items.remove(random() as usize % saved.items.len());
         saved.add_separator(SavedZone::Start, None, &defaults);
@@ -3314,12 +4843,21 @@ fn app_bar_random_sanitized_layouts_never_overlap() {
         saved.add_space(SavedZone::Start, None, &defaults);
         saved.add_space(SavedZone::End, None, &defaults);
         saved.sanitize(&defaults);
-        assert!(saved.items.iter().any(|p| p.id == "file" && p.shown), "random hide/removal attempts cannot lose File");
+        assert!(
+            saved.items.iter().any(|p| p.id == "file" && p.shown),
+            "random hide/removal attempts cannot lose File"
+        );
         for width in 200..=3840 {
             let mut measurements = measured_bar();
             measurements.managed = Some(130.0);
-            let mut spec =
-                spec_with_items((width as f32, 78.0, 138.0), measurements, &saved, &["save", "undo", "redo"], &quick, &["donate", "discord"]);
+            let mut spec = spec_with_items(
+                (width as f32, 78.0, 138.0),
+                measurements,
+                &saved,
+                &["save", "undo", "redo"],
+                &quick,
+                &["donate", "discord"],
+            );
             for editing in [false, true] {
                 crate::app_bar_layout::application::set_editing(&mut spec, editing);
                 let placed = layout(&spec);
@@ -3466,8 +5004,16 @@ const APP_BAR_ROWS: &[&[i32]] = &[
 fn clear_view_tabs_distinguish_the_four_placements() {
     let ground = VIEWS[0];
     let hidden = VIEWS[1];
-    let card = ViewTab { on_screen: true, ..hidden };
-    let elsewhere = ViewTab { to_window: Some(2), window_name: Some("Inspection"), window_number: Some(3), ..hidden };
+    let card = ViewTab {
+        on_screen: true,
+        ..hidden
+    };
+    let elsewhere = ViewTab {
+        to_window: Some(2),
+        window_name: Some("Inspection"),
+        window_number: Some(3),
+        ..hidden
+    };
     assert_eq!(view_look(&ground), ViewLook::Ground);
     assert_eq!(view_look(&card), ViewLook::Card);
     assert_eq!(view_look(&hidden), ViewLook::Hidden);
@@ -3490,7 +5036,14 @@ fn clear_view_tabs_collapse_in_order_with_and_without_another_window() {
             let full = window_number + window_names;
             let widths = [full, window_number, icons, focused + 28.0];
             assert_eq!(collapse_stage(widths, full), CollapseStage::Full);
-            assert_eq!(collapse_stage(widths, full - 0.25), if elsewhere { CollapseStage::WindowNumber } else { CollapseStage::Icons });
+            assert_eq!(
+                collapse_stage(widths, full - 0.25),
+                if elsewhere {
+                    CollapseStage::WindowNumber
+                } else {
+                    CollapseStage::Icons
+                }
+            );
             assert_eq!(collapse_stage(widths, icons - 0.25), CollapseStage::Overflow);
         }
     }
@@ -3510,7 +5063,10 @@ fn elsewhere_view_has_only_a_return_button_on_hover() {
     rig.frame(vec![egui::Event::PointerMoved(elsewhere)]);
     assert!(solidcraft_ui_registry::rect_of("t:view:1:window").is_none());
     assert!(solidcraft_ui_registry::rect_of("t:vclose:1").is_none());
-    assert_eq!(rig.press(rig.at("t:view:1:return"), egui::PointerButton::Primary), vec![TabAction::ReturnView(1)]);
+    assert_eq!(
+        rig.press(rig.at("t:view:1:return"), egui::PointerButton::Primary),
+        vec![TabAction::ReturnView(1)]
+    );
 }
 
 fn layout_test_data(visible: usize, window_count: usize) -> crate::view_layout_menu::LayoutMenu {
@@ -3531,7 +5087,12 @@ fn layout_test_data(visible: usize, window_count: usize) -> crate::view_layout_m
                 id,
                 name: format!("Window {}", id + 1),
                 display: None,
-                views: vec![LayoutView { id: u64::from(id) + 10, name: "Model".into(), kind: "model".into(), accent: egui::Color32::BLUE }],
+                views: vec![LayoutView {
+                    id: u64::from(id) + 10,
+                    name: "Model".into(),
+                    kind: "model".into(),
+                    accent: egui::Color32::BLUE,
+                }],
             })
             .collect(),
     }
@@ -3540,11 +5101,21 @@ fn layout_test_data(visible: usize, window_count: usize) -> crate::view_layout_m
 #[test]
 fn layout_glyph_has_a_ground_and_cells_for_each_preset() {
     let interior = Rect::from_min_size(Pos2::ZERO, vec2(14.0, 14.0));
-    for (key, count) in [("single", 1), ("side_by_side", 2), ("stacked", 2), ("large_and_two", 3), ("grid", 4)] {
+    for (key, count) in [
+        ("single", 1),
+        ("side_by_side", 2),
+        ("stacked", 2),
+        ("large_and_two", 3),
+        ("grid", 4),
+    ] {
         let cells = layout_cells(interior, 1.0, key);
         assert_eq!(cells.len(), count);
         assert_eq!(cells[0].left_top(), interior.left_top());
-        assert!(cells.iter().all(|cell| cell.is_positive() && interior.contains_rect(*cell)));
+        assert!(
+            cells
+                .iter()
+                .all(|cell| cell.is_positive() && interior.contains_rect(*cell))
+        );
         for i in 0..cells.len() {
             assert!(cells.iter().skip(i + 1).all(|other| !cells[i].intersects(*other)));
         }
@@ -3556,10 +5127,42 @@ fn layout_glyph_has_a_ground_and_cells_for_each_preset() {
 #[test]
 fn layout_menu_shows_sections_for_current_window_and_views() {
     use crate::view_layout_menu::{Sections, sections};
-    assert_eq!(sections(&layout_test_data(1, 1)), Sections { equal: false, windows: false, link: false, detach: true });
-    assert_eq!(sections(&layout_test_data(2, 1)), Sections { equal: true, windows: false, link: true, detach: true });
-    assert_eq!(sections(&layout_test_data(1, 2)), Sections { equal: false, windows: true, link: false, detach: false });
-    assert_eq!(sections(&layout_test_data(2, 2)), Sections { equal: true, windows: true, link: true, detach: false });
+    assert_eq!(
+        sections(&layout_test_data(1, 1)),
+        Sections {
+            equal: false,
+            windows: false,
+            link: false,
+            detach: true
+        }
+    );
+    assert_eq!(
+        sections(&layout_test_data(2, 1)),
+        Sections {
+            equal: true,
+            windows: false,
+            link: true,
+            detach: true
+        }
+    );
+    assert_eq!(
+        sections(&layout_test_data(1, 2)),
+        Sections {
+            equal: false,
+            windows: true,
+            link: false,
+            detach: false
+        }
+    );
+    assert_eq!(
+        sections(&layout_test_data(2, 2)),
+        Sections {
+            equal: true,
+            windows: true,
+            link: true,
+            detach: false
+        }
+    );
     let mut web = layout_test_data(1, 1);
     web.native = false;
     assert!(!sections(&web).detach);
@@ -3569,9 +5172,18 @@ fn layout_menu_shows_sections_for_current_window_and_views() {
 fn the_clean_window_key_hint_is_hidden_in_a_browser_and_kept_on_the_desktop() {
     // F11 toggles the browser's own fullscreen and the page leaves it to the browser (#26128),
     // so the layout menu must not offer it as Clean Window's shortcut there.
-    assert!(!crate::key_reaches_the_app("F11", true), "the browser never delivers F11 to the app");
-    assert!(crate::key_reaches_the_app("F11", false), "the desktop keeps F11 for Clean Window");
-    assert!(crate::key_reaches_the_app("Ctrl+Alt+O", true), "only F11 is the browser's own");
+    assert!(
+        !crate::key_reaches_the_app("F11", true),
+        "the browser never delivers F11 to the app"
+    );
+    assert!(
+        crate::key_reaches_the_app("F11", false),
+        "the desktop keeps F11 for Clean Window"
+    );
+    assert!(
+        crate::key_reaches_the_app("Ctrl+Alt+O", true),
+        "only F11 is the browser's own"
+    );
 }
 
 #[test]
@@ -3588,7 +5200,12 @@ fn adding_a_window_expands_the_layout_menu_to_its_extra_rows() {
     rig.frame(Vec::new());
     rig.frame(Vec::new());
     let reset = rig.at("menu:layout.reset_cameras");
-    assert_eq!(rig.press(reset, egui::PointerButton::Primary), vec![TabAction::LayoutMenu { id: "layout.reset_cameras".into() }]);
+    assert_eq!(
+        rig.press(reset, egui::PointerButton::Primary),
+        vec![TabAction::LayoutMenu {
+            id: "layout.reset_cameras".into()
+        }]
+    );
 }
 
 #[test]
@@ -3600,10 +5217,26 @@ fn layout_menu_keeps_glyph_choices_open_and_escape_restores_the_button() {
     let button = rig.at("view:layout");
     assert!(rig.press(button, egui::PointerButton::Primary).is_empty());
     rig.frame(Vec::new());
-    let key = |key| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
-    assert_eq!(rig.frame(vec![key(egui::Key::Enter)]), vec![TabAction::LayoutMenu { id: "layout.single".into() }]);
+    let key = |key| egui::Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    };
+    assert_eq!(
+        rig.frame(vec![key(egui::Key::Enter)]),
+        vec![TabAction::LayoutMenu {
+            id: "layout.single".into()
+        }]
+    );
     let side_by_side = rig.at("layout.side_by_side");
-    assert_eq!(rig.press(side_by_side, egui::PointerButton::Primary), vec![TabAction::LayoutMenu { id: "layout.side_by_side".into() }]);
+    assert_eq!(
+        rig.press(side_by_side, egui::PointerButton::Primary),
+        vec![TabAction::LayoutMenu {
+            id: "layout.side_by_side".into()
+        }]
+    );
     assert!(solidcraft_ui_registry::rect_of("layout.side_by_side").is_some());
     rig.frame(vec![key(egui::Key::Escape)]);
     rig.frame(Vec::new());
@@ -3624,13 +5257,28 @@ fn layout_menu_retains_window_details_and_unavailable_link_mode() {
     rig.press(rig.at("view:layout"), egui::PointerButton::Primary);
     rig.frame(Vec::new());
     let (_, output) = rig.frame_output(Vec::new());
-    let text = |value: &str| output.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == value));
+    let text = |value: &str| {
+        output
+            .shapes
+            .iter()
+            .any(|shape| matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == value))
+    };
     assert!(text("This window — Window 1 · Display 1"));
     assert!(text("Window 2 · Display 2"));
-    assert!(text("Both"), "the disabled camera-link mode remains visible before opening its choices");
+    assert!(
+        text("Both"),
+        "the disabled camera-link mode remains visible before opening its choices"
+    );
     rig.press(rig.at("menu:layout.link"), egui::PointerButton::Primary);
     rig.frame(Vec::new());
     rig.frame(Vec::new());
-    assert!(solidcraft_ui_registry::rect_of("layout.link.off").is_some(), "disabled choices remain inspectable");
-    assert!(rig.press(rig.at("layout.link.off"), egui::PointerButton::Primary).is_empty(), "inspection cannot change a disabled mode");
+    assert!(
+        solidcraft_ui_registry::rect_of("layout.link.off").is_some(),
+        "disabled choices remain inspectable"
+    );
+    assert!(
+        rig.press(rig.at("layout.link.off"), egui::PointerButton::Primary)
+            .is_empty(),
+        "inspection cannot change a disabled mode"
+    );
 }

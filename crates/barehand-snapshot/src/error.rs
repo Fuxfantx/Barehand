@@ -141,10 +141,7 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::GitMissing { program, detail } => {
-                write!(
-                    f,
-                    "{program} was not found, so rewind is unavailable ({detail})"
-                )
+                write!(f, "{program} was not found, so rewind is unavailable ({detail})")
             }
             Self::GitVersionUnreadable { output } => {
                 write!(f, "could not read the git version from {output:?}")
@@ -183,10 +180,7 @@ impl fmt::Display for Error {
             Self::Repo { path, detail } => write!(f, "snapshot repository {path}: {detail}"),
             Self::NoSnapshot { turn } => write!(f, "no snapshot was taken before turn {turn}"),
             Self::PathOutside { path } => {
-                write!(
-                    f,
-                    "snapshot refers to {path:?}, which is outside the work folder"
-                )
+                write!(f, "snapshot refers to {path:?}, which is outside the work folder")
             }
             Self::InvalidRefName { message, .. } => f.write_str(message),
             Self::WorkdirMissing { path } => write!(f, "work folder {path} does not exist"),
@@ -237,10 +231,7 @@ mod tests {
         assert!(cut.starts_with("说明"));
         // Never longer than the cap, whatever the cap is.
         for n in 1..8 {
-            assert!(
-                clip("说明说明说明说明", n).chars().count() <= n.max(1),
-                "cap {n}"
-            );
+            assert!(clip("说明说明说明说明", n).chars().count() <= n.max(1), "cap {n}");
         }
     }
 

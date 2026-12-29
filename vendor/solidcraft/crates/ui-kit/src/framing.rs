@@ -15,7 +15,12 @@ pub fn aspect_grid(ui: &mut Ui, tiles: &[AspectTile<'_>]) -> Option<usize> {
 }
 
 /// Illustrated choices with a separate caption below each label.
-pub fn aspect_grid_with_captions(ui: &mut Ui, tiles: &[AspectTile<'_>], captions: &[String], column_count: usize) -> Option<usize> {
+pub fn aspect_grid_with_captions(
+    ui: &mut Ui,
+    tiles: &[AspectTile<'_>],
+    captions: &[String],
+    column_count: usize,
+) -> Option<usize> {
     let t = Tokens::get();
     let accent = solidcraft_theme::TabAccent::current(ui.ctx());
     let mut clicked = None;
@@ -26,9 +31,15 @@ pub fn aspect_grid_with_captions(ui: &mut Ui, tiles: &[AspectTile<'_>], captions
                 let Some(ui) = columns.get_mut(column) else { continue };
                 let index = row * column_count + column;
                 let caption = captions.get(index);
-                let extra = if caption.is_some() { t.font_caption + t.space_8 } else { 0.0 };
-                let (rect, response) =
-                    ui.allocate_exact_size(vec2(ui.available_width(), t.control_height * 2.0 + t.space_8 + extra), egui::Sense::click());
+                let extra = if caption.is_some() {
+                    t.font_caption + t.space_8
+                } else {
+                    0.0
+                };
+                let (rect, response) = ui.allocate_exact_size(
+                    vec2(ui.available_width(), t.control_height * 2.0 + t.space_8 + extra),
+                    egui::Sense::click(),
+                );
                 let fill = if tile.selected {
                     accent.soft
                 } else if response.hovered() {
@@ -49,20 +60,39 @@ pub fn aspect_grid_with_captions(ui: &mut Ui, tiles: &[AspectTile<'_>], captions
                     );
                 }
                 let available = vec2((rect.width() - t.space_16).max(0.0), t.control_height);
-                let aspect = if tile.aspect.is_finite() && tile.aspect > 0.0 { tile.aspect as f32 } else { 1.0 };
+                let aspect = if tile.aspect.is_finite() && tile.aspect > 0.0 {
+                    tile.aspect as f32
+                } else {
+                    1.0
+                };
                 let width = available.x.min(available.y * aspect);
                 let size = vec2(width, width / aspect);
-                let glyph = Rect::from_center_size(pos2(rect.center().x, rect.top() + t.space_8 + available.y / 2.0), size);
-                let outline = if caption.is_some() && !tile.selected { t.form_dim } else { ink };
-                ui.painter().rect_stroke(glyph, 0, Stroke::new(1.0, outline), egui::StrokeKind::Inside);
+                let glyph =
+                    Rect::from_center_size(pos2(rect.center().x, rect.top() + t.space_8 + available.y / 2.0), size);
+                let outline = if caption.is_some() && !tile.selected {
+                    t.form_dim
+                } else {
+                    ink
+                };
+                ui.painter()
+                    .rect_stroke(glyph, 0, Stroke::new(1.0, outline), egui::StrokeKind::Inside);
                 if caption.is_some() && glyph.width().min(glyph.height()) > t.space_8 {
-                    ui.painter().rect_stroke(glyph.shrink(t.space_4), 0, Stroke::new(1.0, t.control_border), egui::StrokeKind::Inside);
+                    ui.painter().rect_stroke(
+                        glyph.shrink(t.space_4),
+                        0,
+                        Stroke::new(1.0, t.control_border),
+                        egui::StrokeKind::Inside,
+                    );
                 }
                 ui.painter().text(
                     pos2(rect.center().x, rect.bottom() - t.space_8 - extra),
                     egui::Align2::CENTER_BOTTOM,
                     tile.label,
-                    if caption.is_some() { crate::type_face::semibold(t.font_label) } else { egui::FontId::proportional(t.font_small) },
+                    if caption.is_some() {
+                        crate::type_face::semibold(t.font_label)
+                    } else {
+                        egui::FontId::proportional(t.font_small)
+                    },
                     ink,
                 );
                 if let Some(caption) = caption {
@@ -74,7 +104,9 @@ pub fn aspect_grid_with_captions(ui: &mut Ui, tiles: &[AspectTile<'_>], captions
                         t.form_dim,
                     );
                 }
-                response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), tile.selected, tile.label));
+                response.widget_info(|| {
+                    egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), tile.selected, tile.label)
+                });
                 solidcraft_ui_registry::publish_target(tile.id, rect);
                 if response.clicked() {
                     clicked = Some(index);

@@ -1,8 +1,7 @@
 //! API keys in Windows Credential Manager, never in `config.json`.
 
 use windows::Win32::Security::Credentials::{
-    CREDENTIALW, CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC, CredDeleteW, CredFree, CredReadW,
-    CredWriteW,
+    CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC, CREDENTIALW, CredDeleteW, CredFree, CredReadW, CredWriteW,
 };
 use windows::core::{PCWSTR, PWSTR};
 
@@ -31,14 +30,7 @@ pub fn get_secret(target: &str) -> Option<String> {
     let target_wide = wide(target);
     let mut credential: *mut CREDENTIALW = std::ptr::null_mut();
     // SAFETY: target_wide is NUL terminated, credential is a valid out-parameter.
-    let result = unsafe {
-        CredReadW(
-            PCWSTR(target_wide.as_ptr()),
-            CRED_TYPE_GENERIC,
-            None,
-            &mut credential,
-        )
-    };
+    let result = unsafe { CredReadW(PCWSTR(target_wide.as_ptr()), CRED_TYPE_GENERIC, None, &mut credential) };
     if result.is_err() || credential.is_null() {
         return None;
     }
@@ -108,4 +100,3 @@ mod tests {
         assert_eq!(target_for("openai"), "barehand:connection:openai");
     }
 }
-

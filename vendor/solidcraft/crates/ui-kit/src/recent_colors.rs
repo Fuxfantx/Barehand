@@ -19,7 +19,9 @@ fn recent_id() -> egui::Id {
 
 /// The recently picked colours, newest first.
 pub fn recent_colors(ctx: &egui::Context) -> Vec<[u8; 3]> {
-    ctx.data(|d| d.get_temp::<RecentColors>(recent_id())).map(|r| r.colors).unwrap_or_default()
+    ctx.data(|d| d.get_temp::<RecentColors>(recent_id()))
+        .map(|r| r.colors)
+        .unwrap_or_default()
 }
 
 /// Put a finished pick at the front of the recent list (once, capped).

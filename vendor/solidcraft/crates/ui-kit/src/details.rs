@@ -8,7 +8,9 @@ pub const FIELD_FOCUS: &str = "details_field_focus";
 pub const CONTROL_FOCUS: &str = "details_control_focus";
 pub const OWNED_POPUPS: &str = "details_owned_popups";
 pub fn dismiss_details_popups(ctx: &egui::Context) {
-    let popups = ctx.data(|data| data.get_temp::<Vec<egui::Id>>(egui::Id::unique(OWNED_POPUPS))).unwrap_or_default();
+    let popups = ctx
+        .data(|data| data.get_temp::<Vec<egui::Id>>(egui::Id::unique(OWNED_POPUPS)))
+        .unwrap_or_default();
     for popup in popups {
         egui::Popup::close_id(ctx, popup);
     }
@@ -25,21 +27,32 @@ pub fn remember_control(ui: &Ui, id: egui::Id) {
     });
 }
 pub fn details_control_owns_focus(ctx: &egui::Context) -> bool {
-    let ids = ctx.data(|data| data.get_temp::<Vec<egui::Id>>(egui::Id::unique(CONTROL_FOCUS))).unwrap_or_default();
+    let ids = ctx
+        .data(|data| data.get_temp::<Vec<egui::Id>>(egui::Id::unique(CONTROL_FOCUS)))
+        .unwrap_or_default();
     ctx.memory(|memory| memory.focused().is_some_and(|id| ids.contains(&id)))
 }
 pub fn details_field_owns_focus(ctx: &egui::Context) -> bool {
-    let fields = ctx.data(|data| data.get_temp::<Vec<(egui::Id, egui::Rect)>>(egui::Id::unique(FIELD_FOCUS))).unwrap_or_default();
+    let fields = ctx
+        .data(|data| data.get_temp::<Vec<(egui::Id, egui::Rect)>>(egui::Id::unique(FIELD_FOCUS)))
+        .unwrap_or_default();
     let focused = ctx.memory(|memory| memory.focused());
     focused.is_some_and(|id| {
-        fields.iter().any(|(field, rect)| *field == id || ctx.read_response(id).is_some_and(|response| rect.contains(response.rect.center())))
+        fields.iter().any(|(field, rect)| {
+            *field == id
+                || ctx
+                    .read_response(id)
+                    .is_some_and(|response| rect.contains(response.rect.center()))
+        })
     })
 }
 pub fn details_field_owned_escape(ctx: &egui::Context) -> bool {
     if details_field_owns_focus(ctx) {
         return true;
     }
-    let fields = ctx.data(|data| data.get_temp::<Vec<(egui::Id, egui::Rect)>>(egui::Id::unique(FIELD_FOCUS))).unwrap_or_default();
+    let fields = ctx
+        .data(|data| data.get_temp::<Vec<(egui::Id, egui::Rect)>>(egui::Id::unique(FIELD_FOCUS)))
+        .unwrap_or_default();
     // egui blurs native value editors before global shortcuts see Escape. The
     // preceding visible frame still owns that press, just as a text editor does.
     ctx.memory(|memory| memory.focused().is_none() && fields.iter().any(|(id, _)| memory.had_focus_last_frame(*id)))
@@ -148,7 +161,10 @@ pub fn patterned_swatch(ui: &mut Ui, colour: egui::Color32, pattern: bool, patte
         let painter = ui.painter().with_clip_rect(rect);
         for offset in [-t.space_8, -t.space_4, 0.0, t.space_4, t.space_8] {
             let from = rect.left_bottom() + egui::vec2(offset, 0.0);
-            painter.line_segment([from, from + egui::vec2(rect.height(), -rect.height())], t.primary_border(pattern_colour.unwrap_or(t.text)));
+            painter.line_segment(
+                [from, from + egui::vec2(rect.height(), -rect.height())],
+                t.primary_border(pattern_colour.unwrap_or(t.text)),
+            );
         }
     }
 }
@@ -170,10 +186,19 @@ fn setting_row(ui: &mut Ui, field: &DetailSetting, label: &str, focus: bool) -> 
         ui.add_enabled_ui(field.enabled, |ui| {
             ui.style_mut().drag_value_text_style = egui::TextStyle::Monospace;
             let response = match &mut value {
-                DetailValue::Number { value, min, max, suffix } => Some(super::number_field(ui, value, *min..=*max, 0.01, suffix)),
-                DetailValue::Length { value, units, decimals } => Some(super::length_field(ui, value, units, *decimals)),
+                DetailValue::Number {
+                    value,
+                    min,
+                    max,
+                    suffix,
+                } => Some(super::number_field(ui, value, *min..=*max, 0.01, suffix)),
+                DetailValue::Length { value, units, decimals } => {
+                    Some(super::length_field(ui, value, units, *decimals))
+                }
                 DetailValue::Angle(value) => Some(super::angle_field(ui, value)),
-                DetailValue::Slider { value, min, max } => Some(super::slider(ui, value, *min..=*max, Default::default())),
+                DetailValue::Slider { value, min, max } => {
+                    Some(super::slider(ui, value, *min..=*max, Default::default()))
+                }
                 DetailValue::Check(value) => Some(super::checkbox(ui, "", value)),
                 DetailValue::Axis { value, .. } => {
                     let axes = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
@@ -186,7 +211,11 @@ fn setting_row(ui: &mut Ui, field: &DetailSetting, label: &str, focus: bool) -> 
                         ui,
                         &mut selected,
                         &["X", "Y", "Z"],
-                        super::Segments { focus: wanted_focus, compact: true, ..Default::default() },
+                        super::Segments {
+                            focus: wanted_focus,
+                            compact: true,
+                            ..Default::default()
+                        },
                     ) && let Some(axis) = axes.get(selected)
                     {
                         *value = *axis;
@@ -228,7 +257,11 @@ fn setting_row(ui: &mut Ui, field: &DetailSetting, label: &str, focus: bool) -> 
                 // A DragValue may focus its inner TextEdit rather than its outer
                 // response. Retain only the actual native editor inside this field.
                 let native_focus = ui.ctx().memory(|memory| memory.focused()).filter(|id| {
-                    *id == response.id || ui.ctx().read_response(*id).is_some_and(|native| response.rect.contains(native.rect.center()))
+                    *id == response.id
+                        || ui
+                            .ctx()
+                            .read_response(*id)
+                            .is_some_and(|native| response.rect.contains(native.rect.center()))
                 });
                 ui.ctx().data_mut(|data| {
                     let key = egui::Id::unique(FIELD_FOCUS);
@@ -253,7 +286,9 @@ fn setting_row(ui: &mut Ui, field: &DetailSetting, label: &str, focus: bool) -> 
     if let DetailValue::Axis { value: vector, current } = &value
         && ![[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]].contains(vector)
     {
-        let response = ui.add(egui::Label::new(RichText::new(current).monospace()).wrap()).backing_on_hover_text(current);
+        let response = ui
+            .add(egui::Label::new(RichText::new(current).monospace()).wrap())
+            .backing_on_hover_text(current);
         solidcraft_ui_registry::publish_target(&format!("details:current:{}", field.id), response.rect);
     }
     changed.then(|| DetailEvent::Change(field.id.clone(), value))
@@ -264,10 +299,21 @@ fn setting_row(ui: &mut Ui, field: &DetailSetting, label: &str, focus: bool) -> 
 pub fn details(ui: &mut Ui, id: &str, description: &Details, max_height: f32, focus: Option<&str>) -> Vec<DetailEvent> {
     let t = Tokens::get();
     let mut events = Vec::new();
-    ui.ctx().data_mut(|data| data.insert_temp(egui::Id::unique(FIELD_FOCUS), Vec::<(egui::Id, egui::Rect)>::new()));
-    ui.ctx().data_mut(|data| data.insert_temp(egui::Id::unique(CONTROL_FOCUS), Vec::<egui::Id>::new()));
-    ui.ctx().data_mut(|data| data.insert_temp(egui::Id::unique(OWNED_POPUPS), Vec::<egui::Id>::new()));
-    ui.set_width((t.form_card_width + if description.findings.is_empty() { 0.0 } else { t.space_24 * 2.0 }).min(ui.available_width()));
+    ui.ctx()
+        .data_mut(|data| data.insert_temp(egui::Id::unique(FIELD_FOCUS), Vec::<(egui::Id, egui::Rect)>::new()));
+    ui.ctx()
+        .data_mut(|data| data.insert_temp(egui::Id::unique(CONTROL_FOCUS), Vec::<egui::Id>::new()));
+    ui.ctx()
+        .data_mut(|data| data.insert_temp(egui::Id::unique(OWNED_POPUPS), Vec::<egui::Id>::new()));
+    ui.set_width(
+        (t.form_card_width
+            + if description.findings.is_empty() {
+                0.0
+            } else {
+                t.space_24 * 2.0
+            })
+        .min(ui.available_width()),
+    );
     // A card's area is as tall as it was last frame: allowed `max_height`, a body that grew
     // after the first frame scrolls instead, and its last row was cut off (#10708).
     ui.set_max_height(max_height);
@@ -278,7 +324,11 @@ pub fn details(ui: &mut Ui, id: &str, description: &Details, max_height: f32, fo
             caption_height = response.rect.height() + t.space_8;
             solidcraft_ui_registry::publish_rect("details:caption", response.rect);
         }
-        let footer_height = if description.actions.is_empty() { 0.0 } else { t.control_height + t.space_16 };
+        let footer_height = if description.actions.is_empty() {
+            0.0
+        } else {
+            t.control_height + t.space_16
+        };
         let body = egui::ScrollArea::vertical()
             .id_salt(("details", id))
             .max_height((max_height - caption_height - footer_height - t.space_24).max(0.0))
@@ -314,32 +364,51 @@ pub fn details(ui: &mut Ui, id: &str, description: &Details, max_height: f32, fo
                     heading_value(ui, &description.findings_title, description.findings_count.as_deref());
                     let expanded_id = ui.make_persistent_id((id, "all_findings"));
                     let expanded = ui.data(|data| data.get_temp::<bool>(expanded_id)).unwrap_or(false);
-                    let columns = [super::Column::new("", 1.0).flex(), super::Column::new("", 1.0).flex(), super::Column::new("", 0.0).icon_only()];
+                    let columns = [
+                        super::Column::new("", 1.0).flex(),
+                        super::Column::new("", 1.0).flex(),
+                        super::Column::new("", 0.0).icon_only(),
+                    ];
                     super::table_custom(ui, id, &columns, "", |ui, table| {
                         for row in description.findings.iter().take(if expanded { usize::MAX } else { 6 }) {
                             table.row(ui, &row.id, false, |cells| {
                                 cells.cell(|ui| {
                                     ui.horizontal(|ui| {
                                         if row.warning {
-                                            let (rect, _) = ui.allocate_exact_size(egui::vec2(t.space_16, t.space_16), egui::Sense::hover());
+                                            let (rect, _) = ui.allocate_exact_size(
+                                                egui::vec2(t.space_16, t.space_16),
+                                                egui::Sense::hover(),
+                                            );
                                             crate::icons::paint_icon(ui.painter(), rect, "warning", 1.0);
                                         }
                                         ui.label(&row.label).backing_on_hover_text(&row.label);
                                     });
                                 });
                                 cells.cell(|ui| {
-                                    ui.label(RichText::new(&row.value).monospace().size(t.font_small)).backing_on_hover_text(&row.value);
+                                    ui.label(RichText::new(&row.value).monospace().size(t.font_small))
+                                        .backing_on_hover_text(&row.value);
                                 });
                                 cells.cell(|ui| {
                                     if row.target {
-                                        let (rect, _) = ui.allocate_exact_size(egui::vec2(t.control_height, t.control_height), egui::Sense::hover());
+                                        let (rect, _) = ui.allocate_exact_size(
+                                            egui::vec2(t.control_height, t.control_height),
+                                            egui::Sense::hover(),
+                                        );
                                         let response = ui
                                             .push_id(&row.id, |ui| {
-                                                super::icon_button_at(ui, rect, "fit", solidcraft_ui_text::tr_by_id("ui.details_target"))
+                                                super::icon_button_at(
+                                                    ui,
+                                                    rect,
+                                                    "fit",
+                                                    solidcraft_ui_text::tr_by_id("ui.details_target"),
+                                                )
                                             })
                                             .inner;
                                         remember_control(ui, response.id);
-                                        solidcraft_ui_registry::publish_target(&format!("details:target:{}", row.id), response.rect);
+                                        solidcraft_ui_registry::publish_target(
+                                            &format!("details:target:{}", row.id),
+                                            response.rect,
+                                        );
                                         if response.clicked() {
                                             events.push(DetailEvent::Target(row.id.clone()));
                                         }
@@ -350,10 +419,17 @@ pub fn details(ui: &mut Ui, id: &str, description: &Details, max_height: f32, fo
                     });
                     solidcraft_ui_registry::publish_count(
                         "details:findings_visible",
-                        if expanded { description.findings.len() } else { description.findings.len().min(6) } as f64,
+                        if expanded {
+                            description.findings.len()
+                        } else {
+                            description.findings.len().min(6)
+                        } as f64,
                     );
                     if !expanded && description.findings.len() > 6 {
-                        let text = solidcraft_ui_text::format("ui.details_show_all", &[("count", &description.findings.len().to_string())]);
+                        let text = solidcraft_ui_text::format(
+                            "ui.details_show_all",
+                            &[("count", &description.findings.len().to_string())],
+                        );
                         let response = super::button(ui, text, super::Button::Ghost);
                         remember_control(ui, response.id);
                         solidcraft_ui_registry::publish_target("details:show_all", response.rect);
@@ -367,7 +443,12 @@ pub fn details(ui: &mut Ui, id: &str, description: &Details, max_height: f32, fo
                     let expanded = ui.data(|data| data.get_temp::<bool>(expanded_id)).unwrap_or(false);
                     let columns = [super::Column::new("", 1.0).flex(), super::Column::new("", 1.0).flex()];
                     super::table_custom(ui, id, &columns, "", |ui, table| {
-                        for (index, (label, value)) in description.readout.iter().take(if expanded { usize::MAX } else { 6 }).enumerate() {
+                        for (index, (label, value)) in description
+                            .readout
+                            .iter()
+                            .take(if expanded { usize::MAX } else { 6 })
+                            .enumerate()
+                        {
                             table.row(ui, &index.to_string(), false, |row| {
                                 row.cell(|ui| {
                                     ui.label(label);
@@ -380,10 +461,17 @@ pub fn details(ui: &mut Ui, id: &str, description: &Details, max_height: f32, fo
                     });
                     solidcraft_ui_registry::publish_count(
                         "details:readout_visible",
-                        if expanded { description.readout.len() } else { description.readout.len().min(6) } as f64,
+                        if expanded {
+                            description.readout.len()
+                        } else {
+                            description.readout.len().min(6)
+                        } as f64,
                     );
                     if !expanded && description.readout.len() > 6 {
-                        let text = solidcraft_ui_text::format("ui.details_show_all", &[("count", &description.readout.len().to_string())]);
+                        let text = solidcraft_ui_text::format(
+                            "ui.details_show_all",
+                            &[("count", &description.readout.len().to_string())],
+                        );
                         let response = super::button(ui, text, super::Button::Ghost);
                         remember_control(ui, response.id);
                         solidcraft_ui_registry::publish_target("details:show_all", response.rect);

@@ -947,7 +947,7 @@ impl<'t> TextEdit<'t> {
             let move_selection = state.drag_mode == Some(TextDragMode::Move);
             if move_selection
                 && text.is_mutable()
-                && response.drag_started()
+                && response.drag_started_by(crate::PointerButton::Primary)
                 && !DragAndDrop::has_any_payload(ui.ctx())
                 && let Some(range) = selection_before
             {
@@ -992,7 +992,10 @@ impl<'t> TextEdit<'t> {
                 text_selection::visuals::paint_cursor_end(&painter, ui.visuals(), cursor_rect);
             }
 
-            let is_being_dragged = ui.is_being_dragged(response.id);
+            // egui drag ownership is button-agnostic. A context press may own the
+            // widget, but only a primary drag extends the selection.
+            let is_being_dragged = ui.is_being_dragged(response.id)
+                && ui.input(|i| i.pointer.primary_down() || i.pointer.primary_released());
             let did_interact = if move_selection {
                 state.cursor.set_char_range(selection_before);
                 state.cursor_purpose = TextEditCursorPurpose::Selection;

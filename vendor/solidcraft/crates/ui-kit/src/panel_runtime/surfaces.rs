@@ -31,9 +31,17 @@ pub struct HostSurfaceStyle {
 impl HostSurfaceStyle {
     /// `requested_opacity` is normalized opacity, not translucency or percent. None
     /// retains the actual shared frame's effective theme/blur alpha.
-    pub fn capture(ctx: &egui::Context, force_opaque: bool, requested_opacity: Option<f32>, previous: Option<&Self>) -> Self {
+    pub fn capture(
+        ctx: &egui::Context,
+        force_opaque: bool,
+        requested_opacity: Option<f32>,
+        previous: Option<&Self>,
+    ) -> Self {
         let authored = Tokens::get();
-        let raw_fills = [ui_kit::panel_host_frame(ctx, false).fill, ui_kit::panel_host_frame(ctx, true).fill];
+        let raw_fills = [
+            ui_kit::panel_host_frame(ctx, false).fill,
+            ui_kit::panel_host_frame(ctx, true).fill,
+        ];
         let requested_bits = requested_opacity.map(f32::to_bits);
         let dark = solidcraft_theme::is_dark();
         if let Some(previous) = previous.filter(|previous| {
@@ -60,7 +68,11 @@ impl HostSurfaceStyle {
             if !opaque && !force_opaque && requested_opacity.is_none() {
                 return HostSurfaceAppearance { fill, contrast: None };
             }
-            let requested = if opaque || force_opaque { 1.0 } else { requested_opacity.unwrap_or(f32::from(fill.a()) / 255.0) };
+            let requested = if opaque || force_opaque {
+                1.0
+            } else {
+                requested_opacity.unwrap_or(f32::from(fill.a()) / 255.0)
+            };
             resolve_appearance(fill, &readable, &fallback, requested)
         };
         let opaque = resolve(raw_fills[0], true);
@@ -91,7 +103,14 @@ impl HostSurfaceStyle {
     }
 
     pub fn palette(&self, appearance: &HostSurfaceAppearance) -> &Tokens {
-        if matches!(appearance.contrast, Some(ContrastOutcome::RetainReadableFallback { .. })) { &self.fallback } else { &self.readable }
+        if matches!(
+            appearance.contrast,
+            Some(ContrastOutcome::RetainReadableFallback { .. })
+        ) {
+            &self.fallback
+        } else {
+            &self.readable
+        }
     }
 
     /// The tokens a panel body must be painted with, or None to keep the
@@ -108,14 +127,20 @@ impl HostSurfaceStyle {
 }
 
 fn fallback_appearance(tokens: &Tokens, reason: ContrastFailure) -> HostSurfaceAppearance {
-    HostSurfaceAppearance { fill: tokens.panel, contrast: Some(ContrastOutcome::RetainReadableFallback { reason }) }
+    HostSurfaceAppearance {
+        fill: tokens.panel,
+        contrast: Some(ContrastOutcome::RetainReadableFallback { reason }),
+    }
 }
 
 fn resolve_appearance(fill: Color32, tokens: &Tokens, fallback: &Tokens, requested: f32) -> HostSurfaceAppearance {
     match solidcraft_theme::panel_surface_fill(fill, tokens, requested) {
-        Some(fill) => {
-            HostSurfaceAppearance { fill, contrast: Some(ContrastOutcome::Readable { effective_background_alpha: f32::from(fill.a()) / 255.0 }) }
-        }
+        Some(fill) => HostSurfaceAppearance {
+            fill,
+            contrast: Some(ContrastOutcome::Readable {
+                effective_background_alpha: f32::from(fill.a()) / 255.0,
+            }),
+        },
         None => fallback_appearance(fallback, ContrastFailure::UnreadableAtFullOpacity),
     }
 }

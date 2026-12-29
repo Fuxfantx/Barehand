@@ -49,6 +49,26 @@ pub(crate) fn wide_path(path: &Path) -> Result<Vec<u16>, String> {
     Ok(wide)
 }
 
+/// Explorer consumes DOS/UNC display names, not the verbatim paths returned by
+/// `canonicalize`. Preserve the original UTF-16, including non-Unicode file names;
+/// don't strip other device namespaces (e.g. volume GUIDs).
+pub(crate) fn shell_path(path: &Path) -> Result<Vec<u16>, String> {
+    use std::path::{Component, Prefix};
+    let mut wide = wide_path(path)?;
+    if let Some(Component::Prefix(prefix)) = path.components().next() {
+        match prefix.kind() {
+            Prefix::VerbatimDisk(_) => {
+                wide.drain(..4);
+            }
+            Prefix::VerbatimUNC(..) => {
+                wide.drain(2..8);
+            }
+            _ => {}
+        }
+    }
+    Ok(wide)
+}
+
 fn user_dword(key: PCWSTR, name: PCWSTR) -> Option<u32> {
     let mut value: u32 = 0;
     let mut size = std::mem::size_of::<u32>() as u32;
@@ -217,7 +237,7 @@ fn is_web_address(url: &str) -> bool {
 /// that encoding in Rust; this one does not have to know which characters the shell considers
 /// reserved.
 pub fn path_url(path: &Path) -> Result<String, String> {
-    let wide = wide_path(path)?;
+    let wide = shell_path(path)?;
     let mut url = vec![0u16; (wide.len() * 3 + 16).clamp(256, 65_536)];
     loop {
         let capacity = url.len();
@@ -270,16 +290,42 @@ fn quote_parameter(path: &Path) -> Result<Vec<u16>, String> {
     Ok(params)
 }
 
-/// Open a file or folder with the shell's registered handler. This replaces the `cmd /C start`
-/// process launch (and its quoting rules) with the same shell the Start menu uses.
+/// Programs that load resources relative to their working directory must start beside
+/// their executable, not in Barehand's own working directory. Documents keep their association.
+fn program_directory(path: &Path) -> Option<&Path> {
+    let extension = path.extension()?;
+    if extension.eq_ignore_ascii_case("exe") || extension.eq_ignore_ascii_case("com") {
+        path.parent()
+    } else {
+        None
+    }
+}
+
+/// Use the shell's default verb. The target and directory are separate, unquoted Windows paths,
+/// never a command line (not even for executables with spaces in their names).
 pub fn open_path(path: &Path) -> Result<(), String> {
-    let wide = wide_path(path)?;
-    // SAFETY: `wide` is live and NUL-terminated; all other parameters are static/null.
-    let result = unsafe { ShellExecuteW(None, w!("open"), PCWSTR(wide.as_ptr()), None, None, SW_SHOWNORMAL) };
+    let path = std::path::absolute(path).map_err(|error| error.to_string())?;
+    let wide = shell_path(&path)?;
+    let directory = program_directory(&path).map(shell_path).transpose()?;
+    let _apartment = shell_apartment()?;
+    // SAFETY: both UTF-16 buffers remain live and NUL-terminated for the entire call.
+    let result = unsafe {
+        ShellExecuteW(
+            None,
+            None,
+            PCWSTR(wide.as_ptr()),
+            None,
+            directory.as_ref().map_or(PCWSTR::null(), |dir| PCWSTR(dir.as_ptr())),
+            SW_SHOWNORMAL,
+        )
+    };
     if result.0 as isize > 32 {
         Ok(())
     } else {
-        Err("Windows could not open this path.".to_owned())
+        Err(format!(
+            "Windows could not open this path (Shell error {}).",
+            result.0 as isize
+        ))
     }
 }
 
@@ -287,7 +333,7 @@ pub fn open_path(path: &Path) -> Result<(), String> {
 /// `SHOpenFolderAndSelectItems` is the supported shell path; `explorer.exe /select` was a
 /// hand-built command line with its own quoting and waiting behaviour.
 pub fn reveal_path(path: &Path) -> Result<(), String> {
-    let wide = wide_path(path)?;
+    let wide = shell_path(path)?;
     let _apartment = shell_apartment()?;
     let mut item: *mut ITEMIDLIST = std::ptr::null_mut();
     // With cidl == 0, the Shell expects one absolute item PIDL. Passing this absolute
@@ -399,6 +445,39 @@ mod tests {
         assert_eq!(filetime_ticks(-0.5), Some(116_444_735_995_000_000));
         for invalid in [-11_644_473_601.0, f64::MAX, f64::MIN, f64::NAN, f64::INFINITY] {
             assert!(local_datetime(invalid).is_empty());
+        }
+    }
+
+    #[test]
+    fn programs_start_in_their_own_folder_but_documents_keep_the_default() {
+        let folder = Path::new(r"\\?\C:\folder with spaces\地");
+        for name in ["my app.ExE", "test.COM"] {
+            assert_eq!(program_directory(&folder.join(name)), Some(folder));
+        }
+        assert_eq!(program_directory(&folder.join("not.exe.txt")), None);
+        assert_eq!(program_directory(folder), None);
+    }
+
+    #[test]
+    fn explorer_uses_display_names_for_canonical_paths() {
+        for (input, output) in [
+            (r"\\?\C:\x y\地.html", r"C:\x y\地.html"),
+            (r"\\?\UNC\srv\share\x", r"\\srv\share\x"),
+            (r"\\srv\share\x", r"\\srv\share\x"),
+            (r"\\?\Volume{abc}\x", r"\\?\Volume{abc}\x"),
+        ] {
+            assert_eq!(
+                shell_path(Path::new(input)).unwrap(),
+                wide_path(Path::new(output)).unwrap()
+            );
+        }
+        // Exercise the failing Shell call without opening an Explorer window.
+        let _apartment = shell_apartment().unwrap();
+        let wide = shell_path(&std::env::current_exe().unwrap().canonicalize().unwrap()).unwrap();
+        let mut item = std::ptr::null_mut();
+        unsafe {
+            SHParseDisplayName(PCWSTR(wide.as_ptr()), None, &mut item, 0, None).unwrap();
+            CoTaskMemFree(Some(item.cast()));
         }
     }
 

@@ -236,22 +236,14 @@ pub fn branch(name: &str) -> Result<(), InvalidRefName> {
 pub fn remote(name: &str) -> Result<(), InvalidRefName> {
     let mut chars = name.chars();
     let Some(first) = chars.next() else {
-        return Err(InvalidRefName::new(
-            RefKind::Remote,
-            name,
-            Problem::NotARemote,
-        ));
+        return Err(InvalidRefName::new(RefKind::Remote, name, Problem::NotARemote));
     };
     let starts_well = first.is_ascii_alphanumeric();
     let rest_well = chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'));
     if starts_well && rest_well {
         Ok(())
     } else {
-        Err(InvalidRefName::new(
-            RefKind::Remote,
-            name,
-            Problem::NotARemote,
-        ))
+        Err(InvalidRefName::new(RefKind::Remote, name, Problem::NotARemote))
     }
 }
 
@@ -341,10 +333,7 @@ mod tests {
             "HEAD/x",
             "说明/功能",
         ] {
-            assert!(
-                branch(name).is_ok(),
-                "{name:?} is valid and must be accepted"
-            );
+            assert!(branch(name).is_ok(), "{name:?} is valid and must be accepted");
         }
     }
 
@@ -417,10 +406,7 @@ mod tests {
     #[test]
     fn the_messages_are_upstreams_own_words() {
         // #563's sentences, verbatim.
-        assert_eq!(
-            branch("-x").expect_err("dash").message(),
-            "Invalid branch name."
-        );
+        assert_eq!(branch("-x").expect_err("dash").message(), "Invalid branch name.");
         assert_eq!(
             operand(RefKind::Remote, "-x").expect_err("dash").message(),
             "Invalid remote name."
@@ -445,20 +431,8 @@ mod tests {
         for name in ["origin", "up-stream", "a.b", "a_b", "1x", "x.y-z_0"] {
             assert!(remote(name).is_ok(), "{name:?}");
         }
-        for name in [
-            "feature/x",
-            "bad space",
-            "~t",
-            "a@{b",
-            "/lead",
-            "a*b",
-            "",
-            ".hidden",
-        ] {
-            assert!(
-                remote(name).is_err(),
-                "{name:?} must be refused by the regex"
-            );
+        for name in ["feature/x", "bad space", "~t", "a@{b", "/lead", "a*b", "", ".hidden"] {
+            assert!(remote(name).is_err(), "{name:?} must be refused by the regex");
         }
         // The regex is *looser* than git for these two, and that is upstream's behaviour: the regex
         // accepts them, then `git remote add` refuses them (measured: exit 128 for both). Our remote

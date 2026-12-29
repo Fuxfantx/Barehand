@@ -674,6 +674,7 @@ mod tests {
             args: json!({"description": "Inspect the files", "command": "ls"}),
         });
         chat.apply_event(AgentEvent::ToolOutput {
+            replace_from: None,
             id: "call".into(),
             text: "secret output".into(),
         });

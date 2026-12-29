@@ -22,18 +22,28 @@ pub(super) fn is_compact_cell(ui: &Ui) -> bool {
 /// and below so editors and dropdowns stay unclipped and clear of adjacent row rules.
 pub(super) fn compact_cell_control_height() -> f32 {
     let t = Tokens::get();
-    (t.control_height - t.space_4).max(t.font_label + t.space_8).min(t.control_height)
+    (t.control_height - t.space_4)
+        .max(t.font_label + t.space_8)
+        .min(t.control_height)
 }
 
 /// Control height inside a table cell: `row_height` in regular tables, [`compact_cell_control_height`] in compact ones.
 pub(super) fn cell_control_height(ui: &Ui) -> f32 {
-    if is_compact_cell(ui) { compact_cell_control_height() } else { row_height() }
+    if is_compact_cell(ui) {
+        compact_cell_control_height()
+    } else {
+        row_height()
+    }
 }
 
 /// Horizontal text inset inside a table cell: `form_inset` in regular tables, `space_6` in compact ones.
 pub(super) fn cell_inset(ui: &Ui) -> f32 {
     let t = Tokens::get();
-    if is_compact_cell(ui) { t.space_6.min(t.form_inset) } else { t.form_inset }
+    if is_compact_cell(ui) {
+        t.space_6.min(t.form_inset)
+    } else {
+        t.form_inset
+    }
 }
 
 /// Caller-owned cell coordinates. Row indices count data rows, excluding section bands.
@@ -64,7 +74,8 @@ impl CellSelection {
     }
 
     pub fn contains(&self, row: usize, col: usize) -> bool {
-        self.range().is_some_and(|(rows, cols)| rows.contains(&row) && cols.contains(&col))
+        self.range()
+            .is_some_and(|(rows, cols)| rows.contains(&row) && cols.contains(&col))
     }
 
     fn select(&mut self, cell: (usize, usize), extend: bool) {
@@ -134,7 +145,16 @@ pub struct Column<'a> {
 
 impl<'a> Column<'a> {
     pub fn new(label: &'a str, width: f32) -> Self {
-        Self { label, width, min_content_width: 0.0, icon_only: false, flexible: false, manual: None, frozen: false, frozen_right: false }
+        Self {
+            label,
+            width,
+            min_content_width: 0.0,
+            icon_only: false,
+            flexible: false,
+            manual: None,
+            frozen: false,
+            frozen_right: false,
+        }
     }
 
     /// Hold the column at a width the user chose by dragging its header divider.
@@ -221,13 +241,25 @@ struct SelectionPaint {
 /// Table grid with caller-supplied header actions through Table::headers.
 /// Custom cells own their actions; all body rows share the same widths and metrics.
 /// Headers are opt-in: omit Table::headers for a headerless card with the same row padding and rules.
-pub fn table_custom<'a, R>(ui: &mut Ui, id: &str, columns: &'a [Column<'a>], empty: &str, add: impl FnOnce(&mut Ui, &mut Table<'a>) -> R) -> R {
+pub fn table_custom<'a, R>(
+    ui: &mut Ui,
+    id: &str,
+    columns: &'a [Column<'a>],
+    empty: &str,
+    add: impl FnOnce(&mut Ui, &mut Table<'a>) -> R,
+) -> R {
     table_sized(ui, id, columns, empty, false, add)
 }
 
 /// A card whose columns fit its available width. It has no scrolling axes; column minimums
 /// yield proportionally when the card cannot accommodate them, keeping the shared cell clips.
-pub fn table_fitted<'a, R>(ui: &mut Ui, id: &str, columns: &'a [Column<'a>], empty: &str, add: impl FnOnce(&mut Ui, &mut Table<'a>) -> R) -> R {
+pub fn table_fitted<'a, R>(
+    ui: &mut Ui,
+    id: &str,
+    columns: &'a [Column<'a>],
+    empty: &str,
+    add: impl FnOnce(&mut Ui, &mut Table<'a>) -> R,
+) -> R {
     table_sized(ui, id, columns, empty, true, add)
 }
 
@@ -297,7 +329,10 @@ fn table_sized<'a, R>(
         })
         .inner;
     solidcraft_ui_registry::publish_rect(&format!("dialog:table:{id}:viewport"), output.inner_rect);
-    solidcraft_ui_registry::publish_count(&format!("dialog:table:{id}:content_width"), f64::from(output.content_size.x));
+    solidcraft_ui_registry::publish_count(
+        &format!("dialog:table:{id}:content_width"),
+        f64::from(output.content_size.x),
+    );
     // The nested horizontal ScrollArea consumes vertical scroll targets too. Request the
     // reveal here so it reaches the card's vertical scroller, only after an explicit action.
     if let Some(rect) = reveal {
@@ -314,7 +349,9 @@ const MANUAL_MIN_WIDTH: f32 = 24.0;
 pub fn table_min_width(ui: &Ui, columns: &[Column<'_>]) -> f32 {
     let columns = columns.get(..columns.len().min(MAX_COLUMNS)).unwrap_or_default();
     let t = Tokens::get();
-    let frame = egui::Frame::NONE.outer_margin(egui::Margin::same(t.space_12 as i8)).stroke(t.container_border(t.border));
+    let frame = egui::Frame::NONE
+        .outer_margin(egui::Margin::same(t.space_12 as i8))
+        .stroke(t.container_border(t.border));
     content_width(&column_widths(ui, columns, 0.0, false)) + frame.total_margin().sum().x
 }
 
@@ -336,19 +373,31 @@ fn column_widths(ui: &Ui, columns: &[Column<'_>], available: f32, fitted: bool) 
             } else if c.flexible || c.icon_only {
                 c.min_content_width.max(t.control_height)
             } else {
-                (header_column(ui, c.label) * dimension(c.width).min(64.0)).max(label_width(ui, c.label)).max(c.min_content_width)
+                (header_column(ui, c.label) * dimension(c.width).min(64.0))
+                    .max(label_width(ui, c.label))
+                    .max(c.min_content_width)
             }
             .min(t.form_card_width * 64.0)
         })
         .collect();
-    let fixed: f32 = columns.iter().zip(&widths).filter(|(c, _)| !c.shares()).map(|(_, w)| *w).sum();
+    let fixed: f32 = columns
+        .iter()
+        .zip(&widths)
+        .filter(|(c, _)| !c.shares())
+        .map(|(_, w)| *w)
+        .sum();
     let gaps = t.space_8 * (columns.len().saturating_sub(1) + 2) as f32 + t.space_4 * 2.0;
     let mut remaining = (available - fixed - gaps).max(0.0);
     let mut sharing: Vec<_> = columns.iter().map(|c| c.shares() && dimension(c.width) > 0.0).collect();
     // Freeze columns at their control minimum before sharing the remaining width. The bounded
     // passes also keep a hostile design with many columns from creating an unbounded loop.
     for _ in 0..columns.len().min(64) {
-        let weight: f32 = columns.iter().zip(&sharing).filter(|(_, share)| **share).map(|(c, _)| dimension(c.width).min(64.0)).sum();
+        let weight: f32 = columns
+            .iter()
+            .zip(&sharing)
+            .filter(|(_, share)| **share)
+            .map(|(c, _)| dimension(c.width).min(64.0))
+            .sum();
         if weight <= 0.0 {
             break;
         }
@@ -389,7 +438,11 @@ fn column_widths(ui: &Ui, columns: &[Column<'_>], available: f32, fitted: bool) 
     let mut rounded_edge = 0.0;
     for (index, width) in widths.iter_mut().enumerate() {
         edge += *width;
-        let mut next = if fitted { (edge * ppp).floor() / ppp } else { (edge * ppp).round() / ppp };
+        let mut next = if fitted {
+            (edge * ppp).floor() / ppp
+        } else {
+            (edge * ppp).round() / ppp
+        };
         if index == last && next + gaps > available && edge + gaps <= available + 0.01 {
             next = available - gaps;
         }
@@ -404,7 +457,8 @@ impl<'a> Table<'a> {
     /// table's one shared header. Aliases do not create additional widgets.
     pub(crate) fn header_aliases(&self, id: &str) {
         for (index, column) in self.columns.iter().enumerate() {
-            if let Some(rect) = solidcraft_ui_registry::rect_of(&format!("dialog:column:{}:{}", self.id, column.label)) {
+            if let Some(rect) = solidcraft_ui_registry::rect_of(&format!("dialog:column:{}:{}", self.id, column.label))
+            {
                 solidcraft_ui_registry::publish_rect(&format!("dialog:column:{id}:{}", column.label), rect);
             }
             if let Some(rect) = solidcraft_ui_registry::rect_of(&format!("dialog:column_divider:{}:{index}", self.id)) {
@@ -446,7 +500,10 @@ impl<'a> Table<'a> {
     /// reserved before the first row's content. Cell clips never affect this painter.
     fn finish_cells(&mut self, ui: &mut Ui) {
         let Some(state) = &mut self.cell_selection else { return };
-        self.cell_background.painter.set(self.cell_background.slot, egui::Shape::Vec(std::mem::take(&mut self.cell_background.shapes)));
+        self.cell_background.painter.set(
+            self.cell_background.slot,
+            egui::Shape::Vec(std::mem::take(&mut self.cell_background.shapes)),
+        );
         let selection = &mut state.selection;
         selection.clamp(self.rows, self.columns.len());
         if state.mode == SelectionMode::Cell
@@ -456,21 +513,36 @@ impl<'a> Table<'a> {
         }
         let modifiers = ui.input(|i| i.modifiers);
         for cell in &self.cells {
-            let response = ui.ctx().read_response(cell.response.id).unwrap_or_else(|| cell.response.clone());
+            let response = ui
+                .ctx()
+                .read_response(cell.response.id)
+                .unwrap_or_else(|| cell.response.clone());
             if response.clicked() || response.drag_started() {
-                selection.select((cell.row, cell.column), state.mode == SelectionMode::Range && modifiers.shift);
+                selection.select(
+                    (cell.row, cell.column),
+                    state.mode == SelectionMode::Range && modifiers.shift,
+                );
                 response.request_focus();
             }
         }
         if state.mode == SelectionMode::Range
-            && self.cells.iter().any(|c| c.response.dragged() || c.response.drag_stopped())
+            && self
+                .cells
+                .iter()
+                .any(|c| c.response.dragged() || c.response.drag_stopped())
             && let Some(pointer) = ui.input(|i| i.pointer.interact_pos())
-            && let Some(cell) = self.cells.iter().rev().find(|c| c.response.interact_rect.contains(pointer))
+            && let Some(cell) = self
+                .cells
+                .iter()
+                .rev()
+                .find(|c| c.response.interact_rect.contains(pointer))
         {
             selection.select((cell.row, cell.column), true);
         }
         let focused = self.cells.iter().any(|c| c.response.has_focus());
-        let bounds = self.cells.iter().fold(egui::Rect::NOTHING, |rect, cell| rect.union(cell.response.interact_rect));
+        let bounds = self.cells.iter().fold(egui::Rect::NOTHING, |rect, cell| {
+            rect.union(cell.response.interact_rect)
+        });
         let pointer_inside = ui.rect_contains_pointer(bounds);
         if ui.is_enabled() && (focused || (pointer_inside && !ui.ctx().egui_wants_keyboard_input())) {
             ui.input_mut(|input| {
@@ -478,13 +550,19 @@ impl<'a> Table<'a> {
                     selection.clear();
                 } else if self.rows > 0 && !self.columns.is_empty() {
                     let (row, column) = selection.focus.unwrap_or((0, 0));
-                    if state.mode == SelectionMode::Range && (modifiers.ctrl || modifiers.command) && input.consume_key(modifiers, egui::Key::A) {
+                    if state.mode == SelectionMode::Range
+                        && (modifiers.ctrl || modifiers.command)
+                        && input.consume_key(modifiers, egui::Key::A)
+                    {
                         selection.anchor = Some((0, 0));
                         selection.focus = Some((self.rows - 1, self.columns.len() - 1));
                     } else {
                         let moves = [
                             (egui::Key::ArrowLeft, (row, column.saturating_sub(1))),
-                            (egui::Key::ArrowRight, (row, column.saturating_add(1).min(self.columns.len() - 1))),
+                            (
+                                egui::Key::ArrowRight,
+                                (row, column.saturating_add(1).min(self.columns.len() - 1)),
+                            ),
                             (egui::Key::ArrowUp, (row.saturating_sub(1), column)),
                             (egui::Key::ArrowDown, (row.saturating_add(1).min(self.rows - 1), column)),
                             (egui::Key::Home, (row, 0)),
@@ -500,7 +578,8 @@ impl<'a> Table<'a> {
         let mut block = egui::Rect::NOTHING;
         for cell in &self.cells {
             let selected = selection.contains(cell.row, cell.column);
-            cell.response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Cell, ui.is_enabled(), selected, ""));
+            cell.response
+                .widget_info(|| egui::WidgetInfo::selected(egui::Role::Cell, ui.is_enabled(), selected, ""));
             ui.ctx().accesskit_node_builder(cell.response.id, |node| {
                 node.clear_toggled();
                 node.set_selected(selected);
@@ -509,14 +588,19 @@ impl<'a> Table<'a> {
                 block = block.union(cell.rect);
             }
         }
-        let count =
-            selection.range().map_or(0, |(rows, columns)| (rows.end() - rows.start() + 1).saturating_mul(columns.end() - columns.start() + 1));
+        let count = selection.range().map_or(0, |(rows, columns)| {
+            (rows.end() - rows.start() + 1).saturating_mul(columns.end() - columns.start() + 1)
+        });
         solidcraft_ui_registry::publish_count(&format!("dialog:table:{}:selection:cells", self.id), count as f64);
         let t = Tokens::get();
         if block.is_positive() {
             // The visual cell box includes padding around the content. The stroke stays
             // inside that box, leaving the text in place and clear of the focus ring.
-            let pad = if self.is_compact() { vec2(t.space_4, t.space_2) } else { vec2(t.space_4, t.space_4) };
+            let pad = if self.is_compact() {
+                vec2(t.space_4, t.space_2)
+            } else {
+                vec2(t.space_4, t.space_4)
+            };
             block = block.expand2(pad);
             let ppp = ui.ctx().pixels_per_point().max(0.5);
             block.min = (block.min.to_vec2() * ppp).round().to_pos2() / ppp;
@@ -548,14 +632,29 @@ impl<'a> Table<'a> {
     fn frozen_right_count(&self) -> usize {
         let leading = self.frozen_count();
         let available = self.columns.len().saturating_sub(leading);
-        let trailing = self.columns.iter().rev().take(available).take_while(|c| c.frozen_right).count();
+        let trailing = self
+            .columns
+            .iter()
+            .rev()
+            .take(available)
+            .take_while(|c| c.frozen_right)
+            .count();
         if trailing == 0 {
             return 0;
         }
         let t = Tokens::get();
-        let leading_w = if leading > 0 { self.widths[..leading].iter().sum::<f32>() + t.space_8 * leading as f32 } else { 0.0 };
-        let trailing_w = self.widths[self.columns.len() - trailing..].iter().sum::<f32>() + t.space_8 * (trailing + 1) as f32;
-        if leading_w + trailing_w > self.view_width * 0.75 { 0 } else { trailing }
+        let leading_w = if leading > 0 {
+            self.widths[..leading].iter().sum::<f32>() + t.space_8 * leading as f32
+        } else {
+            0.0
+        };
+        let trailing_w =
+            self.widths[self.columns.len() - trailing..].iter().sum::<f32>() + t.space_8 * (trailing + 1) as f32;
+        if leading_w + trailing_w > self.view_width * 0.75 {
+            0
+        } else {
+            trailing
+        }
     }
 
     /// Shift and vertical divider X for trailing frozen columns, when active.
@@ -571,8 +670,10 @@ impl<'a> Table<'a> {
         let content_left = first_left - t.space_12;
         let content_right = content_left + self.width();
         let visible_right = (content_left + self.scroll_x + self.view_width).min(content_right);
-        let trailing_w = self.widths[first_trailing..].iter().sum::<f32>() + t.space_8 * trailing.saturating_sub(1) as f32;
-        let natural_left = first_left + self.widths[..first_trailing].iter().sum::<f32>() + t.space_8 * first_trailing as f32;
+        let trailing_w =
+            self.widths[first_trailing..].iter().sum::<f32>() + t.space_8 * trailing.saturating_sub(1) as f32;
+        let natural_left =
+            first_left + self.widths[..first_trailing].iter().sum::<f32>() + t.space_8 * first_trailing as f32;
         let pinned_left = visible_right - t.space_8 - trailing_w;
         let shift_x = pinned_left - natural_left;
         let divider_x = pinned_left - t.space_8;
@@ -588,18 +689,37 @@ impl<'a> Table<'a> {
         if let Some((first_trailing, shift_x, _)) = right_rail
             && index >= first_trailing
         {
-            return PlacedCell { rect: cell.translate(vec2(shift_x, 0.0)), clip_left: None, clip_right: None };
+            return PlacedCell {
+                rect: cell.translate(vec2(shift_x, 0.0)),
+                clip_left: None,
+                clip_right: None,
+            };
         }
         let clip_right = right_rail.map(|(_, _, divider_x)| divider_x);
         if leading > 0 && self.scroll_x > 0.0 {
             if index < leading {
-                return PlacedCell { rect: cell.translate(vec2(self.scroll_x, 0.0)), clip_left: None, clip_right };
+                return PlacedCell {
+                    rect: cell.translate(vec2(self.scroll_x, 0.0)),
+                    clip_left: None,
+                    clip_right,
+                };
             }
             let gap = Tokens::get().space_8;
-            let frozen_right = first_left + self.widths.iter().take(leading).sum::<f32>() + gap * leading.saturating_sub(1) as f32 + self.scroll_x;
-            return PlacedCell { rect: cell, clip_left: Some(frozen_right + gap * 0.5), clip_right };
+            let frozen_right = first_left
+                + self.widths.iter().take(leading).sum::<f32>()
+                + gap * leading.saturating_sub(1) as f32
+                + self.scroll_x;
+            return PlacedCell {
+                rect: cell,
+                clip_left: Some(frozen_right + gap * 0.5),
+                clip_right,
+            };
         }
-        PlacedCell { rect: cell, clip_left: None, clip_right }
+        PlacedCell {
+            rect: cell,
+            clip_left: None,
+            clip_right,
+        }
     }
 
     fn paint_frozen_right_divider(&self, ui: &Ui, first_left: f32, y_range: egui::Rangef) {
@@ -672,7 +792,8 @@ impl<'a> Table<'a> {
             left = at.right() + t.space_8;
         }
         self.paint_frozen_right_divider(ui, first_left, rect.y_range());
-        ui.painter().hline(rect.x_range(), rect.bottom(), super::CardSurface(t).rule_stroke());
+        ui.painter()
+            .hline(rect.x_range(), rect.bottom(), super::CardSurface(t).rule_stroke());
         if let Some(key) = resize {
             for (index, x) in dividers {
                 self.column_divider(ui, key, index, x, rect);
@@ -686,12 +807,20 @@ impl<'a> Table<'a> {
         let t = Tokens::get();
         let grip = egui::Rect::from_x_y_ranges(x - t.space_4..=x + t.space_4, row.y_range());
         let response = ui
-            .interact(grip, ui.make_persistent_id((&self.id, "column_divider", index)), egui::Sense::click_and_drag())
+            .interact(
+                grip,
+                ui.make_persistent_id((&self.id, "column_divider", index)),
+                egui::Sense::click_and_drag(),
+            )
             .on_hover_cursor(egui::CursorIcon::ResizeColumn);
         solidcraft_ui_registry::publish_target(&format!("dialog:column_divider:{}:{index}", self.id), grip);
         if response.hovered() || response.dragged() {
             let inset = row.height() * 0.25;
-            ui.painter().vline(x, row.top() + inset..=row.bottom() - inset, t.control_border_stroke(t.control_border));
+            ui.painter().vline(
+                x,
+                row.top() + inset..=row.bottom() - inset,
+                t.control_border_stroke(t.control_border),
+            );
         }
         let current = self.widths.get(index).copied().unwrap_or(0.0);
         let chosen = if response.double_clicked() {
@@ -732,7 +861,11 @@ impl<'a> Table<'a> {
         self.previous_row = None;
         self.group_has_rows |= count > 0;
         let t = Tokens::get();
-        let group_height = if self.is_compact() { (row_height() - t.space_6).max(t.space_16 + t.space_4) } else { row_height() - t.space_2 };
+        let group_height = if self.is_compact() {
+            (row_height() - t.space_6).max(t.space_16 + t.space_4)
+        } else {
+            row_height() - t.space_2
+        };
         let (rect, _) = ui.allocate_exact_size(vec2(self.width(), group_height), egui::Sense::hover());
         let mut response = ui.interact(rect, ui.scope_id().with((&self.id, "group", key)), egui::Sense::click());
         if response.clicked() {
@@ -746,14 +879,17 @@ impl<'a> Table<'a> {
         self.rule(ui, rect.translate(vec2(0.0, rect.height())));
         self.has_groups = true;
 
-        let icon = egui::Rect::from_center_size(rect.left_center() + vec2(t.space_12, 0.0), vec2(t.space_12, t.space_12));
+        let icon =
+            egui::Rect::from_center_size(rect.left_center() + vec2(t.space_12, 0.0), vec2(t.space_12, t.space_12));
         super::disclosure(ui.painter(), icon.center(), *open, t.form_dim);
         let mut format = egui::TextFormat::simple(crate::type_face::bold(t.font_small), t.form_dim);
         format.extra_letter_spacing = t.font_small * t.font_section_tracking;
         let text = label.to_uppercase();
         let mut job = egui::text::LayoutJob::single_section(text, format);
         let count = count.to_string();
-        let count_galley = ui.painter().layout_no_wrap(count, egui::FontId::proportional(t.font_panel), t.form_dim);
+        let count_galley = ui
+            .painter()
+            .layout_no_wrap(count, egui::FontId::proportional(t.font_panel), t.form_dim);
         let count_width = count_galley.size().x + t.space_12;
         let left = icon.right() + t.space_6;
         job.wrap.max_width = (rect.right() - t.space_8 - count_width - t.space_8 - left).max(0.0);
@@ -761,15 +897,28 @@ impl<'a> Table<'a> {
         let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
         let label_width = galley.size().x;
         let painter = ui.painter().with_clip_rect(ui.clip_rect().intersect(rect));
-        painter.galley(egui::pos2(left, rect.center().y - galley.size().y * 0.5), galley, t.form_dim);
-        let pill = egui::Rect::from_min_size(egui::pos2(left + label_width + t.space_8, rect.center().y - t.space_8), vec2(count_width, t.space_16));
+        painter.galley(
+            egui::pos2(left, rect.center().y - galley.size().y * 0.5),
+            galley,
+            t.form_dim,
+        );
+        let pill = egui::Rect::from_min_size(
+            egui::pos2(left + label_width + t.space_8, rect.center().y - t.space_8),
+            vec2(count_width, t.space_16),
+        );
         painter.rect_filled(pill, (t.space_16 * 0.5).round() as u8, t.selected_bg);
-        painter.galley(crate::text::centred_in(&painter, &count_galley, pill.center()), count_galley, t.form_dim);
+        painter.galley(
+            crate::text::centred_in(&painter, &count_galley, pill.center()),
+            count_galley,
+            t.form_dim,
+        );
         if response.has_focus() {
             painter.add(super::CardSurface(t).focus(rect.shrink2(vec2(t.space_4, t.space_2 * 0.5)), t.radius_md));
         }
-        response.widget_info(|| egui::WidgetInfo::selected(egui::Role::DisclosureTriangle, ui.is_enabled(), *open, label));
-        ui.ctx().accesskit_node_builder(response.id, |node| node.set_expanded(*open));
+        response
+            .widget_info(|| egui::WidgetInfo::selected(egui::Role::DisclosureTriangle, ui.is_enabled(), *open, label));
+        ui.ctx()
+            .accesskit_node_builder(response.id, |node| node.set_expanded(*open));
         let id = format!("dialog:table:{}:group:{key}", self.id);
         solidcraft_ui_registry::publish_rect(&id, rect);
         solidcraft_ui_registry::publish_handle(&id, rect.center());
@@ -786,9 +935,11 @@ impl<'a> Table<'a> {
 
     fn rule(&mut self, ui: &Ui, row: egui::Rect) {
         if self.cell_selection.is_some() {
-            self.cell_rules.push((ui.painter().clone(), ui.painter().add(egui::Shape::Noop), row));
+            self.cell_rules
+                .push((ui.painter().clone(), ui.painter().add(egui::Shape::Noop), row));
         } else {
-            ui.painter().add(super::CardSurface(Tokens::get()).rule(row, egui::Rect::NOTHING));
+            ui.painter()
+                .add(super::CardSurface(Tokens::get()).rule(row, egui::Rect::NOTHING));
         }
     }
 
@@ -804,7 +955,10 @@ impl<'a> Table<'a> {
             }
             // The same silhouette clipped to a strip keeps the block's rounded outer edge.
             let bar = egui::Rect::from_min_max(rect.min, egui::pos2(rect.left() + t.space_3, rect.bottom()));
-            selection.painter.with_clip_rect(bar).set(selection.bar_slot, egui::Shape::rect_filled(rect, t.radius_md, t.form_primary));
+            selection.painter.with_clip_rect(bar).set(
+                selection.bar_slot,
+                egui::Shape::rect_filled(rect, t.radius_md, t.form_primary),
+            );
         }
     }
 
@@ -820,7 +974,14 @@ impl<'a> Table<'a> {
     }
 
     /// Keep off-screen rows' space without building their cells. Force active drafts to stay live.
-    pub fn row_visible(&mut self, ui: &mut Ui, key: &str, selected: bool, force: bool, add: impl FnOnce(&mut TableRow<'_>)) -> Response {
+    pub fn row_visible(
+        &mut self,
+        ui: &mut Ui,
+        key: &str,
+        selected: bool,
+        force: bool,
+        add: impl FnOnce(&mut TableRow<'_>),
+    ) -> Response {
         let response = self.row_content(ui, key, selected, force, add);
         self.rows = self.rows.saturating_add(1);
         response
@@ -854,31 +1015,57 @@ impl<'a> Table<'a> {
         if self.is_empty() && !self.empty_shown {
             self.show_empty(ui);
         }
-        let prompt_height = if self.is_compact() { (row_height() - t.space_6).max(t.font_label + t.space_8) } else { row_height() - t.space_4 };
+        let prompt_height = if self.is_compact() {
+            (row_height() - t.space_6).max(t.font_label + t.space_8)
+        } else {
+            row_height() - t.space_4
+        };
         let size = vec2(self.width(), prompt_height);
         let (rect, response) = if self.frozen_count() == 0 {
             ui.allocate_exact_size(size, egui::Sense::click())
         } else {
             // With frozen columns the button stays in view as the table scrolls sideways.
             let (full, _) = ui.allocate_exact_size(size, egui::Sense::hover());
-            let shown =
-                egui::Rect::from_min_size(full.min + vec2(self.scroll_x, 0.0), vec2(full.width().min(self.view_width).max(0.0), full.height()));
-            (shown, ui.interact(shown, ui.make_persistent_id((&self.id, "add_prompt")), egui::Sense::click()))
+            let shown = egui::Rect::from_min_size(
+                full.min + vec2(self.scroll_x, 0.0),
+                vec2(full.width().min(self.view_width).max(0.0), full.height()),
+            );
+            (
+                shown,
+                ui.interact(
+                    shown,
+                    ui.make_persistent_id((&self.id, "add_prompt")),
+                    egui::Sense::click(),
+                ),
+            )
         };
         paint_icon_button(ui, rect, &response, solidcraft_ui_text::tr_label(label), false);
-        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), solidcraft_ui_text::tr_label(label)));
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), solidcraft_ui_text::tr_label(label))
+        });
         solidcraft_ui_registry::publish_handle(&format!("dialog:table:{}:add", self.id), rect.center());
         solidcraft_ui_registry::publish_rect(&format!("dialog:table:{}:add", self.id), rect);
-        response.on_hover_cursor(egui::CursorIcon::PointingHand).backing_on_hover_text(solidcraft_ui_text::tr_label(tooltip))
+        response
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .backing_on_hover_text(solidcraft_ui_text::tr_label(tooltip))
     }
 
-    fn row_content(&mut self, ui: &mut Ui, key: &str, selected: bool, force: bool, add: impl FnOnce(&mut TableRow<'_>)) -> Response {
+    fn row_content(
+        &mut self,
+        ui: &mut Ui,
+        key: &str,
+        selected: bool,
+        force: bool,
+        add: impl FnOnce(&mut TableRow<'_>),
+    ) -> Response {
         let t = Tokens::get();
         let (allocation, _) = ui.allocate_exact_size(vec2(self.width(), self.row_height()), egui::Sense::hover());
         let rect = allocation.shrink2(vec2(t.space_4, 0.0));
         let response = ui.interact(rect, ui.scope_id().with((&self.id, key)), egui::Sense::click());
         let hovered = ui.is_enabled() && ui.rect_contains_pointer(rect);
-        let adjacent = self.previous_row.is_some_and(|(previous, _)| (previous.bottom() - rect.top()).abs() <= egui::emath::GUI_ROUNDING);
+        let adjacent = self
+            .previous_row
+            .is_some_and(|(previous, _)| (previous.bottom() - rect.top()).abs() <= egui::emath::GUI_ROUNDING);
         if !selected || !adjacent {
             self.finish_selection();
         }
@@ -931,14 +1118,28 @@ impl<'a> Table<'a> {
             for (column, placed) in placed.iter().enumerate() {
                 let shown = placed.clip(placed.rect);
                 let target = shown.intersect(ui.clip_rect());
-                let response = ui.interact(target, ui.scope_id().with((&self.id, "cell", self.rows, column)), egui::Sense::click_and_drag());
+                let response = ui.interact(
+                    target,
+                    ui.scope_id().with((&self.id, "cell", self.rows, column)),
+                    egui::Sense::click_and_drag(),
+                );
                 ui.memory_mut(|memory| {
                     memory.set_focus_lock_filter(
                         response.id,
-                        egui::EventFilter { horizontal_arrows: true, vertical_arrows: true, escape: true, ..Default::default() },
+                        egui::EventFilter {
+                            horizontal_arrows: true,
+                            vertical_arrows: true,
+                            escape: true,
+                            ..Default::default()
+                        },
                     )
                 });
-                self.cells.push(CellRecord { row: self.rows, column, rect: shown, response });
+                self.cells.push(CellRecord {
+                    row: self.rows,
+                    column,
+                    rect: shown,
+                    response,
+                });
             }
         }
         if !force && !ui.is_rect_visible(rect) {
@@ -1016,7 +1217,11 @@ impl TableRow<'_> {
         let width = self.widths.get(self.column).copied().unwrap_or(0.0);
         let label = self.columns.get(self.column).map_or("", |c| c.label);
         let at = egui::Rect::from_min_size(egui::pos2(self.left, self.rect.top()), vec2(width, self.rect.height()));
-        let placed = self.placed.get(self.column).copied().unwrap_or(PlacedCell { rect: at, clip_left: None, clip_right: None });
+        let placed = self.placed.get(self.column).copied().unwrap_or(PlacedCell {
+            rect: at,
+            clip_left: None,
+            clip_right: None,
+        });
         solidcraft_ui_registry::publish_rect(&format!("{}:cell:{label}", self.id), placed.rect);
         self.column += 1;
         self.left += width + Tokens::get().space_8;
@@ -1042,11 +1247,16 @@ impl TableRow<'_> {
                     let focus = solidcraft_theme::TabAccent::number_focus_color(ui);
                     let t = Tokens::get();
                     let visuals = ui.visuals_mut();
-                    visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, t.control_border.lerp_to_gamma(t.form_dim, 0.35));
+                    visuals.widgets.hovered.bg_stroke =
+                        egui::Stroke::new(1.0, t.control_border.lerp_to_gamma(t.form_dim, 0.35));
                     visuals.widgets.active.bg_stroke = egui::Stroke::new(1.5, focus);
                     visuals.widgets.open.bg_stroke = egui::Stroke::new(1.5, focus);
-                    for state in [&mut visuals.widgets.inactive, &mut visuals.widgets.hovered, &mut visuals.widgets.active, &mut visuals.widgets.open]
-                    {
+                    for state in [
+                        &mut visuals.widgets.inactive,
+                        &mut visuals.widgets.hovered,
+                        &mut visuals.widgets.active,
+                        &mut visuals.widgets.open,
+                    ] {
                         state.corner_radius = t.control_radius.into();
                         state.expansion = 0.0;
                     }
@@ -1065,9 +1275,13 @@ impl TableRow<'_> {
 /// Clipped row name beside compact actions. Tokens: control_height and scope font/spacing.
 pub fn label_actions(ui: &mut Ui, text: &str, add: impl FnOnce(&mut Ui)) {
     let width = dimension(ui.available_width());
-    ui.allocate_ui_with_layout(vec2(width * LABEL_ACTIONS_SHARE, cell_control_height(ui)), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-        super::text(ui, text, super::Text::Cell);
-    });
+    ui.allocate_ui_with_layout(
+        vec2(width * LABEL_ACTIONS_SHARE, cell_control_height(ui)),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            super::text(ui, text, super::Text::Cell);
+        },
+    );
     add(ui);
 }
 
@@ -1076,8 +1290,12 @@ pub fn label_actions(ui: &mut Ui, text: &str, add: impl FnOnce(&mut Ui)) {
 pub fn header_label(ui: &mut Ui, label: &str) {
     let t = Tokens::get();
     ui.add(
-        egui::Label::new(egui::RichText::new(solidcraft_ui_text::tr_label(label)).font(crate::type_face::semibold(t.font_small)).color(t.form_dim))
-            .truncate(),
+        egui::Label::new(
+            egui::RichText::new(solidcraft_ui_text::tr_label(label))
+                .font(crate::type_face::semibold(t.font_small))
+                .color(t.form_dim),
+        )
+        .truncate(),
     )
     .backing_on_hover_text(solidcraft_ui_text::tr_label(label));
 }
@@ -1129,7 +1347,11 @@ pub fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
             let (m_value, n_value) = (m.trim_start_matches('0'), n.trim_start_matches('0'));
             // Compare the values by length then digits, so no run can overflow an integer;
             // "01" sorts after "1".
-            m_value.len().cmp(&n_value.len()).then_with(|| m_value.cmp(n_value)).then_with(|| m.len().cmp(&n.len()))
+            m_value
+                .len()
+                .cmp(&n_value.len())
+                .then_with(|| m_value.cmp(n_value))
+                .then_with(|| m.len().cmp(&n.len()))
         } else {
             x.next();
             y.next();
@@ -1154,11 +1376,24 @@ pub fn sort_header(ui: &mut Ui, label: &str, sort: &mut Sort) -> Response {
     }
     let text = solidcraft_ui_text::tr_label(label);
     let font = crate::type_face::semibold(t.font_small);
-    let width = ui.painter().layout_no_wrap(text.to_owned(), font.clone(), t.form_dim).size().x.ceil();
-    let text_rect = egui::Rect::from_min_max(rect.min, egui::pos2((rect.left() + width).min(rect.right() - t.space_14 - t.space_4), rect.bottom()));
+    let width = ui
+        .painter()
+        .layout_no_wrap(text.to_owned(), font.clone(), t.form_dim)
+        .size()
+        .x
+        .ceil();
+    let text_rect = egui::Rect::from_min_max(
+        rect.min,
+        egui::pos2(
+            (rect.left() + width).min(rect.right() - t.space_14 - t.space_4),
+            rect.bottom(),
+        ),
+    );
     super::text::paint_text(ui, text_rect, text, font, t.form_dim, false);
-    let icon =
-        egui::Rect::from_center_size(egui::pos2(text_rect.right() + t.space_4 + t.space_14 * 0.5, rect.center().y), vec2(t.space_14, t.space_14));
+    let icon = egui::Rect::from_center_size(
+        egui::pos2(text_rect.right() + t.space_4 + t.space_14 * 0.5, rect.center().y),
+        vec2(t.space_14, t.space_14),
+    );
     if response.hovered() {
         match *sort {
             Sort::Ascending => crate::icons::paint_ink_flipped(ui.painter(), icon, "chevron", t.form_primary),
@@ -1175,7 +1410,9 @@ pub fn sort_header(ui: &mut Ui, label: &str, sort: &mut Sort) -> Response {
         Sort::Descending => "Back to the original order",
     };
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), text));
-    response.on_hover_cursor(egui::CursorIcon::PointingHand).backing_on_hover_text(solidcraft_ui_text::tr_label(tip))
+    response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .backing_on_hover_text(solidcraft_ui_text::tr_label(tip))
 }
 
 /// Column removal appears inside the hovered header only. Keeps the former × button handle.
@@ -1186,8 +1423,14 @@ pub fn removable_header(ui: &mut Ui, label: &str) -> bool {
     if hovered {
         ui.painter().rect_filled(rect, t.control_radius, t.hover);
     }
-    let button = egui::Rect::from_center_size(egui::pos2(rect.right() - t.space_10, rect.center().y), vec2(t.space_10 * 2.0, t.space_10 * 2.0));
-    let text_rect = egui::Rect::from_min_max(rect.min, egui::pos2(if hovered { button.left() } else { rect.right() }, rect.bottom()));
+    let button = egui::Rect::from_center_size(
+        egui::pos2(rect.right() - t.space_10, rect.center().y),
+        vec2(t.space_10 * 2.0, t.space_10 * 2.0),
+    );
+    let text_rect = egui::Rect::from_min_max(
+        rect.min,
+        egui::pos2(if hovered { button.left() } else { rect.right() }, rect.bottom()),
+    );
     ui.scope_builder(egui::UiBuilder::new().max_rect(text_rect), |ui| header_label(ui, label));
     if !hovered {
         return false;
@@ -1204,9 +1447,12 @@ pub fn bin_button(ui: &mut Ui, tooltip: &str) -> Response {
     let size = cell_control_height(ui);
     let (rect, _) = ui.allocate_exact_size(vec2(size, size), egui::Sense::hover());
     let response = super::actions::icon_button_colored(ui, rect, "delete", tooltip, Some(t.form_error));
-    for (row, label) in
-        [("Actions", "Delete"), ("Actions", "×"), (super::layout::label(ui), solidcraft_ui_text::tr_label("Delete")), (super::layout::label(ui), "×")]
-    {
+    for (row, label) in [
+        ("Actions", "Delete"),
+        ("Actions", "×"),
+        (super::layout::label(ui), solidcraft_ui_text::tr_label("Delete")),
+        (super::layout::label(ui), "×"),
+    ] {
         let key = format!("dialog:button:{row}:{label}");
         solidcraft_ui_registry::publish_handle(&key, rect.center());
         solidcraft_ui_registry::publish_rect(&key, rect);
@@ -1219,15 +1465,35 @@ pub fn bin_button(ui: &mut Ui, tooltip: &str) -> Response {
 fn paint_icon_button(ui: &Ui, rect: egui::Rect, response: &Response, label: &str, centred: bool) {
     let t = Tokens::get();
     let (fill, ink, stroke) = super::actions::normal_button_look(ui, response);
-    ui.painter().rect(rect, t.control_radius, fill, stroke, egui::StrokeKind::Inside);
+    ui.painter()
+        .rect(rect, t.control_radius, fill, stroke, egui::StrokeKind::Inside);
     t.button_bevel(ui, response, false);
     let font = egui::FontId::proportional(t.font_label);
-    let text_width = ui.painter().layout_no_wrap(label.to_owned(), font.clone(), ink).size().x.ceil();
+    let text_width = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font.clone(), ink)
+        .size()
+        .x
+        .ceil();
     let content = t.space_14 + t.space_6 + text_width;
-    let left = if centred { rect.center().x - content / 2.0 } else { rect.left() + t.space_16 };
-    let icon = egui::Rect::from_center_size(egui::pos2(left + t.space_14 / 2.0, rect.center().y), vec2(t.space_14, t.space_14));
+    let left = if centred {
+        rect.center().x - content / 2.0
+    } else {
+        rect.left() + t.space_16
+    };
+    let icon = egui::Rect::from_center_size(
+        egui::pos2(left + t.space_14 / 2.0, rect.center().y),
+        vec2(t.space_14, t.space_14),
+    );
     crate::icons::paint_ink(ui.painter(), icon, "plus", ink);
-    super::text::paint_text(ui, egui::Rect::from_min_max(egui::pos2(icon.right() + t.space_6, rect.top()), rect.max), label, font, ink, false);
+    super::text::paint_text(
+        ui,
+        egui::Rect::from_min_max(egui::pos2(icon.right() + t.space_6, rect.top()), rect.max),
+        label,
+        font,
+        ink,
+        false,
+    );
 }
 
 /// Icon-only "+" button for a table header cell (for example adding a configuration column in the
@@ -1242,7 +1508,14 @@ pub fn plus_button(ui: &mut Ui, label: &str) -> Response {
     response
 }
 
-fn add_menu_button<R>(ui: &mut Ui, label: &str, sibling_label: &str, tooltip: &str, handle: &str, add: impl FnOnce(&mut Ui) -> R) -> Option<R> {
+fn add_menu_button<R>(
+    ui: &mut Ui,
+    label: &str,
+    sibling_label: &str,
+    tooltip: &str,
+    handle: &str,
+    add: impl FnOnce(&mut Ui) -> R,
+) -> Option<R> {
     let t = Tokens::get();
     let shown = solidcraft_ui_text::tr_label(label);
     let sibling = solidcraft_ui_text::tr_label(sibling_label);
@@ -1252,16 +1525,25 @@ fn add_menu_button<R>(ui: &mut Ui, label: &str, sibling_label: &str, tooltip: &s
         .layout_no_wrap(shown.to_owned(), font.clone(), t.form_ink)
         .size()
         .x
-        .max(ui.painter().layout_no_wrap(sibling.to_owned(), font, t.form_ink).size().x)
+        .max(
+            ui.painter()
+                .layout_no_wrap(sibling.to_owned(), font, t.form_ink)
+                .size()
+                .x,
+        )
         .ceil();
     let width = text_w + t.space_16 * 2.0 + t.space_14 + t.space_6;
     let (rect, response) = ui.allocate_exact_size(vec2(width, t.control_height), egui::Sense::click());
     paint_icon_button(ui, rect, &response, shown, true);
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), shown));
-    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand).backing_on_hover_text(solidcraft_ui_text::tr_label(tooltip));
+    let response = response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .backing_on_hover_text(solidcraft_ui_text::tr_label(tooltip));
     solidcraft_ui_registry::publish_handle(handle, rect.center());
     solidcraft_ui_registry::publish_rect(handle, rect);
-    let popup = Container::new(ui.ctx(), Surface::Popup).menu(&response).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+    let popup = Container::new(ui.ctx(), Surface::Popup)
+        .menu(&response)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
     let open = popup.is_open();
     let result = popup.show(|ui| super::scope(ui, add)).map(|r| r.inner);
     if open {
@@ -1288,8 +1570,21 @@ pub fn active_pill(ui: &mut Ui) {
     let label = solidcraft_ui_text::tr_label("Active");
     let width = label_width(ui, label) + t.space_16;
     let (rect, response) = ui.allocate_exact_size(vec2(width, t.font_small + t.space_6), egui::Sense::hover());
-    ui.painter().rect(rect, t.radius_xl, t.control_fill, t.control_border_stroke(t.control_border), egui::StrokeKind::Inside);
-    super::text::paint_text(ui, rect.shrink2(vec2(t.space_8, 0.0)), label, crate::type_face::semibold(t.font_small), t.form_primary, false);
+    ui.painter().rect(
+        rect,
+        t.radius_xl,
+        t.control_fill,
+        t.control_border_stroke(t.control_border),
+        egui::StrokeKind::Inside,
+    );
+    super::text::paint_text(
+        ui,
+        rect.shrink2(vec2(t.space_8, 0.0)),
+        label,
+        crate::type_face::semibold(t.font_small),
+        t.form_primary,
+        false,
+    );
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), label));
     solidcraft_ui_registry::publish_handle(&format!("dialog:inline:{label}"), rect.center());
     solidcraft_ui_registry::publish_rect(&format!("dialog:inline:{label}"), rect);

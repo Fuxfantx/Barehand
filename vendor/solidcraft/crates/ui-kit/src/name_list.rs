@@ -35,7 +35,13 @@ pub fn name_list(ui: &mut Ui, id: &str, columns: &[&str], empty: &str, add: impl
         })
         .collect();
     let mut widest = vec![0.0; columns.len()];
-    table_custom(ui, id, &grid, empty, |ui, table| add(&mut NameList { ui, table, widest: &mut widest }));
+    table_custom(ui, id, &grid, empty, |ui, table| {
+        add(&mut NameList {
+            ui,
+            table,
+            widest: &mut widest,
+        })
+    });
     let settled = widest.len() == measured.len() && widest.iter().zip(&measured).all(|(a, b)| (a - b).abs() <= 0.5);
     if !settled {
         ui.data_mut(|d| d.insert_temp(key, widest));
@@ -54,7 +60,8 @@ impl NameList<'_, '_> {
     /// One row; `key` (the name, say) identifies it for automation. Cells go left to right.
     pub fn row(&mut self, key: &str, add: impl FnOnce(&mut NameRow<'_, '_>)) -> Response {
         let widest = &mut *self.widest;
-        self.table.row(self.ui, key, false, |row| add(&mut NameRow { row, widest, column: 0 }))
+        self.table
+            .row(self.ui, key, false, |row| add(&mut NameRow { row, widest, column: 0 }))
     }
 }
 
@@ -84,11 +91,16 @@ impl NameRow<'_, '_> {
             // Lay the content out at its own width (no eliding, wrapping or shrinking to the
             // current column), so the measurement can grow the column; the cell still clips.
             let rect = egui::Rect::from_min_size(ui.max_rect().min, vec2(MEASURE_WIDTH, ui.max_rect().height()));
-            let inner = ui.scope_builder(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
-                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-                let result = add(ui);
-                (result, ui.min_rect().width())
-            });
+            let inner = ui.scope_builder(
+                egui::UiBuilder::new()
+                    .max_rect(rect)
+                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                |ui| {
+                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                    let result = add(ui);
+                    (result, ui.min_rect().width())
+                },
+            );
             let (result, used) = inner.inner;
             if let Some(width) = widest.get_mut(column) {
                 *width = width.max(dimension(used).min(MEASURE_WIDTH).ceil());
@@ -103,8 +115,12 @@ impl NameRow<'_, '_> {
 fn name_text(ui: &mut Ui, name: &str) -> Response {
     let t = Tokens::get();
     let font = egui::FontId::proportional(t.font_label);
-    let (rect, response) = ui.allocate_exact_size(vec2(dimension(ui.available_width()), super::row_height()), egui::Sense::hover());
-    let mut job = egui::text::LayoutJob::single_section(name.to_owned(), egui::TextFormat::simple(font.clone(), t.form_ink));
+    let (rect, response) = ui.allocate_exact_size(
+        vec2(dimension(ui.available_width()), super::row_height()),
+        egui::Sense::hover(),
+    );
+    let mut job =
+        egui::text::LayoutJob::single_section(name.to_owned(), egui::TextFormat::simple(font.clone(), t.form_ink));
     job.wrap.max_width = rect.width();
     job.wrap.max_rows = 1;
     let cut = ui.fonts_mut(|fonts| fonts.layout_job(job)).elided;
@@ -113,5 +129,9 @@ fn name_text(ui: &mut Ui, name: &str) -> Response {
     let id = format!("dialog:name:{name}");
     solidcraft_ui_registry::publish_rect(&id, rect);
     solidcraft_ui_registry::publish_count(&format!("{id}:cut"), f64::from(u8::from(cut)));
-    if cut { response.backing_on_hover_text(name) } else { response }
+    if cut {
+        response.backing_on_hover_text(name)
+    } else {
+        response
+    }
 }

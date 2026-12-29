@@ -98,7 +98,10 @@ mod tests {
     use super::*;
 
     fn rows(cells: &[&[&str]]) -> Vec<Vec<String>> {
-        cells.iter().map(|row| row.iter().map(|c| c.to_string()).collect()).collect()
+        cells
+            .iter()
+            .map(|row| row.iter().map(|c| c.to_string()).collect())
+            .collect()
     }
 
     #[test]
@@ -135,7 +138,14 @@ mod tests {
 
     #[test]
     fn hostile_clipboards_never_panic_and_stay_bounded() {
-        for text in ["", "\"", "\"\"\"", "\t\t\r\n\r", "\"open\tcell\nnever closed", "\u{0}\u{FEFF}\t\u{10FFFF}"] {
+        for text in [
+            "",
+            "\"",
+            "\"\"\"",
+            "\t\t\r\n\r",
+            "\"open\tcell\nnever closed",
+            "\u{0}\u{FEFF}\t\u{10FFFF}",
+        ] {
             let _ = read_tsv(text);
         }
         let huge = "x\t".repeat(MAX_PASTE_CELLS * 2);

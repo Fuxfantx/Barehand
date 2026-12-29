@@ -1736,7 +1736,9 @@ pub(super) fn draw(app: &mut App, ui: &mut Ui, rect: Rect, tabs_right: f32, laye
                     Err(error) => app.notify(format!("Could not open {}: {error}", path.display()), 5.0, None),
                 }
             }
-            FileAction::Reveal(path) => app.start_reveal(&ctx, move || Ok(path)),
+            FileAction::Reveal(path) => {
+                app.start_shell_action(&ctx, barehand_platform::system::reveal_path, move || Ok(path))
+            }
             FileAction::OpenBrowser(url) => {
                 if let Err(error) = barehand_platform::system::open_url(&url) {
                     app.notify(
@@ -1754,9 +1756,7 @@ pub(super) fn draw(app: &mut App, ui: &mut Ui, rect: Rect, tabs_right: f32, laye
                 }
             }
             FileAction::OpenDefault(path) => {
-                if let Err(error) = barehand_platform::system::open_path(&path) {
-                    app.notify(format!("Could not open {}: {error}", path.display()), 5.0, None);
-                }
+                app.start_shell_action(&ctx, barehand_platform::system::open_path, move || Ok(path))
             }
             FileAction::SaveCopy(path) => match app.workbench.start_save_copy(&ctx, &path) {
                 Ok(true) => app.notify(

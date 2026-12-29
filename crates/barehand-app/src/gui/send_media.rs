@@ -72,6 +72,13 @@ pub(super) struct SendPrepared {
 }
 
 impl SendPrepared {
+    pub fn new_user(&mut self, text: String) -> barehand_agent::Start {
+        barehand_agent::Start::NewUser {
+            text,
+            images: std::mem::take(&mut self.images),
+        }
+    }
+
     pub fn publish(&mut self) -> Result<bool, String> {
         let Some(stage) = self.writes.stage.take() else {
             return Ok(false);

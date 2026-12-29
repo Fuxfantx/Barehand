@@ -318,7 +318,12 @@ struct Editor {
 
 impl Editor {
     fn new(id: NodeId, text: &str) -> Self {
-        Editor { id, text: text.to_owned(), focused: false, error: None }
+        Editor {
+            id,
+            text: text.to_owned(),
+            focused: false,
+            error: None,
+        }
     }
 }
 
@@ -377,7 +382,10 @@ impl BrowserState {
 
     /// The host refused the name the editor kept: the editor opens again with it and `message`.
     pub fn refuse_rename(&mut self, id: NodeId, text: &str, message: &str) {
-        self.editor = Some(Editor { error: Some(message.to_owned()), ..Editor::new(id, text) });
+        self.editor = Some(Editor {
+            error: Some(message.to_owned()),
+            ..Editor::new(id, text)
+        });
     }
 
     /// Rename row `id` its way ([`Rename`]) when it is next drawn: a menu's Rename, F2.
@@ -440,7 +448,11 @@ pub struct FoldMemory {
 
 impl FoldMemory {
     pub fn is_open(&self, key: &str, default: bool) -> bool {
-        if default { !self.collapsed.contains(key) } else { self.expanded.contains(key) }
+        if default {
+            !self.collapsed.contains(key)
+        } else {
+            self.expanded.contains(key)
+        }
     }
 
     /// Open or close a row; whether that changed it.
@@ -475,7 +487,9 @@ impl FoldMemory {
 /// it is not in `top`).
 pub fn order_before<T: PartialEq + Clone>(top: &[T], dragged: &[T], before: Option<&T>) -> Vec<T> {
     let mut order: Vec<T> = top.iter().filter(|e| !dragged.contains(e)).cloned().collect();
-    let at = before.and_then(|b| order.iter().position(|e| e == b)).unwrap_or(order.len());
+    let at = before
+        .and_then(|b| order.iter().position(|e| e == b))
+        .unwrap_or(order.len());
     for (i, e) in dragged.iter().enumerate() {
         order.insert(at + i, e.clone());
     }
@@ -586,7 +600,20 @@ impl<'s> Browser<'s> {
     /// id, stable from frame to frame: a host showing two presentations in one scope gives each its
     /// own (`ui.push_id`).
     pub fn show(self, ui: &mut egui::Ui, rows: impl FnOnce(&mut Rows<'_>)) -> Output {
-        let Browser { state, style, scope, presentation, accept, header, keyboard, enter_opens, shrink, scroll, active, per_row } = self;
+        let Browser {
+            state,
+            style,
+            scope,
+            presentation,
+            accept,
+            header,
+            keyboard,
+            enter_opens,
+            shrink,
+            scroll,
+            active,
+            per_row,
+        } = self;
         let source = Source { scope, presentation };
         if !active {
             return inactive(ui, state, source);
@@ -615,7 +642,11 @@ impl<'s> Browser<'s> {
         if !state.order.is_empty() {
             state.previous = std::mem::take(&mut state.order);
         }
-        let mut events = if keyboard { keys(ui, state, enter_opens) } else { Vec::new() };
+        let mut events = if keyboard {
+            keys(ui, state, enter_opens)
+        } else {
+            Vec::new()
+        };
         if per_row {
             state.held = std::mem::take(&mut events);
         }
@@ -649,7 +680,9 @@ impl<'s> Browser<'s> {
             // can be dropped where they were out of view (#30727).
             if scroll
                 && egui::DragAndDrop::has_payload_of_type::<Dragged>(list.ui.ctx())
-                && let Some(p) = list.ui.input(|i| i.pointer.primary_down().then(|| i.pointer.latest_pos()).flatten())
+                && let Some(p) = list
+                    .ui
+                    .input(|i| i.pointer.primary_down().then(|| i.pointer.latest_pos()).flatten())
                 && crate::in_held_drag_reach(list.ui, p)
             {
                 crate::held_drag_scroll(list.ui, p, true);
@@ -662,7 +695,11 @@ impl<'s> Browser<'s> {
                 .min_scrolled_height(0.0)
                 .auto_shrink([false, shrink])
                 // A drag on the rows drags rows: only the bar and the wheel scroll.
-                .scroll_source(egui::scroll_area::ScrollSource { scroll_bar: true, mouse_wheel: true, ..egui::scroll_area::ScrollSource::NONE })
+                .scroll_source(egui::scroll_area::ScrollSource {
+                    scroll_bar: true,
+                    mouse_wheel: true,
+                    ..egui::scroll_area::ScrollSource::NONE
+                })
                 .show(ui, body);
             (area.inner, area.inner_rect, area.content_size.y)
         } else {
@@ -686,10 +723,26 @@ impl<'s> Browser<'s> {
         }
         if let Some((id, class, selected)) = done.drag_start {
             let (ids, data) = done.drag_set.unwrap_or_else(|| {
-                let ids = if selected { done.selected.iter().filter(|(_, c)| *c == Some(class)).map(|(i, _)| *i).collect() } else { vec![id] };
+                let ids = if selected {
+                    done.selected
+                        .iter()
+                        .filter(|(_, c)| *c == Some(class))
+                        .map(|(i, _)| *i)
+                        .collect()
+                } else {
+                    vec![id]
+                };
                 (ids, None)
             });
-            egui::DragAndDrop::set_payload(ui.ctx(), Dragged { source, class, ids, data });
+            egui::DragAndDrop::set_payload(
+                ui.ctx(),
+                Dragged {
+                    source,
+                    class,
+                    ids,
+                    data,
+                },
+            );
         }
         if keyboard {
             state.keys = done.keys;
@@ -708,16 +761,29 @@ impl<'s> Browser<'s> {
         }
         if done.clicked_row {
             state.focused = true;
-        } else if pressed && !ui.input(|i| i.pointer.press_origin()).is_some_and(|p| panel.contains(p)) {
+        } else if pressed
+            && !ui
+                .input(|i| i.pointer.press_origin())
+                .is_some_and(|p| panel.contains(p))
+        {
             state.focused = false;
         }
-        Output { events, hovered: done.hovered, drawn: done.drawn, pointer_owned: done.pointer_owned, content_height }
+        Output {
+            events,
+            hovered: done.hovered,
+            drawn: done.drawn,
+            pointer_owned: done.pointer_owned,
+            content_height,
+        }
     }
 }
 
 /// A hidden presentation: it draws nothing and emits nothing, and the gestures it holds end.
 fn inactive(ui: &mut egui::Ui, state: &mut BrowserState, source: Source) -> Output {
-    Output { events: end_gestures(ui.ctx(), state, source), ..Default::default() }
+    Output {
+        events: end_gestures(ui.ctx(), state, source),
+        ..Default::default()
+    }
 }
 
 /// End what a presentation holds, for one that is hidden or not drawn at all this frame: an eye
@@ -792,7 +858,13 @@ impl Rows<'_> {
 
     /// Whether the next row would be on screen: a host may [`Rows::skip`] one that is not.
     pub fn next_visible(&self) -> bool {
-        self.ui.is_rect_visible(tree_row_rect(&*self.ui, &Row { compact: self.style.compact, ..Default::default() }))
+        self.ui.is_rect_visible(tree_row_rect(
+            &*self.ui,
+            &Row {
+                compact: self.style.compact,
+                ..Default::default()
+            },
+        ))
     }
 
     /// Take an off-screen row's place without drawing it. Ignored while searching.
@@ -803,7 +875,13 @@ impl Rows<'_> {
         if let Selectable::Yes(class) = select {
             self.state.order.push((id, class));
         }
-        let rect = tree_row_rect(&*self.ui, &Row { compact: self.style.compact, ..Default::default() });
+        let rect = tree_row_rect(
+            &*self.ui,
+            &Row {
+                compact: self.style.compact,
+                ..Default::default()
+            },
+        );
         self.ui.allocate_space(rect.size());
         self.scroll_requests(id, rect);
     }
@@ -834,9 +912,28 @@ impl Rows<'_> {
 
     /// Draw one row.
     pub fn row(&mut self, node: Node<'_>) -> RowOut {
-        let Node { id, key, row, name, select, rename, drag, drops, menu, click_folds, accept } = node;
-        let (depth, label, secondary, fold, eye, selected, actions) =
-            (row.depth, row.label, row.secondary, row.fold, row.eye, row.selected, row.actions);
+        let Node {
+            id,
+            key,
+            row,
+            name,
+            select,
+            rename,
+            drag,
+            drops,
+            menu,
+            click_folds,
+            accept,
+        } = node;
+        let (depth, label, secondary, fold, eye, selected, actions) = (
+            row.depth,
+            row.label,
+            row.secondary,
+            row.fold,
+            row.eye,
+            row.selected,
+            row.actions,
+        );
         let handle = row.handle.unwrap_or(label);
         let name = name.unwrap_or(label);
         let first_event = self.done.events.len();
@@ -847,7 +944,14 @@ impl Rows<'_> {
             self.done.selected.push((id, drag));
         }
         if self.keyboard {
-            self.done.keys.push(KeyRow { id, depth, select, fold, rename, name: name.to_owned() });
+            self.done.keys.push(KeyRow {
+                id,
+                depth,
+                select,
+                fold,
+                rename,
+                name: name.to_owned(),
+            });
         }
         if let Some(query) = self.query.as_deref() {
             let matches = label.to_lowercase().contains(query) || secondary.to_lowercase().contains(query);
@@ -859,15 +963,35 @@ impl Rows<'_> {
         // While searching every branch with a match is shown open.
         let open = if self.query.is_some() { fold.map(|_| true) } else { fold };
         let widget = self.base.with(id);
-        let mut out = tree_row(self.ui, widget, &Row { compact: self.style.compact, eye_left: self.style.eye_left, fold: open, ..row });
+        let mut out = tree_row(
+            self.ui,
+            widget,
+            &Row {
+                compact: self.style.compact,
+                eye_left: self.style.eye_left,
+                fold: open,
+                ..row
+            },
+        );
         let visible = out.resp.is_some();
         if let Some(rect) = out.rect {
             if visible {
                 let fold_rect = out.fold_at.map(|at| {
-                    Rect::from_center_size(pos2(at.x, rect.center().y), vec2(Tokens::get().space_16 + Tokens::get().space_3, rect.height()))
+                    Rect::from_center_size(
+                        pos2(at.x, rect.center().y),
+                        vec2(Tokens::get().space_16 + Tokens::get().space_3, rect.height()),
+                    )
                 });
-                self.done.drawn.push(Drawn { id, key: key.to_owned(), label: label.to_owned(), rect, fold: fold_rect, open });
-                self.done.pointer_owned |= out.hovered || out.resp.as_ref().is_some_and(egui::Response::contains_pointer);
+                self.done.drawn.push(Drawn {
+                    id,
+                    key: key.to_owned(),
+                    label: label.to_owned(),
+                    rect,
+                    fold: fold_rect,
+                    open,
+                });
+                self.done.pointer_owned |=
+                    out.hovered || out.resp.as_ref().is_some_and(egui::Response::contains_pointer);
             }
             self.scroll_requests(id, rect);
         }
@@ -882,10 +1006,16 @@ impl Rows<'_> {
         let editing = self.state.editor.as_ref().is_some_and(|e| e.id == id);
         if self.claim(id, &out) {
             if out.fold {
-                self.done.events.push(Event::Fold { id, open: !open.unwrap_or(false) });
+                self.done.events.push(Event::Fold {
+                    id,
+                    open: !open.unwrap_or(false),
+                });
             }
             if out.eye && !self.eye_foreign {
-                self.done.events.push(Event::Eye { id, visible: !eye.unwrap_or(true) });
+                self.done.events.push(Event::Eye {
+                    id,
+                    visible: !eye.unwrap_or(true),
+                });
             }
             if out.radio {
                 self.done.events.push(Event::Activate(id));
@@ -895,7 +1025,11 @@ impl Rows<'_> {
             }
             for (response, action) in out.actions.iter().zip(actions) {
                 if response.clicked() {
-                    self.done.events.push(Event::Action { id, action: action.target.to_owned(), params: None });
+                    self.done.events.push(Event::Action {
+                        id,
+                        action: action.target.to_owned(),
+                        params: None,
+                    });
                 }
             }
             if out.double {
@@ -918,7 +1052,11 @@ impl Rows<'_> {
                 })
                 .collect::<Vec<_>>();
             if let Some(picked) = Menu::context_items(response, &entries) {
-                self.done.events.push(Event::Action { id, action: picked.id, params: picked.params });
+                self.done.events.push(Event::Action {
+                    id,
+                    action: picked.id,
+                    params: picked.params,
+                });
             }
         }
         let mut drag_started = false;
@@ -943,13 +1081,21 @@ impl Rows<'_> {
         if editing {
             self.editor(id, &out, handle);
         }
-        let mut events = if self.per_row { self.done.events.split_off(first_event.min(self.done.events.len())) } else { Vec::new() };
+        let mut events = if self.per_row {
+            self.done.events.split_off(first_event.min(self.done.events.len()))
+        } else {
+            Vec::new()
+        };
         if self.per_row {
             let target = |event: &Event| match event {
-                Event::Select { id: to, .. } | Event::Fold { id: to, .. } | Event::Open(to) | Event::RenameRequested(to) => *to == id,
+                Event::Select { id: to, .. }
+                | Event::Fold { id: to, .. }
+                | Event::Open(to)
+                | Event::RenameRequested(to) => *to == id,
                 _ => false,
             };
-            let (mine, rest): (Vec<Event>, Vec<Event>) = std::mem::take(&mut self.state.held).into_iter().partition(target);
+            let (mine, rest): (Vec<Event>, Vec<Event>) =
+                std::mem::take(&mut self.state.held).into_iter().partition(target);
             self.state.held = rest;
             events.extend(mine);
         }
@@ -1036,7 +1182,9 @@ impl Rows<'_> {
                     self.rename(id, rename, name);
                     return;
                 }
-                self.ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64((due - now).clamp(0.0, SLOW_RENAME_WINDOW)));
+                self.ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(
+                    (due - now).clamp(0.0, SLOW_RENAME_WINDOW),
+                ));
             }
         }
         if !out.resp.as_ref().is_some_and(egui::Response::clicked) {
@@ -1051,7 +1199,9 @@ impl Rows<'_> {
             });
         if slow {
             self.state.pending = Some((id, now + self.delay, now));
-            self.ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(self.delay.clamp(0.0, SLOW_RENAME_WINDOW)));
+            self.ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(
+                self.delay.clamp(0.0, SLOW_RENAME_WINDOW),
+            ));
             out.clicked = false;
         }
     }
@@ -1062,11 +1212,9 @@ impl Rows<'_> {
             Selectable::No => self.done.events.push(Event::Click(id)),
             Selectable::Yes(class) => {
                 let toggle = self.mods.command || self.mods.ctrl;
-                let range = self
-                    .state
-                    .anchor
-                    .filter(|_| self.mods.shift)
-                    .and_then(|anchor| span(&self.state.previous, anchor, id, class).or_else(|| span(&self.state.order, anchor, id, class)));
+                let range = self.state.anchor.filter(|_| self.mods.shift).and_then(|anchor| {
+                    span(&self.state.previous, anchor, id, class).or_else(|| span(&self.state.order, anchor, id, class))
+                });
                 let how = match range {
                     Some(range) if toggle => How::RangeAdd(range),
                     Some(range) => How::Range(range),
@@ -1086,14 +1234,24 @@ impl Rows<'_> {
 
     /// While rows of this scope are dragged over the row, mark where they would land; on release,
     /// report the move. Drags of other kinds of payload are left alone.
-    fn drop_target(&mut self, id: NodeId, response: &egui::Response, drops: Drops, own: Option<&dyn Fn(&Dragged, Zone) -> bool>) -> Option<Zone> {
+    fn drop_target(
+        &mut self,
+        id: NodeId,
+        response: &egui::Response,
+        drops: Drops,
+        own: Option<&dyn Fn(&Dragged, Zone) -> bool>,
+    ) -> Option<Zone> {
         let dragged = egui::DragAndDrop::payload::<Dragged>(self.ui.ctx())?;
         if dragged.ids.contains(&id) || !response.contains_pointer() {
             return None;
         }
         let r = response.rect;
         let at = self.ui.input(|i| i.pointer.hover_pos().or(i.pointer.latest_pos()));
-        let pointer = if at.is_some_and(|p| p.y < r.top() + r.height() * BEFORE_ZONE) { Zone::Before } else { Zone::Into };
+        let pointer = if at.is_some_and(|p| p.y < r.top() + r.height() * BEFORE_ZONE) {
+            Zone::Before
+        } else {
+            Zone::Into
+        };
         // The zones the drop may take, first choice first: a row taking one takes it anywhere; a
         // row taking both takes a drop before it in its top part, or inside it there when the
         // rules refuse before, and inside it below that. A drop over the row's middle never lands
@@ -1113,24 +1271,43 @@ impl Rows<'_> {
         let t = Tokens::get();
         match zone {
             Zone::Before => {
-                self.ui.painter().hline(r.x_range(), r.top(), Stroke::new(2.0, t.accent));
+                self.ui
+                    .painter()
+                    .hline(r.x_range(), r.top(), Stroke::new(2.0, t.accent));
             }
             Zone::Into => {
-                self.ui.painter().rect_stroke(r.shrink(0.5), t.radius_sm.saturating_sub(1), Stroke::new(1.5, t.accent), egui::StrokeKind::Inside);
+                self.ui.painter().rect_stroke(
+                    r.shrink(0.5),
+                    t.radius_sm.saturating_sub(1),
+                    Stroke::new(1.5, t.accent),
+                    egui::StrokeKind::Inside,
+                );
             }
         }
         if self.ui.input(|i| i.pointer.any_released()) {
             egui::DragAndDrop::clear_payload(self.ui.ctx());
-            self.done.events.push(Event::Move { ids: dragged.ids.clone(), target: id, zone, source: dragged.source, data: dragged.data.clone() });
+            self.done.events.push(Event::Move {
+                ids: dragged.ids.clone(),
+                target: id,
+                zone,
+                source: dragged.source,
+                data: dragged.data.clone(),
+            });
         }
         Some(zone)
     }
 
     /// The name editor in its row: Enter or leaving it keeps the name, Escape cancels.
     fn editor(&mut self, id: NodeId, out: &RowResp, handle: &str) {
-        let (Some(rect), Some(row)) = (out.label_rect, out.row_id) else { return };
-        let Some(mut editor) = self.state.editor.take() else { return };
-        self.ui.painter().rect_filled(rect, Tokens::get().radius_sm, Tokens::get().field);
+        let (Some(rect), Some(row)) = (out.label_rect, out.row_id) else {
+            return;
+        };
+        let Some(mut editor) = self.state.editor.take() else {
+            return;
+        };
+        self.ui
+            .painter()
+            .rect_filled(rect, Tokens::get().radius_sm, Tokens::get().field);
         let field = row.with("browser_rename");
         let response = crate::inline_name(self.ui, rect, field, &mut editor.text);
         solidcraft_ui_registry::publish_handle(&format!("rename:{handle}"), rect.center());
@@ -1138,7 +1315,10 @@ impl Rows<'_> {
         if !editor.focused {
             if let Some(mut state) = egui::TextEdit::load_state(self.ui.ctx(), field) {
                 let end = editor.text.chars().count();
-                state.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(end))));
+                state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+                    egui::text::CCursor::new(0),
+                    egui::text::CCursor::new(end),
+                )));
                 state.store(self.ui.ctx(), field);
             }
             response.request_focus();
@@ -1203,7 +1383,11 @@ fn parent_row(rows: &[KeyRow], id: NodeId) -> Option<NodeId> {
 fn first_child_row(rows: &[KeyRow], id: NodeId) -> Option<NodeId> {
     let at = rows.iter().position(|r| r.id == id)?;
     let depth = rows.get(at)?.depth;
-    rows.get(at + 1..)?.iter().take_while(|r| r.depth > depth).find(|r| matches!(r.select, Selectable::Yes(_))).map(|r| r.id)
+    rows.get(at + 1..)?
+        .iter()
+        .take_while(|r| r.depth > depth)
+        .find(|r| matches!(r.select, Selectable::Yes(_)))
+        .map(|r| r.id)
 }
 
 /// The arrow keys, Enter (when `enter_opens`) and F2 while the panel has the keyboard, over the
@@ -1235,7 +1419,9 @@ fn keys(ui: &mut egui::Ui, state: &mut BrowserState, enter_opens: bool) -> Vec<E
     if let Some(down) = step
         && let Some(last) = selectable.len().checked_sub(1)
     {
-        let at = state.cursor.and_then(|c| selectable.iter().position(|(id, _)| *id == c));
+        let at = state
+            .cursor
+            .and_then(|c| selectable.iter().position(|(id, _)| *id == c));
         let next = match (at, down) {
             (None, true) => 0,
             (None, false) => last,
@@ -1243,7 +1429,10 @@ fn keys(ui: &mut egui::Ui, state: &mut BrowserState, enter_opens: bool) -> Vec<E
             (Some(i), false) => i.saturating_sub(1),
         };
         if let Some(&(id, class)) = selectable.get(next) {
-            let range = state.anchor.filter(|_| mods.shift).and_then(|anchor| span(&selectable, anchor, id, class));
+            let range = state
+                .anchor
+                .filter(|_| mods.shift)
+                .and_then(|anchor| span(&selectable, anchor, id, class));
             let how = match range {
                 Some(range) => How::Range(range),
                 None => {
@@ -1256,13 +1445,19 @@ fn keys(ui: &mut egui::Ui, state: &mut BrowserState, enter_opens: bool) -> Vec<E
             out.push(Event::Select { id, how });
         }
     }
-    let cursor = state.cursor.and_then(|c| state.keys.iter().find(|r| r.id == c)).cloned();
+    let cursor = state
+        .cursor
+        .and_then(|c| state.keys.iter().find(|r| r.id == c))
+        .cloned();
     if let Some(row) = cursor {
         // As in a file tree: Left closes an open row, else goes to the row it sits in; Right
         // opens a closed row, else goes to its first item (#27402).
         let left = take(ui, Key::ArrowLeft);
         if left && row.fold == Some(true) {
-            out.push(Event::Fold { id: row.id, open: false });
+            out.push(Event::Fold {
+                id: row.id,
+                open: false,
+            });
         }
         let right = take(ui, Key::ArrowRight);
         if right && row.fold == Some(false) {
@@ -1283,7 +1478,9 @@ fn keys(ui: &mut egui::Ui, state: &mut BrowserState, enter_opens: bool) -> Vec<E
             out.push(Event::Select { id, how: How::Only });
         }
         // Enter and F2 in the same frame act on the row just moved to.
-        let row = to.and_then(|id| state.keys.iter().find(|r| r.id == id).cloned()).unwrap_or(row);
+        let row = to
+            .and_then(|id| state.keys.iter().find(|r| r.id == id).cloned())
+            .unwrap_or(row);
         if enter_opens && take(ui, Key::Enter) {
             out.push(Event::Open(row.id));
         }
@@ -1323,22 +1520,53 @@ fn header_band(ui: &mut egui::Ui, header: &Header<'_>, state: &mut BrowserState)
         if response.hovered() || response.has_focus() {
             crate::panel_header_hover(ui.painter(), fold);
         }
-        crate::disclosure(ui.painter(), pos2(right - t.form_section_icon_size / 2.0, band.center().y), !state.collapsed, t.text_dim);
+        crate::disclosure(
+            ui.painter(),
+            pos2(right - t.form_section_icon_size / 2.0, band.center().y),
+            !state.collapsed,
+            t.text_dim,
+        );
         right -= t.form_section_icon_size + t.space_6;
         solidcraft_ui_registry::publish_handle("browser:header", fold.center());
-        let tip = if state.collapsed { solidcraft_ui_text::tr_by_id("ui.expand") } else { solidcraft_ui_text::tr_by_id("ui.collapse") };
-        if response.on_hover_cursor(egui::CursorIcon::PointingHand).backing_on_hover_text(tip).clicked() {
+        let tip = if state.collapsed {
+            solidcraft_ui_text::tr_by_id("ui.expand")
+        } else {
+            solidcraft_ui_text::tr_by_id("ui.collapse")
+        };
+        if response
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .backing_on_hover_text(tip)
+            .clicked()
+        {
             state.collapsed = !state.collapsed;
         }
     }
     if !header.count.is_empty() {
-        let galley = ui.painter().layout_no_wrap(header.count.to_owned(), egui::FontId::proportional(t.font_body), t.text_dim);
+        let galley = ui.painter().layout_no_wrap(
+            header.count.to_owned(),
+            egui::FontId::proportional(t.font_body),
+            t.text_dim,
+        );
         let width = galley.size().x;
-        ui.painter().galley(pos2(right - width, band.center().y - galley.size().y / 2.0), galley, t.text_dim);
+        ui.painter().galley(
+            pos2(right - width, band.center().y - galley.size().y / 2.0),
+            galley,
+            t.text_dim,
+        );
         right -= width + t.space_6;
     }
-    let title = Rect::from_min_max(pos2(band.left() + t.space_6, band.top()), pos2(right.max(band.left() + t.space_6), band.bottom()));
-    crate::paint_text(ui, title, header.title, crate::type_face::semibold(t.font_heading), t.text, false);
+    let title = Rect::from_min_max(
+        pos2(band.left() + t.space_6, band.top()),
+        pos2(right.max(band.left() + t.space_6), band.bottom()),
+    );
+    crate::paint_text(
+        ui,
+        title,
+        header.title,
+        crate::type_face::semibold(t.font_heading),
+        t.text,
+        false,
+    );
 }
 
 #[cfg(test)]

@@ -33,9 +33,17 @@ pub struct Field {
 
 impl Field {
     /// A single-line field without a character limit.
-    pub const LINE: Self = Self { secret: false, multiline: false, limit: usize::MAX };
+    pub const LINE: Self = Self {
+        secret: false,
+        multiline: false,
+        limit: usize::MAX,
+    };
     /// A multiline field without a character limit.
-    pub const LINES: Self = Self { secret: false, multiline: true, limit: usize::MAX };
+    pub const LINES: Self = Self {
+        secret: false,
+        multiline: true,
+        limit: usize::MAX,
+    };
 
     /// This field, holding at most `limit` characters.
     pub const fn limited(self, limit: usize) -> Self {
@@ -103,27 +111,47 @@ pub struct Done {
 /// `range` within a text of `len` characters: a stale selection never reaches past the end.
 fn clamp(range: CCursorRange, len: usize) -> CCursorRange {
     let at = |c: CCursor| CCursor::new(c.index.0.min(len));
-    CCursorRange { primary: at(range.primary), secondary: at(range.secondary), h_pos: None }
+    CCursorRange {
+        primary: at(range.primary),
+        secondary: at(range.secondary),
+        h_pos: None,
+    }
 }
 
 /// Make `edit` on `text` with `range` selected (None: the caret at the end), pasting `clip`.
 /// Does nothing that [`enabled`] would refuse.
-pub fn apply(text: &mut dyn TextBuffer, range: Option<CCursorRange>, edit: Edit, clip: Option<&str>, field: Field) -> Done {
+pub fn apply(
+    text: &mut dyn TextBuffer,
+    range: Option<CCursorRange>,
+    edit: Edit,
+    clip: Option<&str>,
+    field: Field,
+) -> Done {
     let len = text.as_str().chars().count();
     let range = range.map_or_else(|| CCursorRange::one(CCursor::new(len)), |r| clamp(r, len));
     let selected = !range.is_empty();
     let copyable = selected && !field.secret;
-    let unchanged = |range, copied| Done { range, copied, changed: false };
+    let unchanged = |range, copied| Done {
+        range,
+        copied,
+        changed: false,
+    };
     match edit {
         Edit::SelectAll => unchanged(CCursorRange::two(CCursor::new(0), CCursor::new(len)), None),
         Edit::Copy => unchanged(range, copyable.then(|| range.slice_str(text.as_str()).to_owned())),
         Edit::Cut if copyable && text.is_mutable() => {
             let copied = range.slice_str(text.as_str()).to_owned();
             let at = text.delete_selected(&range);
-            Done { range: CCursorRange::one(at), copied: Some(copied), changed: true }
+            Done {
+                range: CCursorRange::one(at),
+                copied: Some(copied),
+                changed: true,
+            }
         }
         Edit::Paste if text.is_mutable() => {
-            let Some(clip) = clip.filter(|c| !c.is_empty()) else { return unchanged(range, None) };
+            let Some(clip) = clip.filter(|c| !c.is_empty()) else {
+                return unchanged(range, None);
+            };
             let before = text.as_str().to_owned();
             let mut at = text.delete_selected(&range);
             let line;
@@ -135,7 +163,11 @@ pub fn apply(text: &mut dyn TextBuffer, range: Option<CCursorRange>, edit: Edit,
             };
             text.insert_text_at(&mut at, insert, field.limit);
             let changed = text.as_str() != before;
-            Done { range: CCursorRange::one(at), copied: None, changed }
+            Done {
+                range: CCursorRange::one(at),
+                copied: None,
+                changed,
+            }
         }
         Edit::Cut | Edit::Paste => unchanged(range, None),
     }
@@ -154,7 +186,8 @@ const OPEN: &str = "sc_text_menu_open";
 /// meanwhile, rather than cover the menu.
 pub fn menu_open(ctx: &egui::Context, field: egui::Id) -> bool {
     let pass = ctx.cumulative_pass_nr();
-    ctx.data(|d| d.get_temp::<(egui::Id, u64)>(egui::Id::unique(OPEN))).is_some_and(|(id, drawn)| id == field && drawn == pass)
+    ctx.data(|d| d.get_temp::<(egui::Id, u64)>(egui::Id::unique(OPEN)))
+        .is_some_and(|(id, drawn)| id == field && drawn == pass)
 }
 
 #[cfg(test)]
@@ -171,7 +204,10 @@ fn clipboard_text() -> Option<String> {
     }
     #[cfg(all(not(test), not(target_arch = "wasm32")))]
     {
-        arboard::Clipboard::new().and_then(|mut c| c.get_text()).ok().filter(|t| !t.is_empty())
+        arboard::Clipboard::new()
+            .and_then(|mut c| c.get_text())
+            .ok()
+            .filter(|t| !t.is_empty())
     }
     #[cfg(all(not(test), target_arch = "wasm32"))]
     {
@@ -184,8 +220,15 @@ fn keep_selection(ui: &Ui, response: &Response, len: usize) -> Option<CCursorRan
     let (ctx, id) = (ui.ctx(), response.id);
     let mut state = TextEditState::load(ctx, id)?;
     let now = state.cursor.char_range().map(|r| clamp(r, len));
-    let (pressed, down) = ui.input(|i| (i.pointer.button_pressed(egui::PointerButton::Secondary), i.pointer.secondary_down()));
-    let last = ctx.data(|d| d.get_temp::<CCursorRange>(id.with(LAST))).map(|r| clamp(r, len));
+    let (pressed, down) = ui.input(|i| {
+        (
+            i.pointer.button_pressed(egui::PointerButton::Secondary),
+            i.pointer.secondary_down(),
+        )
+    });
+    let last = ctx
+        .data(|d| d.get_temp::<CCursorRange>(id.with(LAST)))
+        .map(|r| clamp(r, len));
     let mut kept = ctx.data(|d| d.get_temp::<CCursorRange>(id.with(KEPT)));
     if pressed && response.contains_pointer() {
         // The press put the caret where it landed; inside the selection, the selection stays.
@@ -241,7 +284,8 @@ pub fn menu(ui: &Ui, response: &mut Response, text: &mut dyn TextBuffer, field: 
     if !super::Menu::context_active(response) {
         return;
     }
-    let keyboard_open = response.has_focus() && ui.input(|input| input.modifiers.shift && input.key_pressed(egui::Key::F10));
+    let keyboard_open =
+        response.has_focus() && ui.input(|input| input.modifiers.shift && input.key_pressed(egui::Key::F10));
     if !super::Menu::response_is_open(response) || response.secondary_clicked() || keyboard_open {
         let clip = clipboard_text();
         ui.ctx().data_mut(|d| d.insert_temp(id.with(CLIP), clip));
@@ -258,21 +302,30 @@ pub fn menu(ui: &Ui, response: &mut Response, text: &mut dyn TextBuffer, field: 
         .into_iter()
         .map(|edit| {
             let (row, message, icon, key) = edit.row();
-            super::Item::action(row, solidcraft_ui_text::tr_by_id(message), icon).key(&super::chord_label(key)).on_if(enabled(edit, state))
+            super::Item::action(row, solidcraft_ui_text::tr_by_id(message), icon)
+                .key(&super::chord_label(key))
+                .on_if(enabled(edit, state))
         })
         .collect::<Vec<_>>();
-    let escape = super::Menu::response_is_open(response) && ui.ctx().input(|input| input.key_pressed(egui::Key::Escape));
+    let escape =
+        super::Menu::response_is_open(response) && ui.ctx().input(|input| input.key_pressed(egui::Key::Escape));
     let output = super::Menu::context_items_output(response, &entries);
     if escape {
         ui.ctx().memory_mut(|memory| memory.request_focus(id));
     }
     let open = output.open;
-    let picked = output.picked.and_then(|item| Edit::ALL.into_iter().find(|edit| edit.row().0 == item.id));
+    let picked = output
+        .picked
+        .and_then(|item| Edit::ALL.into_iter().find(|edit| edit.row().0 == item.id));
     if open {
         let pass = ui.ctx().cumulative_pass_nr();
         ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique(OPEN), (id, pass)));
     }
-    if open && ui.ctx().input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+    if open
+        && ui
+            .ctx()
+            .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+    {
         // Esc closes the menu alone: the field keeps its focus, and its owner (a dimension's box,
         // a dialog) never sees the key that would cancel it.
         ui.ctx().memory_mut(|m| m.request_focus(id));

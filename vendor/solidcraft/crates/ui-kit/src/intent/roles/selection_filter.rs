@@ -23,11 +23,18 @@ fn entries(root: &Node) -> impl Iterator<Item = (&str, &Node)> {
 }
 
 fn row(module: &Described, node: &Node, action: &Action, id: &str) -> Item {
-    let mut item = Item::action(id, &resolve(&action.label), action.icon.as_ref().map_or("", |icon| &icon.0))
-        .off_because(reason(&action.availability))
-        .alias(&format!("intent:{}", node.id));
+    let mut item = Item::action(
+        id,
+        &resolve(&action.label),
+        action.icon.as_ref().map_or("", |icon| &icon.0),
+    )
+    .off_because(reason(&action.availability))
+    .alias(&format!("intent:{}", node.id));
     item.checked = action.checked;
-    item.activation = Some(std::sync::Arc::new(MenuActivation { node: node.id.clone(), instance: module.instance.clone() }));
+    item.activation = Some(std::sync::Arc::new(MenuActivation {
+        node: node.id.clone(),
+        instance: module.instance.clone(),
+    }));
     item
 }
 
@@ -60,7 +67,10 @@ fn navigation(module: &Described) -> Vec<Item> {
     let mut filters = Vec::new();
     for (key, node) in entries(&module.root) {
         let action = match &node.kind {
-            NodeKind::Text { role: TextRole::Heading, text } => {
+            NodeKind::Text {
+                role: TextRole::Heading,
+                text,
+            } => {
                 let heading = Item::heading(&resolve(text));
                 if key == "selection_heading" {
                     rows.push(heading);
@@ -73,7 +83,8 @@ fn navigation(module: &Described) -> Vec<Item> {
                 continue;
             }
             NodeKind::Readout { label, value } if key == "pick_filters" => {
-                let mut submenu = Item::submenu(key, &resolve(label), "filter", std::mem::take(&mut filters)).alias("nav:selection:pick_filters");
+                let mut submenu = Item::submenu(key, &resolve(label), "filter", std::mem::take(&mut filters))
+                    .alias("nav:selection:pick_filters");
                 submenu.keep_open = true;
                 submenu.shortcut = resolve(value);
                 rows.extend([Item::sep(), submenu]);
@@ -101,7 +112,10 @@ fn navigation(module: &Described) -> Vec<Item> {
             item.keep_open = true;
             filters.push(item);
         } else if key == "reset" {
-            filters.extend([Item::sep(), row(module, node, action, "filters_reset").alias("nav:filter:reset")]);
+            filters.extend([
+                Item::sep(),
+                row(module, node, action, "filters_reset").alias("nav:filter:reset"),
+            ]);
         }
     }
     rows

@@ -36,7 +36,10 @@ pub fn resolve_usable_region(domain: LogicalRect, obstacles: &[LogicalRect]) -> 
     for obstacle in obstacles {
         obstacle.validate()?;
         if overlaps(domain, *obstacle) {
-            rows.extend([domain.origin.y.max(obstacle.origin.y), bottom(domain).min(bottom(*obstacle))]);
+            rows.extend([
+                domain.origin.y.max(obstacle.origin.y),
+                bottom(domain).min(bottom(*obstacle)),
+            ]);
             // Preserve the supplied obstacle's edges: rounding an intersection
             // inward would advertise a tiny occupied strip as usable space.
             clipped.push(*obstacle);
@@ -79,7 +82,11 @@ pub fn resolve_usable_region(domain: LogicalRect, obstacles: &[LogicalRect]) -> 
         }
         previous_row = current_row;
     }
-    Ok(HostUsableRegion { domain, obstacles: clipped, free })
+    Ok(HostUsableRegion {
+        domain,
+        obstacles: clipped,
+        free,
+    })
 }
 
 fn inward_rect(left: f32, top: f32, end_x: f32, end_y: f32) -> Option<LogicalRect> {
@@ -128,7 +135,9 @@ impl HostUsableRegion {
     }
 
     fn contains_bounded_rect(&self, bounds: LogicalRect) -> bool {
-        bounds.validate().is_ok() && self.domain.contains_rect(bounds) && !self.obstacles.iter().any(|obstacle| overlaps(bounds, *obstacle))
+        bounds.validate().is_ok()
+            && self.domain.contains_rect(bounds)
+            && !self.obstacles.iter().any(|obstacle| overlaps(bounds, *obstacle))
     }
 
     pub fn contains_rect(&self, bounds: LogicalRect) -> bool {
@@ -138,11 +147,22 @@ impl HostUsableRegion {
     /// Place a measured footprint nearest its preferred centre. Candidate rows
     /// include every obstacle boundary, so placement can cross free-strip seams.
     pub fn place_footprint(&self, size: Size, preferred_center: Point, clearance: f32) -> Option<LogicalRect> {
-        if !self.bounded() || size.validate().is_err() || preferred_center.validate().is_err() || !clearance.is_finite() || clearance < 0.0 {
+        if !self.bounded()
+            || size.validate().is_err()
+            || preferred_center.validate().is_err()
+            || !clearance.is_finite()
+            || clearance < 0.0
+        {
             return None;
         }
-        let padded = Size { width: size.width + 2.0 * clearance, height: size.height + 2.0 * clearance };
-        if padded.validate().is_err() || padded.width > self.domain.size.width || padded.height > self.domain.size.height {
+        let padded = Size {
+            width: size.width + 2.0 * clearance,
+            height: size.height + 2.0 * clearance,
+        };
+        if padded.validate().is_err()
+            || padded.width > self.domain.size.width
+            || padded.height > self.domain.size.height
+        {
             return None;
         }
         let min_y = self.domain.origin.y;
@@ -150,10 +170,16 @@ impl HostUsableRegion {
         if max_y < min_y {
             return None;
         }
-        let wanted = Point { x: preferred_center.x - padded.width / 2.0, y: preferred_center.y - padded.height / 2.0 };
+        let wanted = Point {
+            x: preferred_center.x - padded.width / 2.0,
+            y: preferred_center.y - padded.height / 2.0,
+        };
         let mut rows = vec![min_y, max_y, wanted.y.clamp(min_y, max_y)];
         for obstacle in &self.obstacles {
-            rows.extend([(obstacle.origin.y - padded.height).clamp(min_y, max_y), bottom(*obstacle).clamp(min_y, max_y)]);
+            rows.extend([
+                (obstacle.origin.y - padded.height).clamp(min_y, max_y),
+                bottom(*obstacle).clamp(min_y, max_y),
+            ]);
         }
         rows.sort_by(f32::total_cmp);
         rows.dedup();
@@ -176,8 +202,15 @@ impl HostUsableRegion {
                 }
             }
         }
-        best.map(|(_, outer)| rect(outer.origin.x + clearance, outer.origin.y + clearance, size.width, size.height))
-            .filter(|bounds| self.contains_bounded_rect(*bounds))
+        best.map(|(_, outer)| {
+            rect(
+                outer.origin.x + clearance,
+                outer.origin.y + clearance,
+                size.width,
+                size.height,
+            )
+        })
+        .filter(|bounds| self.contains_bounded_rect(*bounds))
     }
 
     /// Largest safe rectangle at the requested aspect, for explicit Fit/Centre.
@@ -202,7 +235,10 @@ impl HostUsableRegion {
         if !padding.is_finite() {
             return None;
         }
-        let available = Size { width: self.domain.size.width - padding, height: self.domain.size.height - padding };
+        let available = Size {
+            width: self.domain.size.width - padding,
+            height: self.domain.size.height - padding,
+        };
         if available.validate().is_err() {
             return None;
         }
@@ -217,14 +253,28 @@ impl HostUsableRegion {
             if height <= low || height >= high {
                 break;
             }
-            if let Some(bounds) = self.place_footprint(Size { width: height * aspect, height }, preferred_center, clearance) {
+            if let Some(bounds) = self.place_footprint(
+                Size {
+                    width: height * aspect,
+                    height,
+                },
+                preferred_center,
+                clearance,
+            ) {
                 low = height;
                 best = Some(bounds);
             } else {
                 high = height;
             }
         }
-        if let Some(bounds) = self.place_footprint(Size { width: high * aspect, height: high }, preferred_center, clearance) {
+        if let Some(bounds) = self.place_footprint(
+            Size {
+                width: high * aspect,
+                height: high,
+            },
+            preferred_center,
+            clearance,
+        ) {
             best = Some(bounds);
         }
         best
@@ -236,7 +286,10 @@ impl HostUsableRegion {
         }
         let mut rows = vec![self.domain.origin.y, bottom(self.domain)];
         for obstacle in &self.obstacles {
-            rows.extend([obstacle.origin.y.max(self.domain.origin.y), bottom(*obstacle).min(bottom(self.domain))]);
+            rows.extend([
+                obstacle.origin.y.max(self.domain.origin.y),
+                bottom(*obstacle).min(bottom(self.domain)),
+            ]);
         }
         rows.sort_by(f32::total_cmp);
         rows.dedup();
@@ -249,7 +302,8 @@ impl HostUsableRegion {
                     };
                     if self.contains_bounded_rect(bounds)
                         && best.is_none_or(|old| {
-                            f64::from(bounds.size.width) * f64::from(bounds.size.height) > f64::from(old.size.width) * f64::from(old.size.height)
+                            f64::from(bounds.size.width) * f64::from(bounds.size.height)
+                                > f64::from(old.size.width) * f64::from(old.size.height)
                         })
                     {
                         best = Some(bounds);
@@ -306,14 +360,22 @@ impl Default for HostMetrics {
             tab_min_width: t.control_height * 2.0,
             inline_max_height: (t.control_height * 2.0 + t.space_4).min(88.0),
             inline_title_width: (t.control_height * 4.0).min(256.0),
-            min_viewport: Size { width: t.space_2, height: t.space_2 },
+            min_viewport: Size {
+                width: t.space_2,
+                height: t.space_2,
+            },
         }
     }
 }
 
 impl HostMetrics {
     pub fn validate(self) -> PanelResult<()> {
-        for value in [self.header_height, self.sash_width, self.control_extent, self.tab_min_width] {
+        for value in [
+            self.header_height,
+            self.sash_width,
+            self.control_extent,
+            self.tab_min_width,
+        ] {
             if !value.is_finite() || value <= 0.0 || value > 256.0 {
                 return Err(error(Rule::Bounds, "host chrome extent must be finite and in (0, 256]"));
             }
@@ -418,8 +480,11 @@ impl HostIdentityReservations {
             self.sections.insert(instance.memory.section.clone());
             self.columns.extend(instance.memory.column.clone());
         }
-        for location in
-            layout.sections.iter().map(|section| &section.location).chain(layout.instances.iter().map(|instance| &instance.memory.location))
+        for location in layout
+            .sections
+            .iter()
+            .map(|section| &section.location)
+            .chain(layout.instances.iter().map(|instance| &instance.memory.location))
         {
             if let SectionLocation::Window { return_to, .. } = location {
                 if let Some(section) = &return_to.section {
@@ -432,7 +497,8 @@ impl HostIdentityReservations {
                     valid_id(&column.0)?;
                 }
                 self.sections.extend(return_to.section.clone());
-                self.sections.extend(return_to.join.as_ref().map(|join| join.section.clone()));
+                self.sections
+                    .extend(return_to.join.as_ref().map(|join| join.section.clone()));
                 self.columns.extend(return_to.column.clone());
             }
         }
@@ -443,7 +509,11 @@ impl HostIdentityReservations {
 /// Capture recognized full preparation metadata and fixed identity paths: no
 /// migrated-envelope encoding or materialized reservation placements/controllers.
 pub fn host_identity_reservations(envelope: &LayoutEnvelope) -> PanelResult<HostIdentityReservations> {
-    if envelope.quarantine.len().saturating_add(envelope.layout.instances.len()) > MAX_INSTANCES
+    if envelope
+        .quarantine
+        .len()
+        .saturating_add(envelope.layout.instances.len())
+        > MAX_INSTANCES
         || envelope.section_snapshots.len() > MAX_SECTIONS
         || envelope.section_order.len() > MAX_SECTIONS
         || envelope.retained_data.len() > MAX_INSTANCES
@@ -488,9 +558,12 @@ pub fn host_identity_reservations(envelope: &LayoutEnvelope) -> PanelResult<Host
     for data in envelope.retained_data.values() {
         // Retained extension payloads may have opaque unrelated fields. Inspect
         // only the known host wrapper shape; never reinterpret arbitrary data.
-        if let Some(instance) =
-            data.get("instance").filter(|instance| instance.get("memory").and_then(|memory| memory.get("section")).is_some_and(|id| id.is_string()))
-        {
+        if let Some(instance) = data.get("instance").filter(|instance| {
+            instance
+                .get("memory")
+                .and_then(|memory| memory.get("section"))
+                .is_some_and(|id| id.is_string())
+        }) {
             reserve_wire_instance(&mut reservations, instance)?;
             if let Some(id) = data.get("section").and_then(|id| id.as_str()) {
                 valid_id(id)?;
@@ -506,12 +579,17 @@ fn wire_identity<'a>(value: &'a serde_json::Value, key: &str) -> PanelResult<Opt
     let Some(raw) = value.get(key).filter(|raw| !raw.is_null()) else {
         return Ok(None);
     };
-    let id = raw.as_str().ok_or_else(|| error(Rule::Schema, "reserved identity must be a string"))?;
+    let id = raw
+        .as_str()
+        .ok_or_else(|| error(Rule::Schema, "reserved identity must be a string"))?;
     valid_id(id)?;
     Ok(Some(id))
 }
 fn reserve_wire_instance(out: &mut HostIdentityReservations, value: &serde_json::Value) -> PanelResult<()> {
-    let memory = value.get("memory").filter(|memory| memory.is_object()).ok_or_else(|| error(Rule::Schema, "reserved instance memory missing"))?;
+    let memory = value
+        .get("memory")
+        .filter(|memory| memory.is_object())
+        .ok_or_else(|| error(Rule::Schema, "reserved instance memory missing"))?;
     if let Some(id) = wire_identity(memory, "section")? {
         out.sections.insert(SectionId(id.to_owned()));
     }
@@ -539,7 +617,10 @@ fn reserve_wire_location(out: &mut HostIdentityReservations, location: &serde_js
     if location.get("type").and_then(|value| value.as_str()) != Some("window") {
         return Ok(());
     }
-    let target = location.get("return_to").filter(|value| value.is_object()).ok_or_else(|| error(Rule::Schema, "reserved native return missing"))?;
+    let target = location
+        .get("return_to")
+        .filter(|value| value.is_object())
+        .ok_or_else(|| error(Rule::Schema, "reserved native return missing"))?;
     if let Some(id) = wire_identity(target, "section")? {
         out.sections.insert(SectionId(id.to_owned()));
     }
@@ -565,7 +646,8 @@ fn reserve_location(out: &mut HostIdentityReservations, location: &SectionLocati
             valid_id(&column.0)?;
         }
         out.sections.extend(return_to.section.clone());
-        out.sections.extend(return_to.join.as_ref().map(|join| join.section.clone()));
+        out.sections
+            .extend(return_to.join.as_ref().map(|join| join.section.clone()));
         out.columns.extend(return_to.column.clone());
     }
     Ok(())
@@ -794,7 +876,10 @@ impl HostLayout {
             || env.scroll != self.geometry_policy.scroll
             || env.content_revision != self.geometry_policy.content_revision
         {
-            return Err(error(Rule::Bounds, "host allocation environment differs from presentation"));
+            return Err(error(
+                Rule::Bounds,
+                "host allocation environment differs from presentation",
+            ));
         }
         if !self.extent.width.is_finite()
             || !self.extent.height.is_finite()
@@ -805,13 +890,21 @@ impl HostLayout {
         {
             return Err(error(Rule::Bounds, "invalid host scroll extent"));
         }
-        if self.geometry_policy.measure.as_ref().is_some_and(|provider| provider.revision() != self.allocation_environment.content_revision) {
+        if self
+            .geometry_policy
+            .measure
+            .as_ref()
+            .is_some_and(|provider| provider.revision() != self.allocation_environment.content_revision)
+        {
             return Err(error(Rule::Revision, "content metric snapshot changed"));
         }
         validate_capacity(self.capacity)?;
         validate_capacity(self.render_domain)?;
         if !self.render_domain.contains_rect(self.capacity) || self.usable.domain != self.render_domain {
-            return Err(error(Rule::Bounds, "placement/usable domain differs from render domain"));
+            return Err(error(
+                Rule::Bounds,
+                "placement/usable domain differs from render domain",
+            ));
         }
         if self.chrome_obstacles.len() > MAX_USABLE_OBSTACLES
             || self.usable.obstacles.len() > MAX_USABLE_OBSTACLES
@@ -824,12 +917,22 @@ impl HostLayout {
         }
         for bounds in &self.usable.free {
             bounds.validate()?;
-            if !self.render_domain.contains_rect(*bounds) || self.usable.obstacles.iter().any(|obstacle| overlaps(*bounds, *obstacle)) {
+            if !self.render_domain.contains_rect(*bounds)
+                || self
+                    .usable
+                    .obstacles
+                    .iter()
+                    .any(|obstacle| overlaps(*bounds, *obstacle))
+            {
                 return Err(error(Rule::Bounds, "usable-space geometry crosses occupied bounds"));
             }
         }
         self.metrics.validate()?;
-        if self.geometry_policy.requested_opacity.is_some_and(|value| !value.is_finite() || !(0.0..=1.0).contains(&value)) {
+        if self
+            .geometry_policy
+            .requested_opacity
+            .is_some_and(|value| !value.is_finite() || !(0.0..=1.0).contains(&value))
+        {
             return Err(error(Rule::Bounds, "invalid requested panel opacity"));
         }
         if self.geometry_policy.effective_surfaces.len() > MAX_SECTIONS {
@@ -851,19 +954,34 @@ impl HostLayout {
         {
             return Err(error(Rule::CollectionLimit, "host geometry collection bound"));
         }
-        for bounds in self.painted.iter().chain(&self.input).chain(&self.occlusion).chain(&self.reservations).chain(self.overflow_launcher.iter()) {
+        for bounds in self
+            .painted
+            .iter()
+            .chain(&self.input)
+            .chain(&self.occlusion)
+            .chain(&self.reservations)
+            .chain(self.overflow_launcher.iter())
+        {
             bounds.validate()?;
             if !self.capacity.contains_rect(*bounds) {
                 return Err(error(Rule::Bounds, "host geometry outside capacity"));
             }
         }
         if self.viewport
-            != positive_rect(self.render_domain.origin.x, self.render_domain.origin.y, self.render_domain.size.width, self.render_domain.size.height)
+            != positive_rect(
+                self.render_domain.origin.x,
+                self.render_domain.origin.y,
+                self.render_domain.size.width,
+                self.render_domain.size.height,
+            )
         {
             return Err(error(Rule::Bounds, "render viewport must fill its domain"));
         }
         for bounds in &self.input {
-            let grab = self.controls.iter().any(|control| control.bounds == *bounds && control.bounds != control.ink);
+            let grab = self
+                .controls
+                .iter()
+                .any(|control| control.bounds == *bounds && control.bounds != control.ink);
             if !grab && !self.painted.iter().any(|paint| paint.contains_rect(*bounds)) {
                 return Err(error(Rule::Bounds, "host input outside paint"));
             }
@@ -890,10 +1008,14 @@ impl HostLayout {
             valid_id(&section.instance.0)?;
             if (section.collapsed || section.inline) && (section.body.is_some() || section.footer.is_some())
                 || section.inline_content.is_some() && (!section.inline || section.collapsed)
-                || section.header_content.is_some() && (section.inline || section.side_strip || section.tab_strip.is_some())
+                || section.header_content.is_some()
+                    && (section.inline || section.side_strip || section.tab_strip.is_some())
                 || section.inline && section.header != section.outer
             {
-                return Err(error(Rule::Bounds, "collapsed/inline host has inconsistent content roles"));
+                return Err(error(
+                    Rule::Bounds,
+                    "collapsed/inline host has inconsistent content roles",
+                ));
             }
             if section.actions.len() > MAX_HEADER_ACTIONS {
                 return Err(error(Rule::CollectionLimit, "host header action cap"));
@@ -905,7 +1027,10 @@ impl HostLayout {
                     return Err(error(Rule::DuplicateId, "duplicate host header action"));
                 }
             }
-            if section.tabs.len() > MAX_TABS || section.hidden_tabs.len() > MAX_TABS || section.tabs.len() + section.hidden_tabs.len() > MAX_TABS {
+            if section.tabs.len() > MAX_TABS
+                || section.hidden_tabs.len() > MAX_TABS
+                || section.tabs.len() + section.hidden_tabs.len() > MAX_TABS
+            {
                 return Err(error(Rule::CollectionLimit, "host tab geometry bound"));
             }
             if !self.resolved.panels.iter().any(|panel| {
@@ -988,7 +1113,11 @@ impl HostLayout {
         if at.validate().is_err() {
             return None;
         }
-        self.controls.iter().rev().find(|control| control.bounds.contains(at)).map(|control| control.target.clone())
+        self.controls
+            .iter()
+            .rev()
+            .find(|control| control.bounds.contains(at))
+            .map(|control| control.target.clone())
     }
 
     pub fn consumes_pointer(&self, at: Point) -> bool {
@@ -1024,7 +1153,11 @@ fn allocation_environment(
             .filter(|instance| {
                 availability.map_or_else(
                     || service.availability(&instance.id) == Availability::Available,
-                    |captured| captured.get(&instance.id).is_none_or(|state| *state == Availability::Available),
+                    |captured| {
+                        captured
+                            .get(&instance.id)
+                            .is_none_or(|state| *state == Availability::Available)
+                    },
                 )
             })
             .map(|instance| instance.id.clone())
@@ -1035,7 +1168,11 @@ fn allocation_environment(
         navigator: policy.navigator,
     };
     env.validate()?;
-    if policy.measure.as_ref().is_some_and(|provider| provider.revision() != env.content_revision) {
+    if policy
+        .measure
+        .as_ref()
+        .is_some_and(|provider| provider.revision() != env.content_revision)
+    {
         return Err(error(Rule::Revision, "content metric snapshot revision differs"));
     }
     Ok(env)
@@ -1049,7 +1186,11 @@ pub fn host_measure_requests(
     metrics: HostMetrics,
     policy: &HostGeometryPolicy,
 ) -> PanelResult<Vec<ContentMeasureRequest>> {
-    allocation_measure_requests(proposed, service.registry(), &allocation_environment(service, proposed, capacity, direction, metrics, policy, None)?)
+    allocation_measure_requests(
+        proposed,
+        service.registry(),
+        &allocation_environment(service, proposed, capacity, direction, metrics, policy, None)?,
+    )
 }
 
 pub fn resolve_host_layout(
@@ -1071,11 +1212,25 @@ pub fn resolve_host_layout_in_domain(
     metrics: HostMetrics,
     policy: &HostGeometryPolicy,
 ) -> PanelResult<HostLayout> {
-    resolve_layout_source(service, service.layout(), render_domain, capacity, chrome_obstacles, direction, metrics, policy, None)
+    resolve_layout_source(
+        service,
+        service.layout(),
+        render_domain,
+        capacity,
+        chrome_obstacles,
+        direction,
+        metrics,
+        policy,
+        None,
+    )
 }
 
 /// Noncommittable current-owner geometry probe over structural projection data.
-pub(super) fn resolve_host_projected(service: &LayoutService, proposed: &Layout, reference: &HostLayout) -> PanelResult<HostLayout> {
+pub(super) fn resolve_host_projected(
+    service: &LayoutService,
+    proposed: &Layout,
+    reference: &HostLayout,
+) -> PanelResult<HostLayout> {
     resolve_layout_source(
         service,
         proposed,
@@ -1146,7 +1301,10 @@ fn resolve_layout_source(
         if env.content.iter().any(|measure| measure.request == request) {
             continue;
         }
-        let provider = policy.measure.as_ref().ok_or_else(|| error(Rule::Revision, "assigned-width content metrics missing"))?;
+        let provider = policy
+            .measure
+            .as_ref()
+            .ok_or_else(|| error(Rule::Revision, "assigned-width content metrics missing"))?;
         let measure = provider.measure(&request)?;
         if measure.request != request || provider.revision() != env.content_revision {
             return Err(error(Rule::Revision, "assigned-width content metrics changed"));
@@ -1162,7 +1320,15 @@ fn resolve_layout_source(
         {
             let spec = service.registry().get(&proposed.instance(instance)?.kind)?;
             let collapsible = section_collapsible(proposed, service.registry(), section)?;
-            if header_actions_below(policy, metrics, section, instance, spec, collapsible, measure.request.width) {
+            if header_actions_below(
+                policy,
+                metrics,
+                section,
+                instance,
+                spec,
+                collapsible,
+                measure.request.width,
+            ) {
                 measure.needed_height = (measure.needed_height + metrics.control_extent).min(MAX_LOGICAL);
             }
         }
@@ -1181,7 +1347,12 @@ fn resolve_layout_source(
         capacity,
         chrome_obstacles: usable.obstacles.clone(),
         usable,
-        viewport: positive_rect(render_domain.origin.x, render_domain.origin.y, render_domain.size.width, render_domain.size.height),
+        viewport: positive_rect(
+            render_domain.origin.x,
+            render_domain.origin.y,
+            render_domain.size.width,
+            render_domain.size.height,
+        ),
         painted: Vec::new(),
         input: Vec::new(),
         occlusion: Vec::new(),
@@ -1197,7 +1368,15 @@ fn resolve_layout_source(
     };
     for card in allocation.sections {
         let section = proposed.section(&card.section)?;
-        append_section(&mut result, service, proposed, section, &card.instance, card.outer, policy)?;
+        append_section(
+            &mut result,
+            service,
+            proposed,
+            section,
+            &card.instance,
+            card.outer,
+            policy,
+        )?;
     }
     append_sashes(&mut result, proposed)?;
     for section in &proposed.sections {
@@ -1213,7 +1392,12 @@ fn resolve_layout_source(
         }
     }
     result.reservations = result.painted.clone();
-    let obstacles: Vec<_> = result.chrome_obstacles.iter().chain(&result.reservations).copied().collect();
+    let obstacles: Vec<_> = result
+        .chrome_obstacles
+        .iter()
+        .chain(&result.reservations)
+        .copied()
+        .collect();
     result.usable = resolve_usable_region(render_domain, &obstacles)?;
     result.validate()?;
     Ok(result)
@@ -1223,7 +1407,12 @@ fn validate_capacity(capacity: LogicalRect) -> PanelResult<()> {
     validate_allocation_capacity(capacity)
 }
 
-fn effective_surface(service: &LayoutService, proposed: &Layout, section: &Section, policy: &HostGeometryPolicy) -> PanelResult<PanelSurface> {
+fn effective_surface(
+    service: &LayoutService,
+    proposed: &Layout,
+    section: &Section,
+    policy: &HostGeometryPolicy,
+) -> PanelResult<PanelSurface> {
     let mut specs = Vec::new();
     for instance in &section.tabs {
         specs.push(service.registry().get(&proposed.instance(instance)?.kind)?);
@@ -1237,11 +1426,18 @@ fn effective_surface(service: &LayoutService, proposed: &Layout, section: &Secti
     {
         return Ok(*surface);
     }
-    Ok(if policy.default_opaque { PanelSurface::Opaque } else { declared })
+    Ok(if policy.default_opaque {
+        PanelSurface::Opaque
+    } else {
+        declared
+    })
 }
 
 fn header_action_visible(policy: &HostGeometryPolicy, instance: &InstanceId, action: &ControlId) -> bool {
-    !policy.hidden_header_actions.get(instance).is_some_and(|hidden| hidden.contains(action))
+    !policy
+        .hidden_header_actions
+        .get(instance)
+        .is_some_and(|hidden| hidden.contains(action))
 }
 
 fn header_actions_below(
@@ -1253,7 +1449,11 @@ fn header_actions_below(
     collapsible: bool,
     width: f32,
 ) -> bool {
-    let count = spec.header_actions.iter().filter(|action| header_action_visible(policy, instance, &action.id)).count();
+    let count = spec
+        .header_actions
+        .iter()
+        .filter(|action| header_action_visible(policy, instance, &action.id))
+        .count();
     let primary = 1 + usize::from(collapsible) + usize::from(spec.features.hot_closable);
     // Content in the title's place needs the grip and its own narrowest width instead of the title's.
     let title = match policy.header_content.get(instance) {
@@ -1262,7 +1462,12 @@ fn header_actions_below(
     };
     count > 0
         && (section.tabs.len() > 1
-            || title.is_some_and(|title| width < title + metrics.control_extent * (primary + count) as f32 + solidcraft_theme::Tokens::get().space_2))
+            || title.is_some_and(|title| {
+                width
+                    < title
+                        + metrics.control_extent * (primary + count) as f32
+                        + solidcraft_theme::Tokens::get().space_2
+            }))
 }
 
 /// The drag grip that stands in for the title before tabs or header content.
@@ -1272,10 +1477,22 @@ fn grip_width(metrics: HostMetrics) -> f32 {
 }
 
 /// Splits a heading into the grip at its start and the rest, mirrored in RTL.
-fn split_grip(heading: LogicalRect, metrics: HostMetrics, direction: Direction) -> (Option<LogicalRect>, Option<LogicalRect>) {
+fn split_grip(
+    heading: LogicalRect,
+    metrics: HostMetrics,
+    direction: Direction,
+) -> (Option<LogicalRect>, Option<LogicalRect>) {
     let grip = grip_width(metrics).min(heading.size.width);
-    let grip_x = if direction == Direction::Ltr { heading.origin.x } else { right(heading) - grip };
-    let rest_x = if direction == Direction::Ltr { grip_x + grip } else { heading.origin.x };
+    let grip_x = if direction == Direction::Ltr {
+        heading.origin.x
+    } else {
+        right(heading) - grip
+    };
+    let rest_x = if direction == Direction::Ltr {
+        grip_x + grip
+    } else {
+        heading.origin.x
+    };
     (
         positive_rect(grip_x, heading.origin.y, grip, heading.size.height),
         positive_rect(rest_x, heading.origin.y, heading.size.width - grip, heading.size.height),
@@ -1284,7 +1501,12 @@ fn split_grip(heading: LogicalRect, metrics: HostMetrics, direction: Direction) 
 
 pub(super) fn sole_side_section(layout: &Layout, section: &Section, available: &[InstanceId]) -> bool {
     section.location.zone().side()
-        && layout.sections.iter().filter(|member| member.column == section.column && presented_instance(member, available).is_some()).count() == 1
+        && layout
+            .sections
+            .iter()
+            .filter(|member| member.column == section.column && presented_instance(member, available).is_some())
+            .count()
+            == 1
 }
 
 fn append_section(
@@ -1307,17 +1529,39 @@ fn append_section(
     let (flow, _) = responsive(section.location.zone(), outer.size, None)?;
     // A single row owns inline controls AND content; no hidden second body.
     let inline = !section.collapsed && flow == Flow::Wide && outer.size.height <= metrics.inline_max_height;
-    let header =
-        rect(outer.origin.x, outer.origin.y, outer.size.width, if inline { outer.size.height } else { metrics.header_height.min(outer.size.height) });
-    let visible_actions = spec.header_actions.iter().filter(|action| header_action_visible(policy, instance, &action.id));
+    let header = rect(
+        outer.origin.x,
+        outer.origin.y,
+        outer.size.width,
+        if inline {
+            outer.size.height
+        } else {
+            metrics.header_height.min(outer.size.height)
+        },
+    );
+    let visible_actions = spec
+        .header_actions
+        .iter()
+        .filter(|action| header_action_visible(policy, instance, &action.id));
     let action_count = visible_actions.clone().count();
-    let trailing = |action: &&HeaderActionSpec| policy.trailing_header_actions.get(instance).is_some_and(|ids| ids.contains(&action.id));
+    let trailing = |action: &&HeaderActionSpec| {
+        policy
+            .trailing_header_actions
+            .get(instance)
+            .is_some_and(|ids| ids.contains(&action.id))
+    };
     // A one-row header with actions at its right end keeps the collapse button's place empty, so
     // they line up with those of a taller header that takes its place (the 1D and 2D History).
     let hold_collapse = !collapsible && visible_actions.clone().any(|action| trailing(&action));
     // The last trailing action (the timeline's chevron) takes that held place, furthest right like every panel's collapse button.
-    let slot_id =
-        if hold_collapse && !side_strip { visible_actions.clone().rfind(|action| trailing(action)).map(|action| action.id.clone()) } else { None };
+    let slot_id = if hold_collapse && !side_strip {
+        visible_actions
+            .clone()
+            .rfind(|action| trailing(action))
+            .map(|action| action.id.clone())
+    } else {
+        None
+    };
     let action_count = action_count - usize::from(slot_id.is_some());
     let not_slot = |action: &&HeaderActionSpec| slot_id.as_ref() != Some(&action.id);
     let primary_count = 1 + usize::from(collapsible || hold_collapse) + usize::from(spec.features.hot_closable);
@@ -1332,25 +1576,63 @@ fn append_section(
                 header.origin.x,
                 bottom(header),
                 header.size.width,
-                metrics.control_extent.min((bottom(outer) - bottom(header) - metrics.footer_height).max(0.0)),
+                metrics
+                    .control_extent
+                    .min((bottom(outer) - bottom(header) - metrics.footer_height).max(0.0)),
             )
         })
         .flatten();
     let control_count = if side_strip { primary_count + 1 } else { control_count };
-    let extent = metrics.control_extent.min(header.size.height).min(header.size.width / control_count as f32);
-    let primary_extent = if split { metrics.control_extent.min(header.size.height).min(header.size.width / primary_count as f32) } else { extent };
+    let extent = metrics
+        .control_extent
+        .min(header.size.height)
+        .min(header.size.width / control_count as f32);
+    let primary_extent = if split {
+        metrics
+            .control_extent
+            .min(header.size.height)
+            .min(header.size.width / primary_count as f32)
+    } else {
+        extent
+    };
     let header_controls = if split { primary_count } else { control_count };
     // Held to a standard header's height, so a one-row header's right end lines up with it.
-    let margin_height = if hold_collapse { metrics.header_height.min(header.size.height) } else { header.size.height };
-    let edge_margin = ((margin_height - primary_extent) / 2.0).max(0.0).min((header.size.width - header_controls as f32 * primary_extent).max(0.0));
-    let mut cursor = if out.direction == Direction::Ltr { right(header) - edge_margin } else { header.origin.x + edge_margin };
-    let take = |cursor: &mut f32, row: LogicalRect, extent: f32| {
-        let x = if out.direction == Direction::Ltr { *cursor - extent } else { *cursor };
-        let x = x.clamp(row.origin.x, (right(row) - extent).max(row.origin.x));
-        *cursor = if out.direction == Direction::Ltr { x } else { (x + extent).min(right(row)) };
-        rect(x, row.origin.y + (row.size.height - extent) / 2.0, extent.min(right(row) - x), extent)
+    let margin_height = if hold_collapse {
+        metrics.header_height.min(header.size.height)
+    } else {
+        header.size.height
     };
-    let close = spec.features.hot_closable.then(|| take(&mut cursor, header, primary_extent));
+    let edge_margin = ((margin_height - primary_extent) / 2.0)
+        .max(0.0)
+        .min((header.size.width - header_controls as f32 * primary_extent).max(0.0));
+    let mut cursor = if out.direction == Direction::Ltr {
+        right(header) - edge_margin
+    } else {
+        header.origin.x + edge_margin
+    };
+    let take = |cursor: &mut f32, row: LogicalRect, extent: f32| {
+        let x = if out.direction == Direction::Ltr {
+            *cursor - extent
+        } else {
+            *cursor
+        };
+        let x = x.clamp(row.origin.x, (right(row) - extent).max(row.origin.x));
+        *cursor = if out.direction == Direction::Ltr {
+            x
+        } else {
+            (x + extent).min(right(row))
+        };
+        rect(
+            x,
+            row.origin.y + (row.size.height - extent) / 2.0,
+            extent.min(right(row) - x),
+            extent,
+        )
+    };
+    let close = spec
+        .features
+        .hot_closable
+        .then(|| take(&mut cursor, header, primary_extent));
     let collapse = collapsible.then(|| take(&mut cursor, header, primary_extent));
     let held = hold_collapse.then(|| take(&mut cursor, header, primary_extent));
     let menu = take(&mut cursor, header, primary_extent);
@@ -1366,24 +1648,61 @@ fn append_section(
             actions.push((action.id.clone(), rect(x, strip_bottom, extent, extent)));
             strip_bottom += extent;
         }
-        let x = if out.direction == Direction::Ltr { header.origin.x } else { cursor };
-        let width = if out.direction == Direction::Ltr { cursor - x } else { right(header) - x };
+        let x = if out.direction == Direction::Ltr {
+            header.origin.x
+        } else {
+            cursor
+        };
+        let width = if out.direction == Direction::Ltr {
+            cursor - x
+        } else {
+            right(header) - x
+        };
         (positive_rect(x, header.origin.y, width, header.size.height), None)
     } else if inline {
         // Shared title/grip, declared custom actions, editable inline content,
         // then shared system actions. The whole sequence mirrors in RTL.
         let available = (header.size.width - edge_margin - extent * control_count as f32).max(0.0);
         let title_width = metrics.inline_title_width.min(available * 0.4);
-        let mut leading = if out.direction == Direction::Ltr { header.origin.x } else { right(header) };
-        let title_x = if out.direction == Direction::Ltr { leading } else { leading - title_width };
+        let mut leading = if out.direction == Direction::Ltr {
+            header.origin.x
+        } else {
+            right(header)
+        };
+        let title_x = if out.direction == Direction::Ltr {
+            leading
+        } else {
+            leading - title_width
+        };
         let title = positive_rect(title_x, header.origin.y, title_width, header.size.height);
-        leading += if out.direction == Direction::Ltr { title_width } else { -title_width };
+        leading += if out.direction == Direction::Ltr {
+            title_width
+        } else {
+            -title_width
+        };
         for action in visible_actions.clone().filter(|action| !trailing(action)) {
-            let x = if out.direction == Direction::Ltr { leading } else { leading - extent };
-            actions.push((action.id.clone(), rect(x, header.origin.y + (header.size.height - extent) / 2.0, extent, extent)));
-            leading += if out.direction == Direction::Ltr { extent } else { -extent };
+            let x = if out.direction == Direction::Ltr {
+                leading
+            } else {
+                leading - extent
+            };
+            actions.push((
+                action.id.clone(),
+                rect(x, header.origin.y + (header.size.height - extent) / 2.0, extent, extent),
+            ));
+            leading += if out.direction == Direction::Ltr {
+                extent
+            } else {
+                -extent
+            };
         }
-        for action in visible_actions.clone().filter(|action| trailing(action) && not_slot(action)).collect::<Vec<_>>().into_iter().rev() {
+        for action in visible_actions
+            .clone()
+            .filter(|action| trailing(action) && not_slot(action))
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+        {
             actions.push((action.id.clone(), take(&mut cursor, header, extent)));
         }
         let content = if out.direction == Direction::Ltr {
@@ -1395,14 +1714,27 @@ fn append_section(
     } else {
         if let Some(row) = action_bar {
             let margin = edge_margin.min(row.size.width / 2.0);
-            let extent = metrics.control_extent.min(row.size.height).min((row.size.width - margin) / action_count as f32);
-            let mut action_cursor = if out.direction == Direction::Ltr { right(row) - margin } else { row.origin.x + margin };
+            let extent = metrics
+                .control_extent
+                .min(row.size.height)
+                .min((row.size.width - margin) / action_count as f32);
+            let mut action_cursor = if out.direction == Direction::Ltr {
+                right(row) - margin
+            } else {
+                row.origin.x + margin
+            };
             for action in visible_actions.filter(not_slot).rev() {
                 actions.push((action.id.clone(), take(&mut action_cursor, row, extent)));
             }
         } else if !split {
-            let remaining = if out.direction == Direction::Ltr { cursor - header.origin.x } else { right(header) - cursor };
-            let extent = extent.min(header.size.height).min(remaining / action_count.max(1) as f32);
+            let remaining = if out.direction == Direction::Ltr {
+                cursor - header.origin.x
+            } else {
+                right(header) - cursor
+            };
+            let extent = extent
+                .min(header.size.height)
+                .min(remaining / action_count.max(1) as f32);
             if extent > 0.0 {
                 for action in visible_actions.filter(not_slot).rev() {
                     actions.push((action.id.clone(), take(&mut cursor, header, extent)));
@@ -1412,9 +1744,17 @@ fn append_section(
         actions.reverse();
         (
             positive_rect(
-                if out.direction == Direction::Ltr { header.origin.x } else { cursor },
+                if out.direction == Direction::Ltr {
+                    header.origin.x
+                } else {
+                    cursor
+                },
                 header.origin.y,
-                if out.direction == Direction::Ltr { cursor - header.origin.x } else { right(header) - cursor },
+                if out.direction == Direction::Ltr {
+                    cursor - header.origin.x
+                } else {
+                    right(header) - cursor
+                },
                 header.size.height,
             ),
             None,
@@ -1431,7 +1771,11 @@ fn append_section(
     let (title, tab_strip, header_content) = match heading {
         Some(heading) if grouped || header_content => {
             let (grip, rest) = split_grip(heading, metrics, out.direction);
-            if grouped { (grip, rest, None) } else { (grip, None, rest) }
+            if grouped {
+                (grip, rest, None)
+            } else {
+                (grip, None, rest)
+            }
         }
         Some(heading) => (Some(heading), None, None),
         None => (None, None, None),
@@ -1440,22 +1784,42 @@ fn append_section(
     let body = if section.collapsed || inline {
         None
     } else {
-        positive_rect(outer.origin.x, body_y, outer.size.width, bottom(outer) - metrics.footer_height - body_y)
+        positive_rect(
+            outer.origin.x,
+            body_y,
+            outer.size.width,
+            bottom(outer) - metrics.footer_height - body_y,
+        )
     };
     let footer = if section.collapsed || inline {
         None
     } else {
-        positive_rect(outer.origin.x, bottom(outer) - metrics.footer_height, outer.size.width, metrics.footer_height)
+        positive_rect(
+            outer.origin.x,
+            bottom(outer) - metrics.footer_height,
+            outer.size.width,
+            metrics.footer_height,
+        )
     };
     let mut tabs = Vec::new();
     let mut hidden_tabs = Vec::new();
     let mut tab_overflow = None;
     if let Some(strip) = tab_strip {
-        let preferred = |id: &InstanceId| policy.tab_title_widths.get(id).copied().unwrap_or(metrics.tab_min_width);
+        let preferred = |id: &InstanceId| {
+            policy
+                .tab_title_widths
+                .get(id)
+                .copied()
+                .unwrap_or(metrics.tab_min_width)
+        };
         let minimum = |id: &InstanceId| preferred(id).min(metrics.tab_min_width);
         let required: f32 = section.tabs.iter().map(minimum).sum();
         let overflowed = required > strip.size.width;
-        let overflow_width = if overflowed { metrics.control_extent.min(strip.size.width) } else { 0.0 };
+        let overflow_width = if overflowed {
+            metrics.control_extent.min(strip.size.width)
+        } else {
+            0.0
+        };
         let room = strip.size.width - overflow_width;
         let mut visible = BTreeSet::new();
         if !overflowed {
@@ -1474,23 +1838,49 @@ fn append_section(
         }
         let required: f32 = visible.iter().map(minimum).sum();
         let desired: f32 = visible.iter().map(preferred).sum();
-        let fraction = if desired > required { ((room - required) / (desired - required)).clamp(0.0, 1.0) } else { 0.0 };
-        let mut cursor = if out.direction == Direction::Ltr { strip.origin.x } else { right(strip) };
+        let fraction = if desired > required {
+            ((room - required) / (desired - required)).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let mut cursor = if out.direction == Direction::Ltr {
+            strip.origin.x
+        } else {
+            right(strip)
+        };
         for id in &section.tabs {
             if visible.contains(id) {
-                let remaining =
-                    if out.direction == Direction::Ltr { right(strip) - overflow_width - cursor } else { cursor - strip.origin.x - overflow_width };
+                let remaining = if out.direction == Direction::Ltr {
+                    right(strip) - overflow_width - cursor
+                } else {
+                    cursor - strip.origin.x - overflow_width
+                };
                 let cell_width = (minimum(id) + (preferred(id) - minimum(id)) * fraction).min(remaining);
-                let x = if out.direction == Direction::Ltr { cursor } else { cursor - cell_width };
-                tabs.push(HostTab { instance: id.clone(), bounds: rect(x, strip.origin.y, cell_width, strip.size.height) });
-                cursor = if out.direction == Direction::Ltr { x + cell_width } else { x };
+                let x = if out.direction == Direction::Ltr {
+                    cursor
+                } else {
+                    cursor - cell_width
+                };
+                tabs.push(HostTab {
+                    instance: id.clone(),
+                    bounds: rect(x, strip.origin.y, cell_width, strip.size.height),
+                });
+                cursor = if out.direction == Direction::Ltr {
+                    x + cell_width
+                } else {
+                    x
+                };
             } else {
                 hidden_tabs.push(id.clone());
             }
         }
         if overflowed {
             tab_overflow = positive_rect(
-                if out.direction == Direction::Ltr { right(strip) - overflow_width } else { strip.origin.x },
+                if out.direction == Direction::Ltr {
+                    right(strip) - overflow_width
+                } else {
+                    strip.origin.x
+                },
                 strip.origin.y,
                 overflow_width,
                 strip.size.height,
@@ -1523,42 +1913,114 @@ fn append_section(
     out.painted.extend(&painted);
     out.occlusion.extend(&painted);
     out.input.extend(&painted);
-    add_control(out, HostPointerTarget::Surface { instance: instance.clone() }, outer, InputRole::Surface, "ui.panel_host.surface");
-    let floating_open = section.location.zone() == Zone::Floating && !section.collapsed && metrics.floating_grab_reach > 0.0;
+    add_control(
+        out,
+        HostPointerTarget::Surface {
+            instance: instance.clone(),
+        },
+        outer,
+        InputRole::Surface,
+        "ui.panel_host.surface",
+    );
+    let floating_open =
+        section.location.zone() == Zone::Floating && !section.collapsed && metrics.floating_grab_reach > 0.0;
     if let Some(title) = title {
-        add_control(out, HostPointerTarget::Header { instance: instance.clone() }, title, InputRole::Header, "ui.panel_host.header");
+        add_control(
+            out,
+            HostPointerTarget::Header {
+                instance: instance.clone(),
+            },
+            title,
+            InputRole::Header,
+            "ui.panel_host.header",
+        );
     }
     // Handles over the header sit above the draggable title and below every other header control.
     if floating_open {
-        for (edge, grab) in
-            floating_resize_handles(outer, header, metrics.floating_grab_reach).into_iter().filter(|(_, grab)| touches_header(*grab, header))
+        for (edge, grab) in floating_resize_handles(outer, header, metrics.floating_grab_reach)
+            .into_iter()
+            .filter(|(_, grab)| touches_header(*grab, header))
         {
             add_floating_handle(out, section, edge, grab, outer, metrics.sash_width);
         }
     }
-    add_control(out, HostPointerTarget::Menu { instance: instance.clone() }, menu, InputRole::Action, "ui.panel_host.menu");
+    add_control(
+        out,
+        HostPointerTarget::Menu {
+            instance: instance.clone(),
+        },
+        menu,
+        InputRole::Action,
+        "ui.panel_host.menu",
+    );
     if let Some(collapse) = collapse {
-        add_control(out, HostPointerTarget::Collapse { instance: instance.clone() }, collapse, InputRole::Action, "ui.panel_host.collapse");
+        add_control(
+            out,
+            HostPointerTarget::Collapse {
+                instance: instance.clone(),
+            },
+            collapse,
+            InputRole::Action,
+            "ui.panel_host.collapse",
+        );
     }
     if let Some(close) = close {
-        add_control(out, HostPointerTarget::Close { instance: instance.clone() }, close, InputRole::Action, "ui.panel_host.close");
+        add_control(
+            out,
+            HostPointerTarget::Close {
+                instance: instance.clone(),
+            },
+            close,
+            InputRole::Action,
+            "ui.panel_host.close",
+        );
     }
     for (id, bounds) in &actions {
-        let name = spec.header_actions.iter().find(|action| action.id == *id).map_or("ui.panel_host.menu", |action| action.label_key.as_str());
-        add_control(out, HostPointerTarget::HeaderAction { instance: instance.clone(), action: id.clone() }, *bounds, InputRole::Action, name);
+        let name = spec
+            .header_actions
+            .iter()
+            .find(|action| action.id == *id)
+            .map_or("ui.panel_host.menu", |action| action.label_key.as_str());
+        add_control(
+            out,
+            HostPointerTarget::HeaderAction {
+                instance: instance.clone(),
+                action: id.clone(),
+            },
+            *bounds,
+            InputRole::Action,
+            name,
+        );
     }
     for tab in &tabs {
-        add_control(out, HostPointerTarget::Tab { instance: tab.instance.clone() }, tab.bounds, InputRole::Tab, "ui.panel_host.tab");
+        add_control(
+            out,
+            HostPointerTarget::Tab {
+                instance: tab.instance.clone(),
+            },
+            tab.bounds,
+            InputRole::Tab,
+            "ui.panel_host.tab",
+        );
     }
     if let Some(bounds) = tab_overflow {
-        add_control(out, HostPointerTarget::TabOverflow { section: section.id.clone() }, bounds, InputRole::Action, "ui.panel_host.overflow");
+        add_control(
+            out,
+            HostPointerTarget::TabOverflow {
+                section: section.id.clone(),
+            },
+            bounds,
+            InputRole::Action,
+            "ui.panel_host.overflow",
+        );
     }
     // Docked sashes and the floating handles clear of the header are painted last, above content;
     // reverse hit-testing must choose the same owner at their edges.
     let (min, max) = tab_bounds(proposed, service.registry(), section)?;
     if floating_open {
-        for (edge, grab) in
-            floating_resize_handles(outer, header, metrics.floating_grab_reach).into_iter().filter(|(_, grab)| !touches_header(*grab, header))
+        for (edge, grab) in floating_resize_handles(outer, header, metrics.floating_grab_reach)
+            .into_iter()
+            .filter(|(_, grab)| !touches_header(*grab, header))
         {
             add_floating_handle(out, section, edge, grab, outer, metrics.sash_width);
         }
@@ -1571,27 +2033,45 @@ fn append_section(
         };
         add_control(
             out,
-            HostPointerTarget::Resize { section: section.id.clone(), edge },
-            resize_rect(outer, edge.physical(section.location.zone(), out.direction), metrics.sash_width),
+            HostPointerTarget::Resize {
+                section: section.id.clone(),
+                edge,
+            },
+            resize_rect(
+                outer,
+                edge.physical(section.location.zone(), out.direction),
+                metrics.sash_width,
+            ),
             InputRole::Sash,
             "ui.panel_host.resize",
         );
     }
-    if !section.collapsed && min.height < max.height && sole_side_section(proposed, section, &out.allocation_environment.available) {
+    if !section.collapsed
+        && min.height < max.height
+        && sole_side_section(proposed, section, &out.allocation_environment.available)
+    {
         let edge = HostResizeEdge::Bottom;
         add_control(
             out,
-            HostPointerTarget::Resize { section: section.id.clone(), edge },
+            HostPointerTarget::Resize {
+                section: section.id.clone(),
+                edge,
+            },
             resize_rect(outer, edge, metrics.sash_width),
             InputRole::Sash,
             "ui.panel_host.resize",
         );
     }
     let floating = section.location.zone() == Zone::Floating;
-    let appearance = policy.surfaces.as_ref().map(|style| style.appearance(surface, floating));
-    let paint_alpha = appearance
-        .map(|appearance| appearance.fill.a())
-        .or_else(|| policy.surface_alpha.map(|alpha| if floating { alpha.floating } else { alpha.docked }));
+    let appearance = policy
+        .surfaces
+        .as_ref()
+        .map(|style| style.appearance(surface, floating));
+    let paint_alpha = appearance.map(|appearance| appearance.fill.a()).or_else(|| {
+        policy
+            .surface_alpha
+            .map(|alpha| if floating { alpha.floating } else { alpha.docked })
+    });
     let contrast = appearance.and_then(|appearance| appearance.contrast.clone());
     out.sections.push(HostSection {
         contrast,
@@ -1631,7 +2111,10 @@ fn append_sashes(out: &mut HostLayout, proposed: &Layout) -> PanelResult<()> {
     for shown in &out.sections {
         if shown.zone.docked() {
             let section = proposed.section(&shown.section)?;
-            groups.entry((shown.zone, section.column.clone())).or_default().push(section.id.clone());
+            groups
+                .entry((shown.zone, section.column.clone()))
+                .or_default()
+                .push(section.id.clone());
         }
     }
     for members in groups.values() {
@@ -1647,10 +2130,22 @@ fn append_sashes(out: &mut HostLayout, proposed: &Layout) -> PanelResult<()> {
                 }
                 let zone = a.zone;
                 let bounds = if zone == Zone::Bottom {
-                    let left = if out.direction == Direction::Ltr { a.outer } else { b.outer };
-                    let right_card = if out.direction == Direction::Ltr { b.outer } else { a.outer };
+                    let left = if out.direction == Direction::Ltr {
+                        a.outer
+                    } else {
+                        b.outer
+                    };
+                    let right_card = if out.direction == Direction::Ltr {
+                        b.outer
+                    } else {
+                        a.outer
+                    };
                     let gap = right_card.origin.x - right(left);
-                    let width = if out.metrics.gap == 0.0 { out.metrics.sash_width.min(left.size.width).min(right_card.size.width) } else { gap };
+                    let width = if out.metrics.gap == 0.0 {
+                        out.metrics.sash_width.min(left.size.width).min(right_card.size.width)
+                    } else {
+                        gap
+                    };
                     positive_rect(
                         right(left) - if out.metrics.gap == 0.0 { width / 2.0 } else { 0.0 },
                         left.origin.y.max(right_card.origin.y),
@@ -1659,7 +2154,11 @@ fn append_sashes(out: &mut HostLayout, proposed: &Layout) -> PanelResult<()> {
                     )
                 } else {
                     let gap = b.outer.origin.y - bottom(a.outer);
-                    let height = if out.metrics.gap == 0.0 { out.metrics.sash_width.min(a.outer.size.height).min(b.outer.size.height) } else { gap };
+                    let height = if out.metrics.gap == 0.0 {
+                        out.metrics.sash_width.min(a.outer.size.height).min(b.outer.size.height)
+                    } else {
+                        gap
+                    };
                     positive_rect(
                         a.outer.origin.x,
                         bottom(a.outer) - if out.metrics.gap == 0.0 { height / 2.0 } else { 0.0 },
@@ -1668,13 +2167,21 @@ fn append_sashes(out: &mut HostLayout, proposed: &Layout) -> PanelResult<()> {
                     )
                 };
                 if let Some(bounds) = bounds.and_then(|bounds| intersect_rect(bounds, out.capacity)) {
-                    out.sashes.push(HostSash { first: first.clone(), second: second.clone(), zone, bounds });
+                    out.sashes.push(HostSash {
+                        first: first.clone(),
+                        second: second.clone(),
+                        zone,
+                        bounds,
+                    });
                     out.painted.push(bounds);
                     out.occlusion.push(bounds);
                     out.input.push(bounds);
                     add_grab_control(
                         out,
-                        HostPointerTarget::Sash { first: first.clone(), second: second.clone() },
+                        HostPointerTarget::Sash {
+                            first: first.clone(),
+                            second: second.clone(),
+                        },
                         centre_widen(bounds, out.metrics.docked_grab_width),
                         bounds,
                         InputRole::Sash,
@@ -1693,14 +2200,27 @@ fn add_control(out: &mut HostLayout, target: HostPointerTarget, bounds: LogicalR
 
 /// A handle grabs `grab` and draws `ink`. Grab beyond the painted card still
 /// consumes the pointer, so hit-testing and input regions agree.
-fn add_grab_control(out: &mut HostLayout, target: HostPointerTarget, grab: LogicalRect, ink: LogicalRect, role: InputRole, name: &str) {
+fn add_grab_control(
+    out: &mut HostLayout,
+    target: HostPointerTarget,
+    grab: LogicalRect,
+    ink: LogicalRect,
+    role: InputRole,
+    name: &str,
+) {
     if let Some(bounds) = intersect_rect(grab, out.capacity) {
         let ink = intersect_rect(ink, bounds).unwrap_or(bounds);
         if grab != ink && !out.painted.iter().any(|paint| paint.contains_rect(bounds)) {
             out.input.push(bounds);
             out.occlusion.push(bounds);
         }
-        out.controls.push(HostControl { target, bounds, role, accessible_name: name.into(), ink });
+        out.controls.push(HostControl {
+            target,
+            bounds,
+            role,
+            accessible_name: name.into(),
+            ink,
+        });
     }
 }
 
@@ -1709,10 +2229,20 @@ fn add_grab_control(out: &mut HostLayout, target: HostPointerTarget, grab: Logic
 fn centre_widen(ink: LogicalRect, grab: f32) -> LogicalRect {
     if ink.size.width <= ink.size.height {
         let width = ink.size.width.max(grab);
-        rect(ink.origin.x - (width - ink.size.width) / 2.0, ink.origin.y, width, ink.size.height)
+        rect(
+            ink.origin.x - (width - ink.size.width) / 2.0,
+            ink.origin.y,
+            width,
+            ink.size.height,
+        )
     } else {
         let height = ink.size.height.max(grab);
-        rect(ink.origin.x, ink.origin.y - (height - ink.size.height) / 2.0, ink.size.width, height)
+        rect(
+            ink.origin.x,
+            ink.origin.y - (height - ink.size.height) / 2.0,
+            ink.size.width,
+            height,
+        )
     }
 }
 
@@ -1729,9 +2259,26 @@ fn resize_name(edge: HostResizeEdge) -> &'static str {
     }
 }
 
-fn add_floating_handle(out: &mut HostLayout, section: &Section, edge: HostResizeEdge, grab: LogicalRect, outer: LogicalRect, sash_width: f32) {
+fn add_floating_handle(
+    out: &mut HostLayout,
+    section: &Section,
+    edge: HostResizeEdge,
+    grab: LogicalRect,
+    outer: LogicalRect,
+    sash_width: f32,
+) {
     let ink = intersect_rect(grab, resize_rect(outer, edge, sash_width)).unwrap_or(grab);
-    add_grab_control(out, HostPointerTarget::Resize { section: section.id.clone(), edge }, grab, ink, InputRole::Sash, resize_name(edge));
+    add_grab_control(
+        out,
+        HostPointerTarget::Resize {
+            section: section.id.clone(),
+            edge,
+        },
+        grab,
+        ink,
+        InputRole::Sash,
+        resize_name(edge),
+    );
 }
 
 /// The inward reach on each axis is capped by the tokens `render_slot` insets by.
@@ -1745,7 +2292,10 @@ fn floating_resize_handles(outer: LogicalRect, header: LogicalRect, reach: f32) 
     let along_w = (outer.size.width - 2.0 * in_x).max(0.0);
     let along_h = (b - in_y - side_top).max(0.0);
     let (wide, high) = (reach + in_x, reach + in_y);
-    let corner = FLOATING_CORNER_GRAB.min(outer.size.width / 3.0).min(outer.size.height / 3.0).max(wide.max(high));
+    let corner = FLOATING_CORNER_GRAB
+        .min(outer.size.width / 3.0)
+        .min(outer.size.height / 3.0)
+        .max(wide.max(high));
     let span = reach + corner;
     [
         (HostResizeEdge::Left, rect(x - reach, side_top, wide, along_h)),
@@ -1779,7 +2329,10 @@ fn resize_rect(outer: LogicalRect, edge: HostResizeEdge, thickness: f32) -> Logi
 }
 
 pub(super) fn rect(x: f32, y: f32, width: f32, height: f32) -> LogicalRect {
-    LogicalRect { origin: Point { x, y }, size: Size { width, height } }
+    LogicalRect {
+        origin: Point { x, y },
+        size: Size { width, height },
+    }
 }
 pub(super) fn positive_rect(x: f32, y: f32, width: f32, height: f32) -> Option<LogicalRect> {
     let bounds = rect(x, y, width, height);
@@ -1793,8 +2346,18 @@ pub(super) fn bottom(bounds: LogicalRect) -> f32 {
 }
 
 /// Takes back the input and occlusion a control's grab claimed beyond its drawn handle.
-pub(super) fn release_grab(controls: &[HostControl], target: &HostPointerTarget, input: &mut Vec<LogicalRect>, occlusion: &mut Vec<LogicalRect>) {
-    let Some(control) = controls.iter().find(|control| control.target == *target && control.bounds != control.ink) else { return };
+pub(super) fn release_grab(
+    controls: &[HostControl],
+    target: &HostPointerTarget,
+    input: &mut Vec<LogicalRect>,
+    occlusion: &mut Vec<LogicalRect>,
+) {
+    let Some(control) = controls
+        .iter()
+        .find(|control| control.target == *target && control.bounds != control.ink)
+    else {
+        return;
+    };
     for regions in [input, occlusion] {
         if let Some(index) = regions.iter().position(|rect| *rect == control.bounds) {
             regions.remove(index);

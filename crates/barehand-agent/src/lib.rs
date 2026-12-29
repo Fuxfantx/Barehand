@@ -86,6 +86,8 @@ pub enum Start {
     },
     /// Send the transcript as it exists (headless delegate).
     Existing,
+    /// Continue the saved conversation at the specified failed journal receipt, without new input.
+    Retry { failed_at: f64 },
 }
 
 /// How a run ended.
@@ -140,6 +142,8 @@ pub enum AgentEvent {
     Retrying {
         /// Retry number (1 means the first retry).
         retry: u32,
+        /// Worker clock at the start of the backoff, before the event waits in the UI queue.
+        started_at: std::time::Instant,
         /// How long the loop will wait before trying again.
         delay_ms: u64,
         /// Safe provider or transport detail.
@@ -162,6 +166,10 @@ pub enum AgentEvent {
         /// Number of summary phases received in this call so far.
         phases: usize,
     },
+    /// Provisional count reported during generation, never added to session totals.
+    OutputTokens { tokens: u64 },
+    /// The model is still writing arguments. No tool has been dispatched.
+    ToolPreparing { name: String },
     /// The model requested a tool.
     ToolCall {
         /// Call id.
@@ -177,7 +185,9 @@ pub enum AgentEvent {
     ToolOutput {
         /// Call id.
         id: String,
-        /// Decoded text; an incomplete trailing UTF-8 sequence is held for the next chunk.
+        /// Byte offset into previous UTF-8 output. None appends without replacement.
+        replace_from: Option<usize>,
+        /// Decoded replacement suffix; an empty string can delete transient output.
         text: String,
     },
     /// A tool finished.
@@ -263,6 +273,7 @@ pub struct ModelUpdate {
     pub api_key: Option<String>,
     pub model: String,
     pub context_window: u32,
+    pub max_output_tokens: Option<u32>,
     /// The new model's input type; drives the transcript's system prompt.
     pub input_type: InputType,
     pub effort: Option<String>,
@@ -306,6 +317,8 @@ pub struct TurnConfig {
     pub context_window: Option<u32>,
     /// The resolved model's input tier, which chooses the system prompt's modality instructions.
     pub input_type: InputType,
+    /// GUI preference snapshotted for this turn; independent delegates stay quiet.
+    pub progress_updates: bool,
     /// Native audio clips attached to this turn's new user message.
     pub new_user_audio: Vec<UserAudio>,
     /// Reasoning effort.
@@ -391,6 +404,7 @@ impl TurnConfig {
             model,
             context_window: None,
             input_type: InputType::TextImages,
+            progress_updates: false,
             new_user_audio: Vec::new(),
             effort: None,
             extra_body: Vec::new(),

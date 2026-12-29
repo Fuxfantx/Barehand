@@ -29,14 +29,23 @@ pub fn dashed_line(pts: &[Pos2], clip: Rect, stroke: Stroke, dash: f32, gap: f32
         match clip_segment(a, b, bounds).filter(|_| len.is_finite()) {
             Some((t0, t1)) => {
                 // In f64: a cut a trillion points from `a` is lost in f32.
-                let at = |t: f64| pos2((f64::from(a.x) + f64::from(b.x - a.x) * t) as f32, (f64::from(a.y) + f64::from(b.y - a.y) * t) as f32);
+                let at = |t: f64| {
+                    pos2(
+                        (f64::from(a.x) + f64::from(b.x - a.x) * t) as f32,
+                        (f64::from(a.y) + f64::from(b.y - a.y) * t) as f32,
+                    )
+                };
                 let (from, to) = (at(t0), at(t1));
                 if run.is_empty() || t0 > 0.0 {
                     flush(&mut run, offset);
                     // How far into its period the pattern is where the run begins: a cut run
                     // waits for the next dash (the wait is off screen), the line's start begins one.
                     let phase = (along + len * t0) % period;
-                    offset = if t0 > 0.0 { ((period - phase) % period) as f32 } else { 0.0 };
+                    offset = if t0 > 0.0 {
+                        ((period - phase) % period) as f32
+                    } else {
+                        0.0
+                    };
                     run.push(from);
                 }
                 run.push(to);
@@ -57,12 +66,22 @@ pub fn dashed_line(pts: &[Pos2], clip: Rect, stroke: Stroke, dash: f32, gap: f32
 /// The part of segment `a`–`b` inside `r`, as parameters `0 ≤ t0 ≤ t1 ≤ 1` along it; `None` when
 /// it misses `r` or a coordinate is not finite (Liang–Barsky, in f64).
 fn clip_segment(a: Pos2, b: Pos2, r: Rect) -> Option<(f64, f64)> {
-    let (x0, y0, dx, dy) = (f64::from(a.x), f64::from(a.y), f64::from(b.x - a.x), f64::from(b.y - a.y));
+    let (x0, y0, dx, dy) = (
+        f64::from(a.x),
+        f64::from(a.y),
+        f64::from(b.x - a.x),
+        f64::from(b.y - a.y),
+    );
     if ![x0, y0, dx, dy].iter().all(|v| v.is_finite()) {
         return None;
     }
     let (mut t0, mut t1) = (0.0_f64, 1.0_f64);
-    for (p, q) in [(-dx, x0 - f64::from(r.min.x)), (dx, f64::from(r.max.x) - x0), (-dy, y0 - f64::from(r.min.y)), (dy, f64::from(r.max.y) - y0)] {
+    for (p, q) in [
+        (-dx, x0 - f64::from(r.min.x)),
+        (dx, f64::from(r.max.x) - x0),
+        (-dy, y0 - f64::from(r.min.y)),
+        (dy, f64::from(r.max.y) - y0),
+    ] {
         if p == 0.0 {
             if q < 0.0 {
                 return None;
@@ -93,21 +112,35 @@ mod tests {
         let view = Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 1000.0));
         let stroke = Stroke::new(1.0, Color32::WHITE);
         let near = [pos2(100.0, 100.0), pos2(700.0, 400.0), pos2(900.0, 100.0)];
-        assert_eq!(dashed_line(&near, view, stroke, 5.0, 3.0), Shape::dashed_line(&near, stroke, 5.0, 3.0));
+        assert_eq!(
+            dashed_line(&near, view, stroke, 5.0, 3.0),
+            Shape::dashed_line(&near, stroke, 5.0, 3.0)
+        );
         let far = dashed_line(&[pos2(100.0, 500.0), pos2(1e12, 500.0)], view, stroke, 5.0, 3.0);
         assert!(!far.is_empty() && far.len() < 250, "{} dashes", far.len());
         for s in &far {
-            let Shape::LineSegment { points, .. } = s else { panic!("{s:?}") };
+            let Shape::LineSegment { points, .. } = s else {
+                panic!("{s:?}")
+            };
             let periods = (points[0].x - 100.0) / 8.0;
-            assert!((periods - periods.round()).abs() < 1e-3, "a dash starts at {points:?}, off the line's pattern");
+            assert!(
+                (periods - periods.round()).abs() < 1e-3,
+                "a dash starts at {points:?}, off the line's pattern"
+            );
         }
         let across = dashed_line(&[pos2(-1e12, 500.0), pos2(1e12, 500.0)], view, stroke, 5.0, 3.0);
         assert!(across.len() < 250, "{} dashes", across.len());
         assert!(
-            across.iter().any(|s| matches!(s, Shape::LineSegment { points, .. } if (700.0..900.0).contains(&points[0].x))),
+            across
+                .iter()
+                .any(|s| matches!(s, Shape::LineSegment { points, .. } if (700.0..900.0).contains(&points[0].x))),
             "the line shows in view"
         );
-        for missing in [[pos2(f32::NAN, 0.0), pos2(10.0, 10.0)], [pos2(f32::INFINITY, 0.0), pos2(10.0, 10.0)], [pos2(-1e9, -1e9), pos2(-1e9, 1e9)]] {
+        for missing in [
+            [pos2(f32::NAN, 0.0), pos2(10.0, 10.0)],
+            [pos2(f32::INFINITY, 0.0), pos2(10.0, 10.0)],
+            [pos2(-1e9, -1e9), pos2(-1e9, 1e9)],
+        ] {
             assert!(dashed_line(&missing, view, stroke, 5.0, 3.0).is_empty(), "{missing:?}");
         }
     }

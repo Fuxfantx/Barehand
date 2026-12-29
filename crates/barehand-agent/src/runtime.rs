@@ -1,7 +1,7 @@
 //! The loop behind both the window and `barehand -d`.
 
 use std::collections::HashMap;
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
@@ -73,6 +73,38 @@ const DEADLINE_OFF_NOTE: &str =
     "<developer_instructions>\nThe persistent-mode task deadline no longer applies.\n</developer_instructions>";
 const PERSISTENT_OFF_NOTE: &str =
     "<persistent_mode>\nThe previously provided persistent-mode instructions no longer apply.\n</persistent_mode>";
+
+/// Count silent model steps, not individual tools in a batch. Use turn-relative
+/// time so a single slow tool can warrant a reminder as well.
+#[derive(Default)]
+struct ProgressWatch {
+    since: Duration,
+    steps: u8,
+    reminders: u8,
+}
+
+impl ProgressWatch {
+    fn due(&mut self, text: &str, elapsed: Duration) -> bool {
+        if !text.trim().is_empty() {
+            *self = Self {
+                since: elapsed,
+                ..Self::default()
+            };
+            return false;
+        }
+        if self.reminders >= 3 {
+            return false;
+        }
+        self.steps += 1;
+        if self.steps < 5 && elapsed.saturating_sub(self.since) < Duration::from_secs(60) {
+            return false;
+        }
+        self.reminders += 1;
+        self.since = elapsed;
+        self.steps = 0;
+        true
+    }
+}
 
 /// The marker that recognises one managed developer note in an edited transcript.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -269,7 +301,16 @@ impl StreamSink for UiSink<'_> {
         });
     }
 
-    fn on_tool_call(&mut self, _id: &str, _name: &str) {
+    fn on_tool_call(&mut self, _id: &str, name: &str) {
+        self.produced = true;
+        (self.emit)(AgentEvent::ToolPreparing { name: name.to_owned() });
+    }
+
+    fn on_output_tokens(&mut self, tokens: u64) {
+        (self.emit)(AgentEvent::OutputTokens { tokens });
+    }
+
+    fn on_partial_output(&mut self) {
         self.produced = true;
     }
 }
@@ -632,6 +673,17 @@ fn end_now(
     }
 }
 
+/// Do not round a model's instructions (e.g. 8192 and 8000 must not both say 8K).
+/// Keep the conventional label only when it represents the exact token count.
+fn prompt_window(tokens: u32) -> String {
+    let unit = if tokens >= 1_000_000 { 10_000 } else { 1_000 };
+    if tokens.is_multiple_of(unit) {
+        barehand_core::models::format_context_window(Some(tokens))
+    } else {
+        tokens.to_string()
+    }
+}
+
 pub(crate) fn run_turn(
     mut cfg: TurnConfig,
     start: Start,
@@ -730,6 +782,28 @@ pub(crate) fn run_turn(
             0,
         );
     }
+    // A menu can outlive its receipt. Check the durable tail under the same writer claim
+    // as the turn, not just the GUI cache. Snapshot change lists can follow TurnEnd.
+    if let Start::Retry { failed_at } = start {
+        let mut current = false;
+        if let Err(error) = barehand_core::journal::try_visit(&files, |event| match event {
+            JournalEvent::Changes { .. } => {}
+            JournalEvent::TurnEnd { status, ts, .. } => {
+                current = ts == failed_at && matches!(status.as_str(), "error" | "refused" | "context_full");
+            }
+            _ => current = false,
+        }) {
+            return end_now(
+                emit,
+                TurnStatus::Error,
+                format!("Could not verify the failed turn: {error}"),
+                0,
+            );
+        }
+        if !current || !doc.items.iter().any(|item| transcript::is_message(item, "user")) {
+            return end_now(emit, TurnStatus::Error, "The failed turn is no longer current.", 0);
+        }
+    }
     let last_saved = existing_bytes.unwrap_or_else(|| transcript::encode(&doc).into_bytes());
     let saved_len = doc.items.len();
     let persisted_tail = match load_edit_tail(&edit_tail_path(&files)) {
@@ -751,8 +825,14 @@ pub(crate) fn run_turn(
     let saved_tail = persisted_tail.as_ref().map(Vec::len);
     let edit_tail = persisted_tail.unwrap_or_default();
     let accepted_items = recovery.unwrap_or_default();
-    let context_size = barehand_core::models::format_context_window(Some(context_window));
-    let injected = transcript::sync_system_prompt(&mut doc.items, transcript_path, &context_size, cfg.input_type);
+    let context_size = prompt_window(context_window);
+    let injected = transcript::sync_system_prompt(
+        &mut doc.items,
+        transcript_path,
+        &context_size,
+        cfg.input_type,
+        cfg.progress_updates,
+    );
     let mut state = load_run_state(&files).unwrap_or_default();
     // A missing or stale counter file must not overwrite earlier command output or repeat turn
     // numbers. Recover what the journal, outputs and meter notes prove; a state saved against the
@@ -815,22 +895,53 @@ pub(crate) fn run_turn(
         journal_file: Some(journal),
     };
 
+    // A new headless task is supplied in the file, not through append_input. Give it
+    // the same journal/checkpoint association, without replaying history on resume.
+    let existing_start = matches!(start, Start::Existing);
+    let task = if existing_start
+        && runtime.state.turn_number == 1
+        && runtime.state.turns == 0
+        && std::fs::metadata(runtime.files.journal()).is_ok_and(|meta| meta.len() == 0)
+    {
+        let mut history = runtime
+            .doc
+            .items
+            .iter()
+            .filter(|item| !transcript::is_message(item, "system"));
+        history
+            .next()
+            .filter(|item| transcript::is_message(item, "user") && history.next().is_none())
+            .map(transcript::text_of)
+    } else {
+        None
+    };
     let snapshot_label = match &start {
         Start::NewUser { text, .. } => text.as_str(),
-        Start::Existing => "delegate",
+        Start::Existing => task.as_deref().unwrap_or("delegate"),
+        Start::Retry { .. } => "Try again",
     };
     if let Err(summary) = runtime.open_snapshots(snapshot_label) {
         return runtime.finish_error(TurnStatus::Error, summary, 0);
     }
 
-    let existing_start = matches!(start, Start::Existing);
+    if edited_pending && saved_tail.is_none() {
+        let tokens_after = runtime.estimated_tokens();
+        runtime.journal(JournalEvent::Edit {
+            items_before: runtime.accepted_items.len(),
+            items_after: runtime.doc.items.len(),
+            tokens_before: transcript::token_estimate(&runtime.accepted_items).tokens(),
+            tokens_after,
+            ts: now_unix(),
+        });
+        runtime.persist_edit_tail();
+    }
     let had_user = runtime
         .doc
         .items
         .iter()
         .any(|item| transcript::is_message(item, "user"));
     let mut changed = injected || !existed;
-    let mut pending_user = None;
+    let mut pending_user = task.map(|text| (text, Vec::new(), Vec::new()));
     if let Start::NewUser { text, images } = start {
         let (image_names, audio_names) = runtime.append_input(&text, images, new_user_audio);
         pending_user = Some((text, image_names, audio_names));
@@ -1095,6 +1206,14 @@ impl Runtime<'_> {
                 )
             })?;
             self.accepted_current = true;
+            // The live transcript may be provisional, or already changed again by an
+            // external editor. Only the accepted bytes may replace the restore point.
+            if !session::checkpoint_from(&self.files, &to) {
+                self.notice(format!(
+                    "{}: the restore copy of the transcript could not be kept",
+                    self.files.last_good_transcript().display()
+                ));
+            }
         }
         Ok(())
     }
@@ -1138,12 +1257,6 @@ impl Runtime<'_> {
             self.notice(error);
         } else {
             self.persist_edit_tail();
-        }
-        if write && !session::checkpoint_saved_transcript(&self.files) {
-            self.notice(format!(
-                "{}: the restore copy of the transcript could not be kept",
-                self.files.last_good_transcript().display()
-            ));
         }
         Ok(())
     }
@@ -1316,6 +1429,7 @@ impl Runtime<'_> {
         self.cfg.api_key = update.api_key;
         self.cfg.model = update.model;
         self.cfg.context_window = Some(update.context_window);
+        self.cfg.max_output_tokens = update.max_output_tokens;
         self.cfg.input_type = update.input_type;
         self.cfg.effort = update.effort;
         self.cfg.extra_body = update.extra_body;
@@ -1636,6 +1750,7 @@ impl Runtime<'_> {
 
     fn run_loop(&mut self) -> TurnOutcome {
         let start_turns = self.state.turns;
+        let mut progress = ProgressWatch::default();
         self.turn_uncached = 0;
         self.turn_output = 0;
         let mut empty_replies: u32 = 0;
@@ -1651,13 +1766,14 @@ impl Runtime<'_> {
             // The prompt names the window and the model's input tier, so a model switch queued
             // for this call, an edit that removed it, or an edit that rewrote it all converge on
             // the one prompt this call needs. A duplicate system entry is never allowed.
-            let context_size = barehand_core::models::format_context_window(Some(self.context_window));
+            let context_size = prompt_window(self.context_window);
             {
                 let prompt_changed = transcript::sync_system_prompt(
                     &mut self.doc.items,
                     &self.cfg.transcript_path,
                     &context_size,
                     self.cfg.input_type,
+                    self.cfg.progress_updates,
                 );
                 // Persistent (∞) mode is also derived state: its developer notes follow the
                 // current effort and turn, and are repaired on every step.
@@ -1698,7 +1814,7 @@ impl Runtime<'_> {
                     Ok(ContextReduction::Unchanged) => {}
                 }
                 if estimate > u64::from(self.context_window) {
-                    let label = barehand_core::models::format_context_window(Some(self.context_window));
+                    let label = prompt_window(self.context_window);
                     return self.finish_error(
                         TurnStatus::ContextFull,
                         format!(
@@ -1744,6 +1860,7 @@ impl Runtime<'_> {
             let mut connection_retries = 0u32;
             let mut retry_waited = Duration::ZERO;
             let mut produced_output = false;
+            let started_with_prefix = request.responses_developer_prefix;
             // Temporarily lend the owned item vector to the provider. Restore it on *every*
             // exit from the retry loop before merging edits or handling the result.
             let completion = loop {
@@ -1758,16 +1875,35 @@ impl Runtime<'_> {
                 let produced = sink.produced;
                 produced_output |= produced;
                 match result {
-                    Ok(completion) => break Ok(completion),
+                    Ok(completion) => {
+                        // A transient stall alone does not prove incompatibility. Remember
+                        // the alternative only if it worked or the prefix was rejected.
+                        if started_with_prefix && !request.responses_developer_prefix {
+                            self.state.responses_developer_prefix = false;
+                        }
+                        break Ok(completion);
+                    }
                     Err(error) => {
                         if self.cancel.is_cancelled() || error.kind == ProviderErrorKind::Cancelled {
                             break Err(None);
                         }
-                        // A rejected wire shape isn't a failed turn or a transcript edit. Re-encode
-                        // once, before output only, without changing the prompt or retry budgets.
-                        if request.responses_developer_prefix && !produced_output && error.rejects_developer_prefix() {
-                            self.state.responses_developer_prefix = false;
+                        // A gateway can accept the HTTP request yet never start the answer.
+                        // Probe the other layout once, before output, not on generic HTTP errors.
+                        let rejected = error.rejects_developer_prefix();
+                        if request.responses_developer_prefix
+                            && !produced_output
+                            && (rejected || (error.kind == ProviderErrorKind::Truncated && error.retryable))
+                        {
+                            if rejected {
+                                self.state.responses_developer_prefix = false;
+                            }
                             request.responses_developer_prefix = false;
+                            (self.emit)(AgentEvent::Retrying {
+                                started_at: Instant::now(),
+                                retry: 1,
+                                delay_ms: 0,
+                                message: "Responses: switching to top-level instructions".into(),
+                            });
                             prepared = match PreparedCompletion::new(&request, self.cancel) {
                                 Ok(legacy) => legacy,
                                 Err(error) => break Err(Some(error)),
@@ -1842,6 +1978,7 @@ impl Runtime<'_> {
                             ts: now_unix(),
                         });
                         (self.emit)(AgentEvent::Retrying {
+                            started_at: Instant::now(),
                             retry: retry_index,
                             delay_ms: delay.as_millis().min(u128::from(u64::MAX)) as u64,
                             message: error.to_string(),
@@ -1997,12 +2134,18 @@ impl Runtime<'_> {
                         self.state.turns - start_turns,
                     );
                 }
+                // A terminal but empty response already gets a bounded retry. Use
+                // that attempt for compatibility instead of issuing an extra call.
+                if started_with_prefix {
+                    self.state.responses_developer_prefix = false;
+                }
                 let wait = Duration::from_millis(700);
                 self.journal(JournalEvent::Note {
                     text: format!("The model sent an empty reply — retrying (attempt {empty_replies})"),
                     ts: now_unix(),
                 });
                 (self.emit)(AgentEvent::Retrying {
+                    started_at: Instant::now(),
                     retry: empty_replies,
                     delay_ms: 700,
                     message: "the model sent an empty reply".into(),
@@ -2091,6 +2234,11 @@ impl Runtime<'_> {
             self.adopt_edits_during(Some(&mut images));
             let results_at = self.doc.items.len();
             append_tool_results(&mut self.doc.items, &completion.tool_calls, &runs);
+            if self.cfg.progress_updates && !interrupted && progress.due(&completion.text, self.started.elapsed()) {
+                self.doc.items.push(transcript::developer_note(
+                    "If work remains, briefly update the user on what you found and what comes next. If finished, just give the final answer.",
+                ));
+            }
             // Tool results are paired with their calls and belong to the current turn, even when
             // an edit landed while the tools ran: a rejected edit must put them back.
             if self.edited_pending {
@@ -2158,7 +2306,7 @@ impl Runtime<'_> {
                 model_calls,
             ),
             ProviderErrorKind::ContextLength => {
-                let label = barehand_core::models::format_context_window(self.cfg.context_window);
+                let label = prompt_window(self.context_window);
                 self.finish_error(
                     TurnStatus::ContextFull,
                     format!(
@@ -2337,7 +2485,8 @@ impl Runtime<'_> {
                 ));
             }
         };
-        if let Err(error) = writeln!(file, "$ {command}") {
+        let header = format!("$ {command}\n");
+        if let Err(error) = file.write_all(header.as_bytes()) {
             return ToolRun::error(format!("shell: could not write the output file: {error}"));
         }
 
@@ -2353,38 +2502,65 @@ impl Runtime<'_> {
         let keepalive = self.begin_cache_keepalive();
         let call_id = call_id.to_owned();
         let emit = &mut *self.emit;
-        let mut utf8 = Utf8Stream::new();
+        let header_len = header.len() as u64;
+        drop(header);
         let mut preview = OutputPreview::default();
         let mut write_error: Option<String> = None;
         let started = Instant::now();
-        let mut on_chunk = |chunk: &[u8]| {
-            if write_error.is_none()
-                && let Err(error) = file.write_all(chunk)
-            {
-                write_error = Some(error.to_string());
+        let mut output = |reset: bool, bytes: &[u8], text: &str| {
+            if reset {
+                preview = OutputPreview::default();
             }
-            let text = utf8.push(chunk);
-            if !text.is_empty() {
-                preview.push(&text);
-                (emit)(AgentEvent::ToolOutput {
-                    id: call_id.clone(),
-                    text,
-                });
+            preview.push(text);
+            if write_error.is_none() {
+                let written = if reset {
+                    file.set_len(header_len)
+                        .and_then(|()| file.seek(SeekFrom::End(0)))
+                        .map(|_| ())
+                } else {
+                    Ok(())
+                };
+                write_error = written
+                    .and_then(|()| file.write_all(bytes))
+                    .err()
+                    .map(|error| error.to_string());
             }
+        };
+        let mut live = |replace_from, text| {
+            emit(AgentEvent::ToolOutput {
+                id: call_id.clone(),
+                replace_from,
+                text,
+            })
         };
         let outcome = match self.cfg.shared_shell.as_ref() {
             _ if self.cancel.is_cancelled() => Err(ShellError::Cancelled),
-            Some(shared) if shared.prepare() => shared.run(command, self.cancel, &mut on_chunk),
-            _ => barehand_shell::execute(&request, &mut on_chunk),
+            Some(shared) if shared.prepare() => {
+                let mut tail = TerminalTail::default();
+                shared.run(command, self.cancel, &mut |chunk| {
+                    output(chunk.reset, chunk.history.as_bytes(), chunk.history);
+                    if let Some((from, text)) = tail.update(chunk) {
+                        live(Some(from), text);
+                    }
+                })
+            }
+            _ => {
+                let mut utf8 = Utf8Stream::new();
+                let outcome = barehand_shell::execute(&request, &mut |bytes| {
+                    let text = utf8.push(bytes);
+                    output(false, bytes, &text);
+                    if !text.is_empty() {
+                        live(None, text);
+                    }
+                });
+                let text = utf8.finish();
+                if !text.is_empty() {
+                    output(false, &[], &text);
+                    live(None, text);
+                }
+                outcome
+            }
         };
-        let tail = utf8.finish();
-        if !tail.is_empty() {
-            preview.push(&tail);
-            (emit)(AgentEvent::ToolOutput {
-                id: call_id,
-                text: tail,
-            });
-        }
         self.finish_cache_keepalive(keepalive);
         if let Err(error) = file.flush() {
             write_error.get_or_insert_with(|| error.to_string());
@@ -2455,42 +2631,38 @@ fn check_description(args: &Value) -> Result<(), String> {
     Ok(())
 }
 
-/// Whether a failure means the API rejected the edited transcript itself (FreeHand's
-/// `rejects_transcript_edit`): HTTP 400, a 422 naming message/input content, or a stream/gateway
-/// validation error about unpaired tool calls or outputs. Tool-definition or parameter 422s,
-/// auth 401/403, rate limits, 5xx, connection failures, context overflow and refusals never
-/// trigger a recovery.
+/// Roll back a pending edit only for an explicit rejection of the conversation structure.
+/// A generic bad request (e.g. a model's output-token limit) says nothing about the edit.
 fn is_transcript_edit_rejection(error: &ProviderError) -> bool {
-    match error.status {
-        Some(400) => error.kind == ProviderErrorKind::InvalidRequest,
-        Some(422) => {
-            if error.kind != ProviderErrorKind::InvalidRequest {
-                return false;
-            }
-            let lower = error.message.to_ascii_lowercase();
-            let names_input = lower.contains("messages[")
-                || lower.contains("messages.")
-                || lower.contains("input[")
-                || lower.contains("input.");
-            let schema_error = lower.contains("missing field")
-                || lower.contains("invalid type")
-                || lower.contains("unknown variant")
-                || lower.contains("unknown field");
-            names_input && schema_error
-        }
-        _ => {
-            let lower = error.message.to_ascii_lowercase();
-            (error.status.is_none() || error.status == Some(200))
-                && matches!(
-                    error.kind,
-                    ProviderErrorKind::InvalidRequest | ProviderErrorKind::MalformedResponse
-                )
-                && (lower.contains("no tool call found")
-                    || lower.contains("unpaired")
-                    || lower.contains("orphan tool")
-                    || (lower.contains("validation") && lower.contains("tool") && lower.contains("output")))
-        }
+    let request = matches!(error.status, Some(400 | 422)) && error.kind == ProviderErrorKind::InvalidRequest;
+    let stream = matches!(error.status, None | Some(200))
+        && matches!(
+            error.kind,
+            ProviderErrorKind::InvalidRequest | ProviderErrorKind::MalformedResponse
+        );
+    if !request && !stream {
+        return false;
     }
+    let lower = error.message.to_ascii_lowercase();
+    let unpaired = lower.contains("no tool call found")
+        || lower.contains("no tool output found")
+        || lower.contains("unpaired")
+        || lower.contains("orphan tool")
+        || (lower.contains("validation") && lower.contains("tool") && lower.contains("output"));
+    unpaired
+        || (request
+            && ["messages[", "messages.", "input[", "input."]
+                .iter()
+                .any(|path| lower.contains(path))
+            && [
+                "missing field",
+                "invalid type",
+                "unknown variant",
+                "unknown field",
+                "invalid value",
+            ]
+            .iter()
+            .any(|reason| lower.contains(reason)))
 }
 
 fn image_message(item: &Value) -> bool {
@@ -2548,7 +2720,48 @@ fn append_tool_results(items: &mut Vec<Value>, calls: &[ToolCall], runs: &[ToolR
     }
 }
 
-/// The durable log receives the original bytes. The model gets a bounded
+/// Track only the mutable screen, not the entire command. Send the changed suffix even when
+/// it is empty: that is how a progress line disappears without any subsequent printable text.
+#[derive(Default)]
+struct TerminalTail {
+    committed: usize,
+    screen: String,
+}
+
+impl TerminalTail {
+    fn update(&mut self, chunk: barehand_shell::SharedOutput<'_>) -> Option<(usize, String)> {
+        let mut prefix = 0;
+        if chunk.reset {
+            self.committed = 0;
+        } else {
+            for (old, new) in self
+                .screen
+                .chars()
+                .zip(chunk.history.chars().chain(chunk.screen.chars()))
+            {
+                if old != new {
+                    break;
+                }
+                prefix += old.len_utf8();
+            }
+        }
+        let changed = chunk.reset || prefix != self.screen.len() || prefix != chunk.history.len() + chunk.screen.len();
+        let offset = self.committed + prefix;
+        self.committed += chunk.history.len();
+        self.screen.clear();
+        self.screen.push_str(chunk.screen);
+        changed.then(|| {
+            let suffix = if prefix < chunk.history.len() {
+                [&chunk.history[prefix..], chunk.screen].concat()
+            } else {
+                chunk.screen[prefix - chunk.history.len()..].to_owned()
+            };
+            (offset, suffix)
+        })
+    }
+}
+
+/// The durable log receives raw pipe bytes or the settled terminal text. The model gets a bounded
 /// preview of the same decoded stream as the UI, without reopening the log,
 /// rereading the command prefix or cutting UTF-8 at arbitrary byte offsets.
 #[derive(Default)]
@@ -2669,6 +2882,17 @@ mod tests {
             turn_output: 0,
             journal_file: None,
         }
+    }
+
+    #[test]
+    fn progress_watch_counts_silent_steps_and_resets_on_visible_text() {
+        let mut watch = ProgressWatch::default();
+        for step in 1..=20 {
+            assert_eq!(watch.due(" ", Duration::from_secs(step)), matches!(step, 5 | 10 | 15));
+        }
+        assert!(!watch.due("news", Duration::from_secs(80)));
+        assert!(!watch.due("", Duration::from_secs(139)));
+        assert!(watch.due("", Duration::from_secs(140)));
     }
 
     #[test]
@@ -3382,7 +3606,7 @@ mod tests {
     /// The exact System Prompt the runtime derives for `cfg`, so a test can seed a transcript that
     /// the loop-top sync will then leave byte-for-byte alone.
     fn prompt_for(cfg: &TurnConfig) -> String {
-        let context_size = barehand_core::models::format_context_window(Some(cfg.context_window.unwrap_or(0)));
+        let context_size = prompt_window(cfg.context_window.unwrap_or(0));
         barehand_core::prompt::expand_prompt_for(
             &cfg.transcript_path.display().to_string(),
             &context_size,
@@ -3856,7 +4080,10 @@ mod tests {
             assert!(!is_transcript_edit_rejection(&error));
         }
         assert!(is_transcript_edit_rejection(
-            &ProviderError::new(ProviderErrorKind::InvalidRequest, "bad input").with_status(400)
+            &ProviderError::new(ProviderErrorKind::InvalidRequest, "invalid type: input[0].content").with_status(400)
+        ));
+        assert!(!is_transcript_edit_rejection(
+            &ProviderError::new(ProviderErrorKind::InvalidRequest, "bad request").with_status(400)
         ));
     }
 
@@ -4242,6 +4469,67 @@ mod tests {
         assert!(text.contains("[exit 3"), "{text}");
         assert_eq!(transport.calls.load(Ordering::SeqCst), 2);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn terminal_edits_reach_the_live_card_model_and_saved_output() {
+        use barehand_shell::{SharedOutput, SharedShell, ShellResult};
+        struct Redraw;
+        impl SharedShell for Redraw {
+            fn run(
+                &self,
+                _: &str,
+                _: &CancelToken,
+                send: &mut dyn FnMut(SharedOutput<'_>),
+            ) -> Result<ShellResult, ShellError> {
+                for (reset, history, screen) in [
+                    (false, "stale\n", "10%"),
+                    (false, "", ""),
+                    (true, "new\n", "机"),
+                    (false, "", "极"),
+                    (false, "极", ""),
+                ] {
+                    send(SharedOutput { reset, history, screen });
+                }
+                Ok(ShellResult {
+                    exit_code: Some(0),
+                    killed: false,
+                    cancelled: false,
+                    duration: Duration::ZERO,
+                    output_bytes: 0,
+                })
+            }
+        }
+        let (dir, files) = temporary_session();
+        let mut cfg = config(
+            &dir,
+            Arc::new(FakeTransport {
+                responses: std::sync::Mutex::new(Vec::new()),
+                calls: AtomicUsize::new(0),
+            }),
+        );
+        cfg.engine = barehand_shell::registry().resolve_default().cloned();
+        cfg.shared_shell = Some(Arc::new(Redraw));
+        let cancel = CancelToken::new();
+        let mut screen = String::new();
+        let mut frames = Vec::new();
+        let mut emit = |event| {
+            if let AgentEvent::ToolOutput { replace_from, text, .. } = event {
+                screen.truncate(replace_from.unwrap());
+                screen.push_str(&text);
+                frames.push(screen.clone());
+            }
+        };
+        let doc = TranscriptDocument::new(Vec::new());
+        let mut rt = runtime_for_test(&cfg, files, doc, &cancel, &mut emit);
+        let run = rt.run_shell("test", &json!({"command":"run", "description":"Test progress"}), 0, 1);
+        assert_eq!(frames, ["stale\n10%", "stale\n", "new\n机", "new\n极"]);
+        assert!(run.result.starts_with("new\n极\n"), "{}", run.result);
+        assert_eq!(
+            std::fs::read_to_string(dir.join(run.output_path.unwrap())).unwrap(),
+            "$ run\nnew\n极"
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -5152,7 +5440,7 @@ mod tests {
 
     #[test]
     fn a_delegates_existing_first_user_message_gets_the_context() {
-        let (dir, _files) = temporary_session();
+        let (dir, files) = temporary_session();
         let transport = Arc::new(FakeTransport {
             responses: std::sync::Mutex::new(vec![sse_chunks(&[
                 r#"{"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}"#,
@@ -5177,6 +5465,20 @@ mod tests {
         let text = transcript::text_of(user);
         assert!(text.starts_with("<context>"));
         assert!(text.ends_with("task"));
+        let journal = session::read_journal(&files);
+        let [ts] = journal
+            .iter()
+            .filter_map(|e| match e {
+                JournalEvent::User { text, ts, .. } if text == "task" => Some(*ts),
+                _ => None,
+            })
+            .collect::<Vec<_>>()[..]
+        else {
+            panic!("expected one original task")
+        };
+        let manifest = barehand_snapshot::Manifest::load(&dir.join("snapshots.json")).unwrap();
+        assert_eq!(manifest.entries[0].label, "task");
+        assert_eq!(manifest.entries[0].extra["user_time"].as_f64(), Some(ts));
         assert_eq!(
             items
                 .iter()
@@ -5413,6 +5715,15 @@ mod tests {
 
     #[test]
     fn a_mid_turn_model_switch_applies_before_the_next_model_call() {
+        switched_turn(128_123, TurnStatus::Replied);
+    }
+
+    #[test]
+    fn shrinking_a_live_window_syncs_the_prompt_but_never_sends_an_overfull_request() {
+        switched_turn(1, TurnStatus::ContextFull);
+    }
+
+    fn switched_turn(window: u32, expected: TurnStatus) {
         struct SwitchTransport {
             slot: Arc<std::sync::Mutex<Option<crate::ModelUpdate>>>,
             update: crate::ModelUpdate,
@@ -5440,6 +5751,14 @@ mod tests {
                 );
                 if call == 0 {
                     *self.slot.lock().unwrap() = Some(self.update.clone());
+                } else {
+                    let messages = body["messages"].as_array().unwrap();
+                    let prompt = messages.iter().find(|m| m["role"] == "system").unwrap()["content"].to_string();
+                    assert!(
+                        prompt.contains("Context 128123") && prompt.contains("input_audio"),
+                        "{prompt}"
+                    );
+                    assert_eq!(body["max_tokens"], 4096);
                 }
                 let response = if call == 0 {
                     chat_tool_call("call_switch", "mcp_echo", json!({"text": "hi"}))
@@ -5471,8 +5790,9 @@ mod tests {
                 base_url: "https://example.invalid/v2".into(),
                 api_key: Some("switched-key".into()),
                 model: "switched-model".into(),
-                context_window: 128_000,
-                input_type: barehand_core::models::InputType::TextImages,
+                context_window: window,
+                max_output_tokens: Some(4096.min(window)),
+                input_type: barehand_core::models::InputType::Full,
                 effort: Some("high".into()),
                 extra_body: Vec::new(),
                 extra_headers: Vec::new(),
@@ -5503,7 +5823,23 @@ mod tests {
             &cancel,
             &mut |event| events.push(event),
         );
-        assert_eq!(outcome.status, TurnStatus::Replied);
+        assert_eq!(outcome.status, expected, "{}", outcome.summary);
+        let items = transcript::load(&cfg.transcript_path).unwrap().items;
+        let prompt = transcript::system_prompt(&items).unwrap();
+        assert!(prompt.contains(&format!("Context {window}")) && prompt.contains("input_audio"));
+        assert_eq!(
+            items
+                .iter()
+                .filter(|item| transcript::is_message(item, "system"))
+                .count(),
+            1
+        );
+        if expected == TurnStatus::ContextFull {
+            assert_eq!(transport.calls.load(Ordering::SeqCst), 1);
+            assert!(outcome.summary.contains("Nothing was sent"));
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
         assert_eq!(
             transport.models.lock().unwrap().as_slice(),
             ["test-model", "switched-model"]
@@ -6235,6 +6571,16 @@ mod tests {
                 .unwrap_or(Value::Null);
             self.requests.lock().unwrap().push(body);
             let next = self.queue.lock().unwrap().pop_front().unwrap_or_default();
+            if next == "STALL" {
+                sink.on_head(200, &[("content-type".into(), "text/event-stream".into())])?;
+                let start = sink.idle_since().unwrap();
+                sink.on_data(b"data: {\"type\":\"response.created\"}\n\n")?;
+                for n in 1..=40 {
+                    sink.on_data(format!(": ping\n\ndata: {{\"type\":\"response.in_progress\",\"response\":{{\"usage\":{{\"output_tokens\":{n}}}}}}}\n\n").as_bytes())?;
+                }
+                assert_eq!(sink.idle_since(), Some(start));
+                return Err(HttpError::new(barehand_http::HttpErrorKind::Timeout, "idle").with_partial(true));
+            }
             if let Some(rest) = next.strip_prefix("BOOM ") {
                 let (status, message) = rest
                     .trim()
@@ -6274,7 +6620,149 @@ mod tests {
     }
 
     #[test]
-    fn responses_layout_survives_resume_and_only_falls_back_on_an_explicit_rejection() {
+    fn responses_stream_without_usable_output_switches_layout_only_once() {
+        for first in [
+            "STALL".to_owned(),
+            sse_chunks(&[r#"{"type":"response.created"}"#, "[DONE]"]),
+            sse_chunks(&[r#"{"type":"response.failed","response":{"error":{"message":"Instructions are required"}}}"#]),
+            sse_chunks(&[r#"{"type":"error","code":"missing_required_parameter","param":"instructions"}"#]),
+            responses_completed(""),
+        ] {
+            let (dir, files) = temporary_session();
+            let stalled = first == "STALL";
+            let (transport, _) = scripted(vec![first, responses_completed("recovered")]);
+            let mut cfg = config(&dir, transport.clone());
+            cfg.style = ApiStyle::Responses;
+            cfg.request_max_retries = Some(0);
+            cfg.stream_max_retries = Some(0);
+            let mut events = vec![];
+            let outcome = crate::run_turn(
+                &cfg,
+                Start::NewUser {
+                    text: "one".into(),
+                    images: vec![],
+                },
+                &CancelToken::new(),
+                &mut |e| events.push(e),
+            );
+            assert_eq!(outcome.final_text, "recovered", "{}", outcome.summary);
+            let bodies = transport.bodies();
+            assert_eq!(bodies.len(), 2);
+            assert_eq!(bodies[0]["input"][0]["content"][0]["text"], bodies[1]["instructions"]);
+            assert_eq!(bodies[0]["input"][1], bodies[1]["input"][0]);
+            let saved = load_run_state(&files).unwrap();
+            assert!(!saved.responses_developer_prefix);
+            if stalled {
+                assert!(
+                    events
+                        .iter()
+                        .any(|e| matches!(e, AgentEvent::OutputTokens { tokens: 40 }))
+                );
+                assert_eq!(saved.output_tokens, 1, "provisional usage must not be billed twice");
+            }
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn responses_never_switch_layout_after_output_or_on_cancellation() {
+        for frame in [
+            r#"{"type":"response.output_text.delta","delta":"part"}"#,
+            r#"{"type":"response.reasoning.delta","delta":"thinking"}"#,
+            r#"{"type":"response.reasoning_summary_part.done","part":{"text":"summary"}}"#,
+            r#"{"type":"response.function_call_arguments.delta","output_index":0,"delta":"{"}"#,
+            r#"{"type":"response.refusal.delta","delta":"no"}"#,
+            r#"{"type":"response.output_item.added","item":{"type":"function_call","id":"one","name":"shell"}}"#,
+            r#"{"type":"response.created"}"#,
+        ] {
+            let (dir, _) = temporary_session();
+            let (transport, _) = scripted(vec![sse_chunks(&[
+                frame,
+                r#"{"type":"error","message":"Instructions required"}"#,
+            ])]);
+            let mut cfg = config(&dir, transport.clone());
+            cfg.style = ApiStyle::Responses;
+            let cancel = CancelToken::new();
+            let outcome = crate::run_turn(
+                &cfg,
+                Start::NewUser {
+                    text: "one".into(),
+                    images: vec![],
+                },
+                &cancel,
+                &mut |event| {
+                    if matches!(event, AgentEvent::Retrying { .. }) {
+                        assert!(frame.contains("response.created"), "replayed {frame}");
+                        cancel.cancel();
+                    }
+                },
+            );
+            assert_eq!(
+                outcome.status,
+                if frame.contains("response.created") {
+                    TurnStatus::Interrupted
+                } else {
+                    TurnStatus::Error
+                }
+            );
+            assert_eq!(transport.bodies().len(), 1);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn retry_after_repeated_parameter_errors_keeps_the_journal_and_context() {
+        let (dir, files) = temporary_session();
+        let bad = "BOOM 400 invalid_parameter: Field 'max_output_tokens' must be at most 128000";
+        let (transport, _) = scripted(vec![
+            responses_completed("previous reply"),
+            bad.into(),
+            bad.into(),
+            responses_completed("fixed"),
+        ]);
+        let mut cfg = config(&dir, transport.clone());
+        cfg.style = ApiStyle::Responses;
+        let run = |start| crate::run_turn(&cfg, start, &CancelToken::new(), &mut |_| {});
+        let user = |text: &str| Start::NewUser {
+            text: text.into(),
+            images: vec![],
+        };
+        assert_eq!(run(user("previous")).status, TurnStatus::Replied);
+        assert_eq!(run(user("keep this input")).status, TurnStatus::Error);
+        let retry = || {
+            let journal = session::read_journal(&files);
+            let Some(JournalEvent::TurnEnd { ts, .. }) = journal.last() else {
+                panic!("missing receipt")
+            };
+            Start::Retry { failed_at: *ts }
+        };
+        let before = std::fs::read(files.journal()).unwrap();
+        let context = std::fs::read(files.transcript()).unwrap();
+        let failed = run(retry());
+        assert!(failed.summary.contains("max_output_tokens"), "{}", failed.summary);
+        assert_eq!(failed.status, TurnStatus::Error);
+        assert_eq!(std::fs::read(files.transcript()).unwrap(), context);
+        let after = std::fs::read(files.journal()).unwrap();
+        assert!(after.starts_with(&before) && after.len() > before.len());
+        let stale = retry();
+        assert_eq!(run(retry()).final_text, "fixed");
+        assert_eq!(run(stale).status, TurnStatus::Error);
+        let bodies = transport.bodies();
+        assert_eq!(bodies.len(), 4);
+        assert_eq!(bodies[1], bodies[2]);
+        assert_eq!(bodies[2], bodies[3]);
+        assert_eq!(
+            session::read_journal(&files)
+                .iter()
+                .filter(|e| matches!(e, JournalEvent::User { .. }))
+                .count(),
+            2
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn responses_layout_and_explicit_fallback_survive_resume() {
         for reject in [false, true] {
             let (dir, files) = temporary_session();
             let mut script = vec![responses_completed("first"), responses_completed("second")];
@@ -6605,7 +7093,7 @@ mod tests {
         let (dir, _) = temporary_session();
         let (transport, _) = scripted(vec![
             chat_tool_call("call_image", "work", json!({})),
-            "BOOM 400".into(),
+            "BOOM 400 no tool call found for output".into(),
             plain_reply(),
         ]);
         let mut cfg = config(&dir, transport.clone());
@@ -6649,7 +7137,7 @@ mod tests {
         let (transport, _queue) = scripted(vec![
             chat_tool_call("call_bash_1", "work", json!({"text": "go"})),
             plain_reply(),
-            "BOOM 400".into(),
+            "BOOM 400 no tool call found for output".into(),
             plain_reply(),
         ]);
         let mut cfg = config(&dir, transport.clone());
@@ -6752,7 +7240,7 @@ mod tests {
             // turn 2: the edited transcript is sent, the API fails before judging it (401)
             "BOOM 401".into(),
             // turn 3: the edit is sent again and rejected with 400; the retry succeeds
-            "BOOM 400".into(),
+            "BOOM 400 no tool call found for output".into(),
             plain_reply(),
         ]);
         let mut cfg = config(&dir, transport.clone());
@@ -6794,6 +7282,17 @@ mod tests {
             "the unaccepted edit is still on disk"
         );
         assert!(edit_tail_path(&files).exists(), "the pending tail is persisted");
+        assert_eq!(
+            std::fs::read(files.last_good_transcript()).unwrap(),
+            std::fs::read(accepted_transcript_path(&files)).unwrap()
+        );
+        assert_eq!(
+            session::read_journal(&files)
+                .iter()
+                .filter(|e| matches!(e, JournalEvent::Edit { .. }))
+                .count(),
+            1
+        );
         // A fresh runtime (new process) starts on the same session; its next turn is rejected and
         // must still restore the accepted copy, keeping the tail.
         let third = crate::run_turn(
@@ -6835,7 +7334,12 @@ mod tests {
     #[test]
     fn a_rewound_message_stays_removed_when_an_earlier_edit_is_rejected() {
         let (dir, files) = temporary_session();
-        let (transport, _queue) = scripted(vec![plain_reply(), "BOOM 401".into(), "BOOM 400".into(), plain_reply()]);
+        let (transport, _queue) = scripted(vec![
+            plain_reply(),
+            "BOOM 401".into(),
+            "BOOM 400 no tool call found for output".into(),
+            plain_reply(),
+        ]);
         let mut cfg = config(&dir, transport.clone());
         cfg.cwd = dir.clone();
         let cancel = CancelToken::new();

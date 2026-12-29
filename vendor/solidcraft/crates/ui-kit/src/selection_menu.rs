@@ -57,18 +57,32 @@ impl egui::Plugin for KeepSelection {
     fn input_hook(&mut self, ctx: &Context, input: &mut egui::RawInput) {
         let viewport = input.viewport_id;
         let areas = ctx.data(|d| d.get_temp::<Areas>(areas_id())).unwrap_or_default();
-        let in_area =
-            |pos: egui::Pos2| areas.iter().any(|(_, v, layer, rect)| *v == viewport && rect.contains(pos) && ctx.layer_id_at(pos) == Some(*layer));
+        let in_area = |pos: egui::Pos2| {
+            areas
+                .iter()
+                .any(|(_, v, layer, rect)| *v == viewport && rect.contains(pos) && ctx.layer_id_at(pos) == Some(*layer))
+        };
         let mut events = Vec::with_capacity(input.events.len() + 1);
         for event in std::mem::take(&mut input.events) {
             match &event {
-                Event::PointerButton { pos, button: PointerButton::Secondary, pressed: true, .. }
-                    if !self.held.contains_key(&viewport) && in_area(*pos) && ctx.plugin::<LabelSelectionState>().lock().has_selection() =>
+                Event::PointerButton {
+                    pos,
+                    button: PointerButton::Secondary,
+                    pressed: true,
+                    ..
+                } if !self.held.contains_key(&viewport)
+                    && in_area(*pos)
+                    && ctx.plugin::<LabelSelectionState>().lock().has_selection() =>
                 {
                     self.held.insert(viewport, event);
                     continue;
                 }
-                Event::PointerButton { pos, button: PointerButton::Primary, pressed: true, modifiers } => {
+                Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers,
+                } => {
                     self.settled.remove(&viewport);
                     // egui updates an existing selection inside `cursor_for` before reading
                     // `old_range`, so starting a new unshifted selection while another label is
@@ -77,12 +91,19 @@ impl egui::Plugin for KeepSelection {
                         ctx.plugin::<LabelSelectionState>().lock().clear_selection();
                     }
                 }
-                Event::Key { key: egui::Key::Escape, pressed: true, .. } => {
+                Event::Key {
+                    key: egui::Key::Escape,
+                    pressed: true,
+                    ..
+                } => {
                     self.settled.remove(&viewport);
                 }
                 _ => {}
             }
-            let flush = matches!(event, Event::PointerButton { .. } | Event::PointerGone | Event::WindowFocused(false));
+            let flush = matches!(
+                event,
+                Event::PointerButton { .. } | Event::PointerGone | Event::WindowFocused(false)
+            );
             if flush && let Some(press) = self.held.remove(&viewport) {
                 self.restore = Some((viewport, ctx.plugin::<LabelSelectionState>().lock().clone()));
                 events.push(press);

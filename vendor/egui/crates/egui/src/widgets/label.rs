@@ -32,6 +32,7 @@ pub struct Label {
     /// Minimum interaction width for a finished galley. It lets text selection start in the
     /// blank space beside a paragraph, then extend into the text.
     min_width: f32,
+    galley_cell: Option<(crate::Rect, Pos2)>,
 }
 
 impl Label {
@@ -44,6 +45,7 @@ impl Label {
             halign: None,
             show_tooltip_when_elided: true,
             min_width: 0.0,
+            galley_cell: None,
         }
     }
 
@@ -108,6 +110,14 @@ impl Label {
         self
     }
 
+    /// For a precomputed galley, select across the entire cell (including padding),
+    /// while mapping carets and painting relative to the original text origin.
+    #[inline]
+    pub fn galley_cell(mut self, cell: crate::Rect, text_pos: Pos2) -> Self {
+        self.galley_cell = Some((cell, text_pos));
+        self
+    }
+
     /// Make the label respond to clicks and/or drags.
     ///
     /// By default, a label is inert and does not respond to click or drags.
@@ -168,6 +178,9 @@ impl Label {
 
         if let WidgetText::Galley(galley) = self.text {
             // If the user said "use this specific galley", then just use it:
+            if let Some((cell, pos)) = self.galley_cell {
+                return (pos, galley, ui.allocate_rect(cell, sense));
+            }
             let width = galley.size().x.max(self.min_width);
             let (rect, response) =
                 ui.allocate_exact_size(crate::vec2(width, galley.size().y), sense);

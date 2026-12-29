@@ -58,11 +58,19 @@ pub type PanelResult<T> = std::result::Result<T, PanelError>;
 
 pub fn error(rule: Rule, detail: impl Into<String>) -> PanelError {
     // Error replies are bounded too; never echo a hostile payload in full.
-    PanelError { rule, detail: detail.into().chars().take(256).collect() }
+    PanelError {
+        rule,
+        detail: detail.into().chars().take(256).collect(),
+    }
 }
 
 pub fn valid_id(value: &str) -> PanelResult<()> {
-    if value.is_empty() || value.len() > MAX_ID_BYTES || !value.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || b"._-".contains(&c)) {
+    if value.is_empty()
+        || value.len() > MAX_ID_BYTES
+        || !value
+            .bytes()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || b"._-".contains(&c))
+    {
         return Err(error(Rule::Id, "expected a nonempty bounded lowercase identifier"));
     }
     Ok(())
@@ -82,7 +90,9 @@ macro_rules! identity {
         }
     )+};
 }
-identity!(PanelKind, InstanceId, SectionId, ColumnId, DocumentId, ViewportId, HostId, ControlId);
+identity!(
+    PanelKind, InstanceId, SectionId, ColumnId, DocumentId, ViewportId, HostId, ControlId
+);
 
 /// Plugin workspace identities are scoped to a package; other panel identities stay flat.
 pub const MAX_WORKSPACE_ID_BYTES: usize = 136;
@@ -131,7 +141,9 @@ impl Zone {
 }
 
 pub fn all_zones() -> BTreeSet<Zone> {
-    [Zone::Left, Zone::Right, Zone::Bottom, Zone::Floating, Zone::Window].into_iter().collect()
+    [Zone::Left, Zone::Right, Zone::Bottom, Zone::Floating, Zone::Window]
+        .into_iter()
+        .collect()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -164,7 +176,10 @@ impl Size {
             || self.width > MAX_LOGICAL
             || self.height > MAX_LOGICAL
         {
-            return Err(error(Rule::Bounds, "outer size must be finite and in (0, 32768] logical units"));
+            return Err(error(
+                Rule::Bounds,
+                "outer size must be finite and in (0, 32768] logical units",
+            ));
         }
         Ok(())
     }
@@ -262,7 +277,8 @@ impl PanelSpec {
     }
 
     pub fn collapsible_in(&self, zone: Zone) -> bool {
-        self.features.collapsible && !(zone == Zone::Bottom && (self.fixed_bottom_height.is_some() || self.bottom_always_open))
+        self.features.collapsible
+            && !(zone == Zone::Bottom && (self.fixed_bottom_height.is_some() || self.bottom_always_open))
     }
 }
 
@@ -297,9 +313,15 @@ impl PanelRegistry {
             return Err(error(Rule::Bounds, "min <= default <= max required in both dimensions"));
         }
         if spec.fixed_bottom_height.is_some_and(|height| {
-            !height.is_finite() || height < spec.min_size.height || height > spec.max_size.height || !spec.allowed_zones.contains(&Zone::Bottom)
+            !height.is_finite()
+                || height < spec.min_size.height
+                || height > spec.max_size.height
+                || !spec.allowed_zones.contains(&Zone::Bottom)
         }) {
-            return Err(error(Rule::Bounds, "fixed Bottom height must satisfy registered bounds in an allowed Bottom zone"));
+            return Err(error(
+                Rule::Bounds,
+                "fixed Bottom height must satisfy registered bounds in an allowed Bottom zone",
+            ));
         }
         if !spec.allowed_zones.contains(&Zone::Floating) || !spec.allowed_zones.contains(&spec.default_zone) {
             return Err(error(Rule::Placement, "Floating and default_zone must be allowed"));
@@ -317,14 +339,18 @@ impl PanelRegistry {
         Ok(())
     }
     pub fn get(&self, kind: &PanelKind) -> PanelResult<&PanelSpec> {
-        self.specs.get(kind).ok_or_else(|| error(Rule::MissingTarget, "unregistered panel kind"))
+        self.specs
+            .get(kind)
+            .ok_or_else(|| error(Rule::MissingTarget, "unregistered panel kind"))
     }
     /// Declare sorted, disjoint closed width intervals for side docks.
     pub fn set_side_widths(&mut self, kind: &PanelKind, ranges: Vec<(f32, f32)>) -> PanelResult<()> {
         let spec = self.get(kind)?;
         if ranges.is_empty()
             || ranges.len() > 16
-            || ranges.iter().any(|&(lo, hi)| !lo.is_finite() || !hi.is_finite() || lo < spec.min_size.width || hi > spec.max_size.width || lo > hi)
+            || ranges.iter().any(|&(lo, hi)| {
+                !lo.is_finite() || !hi.is_finite() || lo < spec.min_size.width || hi > spec.max_size.width || lo > hi
+            })
             || ranges.windows(2).any(|pair| pair[0].1 >= pair[1].0)
         {
             return Err(error(Rule::Bounds, "invalid side width intervals"));
@@ -340,7 +366,9 @@ impl PanelRegistry {
         let spec = self.get(kind)?;
         if ranges.is_empty()
             || ranges.len() > 16
-            || ranges.iter().any(|&(lo, hi)| !lo.is_finite() || !hi.is_finite() || lo < spec.min_size.height || hi > spec.max_size.height || lo > hi)
+            || ranges.iter().any(|&(lo, hi)| {
+                !lo.is_finite() || !hi.is_finite() || lo < spec.min_size.height || hi > spec.max_size.height || lo > hi
+            })
             || ranges.windows(2).any(|pair| pair[0].1 >= pair[1].0)
         {
             return Err(error(Rule::Bounds, "invalid bottom height intervals"));
@@ -351,7 +379,9 @@ impl PanelRegistry {
 
     /// An isolated smallest width can opt into the host's narrow strip layout.
     pub fn is_side_strip(&self, kind: &PanelKind, width: f32) -> bool {
-        self.side_widths.get(kind).is_some_and(|ranges| ranges.len() > 1 && ranges.first() == Some(&(width, width)))
+        self.side_widths
+            .get(kind)
+            .is_some_and(|ranges| ranges.len() > 1 && ranges.first() == Some(&(width, width)))
     }
 
     pub fn specs(&self) -> impl Iterator<Item = &PanelSpec> {
@@ -362,9 +392,17 @@ impl PanelRegistry {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum SectionLocation {
-    Dock { zone: Zone },
-    Floating { origin: Point },
-    Window { host: HostId, origin: Point, return_to: DockReturn },
+    Dock {
+        zone: Zone,
+    },
+    Floating {
+        origin: Point,
+    },
+    Window {
+        host: HostId,
+        origin: Point,
+        return_to: DockReturn,
+    },
 }
 
 impl SectionLocation {
@@ -380,7 +418,11 @@ impl SectionLocation {
             Self::Dock { zone } if !zone.docked() => Err(error(Rule::Placement, "dock must name a docked zone")),
             Self::Dock { .. } => Ok(()),
             Self::Floating { origin } => origin.validate(),
-            Self::Window { host, origin, return_to } => {
+            Self::Window {
+                host,
+                origin,
+                return_to,
+            } => {
                 valid_id(&host.0)?;
                 origin.validate()?;
                 return_to.validate()
@@ -427,7 +469,13 @@ impl DockReturn {
         }
         self.size.validate()?;
         validate_extent_priority(self.preferred_extent, self.extent_priority)?;
-        validate_column_memory(self.zone, &self.column, self.column_index, self.column_width, self.weight)?;
+        validate_column_memory(
+            self.zone,
+            &self.column,
+            self.column_index,
+            self.column_width,
+            self.weight,
+        )?;
         if let Some(section) = &self.section {
             valid_id(&section.0)?;
         }
@@ -506,7 +554,10 @@ pub fn is_zero_extent_priority(value: &u16) -> bool {
 pub fn validate_extent_priority(preferred_extent: Option<f32>, extent_priority: u16) -> PanelResult<()> {
     validate_preferred_extent(preferred_extent)?;
     if extent_priority > 0 && preferred_extent.is_none() {
-        return Err(error(Rule::Bounds, "positive extent priority requires an explicit extent"));
+        return Err(error(
+            Rule::Bounds,
+            "positive extent priority requires an explicit extent",
+        ));
     }
     Ok(())
 }
@@ -522,7 +573,13 @@ pub fn validate_weight(weight: f32) -> PanelResult<()> {
     Ok(())
 }
 
-pub fn validate_column_memory(zone: Zone, column: &Option<ColumnId>, index: usize, width: Option<f32>, weight: f32) -> PanelResult<()> {
+pub fn validate_column_memory(
+    zone: Zone,
+    column: &Option<ColumnId>,
+    index: usize,
+    width: Option<f32>,
+    weight: f32,
+) -> PanelResult<()> {
     validate_weight(weight)?;
     if index > MAX_SECTIONS || width.is_some_and(|width| !width.is_finite() || width <= 0.0 || width > MAX_LOGICAL) {
         return Err(error(Rule::Bounds, "invalid remembered column dimensions/rank"));
@@ -594,13 +651,18 @@ impl ExtentPriorityContext {
                 valid_id(&column.0)?;
             }
             if !targets.insert(&record.target) || (record.column.is_some() && !record.zone.side()) {
-                return Err(error(Rule::Schema, "duplicate recovery priority target or invalid column"));
+                return Err(error(
+                    Rule::Schema,
+                    "duplicate recovery priority target or invalid column",
+                ));
             }
         }
         Ok(())
     }
     pub fn overrides(&self) -> impl Iterator<Item = &ExtentPriorityRecord> {
-        self.records.iter().filter(|record| record.priority != record.stored_priority)
+        self.records
+            .iter()
+            .filter(|record| record.priority != record.stored_priority)
     }
 }
 
@@ -623,18 +685,34 @@ impl ReplacementIdentityOwnership {
         }
         let mut ownership = Self::default();
         for section in &layout.sections {
-            ownership.sections.entry(section.id.clone()).or_default().extend(section.tabs.iter().cloned());
+            ownership
+                .sections
+                .entry(section.id.clone())
+                .or_default()
+                .extend(section.tabs.iter().cloned());
             if let Some(column) = &section.column {
-                ownership.columns.entry(column.clone()).or_default().extend(section.tabs.iter().cloned());
+                ownership
+                    .columns
+                    .entry(column.clone())
+                    .or_default()
+                    .extend(section.tabs.iter().cloned());
             }
             for instance in &section.tabs {
                 ownership.capture_return(instance, &section.location);
             }
         }
         for panel in &layout.instances {
-            ownership.sections.entry(panel.memory.section.clone()).or_default().insert(panel.id.clone());
+            ownership
+                .sections
+                .entry(panel.memory.section.clone())
+                .or_default()
+                .insert(panel.id.clone());
             if let Some(column) = &panel.memory.column {
-                ownership.columns.entry(column.clone()).or_default().insert(panel.id.clone());
+                ownership
+                    .columns
+                    .entry(column.clone())
+                    .or_default()
+                    .insert(panel.id.clone());
             }
             ownership.capture_return(&panel.id, &panel.memory.location);
         }
@@ -648,10 +726,16 @@ impl ReplacementIdentityOwnership {
     fn capture_return(&mut self, instance: &InstanceId, location: &SectionLocation) {
         if let SectionLocation::Window { return_to, .. } = location {
             if let Some(section) = &return_to.section {
-                self.sections.entry(section.clone()).or_default().insert(instance.clone());
+                self.sections
+                    .entry(section.clone())
+                    .or_default()
+                    .insert(instance.clone());
             }
             if let Some(join) = &return_to.join {
-                self.sections.entry(join.section.clone()).or_default().insert(instance.clone());
+                self.sections
+                    .entry(join.section.clone())
+                    .or_default()
+                    .insert(instance.clone());
             }
             if let Some(column) = &return_to.column {
                 self.columns.entry(column.clone()).or_default().insert(instance.clone());
@@ -663,7 +747,12 @@ impl ReplacementIdentityOwnership {
         if self.sections.len() > MAX_RESERVED_IDENTITIES || self.columns.len() > MAX_RESERVED_IDENTITIES {
             return Err(error(Rule::CollectionLimit, "replacement ownership identity cap"));
         }
-        for id in self.sections.keys().map(|id| &id.0).chain(self.columns.keys().map(|id| &id.0)) {
+        for id in self
+            .sections
+            .keys()
+            .map(|id| &id.0)
+            .chain(self.columns.keys().map(|id| &id.0))
+        {
             valid_id(id)?;
         }
         let mut count = 0usize;
@@ -757,7 +846,10 @@ fn arrangement_location(
 fn canonical_arrangement(layout: &Layout) -> Option<Layout> {
     // Bound every collection and string before copying. The comparison has no
     // registry and does not allocate geometry or change the authoritative model.
-    if layout.instances.len() > MAX_INSTANCES || layout.sections.len() > MAX_SECTIONS || layout.columns.len() > MAX_SECTIONS {
+    if layout.instances.len() > MAX_INSTANCES
+        || layout.sections.len() > MAX_SECTIONS
+        || layout.columns.len() > MAX_SECTIONS
+    {
         return None;
     }
     valid_workspace_id(&layout.workspace.0).ok()?;
@@ -825,18 +917,27 @@ fn canonical_arrangement(layout: &Layout) -> Option<Layout> {
             column.0 = arrangement_id(&mut columns, &column.0, "column")?;
         }
     }
-    canonical.extent_priority_context.records.sort_by(|left, right| left.target.cmp(&right.target));
+    canonical
+        .extent_priority_context
+        .records
+        .sort_by(|left, right| left.target.cmp(&right.target));
     Some(canonical)
 }
 
 impl Layout {
     fn latent_priority_overrides(&self) -> impl Iterator<Item = &ExtentPriorityRecord> {
-        self.extent_priority_context.overrides().filter(move |record| match &record.target {
-            ExtentPriorityTarget::Section(id) => self.section(id).is_err(),
-            ExtentPriorityTarget::Memory(id) => self.instance(id).is_err(),
-            ExtentPriorityTarget::SectionReturn(id) => !self.section(id).is_ok_and(|s| matches!(&s.location, SectionLocation::Window { .. })),
-            ExtentPriorityTarget::MemoryReturn(id) => !self.instance(id).is_ok_and(|p| matches!(&p.memory.location, SectionLocation::Window { .. })),
-        })
+        self.extent_priority_context
+            .overrides()
+            .filter(move |record| match &record.target {
+                ExtentPriorityTarget::Section(id) => self.section(id).is_err(),
+                ExtentPriorityTarget::Memory(id) => self.instance(id).is_err(),
+                ExtentPriorityTarget::SectionReturn(id) => !self
+                    .section(id)
+                    .is_ok_and(|s| matches!(&s.location, SectionLocation::Window { .. })),
+                ExtentPriorityTarget::MemoryReturn(id) => !self
+                    .instance(id)
+                    .is_ok_and(|p| matches!(&p.memory.location, SectionLocation::Window { .. })),
+            })
     }
     pub fn empty(workspace: WorkspaceId) -> Self {
         Self {
@@ -849,16 +950,28 @@ impl Layout {
         }
     }
     pub fn instance(&self, id: &InstanceId) -> PanelResult<&PanelInstance> {
-        self.instances.iter().find(|p| p.id == *id).ok_or_else(|| error(Rule::MissingTarget, "instance not found"))
+        self.instances
+            .iter()
+            .find(|p| p.id == *id)
+            .ok_or_else(|| error(Rule::MissingTarget, "instance not found"))
     }
     pub fn section(&self, id: &SectionId) -> PanelResult<&Section> {
-        self.sections.iter().find(|s| s.id == *id).ok_or_else(|| error(Rule::MissingTarget, "section not found"))
+        self.sections
+            .iter()
+            .find(|s| s.id == *id)
+            .ok_or_else(|| error(Rule::MissingTarget, "section not found"))
     }
     pub fn containing(&self, id: &InstanceId) -> PanelResult<&Section> {
-        self.sections.iter().find(|s| s.tabs.contains(id)).ok_or_else(|| error(Rule::MissingTarget, "instance has no open section"))
+        self.sections
+            .iter()
+            .find(|s| s.tabs.contains(id))
+            .ok_or_else(|| error(Rule::MissingTarget, "instance has no open section"))
     }
     pub fn column(&self, id: &ColumnId) -> PanelResult<&Column> {
-        self.columns.iter().find(|column| column.id == *id).ok_or_else(|| error(Rule::MissingTarget, "column not found"))
+        self.columns
+            .iter()
+            .find(|column| column.id == *id)
+            .ok_or_else(|| error(Rule::MissingTarget, "column not found"))
     }
 }
 
@@ -882,7 +995,12 @@ pub fn next_section_id_with_reservations(layout: &Layout, reserved: &BTreeSet<Se
     for instance in &layout.instances {
         used.insert(&instance.memory.section.0);
     }
-    for location in layout.sections.iter().map(|s| &s.location).chain(layout.instances.iter().map(|p| &p.memory.location)) {
+    for location in layout
+        .sections
+        .iter()
+        .map(|s| &s.location)
+        .chain(layout.instances.iter().map(|p| &p.memory.location))
+    {
         if let SectionLocation::Window { return_to, .. } = location {
             if let Some(section) = &return_to.section {
                 used.insert(&section.0);
@@ -914,13 +1032,23 @@ pub fn next_column_id_with_reservations(layout: &Layout, reserved: &BTreeSet<Col
     }
     let mut used: BTreeSet<&str> = layout.columns.iter().map(|c| c.id.0.as_str()).collect();
     used.extend(reserved.iter().map(|id| id.0.as_str()));
-    used.extend(layout.sections.iter().filter_map(|s| s.column.as_ref().map(|c| c.0.as_str())));
+    used.extend(
+        layout
+            .sections
+            .iter()
+            .filter_map(|s| s.column.as_ref().map(|c| c.0.as_str())),
+    );
     for instance in &layout.instances {
         if let Some(column) = &instance.memory.column {
             used.insert(&column.0);
         }
     }
-    for location in layout.sections.iter().map(|s| &s.location).chain(layout.instances.iter().map(|p| &p.memory.location)) {
+    for location in layout
+        .sections
+        .iter()
+        .map(|s| &s.location)
+        .chain(layout.instances.iter().map(|p| &p.memory.location))
+    {
         if let SectionLocation::Window { return_to, .. } = location
             && let Some(column) = &return_to.column
         {
@@ -960,7 +1088,11 @@ pub fn presented_tab<'a>(section: &'a Section, availability: &AvailabilityMap) -
     if section.tabs.is_empty() || section.tabs.len() > MAX_TABS {
         return None;
     }
-    let available = |id: &InstanceId| availability.get(id).is_none_or(|state| *state == Availability::Available);
+    let available = |id: &InstanceId| {
+        availability
+            .get(id)
+            .is_none_or(|state| *state == Availability::Available)
+    };
     if section.tabs.contains(&section.active) && available(&section.active) {
         Some(&section.active)
     } else {
@@ -976,8 +1108,14 @@ pub struct HostCapabilities {
 }
 
 pub fn tab_bounds(layout: &Layout, registry: &PanelRegistry, section: &Section) -> PanelResult<(Size, Size)> {
-    let mut min = Size { width: 0.0, height: 0.0 };
-    let mut max = Size { width: MAX_LOGICAL, height: MAX_LOGICAL };
+    let mut min = Size {
+        width: 0.0,
+        height: 0.0,
+    };
+    let mut max = Size {
+        width: MAX_LOGICAL,
+        height: MAX_LOGICAL,
+    };
     for id in &section.tabs {
         let spec = registry.get(&layout.instance(id)?.kind)?;
         let (lower, upper) = spec.size_bounds(section.location.zone());
@@ -987,14 +1125,20 @@ pub fn tab_bounds(layout: &Layout, registry: &PanelRegistry, section: &Section) 
         max.height = max.height.min(upper.height);
     }
     if min.width > max.width || min.height > max.height {
-        return Err(error(Rule::IncompatibleTabs, "tab size constraints have no intersection"));
+        return Err(error(
+            Rule::IncompatibleTabs,
+            "tab size constraints have no intersection",
+        ));
     }
     Ok((min, max))
 }
 
 pub fn section_collapsible(layout: &Layout, registry: &PanelRegistry, section: &Section) -> PanelResult<bool> {
     for id in &section.tabs {
-        if !registry.get(&layout.instance(id)?.kind)?.collapsible_in(section.location.zone()) {
+        if !registry
+            .get(&layout.instance(id)?.kind)?
+            .collapsible_in(section.location.zone())
+        {
             return Ok(false);
         }
     }
@@ -1003,11 +1147,17 @@ pub fn section_collapsible(layout: &Layout, registry: &PanelRegistry, section: &
 
 pub fn column_bounds(layout: &Layout, registry: &PanelRegistry, column: &ColumnId) -> PanelResult<(f32, f32)> {
     let ranges = column_widths(layout, registry, column)?;
-    Ok((*ranges.first().map(|(lo, _)| lo).ok_or_else(no_shared_width)?, *ranges.last().map(|(_, hi)| hi).ok_or_else(no_shared_width)?))
+    Ok((
+        *ranges.first().map(|(lo, _)| lo).ok_or_else(no_shared_width)?,
+        *ranges.last().map(|(_, hi)| hi).ok_or_else(no_shared_width)?,
+    ))
 }
 
 fn no_shared_width() -> PanelError {
-    error(Rule::IncompatibleTabs, "stacked section width constraints have no intersection")
+    error(
+        Rule::IncompatibleTabs,
+        "stacked section width constraints have no intersection",
+    )
 }
 
 pub fn column_widths(layout: &Layout, registry: &PanelRegistry, column: &ColumnId) -> PanelResult<Vec<(f32, f32)>> {
@@ -1018,7 +1168,10 @@ pub fn column_widths(layout: &Layout, registry: &PanelRegistry, column: &ColumnI
             let kind = &layout.instance(id)?.kind;
             let spec = registry.get(kind)?;
             let continuous = [(spec.min_size.width, spec.max_size.width)];
-            let allowed = registry.side_widths.get(kind).map_or(continuous.as_slice(), Vec::as_slice);
+            let allowed = registry
+                .side_widths
+                .get(kind)
+                .map_or(continuous.as_slice(), Vec::as_slice);
             ranges = ranges
                 .iter()
                 .flat_map(|&(lo, hi)| {
@@ -1039,7 +1192,12 @@ pub fn column_widths(layout: &Layout, registry: &PanelRegistry, column: &ColumnI
 
 /// Project onto the side column's admitted widths in logical units.
 /// Equal distances select the narrower width.
-pub fn resolve_column_width(layout: &Layout, registry: &PanelRegistry, column: &ColumnId, width: f32) -> PanelResult<f32> {
+pub fn resolve_column_width(
+    layout: &Layout,
+    registry: &PanelRegistry,
+    column: &ColumnId,
+    width: f32,
+) -> PanelResult<f32> {
     if !width.is_finite() || width <= 0.0 {
         return Err(error(Rule::Bounds, "invalid column width"));
     }
@@ -1066,9 +1224,17 @@ pub fn normalize_column_widths(layout: &mut Layout, registry: &PanelRegistry) ->
         if width != column.width {
             let id = column.id.clone();
             layout.columns[index].width = width;
-            for section in layout.sections.iter_mut().filter(|section| section.column.as_ref() == Some(&id)) {
+            for section in layout
+                .sections
+                .iter_mut()
+                .filter(|section| section.column.as_ref() == Some(&id))
+            {
                 section.size.width = width;
-                for instance in layout.instances.iter_mut().filter(|instance| section.tabs.contains(&instance.id)) {
+                for instance in layout
+                    .instances
+                    .iter_mut()
+                    .filter(|instance| section.tabs.contains(&instance.id))
+                {
                     instance.memory.size.width = width;
                     instance.memory.column_width = Some(width);
                 }
@@ -1080,14 +1246,25 @@ pub fn normalize_column_widths(layout: &mut Layout, registry: &PanelRegistry) ->
 
 /// The heights the Bottom cards `shown` keeps all admit: the intersection of each tab's registered
 /// intervals, or its continuous bounds when it declared none.
-pub fn bottom_height_ranges(layout: &Layout, registry: &PanelRegistry, shown: impl Fn(&Section) -> bool) -> PanelResult<Vec<(f32, f32)>> {
+pub fn bottom_height_ranges(
+    layout: &Layout,
+    registry: &PanelRegistry,
+    shown: impl Fn(&Section) -> bool,
+) -> PanelResult<Vec<(f32, f32)>> {
     let mut ranges = vec![(0.0_f32, MAX_LOGICAL)];
-    for section in layout.sections.iter().filter(|s| s.location.zone() == Zone::Bottom && shown(s)) {
+    for section in layout
+        .sections
+        .iter()
+        .filter(|s| s.location.zone() == Zone::Bottom && shown(s))
+    {
         for id in &section.tabs {
             let kind = &layout.instance(id)?.kind;
             let spec = registry.get(kind)?;
             let continuous = [(spec.min_size.height, spec.max_size.height)];
-            let allowed = registry.bottom_heights.get(kind).map_or(continuous.as_slice(), Vec::as_slice);
+            let allowed = registry
+                .bottom_heights
+                .get(kind)
+                .map_or(continuous.as_slice(), Vec::as_slice);
             ranges = ranges
                 .iter()
                 .flat_map(|&(lo, hi)| {
@@ -1099,7 +1276,10 @@ pub fn bottom_height_ranges(layout: &Layout, registry: &PanelRegistry, shown: im
                 })
                 .collect();
             if ranges.is_empty() {
-                return Err(error(Rule::IncompatibleTabs, "Bottom row height constraints have no intersection"));
+                return Err(error(
+                    Rule::IncompatibleTabs,
+                    "Bottom row height constraints have no intersection",
+                ));
             }
         }
     }
@@ -1108,7 +1288,10 @@ pub fn bottom_height_ranges(layout: &Layout, registry: &PanelRegistry, shown: im
 
 /// Project onto the admitted heights; equal distances select the smaller height.
 pub fn resolve_bottom_height(ranges: &[(f32, f32)], height: f32) -> Option<f32> {
-    ranges.iter().map(|&(lo, hi)| height.clamp(lo, hi)).min_by(|a, b| (a - height).abs().total_cmp(&(b - height).abs()))
+    ranges
+        .iter()
+        .map(|&(lo, hi)| height.clamp(lo, hi))
+        .min_by(|a, b| (a - height).abs().total_cmp(&(b - height).abs()))
 }
 
 /// Repair a Bottom card whose height lies in a gap between the heights its tabs admit.
@@ -1116,12 +1299,23 @@ pub fn normalize_bottom_heights(layout: &mut Layout, registry: &PanelRegistry) -
     if registry.bottom_heights.is_empty() {
         return Ok(());
     }
-    let sections: Vec<_> = layout.sections.iter().filter(|s| s.location.zone() == Zone::Bottom).map(|s| (s.id.clone(), s.size.height)).collect();
+    let sections: Vec<_> = layout
+        .sections
+        .iter()
+        .filter(|s| s.location.zone() == Zone::Bottom)
+        .map(|s| (s.id.clone(), s.size.height))
+        .collect();
     for (id, height) in sections {
         let ranges = bottom_height_ranges(layout, registry, |s| s.id == id)?;
-        let Some(snapped) = resolve_bottom_height(&ranges, height).filter(|snapped| *snapped != height) else { continue };
+        let Some(snapped) = resolve_bottom_height(&ranges, height).filter(|snapped| *snapped != height) else {
+            continue;
+        };
         let tabs = layout.section(&id)?.tabs.clone();
-        layout.sections.iter_mut().filter(|s| s.id == id).for_each(|s| s.size.height = snapped);
+        layout
+            .sections
+            .iter_mut()
+            .filter(|s| s.id == id)
+            .for_each(|s| s.size.height = snapped);
         for panel in layout.instances.iter_mut().filter(|p| tabs.contains(&p.id)) {
             panel.memory.size.height = snapped;
         }
@@ -1136,14 +1330,25 @@ pub fn bottom_height_bounds(layout: &Layout, registry: &PanelRegistry) -> PanelR
 
 /// The row bounds of the Bottom cards `shown` keeps: a card with no tab available here (a
 /// workspace's own strip outside that workspace) does not bound the row the others show in.
-pub fn bottom_height_bounds_of(layout: &Layout, registry: &PanelRegistry, shown: impl Fn(&Section) -> bool) -> PanelResult<(f32, f32)> {
-    if layout.sections.len() > MAX_SECTIONS || layout.instances.len() > MAX_INSTANCES || layout.sections.iter().any(|s| s.tabs.len() > MAX_TABS) {
+pub fn bottom_height_bounds_of(
+    layout: &Layout,
+    registry: &PanelRegistry,
+    shown: impl Fn(&Section) -> bool,
+) -> PanelResult<(f32, f32)> {
+    if layout.sections.len() > MAX_SECTIONS
+        || layout.instances.len() > MAX_INSTANCES
+        || layout.sections.iter().any(|s| s.tabs.len() > MAX_TABS)
+    {
         return Err(error(Rule::CollectionLimit, "Bottom bounds collection cap"));
     }
     let mut min: f32 = 0.0;
     let mut max = MAX_LOGICAL;
     let mut found = false;
-    for section in layout.sections.iter().filter(|s| s.location.zone() == Zone::Bottom && shown(s)) {
+    for section in layout
+        .sections
+        .iter()
+        .filter(|s| s.location.zone() == Zone::Bottom && shown(s))
+    {
         found = true;
         let (lower, upper) = tab_bounds(layout, registry, section)?;
         min = min.max(lower.height);
@@ -1153,7 +1358,10 @@ pub fn bottom_height_bounds_of(layout: &Layout, registry: &PanelRegistry, shown:
         return Err(error(Rule::MissingTarget, "Bottom row absent"));
     }
     if min > max {
-        return Err(error(Rule::IncompatibleTabs, "Bottom row height constraints have no intersection"));
+        return Err(error(
+            Rule::IncompatibleTabs,
+            "Bottom row height constraints have no intersection",
+        ));
     }
     Ok((min, max))
 }
@@ -1165,7 +1373,10 @@ pub fn validate(layout: &Layout, registry: &PanelRegistry) -> PanelResult<()> {
         return Err(error(Rule::Version, "unsupported layout version"));
     }
     valid_workspace_id(&layout.workspace.0)?;
-    if layout.instances.len() > MAX_INSTANCES || layout.sections.len() > MAX_SECTIONS || layout.columns.len() > MAX_SECTIONS {
+    if layout.instances.len() > MAX_INSTANCES
+        || layout.sections.len() > MAX_SECTIONS
+        || layout.columns.len() > MAX_SECTIONS
+    {
         return Err(error(Rule::CollectionLimit, "layout collection limit"));
     }
     let mut columns = BTreeSet::new();
@@ -1189,12 +1400,21 @@ pub fn validate(layout: &Layout, registry: &PanelRegistry) -> PanelResult<()> {
         }
         let spec = registry.get(&p.kind)?;
         if !spec.features.multi_instance && !kinds.insert(&p.kind) {
-            return Err(error(Rule::ExactlyOnce, "single-instance kind repeated, including closed instances"));
+            return Err(error(
+                Rule::ExactlyOnce,
+                "single-instance kind repeated, including closed instances",
+            ));
         }
         p.memory.location.validate()?;
         p.memory.size.validate()?;
         validate_extent_priority(p.memory.preferred_extent, p.memory.extent_priority)?;
-        validate_column_memory(p.memory.location.zone(), &p.memory.column, p.memory.column_index, p.memory.column_width, p.memory.weight)?;
+        validate_column_memory(
+            p.memory.location.zone(),
+            &p.memory.column,
+            p.memory.column_index,
+            p.memory.column_width,
+            p.memory.weight,
+        )?;
         if p.memory.tab_index >= MAX_TABS || p.memory.section_index > MAX_SECTIONS {
             return Err(error(Rule::Bounds, "invalid placement memory"));
         }
@@ -1230,7 +1450,10 @@ pub fn validate(layout: &Layout, registry: &PanelRegistry) -> PanelResult<()> {
         }
         let zone = s.location.zone();
         if zone.side() {
-            let id = s.column.as_ref().ok_or_else(|| error(Rule::Placement, "side section requires column"))?;
+            let id = s
+                .column
+                .as_ref()
+                .ok_or_else(|| error(Rule::Placement, "side section requires column"))?;
             let column = layout.column(id)?;
             let rank = layout
                 .columns
@@ -1266,7 +1489,10 @@ pub fn validate(layout: &Layout, registry: &PanelRegistry) -> PanelResult<()> {
             }
             if spec.edge_rule == EdgeRule::PinOuter && matches!(zone, Zone::Left | Zone::Right) {
                 if !pins.insert(zone) {
-                    return Err(error(Rule::PinConflict, "competing pins on logical edge, including same tab group"));
+                    return Err(error(
+                        Rule::PinConflict,
+                        "competing pins on logical edge, including same tab group",
+                    ));
                 }
                 if !first {
                     return Err(error(Rule::PinOrder, "pinned section must be outermost"));
@@ -1274,7 +1500,9 @@ pub fn validate(layout: &Layout, registry: &PanelRegistry) -> PanelResult<()> {
                 if layout
                     .columns
                     .iter()
-                    .find(|column| column.zone == zone && layout.sections.iter().any(|s| s.column.as_ref() == Some(&column.id)))
+                    .find(|column| {
+                        column.zone == zone && layout.sections.iter().any(|s| s.column.as_ref() == Some(&column.id))
+                    })
                     .is_some_and(|column| s.column.as_ref() != Some(&column.id))
                 {
                     return Err(error(Rule::PinOrder, "pinned group must occupy first live column"));
@@ -1289,8 +1517,12 @@ pub fn validate(layout: &Layout, registry: &PanelRegistry) -> PanelResult<()> {
             for id in &s.tabs {
                 let spec = registry.get(&layout.instance(id)?.kind)?;
                 if !spec.allowed_zones.contains(&return_to.zone)
-                    || !return_to.size.within(spec.size_bounds(return_to.zone).0, spec.size_bounds(return_to.zone).1)
-                    || return_to.column_width.is_some_and(|width| width < spec.min_size.width || width > spec.max_size.width)
+                    || !return_to
+                        .size
+                        .within(spec.size_bounds(return_to.zone).0, spec.size_bounds(return_to.zone).1)
+                    || return_to
+                        .column_width
+                        .is_some_and(|width| width < spec.min_size.width || width > spec.max_size.width)
                     || (return_to.collapsed && !spec.collapsible_in(return_to.zone))
                 {
                     return Err(error(Rule::Placement, "native return violates member constraints"));
@@ -1300,7 +1532,10 @@ pub fn validate(layout: &Layout, registry: &PanelRegistry) -> PanelResult<()> {
     }
     for column in &layout.columns {
         let (min, max) = column_bounds(layout, registry, &column.id)?;
-        if column.width < min || column.width > max || resolve_column_width(layout, registry, &column.id, column.width)? != column.width {
+        if column.width < min
+            || column.width > max
+            || resolve_column_width(layout, registry, &column.id, column.width)? != column.width
+        {
             return Err(error(Rule::Bounds, "column outside stacked tab bounds"));
         }
     }
@@ -1309,7 +1544,9 @@ pub fn validate(layout: &Layout, registry: &PanelRegistry) -> PanelResult<()> {
         // individual member's remembered size appear invalid.
         let spec = registry.get(&p.kind)?;
         if !p.memory.size.within(spec.min_size, spec.max_size)
-            || p.memory.column_width.is_some_and(|width| width < spec.min_size.width || width > spec.max_size.width)
+            || p.memory
+                .column_width
+                .is_some_and(|width| width < spec.min_size.width || width > spec.max_size.width)
         {
             return Err(error(Rule::Bounds, "invalid placement memory"));
         }

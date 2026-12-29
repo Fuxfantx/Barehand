@@ -80,7 +80,14 @@ fn active_key(ctx: &Context) -> Id {
 /// same bookkeeping as the rows: open or not, where it is painted, its hot entry, the layer that
 /// opened it and the layer it draws on. Hosts then treat it as any other shared menu
 /// ([`Menu::is_open`], [`Menu::contains_pointer`], [`Menu::row_is_hot`], nested context menus).
-pub(super) fn record_presentation(ctx: &Context, id: Id, open: bool, rect: Option<Rect>, layer: Option<egui::LayerId>, active_row: Option<Id>) {
+pub(super) fn record_presentation(
+    ctx: &Context,
+    id: Id,
+    open: bool,
+    rect: Option<Rect>,
+    layer: Option<egui::LayerId>,
+    active_row: Option<Id>,
+) {
     let key = state_id(ctx, id);
     let viewport = ctx.viewport_id();
     let frame = ctx.cumulative_frame_nr();
@@ -119,8 +126,10 @@ fn adapter_id(ctx: &Context, id: Id) -> Id {
 fn levels<'a>(items: &'a [Item], path: &[usize]) -> Vec<&'a [Item]> {
     let mut rows = vec![items];
     for &index in path.iter().take(MAX_DEPTH) {
-        let Some(item) =
-            rows.last().and_then(|list| list.get(index)).filter(|item| item.enabled && (item.lazy_children || !item.children.is_empty()))
+        let Some(item) = rows
+            .last()
+            .and_then(|list| list.get(index))
+            .filter(|item| item.enabled && (item.lazy_children || !item.children.is_empty()))
         else {
             break;
         };
@@ -148,7 +157,9 @@ fn height(items: &[Item]) -> f32 {
 /// The height of an action row: a large row ([`super::ItemDetail`]) or a compact one.
 fn row_height(item: &Item) -> f32 {
     let t = Tokens::get();
-    item.detail.as_ref().map_or(t.control_height + t.space_2, |detail| super::ItemDetail::row_height(detail.lines.len()))
+    item.detail.as_ref().map_or(t.control_height + t.space_2, |detail| {
+        super::ItemDetail::row_height(detail.lines.len())
+    })
 }
 fn width(ctx: &Context, items: &[Item], screen: Rect) -> f32 {
     let t = Tokens::get();
@@ -158,10 +169,17 @@ fn width(ctx: &Context, items: &[Item], screen: Rect) -> f32 {
             .take(MAX_ROWS)
             .filter(|item| !item.is_sep() && item.detail.is_none())
             .map(|item| {
-                let label =
-                    fonts.layout_no_wrap(solidcraft_ui_text::tr_label(&item.label).to_string(), FontId::proportional(t.font_label), t.form_ink);
+                let label = fonts.layout_no_wrap(
+                    solidcraft_ui_text::tr_label(&item.label).to_string(),
+                    FontId::proportional(t.font_label),
+                    t.form_ink,
+                );
                 let key = fonts.layout_no_wrap(
-                    if item.shortcut == "current" { "".into() } else { item.shortcut.clone() },
+                    if item.shortcut == "current" {
+                        "".into()
+                    } else {
+                        item.shortcut.clone()
+                    },
                     FontId::monospace(t.font_small),
                     t.form_dim,
                 );
@@ -170,16 +188,36 @@ fn width(ctx: &Context, items: &[Item], screen: Rect) -> f32 {
                     + label.size().x
                     + key.size().x
                     + t.space_24
-                    + if item.children.is_empty() && !item.lazy_children { 0.0 } else { t.space_16 }
-                    + if item.checked.is_some() && !item.icon.is_empty() { t.space_24 } else { 0.0 }
-                    + if item.secondary.is_some() { t.control_height } else { 0.0 }
-                    + if item.number.is_some() { t.control_height * 3.0 } else { 0.0 }
+                    + if item.children.is_empty() && !item.lazy_children {
+                        0.0
+                    } else {
+                        t.space_16
+                    }
+                    + if item.checked.is_some() && !item.icon.is_empty() {
+                        t.space_24
+                    } else {
+                        0.0
+                    }
+                    + if item.secondary.is_some() {
+                        t.control_height
+                    } else {
+                        0.0
+                    }
+                    + if item.number.is_some() {
+                        t.control_height * 3.0
+                    } else {
+                        0.0
+                    }
                     + t.space_16 * item.indent.min(16) as f32
             })
             .fold(190.0, f32::max)
     });
     // Large rows carry a line of description each, so their menu may be wider than a list.
-    let large = items.iter().take(MAX_ROWS).filter_map(|item| item.detail.as_ref().map(|detail| detail.row_width(ctx, &item.label))).reduce(f32::max);
+    let large = items
+        .iter()
+        .take(MAX_ROWS)
+        .filter_map(|item| item.detail.as_ref().map(|detail| detail.row_width(ctx, &item.label)))
+        .reduce(f32::max);
     let (width, cap) = match large {
         Some(large) => (compact.max(large), super::LIST_W * 2.0),
         None => (compact, super::LIST_W * 1.5),
@@ -206,7 +244,10 @@ pub fn place(at: Pos2, gap: Vec2, size: Vec2, screen: Rect) -> Pos2 {
             axis(value, size, lo, hi)
         }
     };
-    pos2(with_gap(at.x, gap.x, size.x, screen.left(), screen.right()), with_gap(at.y, gap.y, size.y, screen.top(), screen.bottom()))
+    pos2(
+        with_gap(at.x, gap.x, size.x, screen.left(), screen.right()),
+        with_gap(at.y, gap.y, size.y, screen.top(), screen.bottom()),
+    )
 }
 type RowControl<'a> = dyn FnMut(&mut egui::Ui, &Item) -> Option<Response> + 'a;
 
@@ -225,7 +266,10 @@ fn draw_level(
     control: &mut RowControl<'_>,
 ) -> Seen {
     let t = Tokens::get();
-    let mut seen = Seen { sizing: ui.is_sizing_pass(), ..Default::default() };
+    let mut seen = Seen {
+        sizing: ui.is_sizing_pass(),
+        ..Default::default()
+    };
     let mut on_open = false;
     ui.spacing_mut().item_spacing.y = 0.0;
     for (index, item) in items.iter().take(MAX_ROWS).enumerate() {
@@ -253,17 +297,29 @@ fn draw_level(
             *editing |= response.has_focus() || response.is_pointer_button_down_on();
             continue;
         }
-        let mut row = MenuItem::from_item(item, (keyboard && cursor == Some(index)) || (open == Some(index) && !leaving));
+        let mut row = MenuItem::from_item(
+            item,
+            (keyboard && cursor == Some(index)) || (open == Some(index) && !leaving),
+        );
         row.publish_handle = false;
         row.suppress_pointer_hot = true;
-        let secondary_width = if item.secondary.is_some() { t.control_height } else { 0.0 };
-        let number_width = if item.number.is_some() { t.control_height * 3.0 } else { 0.0 };
+        let secondary_width = if item.secondary.is_some() {
+            t.control_height
+        } else {
+            0.0
+        };
+        let number_width = if item.number.is_some() {
+            t.control_height * 3.0
+        } else {
+            0.0
+        };
         let extra = secondary_width + number_width;
         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), row_height(item)), Sense::hover());
         let primary = Rect::from_min_max(rect.min, pos2((rect.right() - extra).max(rect.left()), rect.bottom()));
         let response = ui.interact(
             primary,
-            item.widget_id.unwrap_or_else(|| ui.make_persistent_id(("entry", &item.id, index))),
+            item.widget_id
+                .unwrap_or_else(|| ui.make_persistent_id(("entry", &item.id, index))),
             if item.draggable && item.enabled {
                 Sense::click_and_drag()
             } else if item.draggable {
@@ -279,13 +335,19 @@ fn draw_level(
             Some(detail) => detail.paint(ui, item, rect, &response, row.highlighted),
             None => row.paint(ui, rect, &response, extra),
         }
-        if item.enabled && ui.is_enabled() && ((keyboard && deepest && cursor == Some(index)) || (!keyboard && response.hovered())) {
+        if item.enabled
+            && ui.is_enabled()
+            && ((keyboard && deepest && cursor == Some(index)) || (!keyboard && response.hovered()))
+        {
             output.active_row = Some(response.id);
         }
         seen.ids.push((response.id, index));
         let first_id = !output.rows.iter().any(|(previous, _)| previous.id == item.id);
         let first_label = !output.rows.iter().any(|(previous, _)| previous.label == item.label);
-        let first_pair = !output.rows.iter().any(|(previous, _)| previous.id == item.id && previous.label == item.label);
+        let first_pair = !output
+            .rows
+            .iter()
+            .any(|(previous, _)| previous.id == item.id && previous.label == item.label);
         output.rows.push((item.clone(), response.clone()));
         if ui.is_enabled() && !item.context.is_empty() {
             let context = Menu::context_items_output(&response, &item.context);
@@ -322,7 +384,15 @@ fn draw_level(
         }
         if let Some(secondary) = &item.secondary {
             let rect = Rect::from_min_max(pos2(rect.right() - secondary_width, rect.top()), rect.max);
-            let response = ui.interact(rect, response.id.with("secondary"), if secondary.enabled { Sense::click() } else { Sense::hover() });
+            let response = ui.interact(
+                rect,
+                response.id.with("secondary"),
+                if secondary.enabled {
+                    Sense::click()
+                } else {
+                    Sense::hover()
+                },
+            );
             seen.auxiliary.push(response.id);
             if response.has_focus() {
                 Menu::lock_row(&response);
@@ -346,7 +416,8 @@ fn draw_level(
             }
             output.rows.push(((**secondary).clone(), response.clone()));
             if !secondary.children.is_empty() || secondary.lazy_children {
-                let keyboard_dismiss = ui.input(|input| input.key_pressed(egui::Key::Escape) || input.key_pressed(egui::Key::ArrowLeft));
+                let keyboard_dismiss =
+                    ui.input(|input| input.key_pressed(egui::Key::Escape) || input.key_pressed(egui::Key::ArrowLeft));
                 let child = Menu::button_items_output(&response, &secondary.children);
                 if child.close && child.picked.is_none() && keyboard_dismiss {
                     Menu::focus_row(&response);
@@ -367,16 +438,30 @@ fn draw_level(
             }
         }
         if let Some(number) = &item.number {
-            let rect = Rect::from_min_max(pos2(rect.right() - extra, rect.top()), pos2(rect.right() - secondary_width, rect.bottom()))
-                .shrink2(vec2(t.space_4, 0.0));
+            let rect = Rect::from_min_max(
+                pos2(rect.right() - extra, rect.top()),
+                pos2(rect.right() - secondary_width, rect.bottom()),
+            )
+            .shrink2(vec2(t.space_4, 0.0));
             let mut value = if number.value.is_finite() { number.value } else { 0.0 };
             let min = if number.min.is_finite() { number.min } else { 0.0 };
-            let max = if number.max.is_finite() { number.max.max(min) } else { min.max(1.0) };
-            let speed = if number.speed.is_finite() && number.speed > 0.0 { number.speed } else { 1.0 };
+            let max = if number.max.is_finite() {
+                number.max.max(min)
+            } else {
+                min.max(1.0)
+            };
+            let speed = if number.speed.is_finite() && number.speed > 0.0 {
+                number.speed
+            } else {
+                1.0
+            };
             let response = ui
                 .add_enabled_ui(item.enabled, |ui| {
                     ui.put(rect, |ui: &mut egui::Ui| {
-                        let drag = egui::DragValue::new(&mut value).range(min..=max).speed(speed).suffix(&number.suffix);
+                        let drag = egui::DragValue::new(&mut value)
+                            .range(min..=max)
+                            .speed(speed)
+                            .suffix(&number.suffix);
                         // egui's own reading: spaces ignored, the Unicode minus taken.
                         crate::add_plain_number(ui, drag, |text| {
                             text.chars()
@@ -398,16 +483,27 @@ fn draw_level(
             *editing |= response.has_focus() || response.is_pointer_button_down_on();
             if response.changed() {
                 let mut picked = item.clone();
-                let mut params = item.params.clone().filter(serde_json::Value::is_object).unwrap_or_else(|| serde_json::json!({}));
+                let mut params = item
+                    .params
+                    .clone()
+                    .filter(serde_json::Value::is_object)
+                    .unwrap_or_else(|| serde_json::json!({}));
                 params["value"] = serde_json::json!(value);
                 picked.params = Some(params);
                 picked.keep_open = true;
                 output.picked = Some(picked);
             }
         }
-        if item.enabled && response.clicked() && ((item.children.is_empty() && !item.lazy_children) || item.submenu_action) && item.number.is_none() {
+        if item.enabled
+            && response.clicked()
+            && ((item.children.is_empty() && !item.lazy_children) || item.submenu_action)
+            && item.number.is_none()
+        {
             output.picked = Some(item.clone());
-        } else if item.enabled && (!item.children.is_empty() || item.lazy_children) && (Menu::flyout_hover(&response) || response.clicked()) {
+        } else if item.enabled
+            && (!item.children.is_empty() || item.lazy_children)
+            && (Menu::flyout_hover(&response) || response.clicked())
+        {
             seen.opens = Some(index);
             seen.opens_anchor = Some(rect);
         }
@@ -428,20 +524,28 @@ impl Menu {
     /// Land on a menu action without a second spatial move from egui.
     pub fn focus_row(response: &Response) {
         response.request_focus();
-        response.ctx.memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
+        response
+            .ctx
+            .memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
         Self::lock_row(response);
     }
     fn lock_row(response: &Response) {
         response.ctx.memory_mut(|memory| {
             memory.set_focus_lock_filter(
                 response.id,
-                egui::EventFilter { horizontal_arrows: true, vertical_arrows: true, escape: true, ..Default::default() },
+                egui::EventFilter {
+                    horizontal_arrows: true,
+                    vertical_arrows: true,
+                    escape: true,
+                    ..Default::default()
+                },
             )
         });
     }
     /// Whether the pointer is inside a live, visibly painted shared menu in this viewport.
     pub fn contains_pointer(ctx: &Context) -> bool {
-        ctx.pointer_hover_pos().is_some_and(|pointer| Self::contains_point(ctx, pointer))
+        ctx.pointer_hover_pos()
+            .is_some_and(|pointer| Self::contains_point(ctx, pointer))
     }
     /// Whether a point belongs to a live, visibly painted shared menu in this viewport.
     pub fn contains_point(ctx: &Context, pointer: Pos2) -> bool {
@@ -455,14 +559,18 @@ impl Menu {
                         && seen.saturating_add(1) >= frame
                         && data
                             .get_temp::<PopupState>(id.with(("shared_menu_state", viewport)))
-                            .is_some_and(|state| state.open && state.visible_rects.iter().any(|rect| rect.contains(pointer)))
+                            .is_some_and(|state| {
+                                state.open && state.visible_rects.iter().any(|rect| rect.contains(pointer))
+                            })
                 })
             })
         })
     }
     /// Whether the pointer is in a live shared menu descended from this form layer.
     pub fn contains_pointer_in(ctx: &Context, ancestor: egui::LayerId) -> bool {
-        let Some(pointer) = ctx.pointer_hover_pos() else { return false };
+        let Some(pointer) = ctx.pointer_hover_pos() else {
+            return false;
+        };
         let viewport = ctx.viewport_id();
         let frame = ctx.cumulative_frame_nr();
         let registry = Id::unique(("shared_menus", viewport));
@@ -472,7 +580,9 @@ impl Menu {
                     if !*open || seen.saturating_add(1) < frame {
                         return false;
                     }
-                    let Some(state) = data.get_temp::<PopupState>(id.with(("shared_menu_state", viewport))) else { return false };
+                    let Some(state) = data.get_temp::<PopupState>(id.with(("shared_menu_state", viewport))) else {
+                        return false;
+                    };
                     if !state.open || !state.visible_rects.iter().any(|rect| rect.contains(pointer)) {
                         return false;
                     }
@@ -483,7 +593,10 @@ impl Menu {
                             return true;
                         }
                         let owner_key = layer.id.with(("shared_menu_owner", viewport));
-                        let Some((owner, owner_layer, seen)) = data.get_temp::<(Id, egui::LayerId, u64)>(owner_key) else { return false };
+                        let Some((owner, owner_layer, seen)) = data.get_temp::<(Id, egui::LayerId, u64)>(owner_key)
+                        else {
+                            return false;
+                        };
                         if owner_layer != layer || seen.saturating_add(1) < frame {
                             return false;
                         }
@@ -515,7 +628,11 @@ impl Menu {
         let frame = ctx.cumulative_frame_nr();
         let key = Id::unique(("shared_menus", ctx.viewport_id()));
         ctx.data(|data| data.get_temp::<Vec<(Id, u64, bool)>>(key))
-            .is_some_and(|entries| entries.iter().any(|(_, seen, open)| *open && seen.saturating_add(1) >= frame))
+            .is_some_and(|entries| {
+                entries
+                    .iter()
+                    .any(|(_, seen, open)| *open && seen.saturating_add(1) >= frame)
+            })
     }
     /// Optional press-and-hold opening gesture for a marking presentation.
     pub fn marking_trigger(ctx: &Context, id: Id, enabled: bool, can_start: bool) -> Option<Pos2> {
@@ -526,7 +643,12 @@ impl Menu {
             state = MarkingState::default();
         } else {
             let (pressed, down, point, time) = ctx.input(|input| {
-                (input.pointer.button_pressed(egui::PointerButton::Secondary), input.pointer.secondary_down(), input.pointer.latest_pos(), input.time)
+                (
+                    input.pointer.button_pressed(egui::PointerButton::Secondary),
+                    input.pointer.secondary_down(),
+                    input.pointer.latest_pos(),
+                    input.time,
+                )
             });
             if pressed && can_start {
                 state.press = point.map(|point| (point, time));
@@ -549,9 +671,16 @@ impl Menu {
     pub fn marking_center(at: Pos2, screen: Rect) -> Pos2 {
         let radius = crate::RADIAL_RADIUS + Tokens::get().space_4;
         let axis = |value: f32, low: f32, high: f32| {
-            if high - low > radius * 2.0 { value.clamp(low + radius, high - radius) } else { (low + high) * 0.5 }
+            if high - low > radius * 2.0 {
+                value.clamp(low + radius, high - radius)
+            } else {
+                (low + high) * 0.5
+            }
         };
-        pos2(axis(at.x, screen.left(), screen.right()), axis(at.y, screen.top(), screen.bottom()))
+        pos2(
+            axis(at.x, screen.left(), screen.right()),
+            axis(at.y, screen.top(), screen.bottom()),
+        )
     }
     pub fn marking_sector(offset: Vec2) -> Option<usize> {
         if !offset.is_finite() || offset.length() < 22.0 {
@@ -566,11 +695,17 @@ impl Menu {
         let below = center.y + radius + gap;
         if below + list_height <= screen.bottom() - 4.0 {
             return pos2(
-                (center.x - super::LIST_W / 2.0).clamp(screen.left() + 4.0, (screen.right() - super::LIST_W - 4.0).max(screen.left() + 4.0)),
+                (center.x - super::LIST_W / 2.0).clamp(
+                    screen.left() + 4.0,
+                    (screen.right() - super::LIST_W - 4.0).max(screen.left() + 4.0),
+                ),
                 below,
             );
         }
-        let top = (center.y - list_height / 2.0).clamp(screen.top() + 4.0, (screen.bottom() - list_height - 4.0).max(screen.top() + 4.0));
+        let top = (center.y - list_height / 2.0).clamp(
+            screen.top() + 4.0,
+            (screen.bottom() - list_height - 4.0).max(screen.top() + 4.0),
+        );
         let right = center.x + radius + gap;
         if right + super::LIST_W <= screen.right() - 4.0 {
             pos2(right, top)
@@ -579,7 +714,14 @@ impl Menu {
         }
     }
     /// A marking ring is an optional presentation over the same items, output and dismissal state.
-    pub fn marking_popup(ctx: &Context, id: Id, at: Pos2, items: &[Item], slots: &[Item], just_opened: bool) -> MenuOutput {
+    pub fn marking_popup(
+        ctx: &Context,
+        id: Id,
+        at: Pos2,
+        items: &[Item],
+        slots: &[Item],
+        just_opened: bool,
+    ) -> MenuOutput {
         let center = Self::marking_center(at, ctx.content_rect());
         let radius = crate::RADIAL_RADIUS + Tokens::get().space_4;
         let ring = Rect::from_center_size(center, vec2(radius * 2.0, radius * 2.0));
@@ -587,7 +729,9 @@ impl Menu {
         let hot = pointer.and_then(|point| Self::marking_sector(point - center));
         let key = state_id(ctx, id).with("marking");
         let mut state = ctx.data(|data| data.get_temp::<MarkingState>(key)).unwrap_or_default();
-        if ctx.input(|input| input.pointer.button_pressed(egui::PointerButton::Secondary)) && pointer.is_some_and(|point| ring.contains(point)) {
+        if ctx.input(|input| input.pointer.button_pressed(egui::PointerButton::Secondary))
+            && pointer.is_some_and(|point| ring.contains(point))
+        {
             state.flick = true;
         }
         let mut picked = None;
@@ -603,13 +747,27 @@ impl Menu {
         if state.flick && ctx.input(|input| input.pointer.button_released(egui::PointerButton::Secondary)) {
             state.flick = false;
             if pointer.is_some_and(|point| point.distance(center) > 36.0) {
-                picked = hot.and_then(|index| slots.get(index)).filter(|item| item.enabled).cloned().or(picked);
+                picked = hot
+                    .and_then(|index| slots.get(index))
+                    .filter(|item| item.enabled)
+                    .cloned()
+                    .or(picked);
             }
         }
         ctx.data_mut(|data| data.insert_temp(key, state));
         let position = Self::marking_list_place(center, height(items), ctx.content_rect());
-        let mut output =
-            Self::render(ctx, id, MenuAnchor::Point(position), items, just_opened, None, true, egui::Order::Foreground, Some(ring), None);
+        let mut output = Self::render(
+            ctx,
+            id,
+            MenuAnchor::Point(position),
+            items,
+            just_opened,
+            None,
+            true,
+            egui::Order::Foreground,
+            Some(ring),
+            None,
+        );
         if output.close && output.picked.is_none() {
             return output;
         }
@@ -626,7 +784,8 @@ impl Menu {
     pub fn is_open(ctx: &Context, id: Id) -> bool {
         let key = state_id(ctx, id);
         let frame = ctx.cumulative_frame_nr();
-        ctx.data(|data| data.get_temp::<PopupState>(key)).is_some_and(|state| state.open && state.frame.saturating_add(1) >= frame)
+        ctx.data(|data| data.get_temp::<PopupState>(key))
+            .is_some_and(|state| state.open && state.frame.saturating_add(1) >= frame)
     }
     /// Visible outer bounds of a popup level in this viewport (the root is level zero).
     pub fn level_rect(ctx: &Context, id: Id, depth: usize) -> Option<Rect> {
@@ -666,15 +825,18 @@ impl Menu {
     }
     pub fn open_path(ctx: &Context, id: Id) -> Vec<usize> {
         let key = state_id(ctx, id);
-        ctx.data(|data| data.get_temp::<PopupState>(key)).map_or_else(Vec::new, |state| state.path)
+        ctx.data(|data| data.get_temp::<PopupState>(key))
+            .map_or_else(Vec::new, |state| state.path)
     }
     pub fn branch_open(ctx: &Context, id: Id, item_id: &str) -> bool {
         let key = state_id(ctx, id);
-        ctx.data(|data| data.get_temp::<PopupState>(key)).is_some_and(|state| state.open_ids.iter().any(|id| id == item_id))
+        ctx.data(|data| data.get_temp::<PopupState>(key))
+            .is_some_and(|state| state.open_ids.iter().any(|id| id == item_id))
     }
     pub fn cursor(ctx: &Context, id: Id, depth: usize) -> Option<usize> {
         let key = state_id(ctx, id);
-        ctx.data(|data| data.get_temp::<PopupState>(key)).and_then(|state| state.cursor.get(depth).copied().flatten())
+        ctx.data(|data| data.get_temp::<PopupState>(key))
+            .and_then(|state| state.cursor.get(depth).copied().flatten())
     }
     pub fn set_cursor(ctx: &Context, id: Id, depth: usize, index: Option<usize>) {
         if depth >= MAX_DEPTH {
@@ -720,7 +882,16 @@ impl Menu {
     }
     pub fn open_button(response: &Response) {
         let key = adapter_id(&response.ctx, response.id.with("shared_menu"));
-        response.ctx.data_mut(|data| data.insert_temp(key, AdapterState { anchor: MenuAnchor::Rect(response.rect), open: true, fresh: true }));
+        response.ctx.data_mut(|data| {
+            data.insert_temp(
+                key,
+                AdapterState {
+                    anchor: MenuAnchor::Rect(response.rect),
+                    open: true,
+                    fresh: true,
+                },
+            )
+        });
         response.ctx.request_repaint();
     }
     pub fn context_active(response: &Response) -> bool {
@@ -740,7 +911,12 @@ impl Menu {
                 input.pointer.button_released(egui::PointerButton::Secondary),
                 input.pointer.press_origin().or_else(|| {
                     input.events.iter().find_map(|event| match event {
-                        egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed: true, .. } => Some(*pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Secondary,
+                            pressed: true,
+                            ..
+                        } => Some(*pos),
                         _ => None,
                     })
                 }),
@@ -756,7 +932,9 @@ impl Menu {
             ctx.data_mut(|data| data.insert_temp(press_key, (frame, started_here)));
         }
         let inside = response.contains_pointer()
-            && ctx.pointer_interact_pos().is_some_and(|point| response.rect.contains(point) && ctx.layer_id_at(point) == Some(response.layer_id));
+            && ctx.pointer_interact_pos().is_some_and(|point| {
+                response.rect.contains(point) && ctx.layer_id_at(point) == Some(response.layer_id)
+            });
         let focused = response.has_focus();
         response.secondary_clicked()
             || (inside && released && started_here)
@@ -789,7 +967,10 @@ impl Menu {
         let mut state = ctx.data(|data| data.get_temp::<AdapterState>(adapter));
         // Owners may stop rendering while a menu is open (a hidden tab, toolbar
         // group or parent popup). Its adapter must not resurrect the expired popup.
-        if state.as_ref().is_some_and(|state| state.open && !state.fresh && !Self::is_open(ctx, id)) {
+        if state
+            .as_ref()
+            .is_some_and(|state| state.open && !state.fresh && !Self::is_open(ctx, id))
+        {
             Self::dismiss(ctx, id);
             state = None;
         }
@@ -800,8 +981,11 @@ impl Menu {
                 fresh: true,
             });
         } else if toggle && response.enabled() {
-            state =
-                Some(AdapterState { anchor: MenuAnchor::Rect(response.rect), open: !state.as_ref().is_some_and(|state| state.open), fresh: true });
+            state = Some(AdapterState {
+                anchor: MenuAnchor::Rect(response.rect),
+                open: !state.as_ref().is_some_and(|state| state.open),
+                fresh: true,
+            });
         }
         let Some(mut state) = state else {
             return MenuOutput::default();
@@ -820,15 +1004,55 @@ impl Menu {
         output
     }
     pub fn popup(ctx: &Context, id: Id, anchor: MenuAnchor, items: &[Item], just_opened: bool) -> MenuOutput {
-        Self::render(ctx, id, anchor, items, just_opened, None, true, egui::Order::Foreground, None, None)
+        Self::render(
+            ctx,
+            id,
+            anchor,
+            items,
+            just_opened,
+            None,
+            true,
+            egui::Order::Foreground,
+            None,
+            None,
+        )
     }
     /// Show a popup constrained to the host's finite viewport capacity.
-    pub fn popup_with_bounds(ctx: &Context, id: Id, anchor: MenuAnchor, items: &[Item], just_opened: bool, bounds: Rect) -> MenuOutput {
-        Self::render(ctx, id, anchor, items, just_opened, None, true, egui::Order::Foreground, None, Some(bounds))
+    pub fn popup_with_bounds(
+        ctx: &Context,
+        id: Id,
+        anchor: MenuAnchor,
+        items: &[Item],
+        just_opened: bool,
+        bounds: Rect,
+    ) -> MenuOutput {
+        Self::render(
+            ctx,
+            id,
+            anchor,
+            items,
+            just_opened,
+            None,
+            true,
+            egui::Order::Foreground,
+            None,
+            Some(bounds),
+        )
     }
     /// A search-result preview uses the same menu geometry below the search surface, without input.
     pub fn preview(ctx: &Context, id: Id, anchor: MenuAnchor, items: &[Item]) -> MenuOutput {
-        Self::render(ctx, id, anchor, items, false, None, false, egui::Order::Middle, None, None)
+        Self::render(
+            ctx,
+            id,
+            anchor,
+            items,
+            false,
+            None,
+            false,
+            egui::Order::Middle,
+            None,
+            None,
+        )
     }
     /// Shared menu rows embedded below a form's search field. The form owns outside dismissal.
     /// Pass `just_opened` when the form's opener was activated this frame, so its Enter
@@ -838,7 +1062,18 @@ impl Menu {
         let source = state_id(&ctx, id).with("source_layer");
         let frame = ctx.cumulative_frame_nr();
         ctx.data_mut(|data| data.insert_temp(source, (ui.layer_id(), frame)));
-        Self::render(&ctx, id, MenuAnchor::Point(ui.cursor().min), items, just_opened, Some(ui), true, egui::Order::Foreground, None, None)
+        Self::render(
+            &ctx,
+            id,
+            MenuAnchor::Point(ui.cursor().min),
+            items,
+            just_opened,
+            Some(ui),
+            true,
+            egui::Order::Foreground,
+            None,
+            None,
+        )
     }
     fn render(
         ctx: &Context,
@@ -852,7 +1087,19 @@ impl Menu {
         extra_inside: Option<Rect>,
         bounds: Option<Rect>,
     ) -> MenuOutput {
-        Self::render_controls(ctx, id, anchor, items, just_opened, inline, interactive, order, extra_inside, bounds, &mut |_, _| None)
+        Self::render_controls(
+            ctx,
+            id,
+            anchor,
+            items,
+            just_opened,
+            inline,
+            interactive,
+            order,
+            extra_inside,
+            bounds,
+            &mut |_, _| None,
+        )
     }
 
     /// Menu items with embedded kit controls. Navigation yields to a focused editor.
@@ -864,7 +1111,19 @@ impl Menu {
         just_opened: bool,
         control: &mut RowControl<'_>,
     ) -> MenuOutput {
-        Self::render_controls(ctx, id, anchor, items, just_opened, None, true, egui::Order::Foreground, None, None, control)
+        Self::render_controls(
+            ctx,
+            id,
+            anchor,
+            items,
+            just_opened,
+            None,
+            true,
+            egui::Order::Foreground,
+            None,
+            None,
+            control,
+        )
     }
 
     fn render_controls(
@@ -893,19 +1152,29 @@ impl Menu {
             _ => MenuAnchor::Point(screen.center()),
         };
         let source_key = state_id(ctx, id);
-        let key = if interactive { source_key } else { source_key.with("preview") };
+        let key = if interactive {
+            source_key
+        } else {
+            source_key.with("preview")
+        };
         let keyboard_key = active_key(ctx);
         let registry_key = Id::unique(("shared_menus", ctx.viewport_id()));
         let frame = ctx.cumulative_frame_nr();
         let mut state = ctx.data(|data| data.get_temp::<PopupState>(key)).unwrap_or_default();
-        if !interactive && let Some(seed) = ctx.data(|data| data.get_temp::<PopupState>(source_key)).filter(|state| state.seeded) {
+        if !interactive
+            && let Some(seed) = ctx
+                .data(|data| data.get_temp::<PopupState>(source_key))
+                .filter(|state| state.seeded)
+        {
             state.path = seed.path;
             state.cursor = seed.cursor;
             state.scroll_cursor = seed.scroll_cursor;
             state.seeded = true;
         }
         if just_opened || state.frame.saturating_add(2) < frame {
-            let seed = state.seeded.then(|| (state.path.clone(), state.cursor.clone(), state.scroll_cursor));
+            let seed = state
+                .seeded
+                .then(|| (state.path.clone(), state.cursor.clone(), state.scroll_cursor));
             state = PopupState::default();
             if let Some((path, cursor, scroll)) = seed {
                 state.path = path;
@@ -953,16 +1222,24 @@ impl Menu {
             *cursor = Some(*index);
         }
         let auxiliary_focus = focused.is_some_and(|id| state.auxiliary_rows.contains(&id));
-        if focused != state.last_focus && focused.is_some_and(|id| state.focus_rows.iter().any(|(row, _, _)| *row == id)) {
+        if focused != state.last_focus
+            && focused.is_some_and(|id| state.focus_rows.iter().any(|(row, _, _)| *row == id))
+        {
             state.keyboard = true;
         }
         state.last_focus = focused;
-        let mut output = MenuOutput { open: true, depth, ..Default::default() };
+        let mut output = MenuOutput {
+            open: true,
+            depth,
+            ..Default::default()
+        };
         // Inline actions can precede editors in the same form. The focused
         // editor owns navigation even when it is painted later this frame.
         let keyboard_owner = if interactive && !(embedded && ctx.text_edit_focused()) {
             ctx.data_mut(|data| {
-                let current = data.get_temp::<(Id, u64)>(keyboard_key).filter(|(_, seen)| seen.saturating_add(1) >= frame);
+                let current = data
+                    .get_temp::<(Id, u64)>(keyboard_key)
+                    .filter(|(_, seen)| seen.saturating_add(1) >= frame);
                 let owner = just_opened || current.is_none_or(|(active, _)| active == id);
                 if owner {
                     data.insert_temp(keyboard_key, (id, frame));
@@ -998,12 +1275,27 @@ impl Menu {
             } else {
                 let current = levels(items, &state.path);
                 if let (Some(rows), Some(cursor)) = (current.last(), state.cursor.last_mut()) {
-                    let enabled: Vec<_> = rows.iter().take(MAX_ROWS).map(|item| item.enabled && !item.is_sep() && !item.is_heading()).collect();
-                    if cursor.is_none() && ctx.input(|input| input.key_pressed(egui::Key::Enter) || input.key_pressed(egui::Key::ArrowRight)) {
+                    let enabled: Vec<_> = rows
+                        .iter()
+                        .take(MAX_ROWS)
+                        .map(|item| item.enabled && !item.is_sep() && !item.is_heading())
+                        .collect();
+                    if cursor.is_none()
+                        && ctx.input(|input| {
+                            input.key_pressed(egui::Key::Enter) || input.key_pressed(egui::Key::ArrowRight)
+                        })
+                    {
                         *cursor = enabled.iter().position(|enabled| *enabled);
                     }
                     let used = ctx.input(|input| {
-                        [egui::Key::ArrowUp, egui::Key::ArrowDown, egui::Key::Home, egui::Key::End].iter().any(|key| input.key_pressed(*key))
+                        [
+                            egui::Key::ArrowUp,
+                            egui::Key::ArrowDown,
+                            egui::Key::Home,
+                            egui::Key::End,
+                        ]
+                        .iter()
+                        .any(|key| input.key_pressed(*key))
                     });
                     let enter = Self::navigate(ctx, &enabled, cursor);
                     let right = ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight));
@@ -1019,12 +1311,18 @@ impl Menu {
                             if let Some(index) = *cursor {
                                 state.path.push(index);
                             }
-                            state.cursor.push(item.children.iter().position(|item| item.enabled && !item.is_sep() && !item.is_heading()));
+                            state.cursor.push(
+                                item.children
+                                    .iter()
+                                    .position(|item| item.enabled && !item.is_sep() && !item.is_heading()),
+                            );
                         } else if enter && item.number.is_none() {
                             output.picked = Some(item.clone());
                         }
                     } else if right {
-                        *cursor = rows.iter().position(|item| item.enabled && !item.is_sep() && !item.is_heading());
+                        *cursor = rows
+                            .iter()
+                            .position(|item| item.enabled && !item.is_sep() && !item.is_heading());
                     }
                 }
             }
@@ -1038,7 +1336,10 @@ impl Menu {
             MenuAnchor::Point(point) => {
                 let bottom = (screen.bottom() - Tokens::get().space_4).max(screen.top());
                 let usable = Rect::from_min_max(screen.min, pos2(screen.right(), bottom));
-                (place(point, Vec2::ZERO, vec2(root_width + margin.x, root_height), usable), bottom)
+                (
+                    place(point, Vec2::ZERO, vec2(root_width + margin.x, root_height), usable),
+                    bottom,
+                )
             }
             MenuAnchor::Rect(rect) => {
                 let below_top = rect.bottom().clamp(screen.top(), screen.bottom());
@@ -1058,11 +1359,22 @@ impl Menu {
                 } else {
                     (above_bottom - full.min(above), above_bottom)
                 };
-                (pos2(rect.left().min(screen.right() - root_width - margin.x).max(screen.left()), y), bottom)
+                (
+                    pos2(
+                        rect.left()
+                            .min(screen.right() - root_width - margin.x)
+                            .max(screen.left()),
+                        y,
+                    ),
+                    bottom,
+                )
             }
         };
         let pointer = ctx.pointer_hover_pos();
-        if state.pointer_gate.is_some_and(|(_, anchor)| pointer.is_none_or(|point| !anchor.contains(point))) {
+        if state
+            .pointer_gate
+            .is_some_and(|(_, anchor)| pointer.is_none_or(|point| !anchor.contains(point)))
+        {
             state.pointer_gate = None;
         }
         let released = ctx.input(|input| input.pointer.button_released(egui::PointerButton::Primary));
@@ -1094,12 +1406,21 @@ impl Menu {
                 }
                 ui.set_width(content_width);
                 ui.spacing_mut().item_spacing.y = 0.0;
-                let bottom = if depth == 0 { root_bottom } else { screen.bottom() - Tokens::get().space_4 };
+                let bottom = if depth == 0 {
+                    root_bottom
+                } else {
+                    screen.bottom() - Tokens::get().space_4
+                };
                 let room = (bottom - position.y - margin.y).max(0.0);
-                let reveal = state.scroll_cursor.then_some(cursor).flatten().filter(|index| *index < rows.len()).map(|index| {
-                    let top = height(&rows[..index]) - margin.y;
-                    (top, top + height(&rows[index..=index]) - margin.y)
-                });
+                let reveal = state
+                    .scroll_cursor
+                    .then_some(cursor)
+                    .flatten()
+                    .filter(|index| *index < rows.len())
+                    .map(|index| {
+                        let top = height(&rows[..index]) - margin.y;
+                        (top, top + height(&rows[index..=index]) - margin.y)
+                    });
                 super::scroll_rows_reveal(ui, area_id.with("rows"), room, height(rows) - margin.y, reveal, |ui| {
                     ui.set_width(content_width);
                     draw_level(
@@ -1153,34 +1474,58 @@ impl Menu {
             if let Some(parent) = previous_anchor {
                 leftward = response.response.rect.center().x < parent.center().x;
             }
-            output.inside |= response.response.contains_pointer() || pointer.is_some_and(|point| response.response.rect.contains(point));
+            output.inside |= response.response.contains_pointer()
+                || pointer.is_some_and(|point| response.response.rect.contains(point));
             previous_anchor = response.inner.anchor;
             // On a narrow viewport the new flyout can cover its own opener.
             // Finishing the opener click must not activate the child underneath.
-            if released && state.pointer_gate.is_some_and(|(level, anchor)| depth >= level && pointer.is_some_and(|point| anchor.contains(point))) {
+            if released
+                && state.pointer_gate.is_some_and(|(level, anchor)| {
+                    depth >= level && pointer.is_some_and(|point| anchor.contains(point))
+                })
+            {
                 output.picked = picked_before;
             }
             seen.push(response.inner);
         }
         state.editing = editing;
         state.auxiliary_rows = seen.iter().flat_map(|seen| seen.auxiliary.iter().copied()).collect();
-        state.focus_rows = seen.iter().enumerate().flat_map(|(depth, seen)| seen.ids.iter().map(move |(id, index)| (*id, depth, *index))).collect();
+        state.focus_rows = seen
+            .iter()
+            .enumerate()
+            .flat_map(|(depth, seen)| seen.ids.iter().map(move |(id, index)| (*id, depth, *index)))
+            .collect();
         // New areas measure while disabled. Transfer focus and scroll once the
         // flyout is visible, rather than losing the request in its sizing pass.
         state.scroll_cursor &= seen.iter().any(|seen| seen.sizing);
         if interactive && !state.keyboard {
-            if let Some((depth, index)) = seen.iter().enumerate().rev().find_map(|(depth, seen)| seen.opens.map(|index| (depth, index))) {
+            if let Some((depth, index)) = seen
+                .iter()
+                .enumerate()
+                .rev()
+                .find_map(|(depth, seen)| seen.opens.map(|index| (depth, index)))
+            {
                 if path.get(depth) != Some(&index) && depth < MAX_DEPTH {
                     state.path.truncate(depth);
                     state.path.push(index);
                     state.cursor.truncate(depth + 1);
                     state.cursor.push(None);
-                    state.pointer_gate = seen.get(depth).and_then(|seen| seen.opens_anchor).map(|anchor| (depth + 1, anchor));
+                    state.pointer_gate = seen
+                        .get(depth)
+                        .and_then(|seen| seen.opens_anchor)
+                        .map(|anchor| (depth + 1, anchor));
                     ctx.request_repaint();
                 }
                 state.leaving = None;
-            } else if let Some(depth) = seen.iter().rposition(|seen| seen.other_row).filter(|depth| *depth < path.len()) {
-                let mut since = state.leaving.filter(|(level, _)| *level == depth).map(|(_, since)| since);
+            } else if let Some(depth) = seen
+                .iter()
+                .rposition(|seen| seen.other_row)
+                .filter(|depth| *depth < path.len())
+            {
+                let mut since = state
+                    .leaving
+                    .filter(|(level, _)| *level == depth)
+                    .map(|(_, since)| since);
                 if moved || since.is_some() {
                     if Self::flyout_leaving(ctx, &mut since) {
                         state.path.truncate(depth);
@@ -1196,12 +1541,23 @@ impl Menu {
         if released {
             state.pointer_gate = None;
         }
-        let outside = interactive && !embedded && !just_opened && ctx.input(|input| input.pointer.any_pressed()) && !output.inside;
-        let escape = keyboard_owner && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        let outside = interactive
+            && !embedded
+            && !just_opened
+            && ctx.input(|input| input.pointer.any_pressed())
+            && !output.inside;
+        let escape =
+            keyboard_owner && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
         // Control-channel windows may start in the background. Dismiss when an
         // already open menu actually loses focus, rather than forbidding background use.
-        let unfocused =
-            interactive && !just_opened && ctx.input(|input| input.events.iter().any(|event| matches!(event, egui::Event::WindowFocused(false))));
+        let unfocused = interactive
+            && !just_opened
+            && ctx.input(|input| {
+                input
+                    .events
+                    .iter()
+                    .any(|event| matches!(event, egui::Event::WindowFocused(false)))
+            });
         if escape || keyboard_close {
             // Cancellation wins if activation and dismissal arrive in one input frame.
             output.picked = None;
@@ -1210,7 +1566,11 @@ impl Menu {
             output.picked = None;
             output.hovered = None;
         }
-        output.close = keyboard_close || outside || escape || unfocused || output.picked.as_ref().is_some_and(|item| !item.keep_open);
+        output.close = keyboard_close
+            || outside
+            || escape
+            || unfocused
+            || output.picked.as_ref().is_some_and(|item| !item.keep_open);
         output.open = !output.close;
         output.depth = state.path.len();
         state.open = output.open && interactive;
@@ -1232,7 +1592,11 @@ impl Menu {
                 hot.push((row, hot_pass));
             }
             data.insert_temp(key, state);
-            if output.close && data.get_temp::<(Id, u64)>(keyboard_key).is_some_and(|(active, _)| active == id) {
+            if output.close
+                && data
+                    .get_temp::<(Id, u64)>(keyboard_key)
+                    .is_some_and(|(active, _)| active == id)
+            {
                 data.remove::<(Id, u64)>(keyboard_key);
             }
             if !interactive {

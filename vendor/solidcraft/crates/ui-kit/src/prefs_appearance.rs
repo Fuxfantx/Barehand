@@ -21,7 +21,14 @@ pub const UI_SCALE_STEP: f32 = 0.1;
 
 /// The keys the settings are stored under, in the order of the struct. A test keeps this list equal
 /// to the struct's serialized keys.
-pub const FIELDS: &[&str] = &["color_vision", "theme", "theme_day", "theme_night", "ui_font", "ui_scale"];
+pub const FIELDS: &[&str] = &[
+    "color_vision",
+    "theme",
+    "theme_day",
+    "theme_night",
+    "ui_font",
+    "ui_scale",
+];
 
 /// The Appearance page's shared settings. Every field's default is the one a fresh install starts
 /// from, and the page's Restore Defaults puts them all back. SolidCraft's saved preferences hold
@@ -102,13 +109,27 @@ impl AppearanceSettings {
 /// [`SYSTEM_THEME`], even when `known` accepts it, so following the system cannot follow itself.
 pub fn theme_slot<'a>(day: &'a str, night_theme: &'a str, night: bool, known: impl Fn(&str) -> bool) -> &'a str {
     let (id, fallback) = if night { (night_theme, "dark") } else { (day, "light") };
-    if matches!(id, "light" | "dark") || (id != SYSTEM_THEME && known(id)) { id } else { fallback }
+    if matches!(id, "light" | "dark") || (id != SYSTEM_THEME && known(id)) {
+        id
+    } else {
+        fallback
+    }
 }
 
 /// The id of the theme in use: `theme`, or while it follows the system the day or night theme
 /// ([`theme_slot`]) for the operating system's `system_dark`.
-pub fn active_theme<'a>(theme: &'a str, day: &'a str, night_theme: &'a str, system_dark: bool, known: impl Fn(&str) -> bool) -> &'a str {
-    if theme == SYSTEM_THEME { theme_slot(day, night_theme, system_dark, known) } else { theme }
+pub fn active_theme<'a>(
+    theme: &'a str,
+    day: &'a str,
+    night_theme: &'a str,
+    system_dark: bool,
+    known: impl Fn(&str) -> bool,
+) -> &'a str {
+    if theme == SYSTEM_THEME {
+        theme_slot(day, night_theme, system_dark, known)
+    } else {
+        theme
+    }
 }
 
 /// Puts the interface scale into effect as the context's zoom factor. Not while the pointer is
@@ -135,7 +156,8 @@ pub fn zoom_shortcuts(ctx: &egui::Context, ui_scale: &mut f32) {
         let zoom_in = ctx.input_mut(|i| i.consume_shortcut(&ZOOM_IN) || i.consume_shortcut(&ZOOM_IN_SECONDARY));
         let zoom_out = ctx.input_mut(|i| i.consume_shortcut(&ZOOM_OUT));
         if zoom_in != zoom_out {
-            *ui_scale = (*ui_scale + if zoom_in { UI_SCALE_STEP } else { -UI_SCALE_STEP }).clamp(*UI_SCALE.start(), *UI_SCALE.end());
+            *ui_scale = (*ui_scale + if zoom_in { UI_SCALE_STEP } else { -UI_SCALE_STEP })
+                .clamp(*UI_SCALE.start(), *UI_SCALE.end());
         }
     }
 }

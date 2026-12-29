@@ -10,7 +10,9 @@ use crate::{IdError, InstanceEpoch, Intent, Node, NodeId, Outcome, Role, RowWind
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(try_from = "String")]
 #[schemars(!try_from)]
-pub struct ModuleId(#[schemars(with = "String", length(min = 1, max = 256), regex(pattern = r"^[a-z0-9_.:-]+$"))] NodeId);
+pub struct ModuleId(
+    #[schemars(with = "String", length(min = 1, max = 256), regex(pattern = r"^[a-z0-9_.:-]+$"))] NodeId,
+);
 
 impl ModuleId {
     pub fn new(segment: impl Into<String>) -> Result<Self, IdError> {
@@ -60,7 +62,12 @@ pub trait Module<Cx> {
     /// Content for a separately placed surface. A module may retain this snapshot
     /// or limit it to the active page. Discovery always uses the full description.
     fn placement(&self, cx: &Cx) -> std::sync::Arc<crate::Described> {
-        std::sync::Arc::new(crate::Described { module: self.id().clone(), role: self.role(), instance: self.instance(), root: self.describe(cx) })
+        std::sync::Arc::new(crate::Described {
+            module: self.id().clone(),
+            role: self.role(),
+            instance: self.instance(),
+            root: self.describe(cx),
+        })
     }
     fn handle(&mut self, cx: &mut Cx, intent: Intent) -> Outcome;
 

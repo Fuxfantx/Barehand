@@ -18,12 +18,19 @@ pub struct HostChrome<'a> {
 }
 
 pub fn panel_host_container(ctx: &egui::Context, floating: bool) -> Container {
-    if floating { Container::floating_card(Surface::Panel) } else { Container::new(ctx, Surface::Panel) }
+    if floating {
+        Container::floating_card(Surface::Panel)
+    } else {
+        Container::new(ctx, Surface::Panel)
+    }
 }
 
 /// The same adaptive frame supplies both paint and the content's safe clip.
 pub fn panel_host_frame(ctx: &egui::Context, floating: bool) -> egui::Frame {
-    panel_host_container(ctx, floating).frame(ctx, Tokens::get().toolbar, crate::frame::Side::Left).inner_margin(0).outer_margin(0)
+    panel_host_container(ctx, floating)
+        .frame(ctx, Tokens::get().toolbar, crate::frame::Side::Left)
+        .inner_margin(0)
+        .outer_margin(0)
 }
 
 pub fn panel_host_surface<R>(
@@ -59,7 +66,9 @@ pub fn panel_host_surface_reaching<R>(
     let radius = frame.corner_radius;
     let radius = f32::from(radius.nw.max(radius.ne).max(radius.sw).max(radius.se));
     let inset = frame.stroke.width + (radius - frame.stroke.width).max(0.0) * (1.0 - std::f32::consts::FRAC_1_SQRT_2);
-    let content_clip = bounds.shrink(inset.min(bounds.width().min(bounds.height()).max(0.0) / 2.0)).intersect(clip);
+    let content_clip = bounds
+        .shrink(inset.min(bounds.width().min(bounds.height()).max(0.0) / 2.0))
+        .intersect(clip);
     let paint = |ui: &mut egui::Ui| {
         let mut child = ui.new_child(egui::UiBuilder::new().id_salt(id).max_rect(bounds));
         child.set_clip_rect(clip);
@@ -69,7 +78,12 @@ pub fn panel_host_surface_reaching<R>(
             visuals.override_text_color = Some(tokens.text);
             visuals.weak_text_color = Some(tokens.form_dim);
             visuals.widgets.noninteractive.fg_stroke.color = tokens.text;
-            for state in [&mut visuals.widgets.inactive, &mut visuals.widgets.hovered, &mut visuals.widgets.active, &mut visuals.widgets.open] {
+            for state in [
+                &mut visuals.widgets.inactive,
+                &mut visuals.widgets.hovered,
+                &mut visuals.widgets.active,
+                &mut visuals.widgets.open,
+            ] {
                 state.fg_stroke.color = tokens.form_ink;
             }
         }
@@ -80,7 +94,11 @@ pub fn panel_host_surface_reaching<R>(
     if floating {
         let layer = egui::LayerId::new(egui::Order::Background, id.with("area"));
         Container::bring_to_front(ui.ctx(), layer);
-        let mut area = container.area(id.with("area")).fixed_pos(bounds.min - egui::vec2(reach, reach)).movable(false).fade_in(false);
+        let mut area = container
+            .area(id.with("area"))
+            .fixed_pos(bounds.min - egui::vec2(reach, reach))
+            .movable(false)
+            .fade_in(false);
         if reach > 0.0 {
             area = area.constrain(false);
         }
@@ -95,7 +113,12 @@ pub fn panel_host_surface_reaching<R>(
 }
 
 /// Actual accessible egui targets, with IDs independent of ordering and labels.
-pub fn panel_host_control(ui: &mut egui::Ui, id: egui::Id, bounds: egui::Rect, chrome: HostChrome<'_>) -> egui::Response {
+pub fn panel_host_control(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    bounds: egui::Rect,
+    chrome: HostChrome<'_>,
+) -> egui::Response {
     panel_host_control_label_opacity(ui, id, bounds, chrome, 1.0)
 }
 
@@ -109,7 +132,15 @@ pub fn panel_host_control_label_opacity(
 ) -> egui::Response {
     let t = Tokens::get();
     let enabled = chrome.enabled && ui.is_enabled();
-    let sense = if enabled { if chrome.drag { egui::Sense::click_and_drag() } else { egui::Sense::click() } } else { egui::Sense::hover() };
+    let sense = if enabled {
+        if chrome.drag {
+            egui::Sense::click_and_drag()
+        } else {
+            egui::Sense::click()
+        }
+    } else {
+        egui::Sense::hover()
+    };
     let response = ui.interact(bounds, id, sense);
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, chrome.label));
     let fill = if chrome.selected {
@@ -128,7 +159,10 @@ pub fn panel_host_control_label_opacity(
     };
     let painter = ui.painter().with_clip_rect(ui.clip_rect().intersect(bounds));
     let inset = if chrome.icon_only { t.space_2 } else { t.space_4 };
-    let paint_bounds = bounds.shrink2(egui::vec2(inset.min(bounds.width() / 2.0), inset.min(bounds.height() / 2.0)));
+    let paint_bounds = bounds.shrink2(egui::vec2(
+        inset.min(bounds.width() / 2.0),
+        inset.min(bounds.height() / 2.0),
+    ));
     if let Some(fill) = fill {
         if chrome.title {
             super::panel::panel_header_hover(&painter, paint_bounds);
@@ -143,17 +177,32 @@ pub fn panel_host_control_label_opacity(
         }
     }
     if response.has_focus() {
-        painter.rect_stroke(bounds.shrink(t.space_2), t.radius_sm, t.control_border_stroke(t.form_primary), egui::StrokeKind::Inside);
+        painter.rect_stroke(
+            bounds.shrink(t.space_2),
+            t.radius_sm,
+            t.control_border_stroke(t.form_primary),
+            egui::StrokeKind::Inside,
+        );
     }
     let text_inset = if chrome.title { t.space_12 } else { t.space_4 };
     let mut text = bounds.shrink2(egui::vec2(text_inset.min(bounds.width() / 2.0), 0.0));
     if chrome.title {
-        let size =
-            egui::vec2(t.space_10.min(if chrome.grip_only { bounds.width() } else { text.width() }), (t.space_16 + t.space_2).min(bounds.height()));
+        let size = egui::vec2(
+            t.space_10
+                .min(if chrome.grip_only { bounds.width() } else { text.width() }),
+            (t.space_16 + t.space_2).min(bounds.height()),
+        );
         let center = if chrome.grip_only {
             bounds.center()
         } else {
-            egui::pos2(if chrome.rtl { text.right() - size.x / 2.0 } else { text.left() + size.x / 2.0 }, bounds.center().y)
+            egui::pos2(
+                if chrome.rtl {
+                    text.right() - size.x / 2.0
+                } else {
+                    text.left() + size.x / 2.0
+                },
+                bounds.center().y,
+            )
         };
         let grip = egui::Rect::from_center_size(center, size);
         let mut grip_ui = ui.new_child(egui::UiBuilder::new().max_rect(grip));
@@ -175,12 +224,26 @@ pub fn panel_host_control_label_opacity(
         let center = if chrome.icon_only {
             bounds.center()
         } else {
-            egui::pos2(if chrome.rtl { text.right() - extent / 2.0 } else { text.left() + extent / 2.0 }, bounds.center().y)
+            egui::pos2(
+                if chrome.rtl {
+                    text.right() - extent / 2.0
+                } else {
+                    text.left() + extent / 2.0
+                },
+                bounds.center().y,
+            )
         };
         let icon_rect = egui::Rect::from_center_size(center, egui::vec2(extent, extent));
         if chrome.icon_only {
-            if let Some(transport) = icon.strip_prefix("timeline_").filter(|name| matches!(*name, "first" | "back" | "play" | "forward" | "last")) {
-                let glyph = if transport == "play" && chrome.selected { "pause" } else { transport };
+            if let Some(transport) = icon
+                .strip_prefix("timeline_")
+                .filter(|name| matches!(*name, "first" | "back" | "play" | "forward" | "last"))
+            {
+                let glyph = if transport == "play" && chrome.selected {
+                    "pause"
+                } else {
+                    transport
+                };
                 crate::icons::glyphs::transport_glyph(&painter, icon_rect.center(), glyph, ink);
             } else if matches!(icon, "timeline_1d" | "timeline_2d") {
                 // The timeline view switch keeps its blue chips, so it reads as timeline steps, not as the menu's dots.
@@ -200,7 +263,14 @@ pub fn panel_host_control_label_opacity(
     }
     if chrome.attention && !chrome.grip_only {
         painter.circle_filled(
-            egui::pos2(if chrome.rtl { paint_bounds.left() } else { paint_bounds.right() }, paint_bounds.top()),
+            egui::pos2(
+                if chrome.rtl {
+                    paint_bounds.left()
+                } else {
+                    paint_bounds.right()
+                },
+                paint_bounds.top(),
+            ),
             t.space_2,
             t.form_primary,
         );
@@ -215,13 +285,21 @@ pub fn panel_host_control_label_opacity(
             egui::FontId::proportional(t.font_label)
         };
         if chrome.rtl {
-            let width = painter.layout_no_wrap(chrome.label.to_owned(), font.clone(), ink).size().x.min(text.width());
+            let width = painter
+                .layout_no_wrap(chrome.label.to_owned(), font.clone(), ink)
+                .size()
+                .x
+                .min(text.width());
             text.min.x = text.right() - width;
         }
         super::text::paint_text(ui, text, chrome.label, font, ink, false);
     }
     if chrome.enabled && response.hovered() {
-        ui.ctx().set_cursor_icon(if chrome.drag { egui::CursorIcon::Grab } else { egui::CursorIcon::PointingHand });
+        ui.ctx().set_cursor_icon(if chrome.drag {
+            egui::CursorIcon::Grab
+        } else {
+            egui::CursorIcon::PointingHand
+        });
     }
     response.backing_on_hover_text(chrome.label)
 }
@@ -263,7 +341,8 @@ pub fn panel_host_disclosure(
             rtl: false,
         },
     );
-    ui.ctx().accesskit_node_builder(response.id, |node| node.set_expanded(!collapsed));
+    ui.ctx()
+        .accesskit_node_builder(response.id, |node| node.set_expanded(!collapsed));
     let t = Tokens::get();
     let ink = if enabled { t.form_ink } else { t.form_dim };
     let extent = (bounds.width().min(bounds.height()).min(t.control_height) - t.form_icon_inset * 2.0).max(0.0);
@@ -272,7 +351,12 @@ pub fn panel_host_disclosure(
     // Only the two existing glyphs blend. The response, expanded state and
     // allocated body already reflect the committed collapse state this pass.
     let duration = solidcraft_theme::panel_motion_duration(ui.ctx(), reduced);
-    let expanded = ui.ctx().animate_bool_with_time_and_easing(id.with("disclosure_ink"), !collapsed, duration, solidcraft_theme::panel_motion_ease);
+    let expanded = ui.ctx().animate_bool_with_time_and_easing(
+        id.with("disclosure_ink"),
+        !collapsed,
+        duration,
+        solidcraft_theme::panel_motion_ease,
+    );
     if expanded < 1.0 {
         crate::icons::paint_ink(&painter, icon, "chevron", ink.linear_multiply(1.0 - expanded));
     }
@@ -308,7 +392,15 @@ pub fn panel_host_sash(
     keyboard: bool,
 ) -> egui::Response {
     let t = Tokens::get();
-    let response = ui.interact(bounds, id, if keyboard { egui::Sense::click_and_drag() } else { egui::Sense::DRAG });
+    let response = ui.interact(
+        bounds,
+        id,
+        if keyboard {
+            egui::Sense::click_and_drag()
+        } else {
+            egui::Sense::DRAG
+        },
+    );
     if keyboard && response.has_focus() {
         ui.memory_mut(|memory| {
             memory.set_focus_lock_filter(
@@ -332,7 +424,8 @@ pub fn panel_host_sash(
         node.set_numeric_value(f64::from(extent));
     });
     if response.hovered() || response.has_focus() || response.dragged() {
-        ui.painter().rect_filled(ink.intersect(ui.clip_rect()), t.radius_sm, t.form_primary);
+        ui.painter()
+            .rect_filled(ink.intersect(ui.clip_rect()), t.radius_sm, t.form_primary);
     }
     if response.hovered() {
         ui.ctx().set_cursor_icon(match axis {
@@ -342,7 +435,11 @@ pub fn panel_host_sash(
             SashAxis::NortheastSouthwest => egui::CursorIcon::ResizeNeSw,
         });
     }
-    if keyboard { response.backing_on_hover_text(name) } else { response }
+    if keyboard {
+        response.backing_on_hover_text(name)
+    } else {
+        response
+    }
 }
 
 /// A scrollbar owns only its narrow track. The surrounding canvas has no
@@ -362,13 +459,24 @@ pub fn panel_host_scrollbar(
     let response = ui.interact(bounds, id, egui::Sense::click_and_drag());
     if response.has_focus() {
         ui.memory_mut(|memory| {
-            memory.set_focus_lock_filter(id, egui::EventFilter { horizontal_arrows: horizontal, vertical_arrows: !horizontal, ..Default::default() })
+            memory.set_focus_lock_filter(
+                id,
+                egui::EventFilter {
+                    horizontal_arrows: horizontal,
+                    vertical_arrows: !horizontal,
+                    ..Default::default()
+                },
+            )
         });
     }
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::SpinButton, ui.is_enabled(), name));
     ui.ctx().accesskit_node_builder(response.id, |node| {
         node.set_role(egui::accesskit::Role::ScrollBar);
-        node.set_orientation(if horizontal { egui::accesskit::Orientation::Horizontal } else { egui::accesskit::Orientation::Vertical });
+        node.set_orientation(if horizontal {
+            egui::accesskit::Orientation::Horizontal
+        } else {
+            egui::accesskit::Orientation::Vertical
+        });
         node.set_numeric_value(f64::from(offset));
         node.set_min_numeric_value(0.0);
         node.set_max_numeric_value(f64::from((total - visible).max(0.0)));
@@ -383,13 +491,27 @@ pub fn panel_host_scrollbar(
     let start = if horizontal { bounds.left() } else { bounds.top() };
     let thumb_start = start + travel * offset.clamp(0.0, maximum) / maximum;
     let thumb = if horizontal {
-        egui::Rect::from_min_size(egui::pos2(thumb_start, bounds.top()), egui::vec2(thumb_length, bounds.height()))
+        egui::Rect::from_min_size(
+            egui::pos2(thumb_start, bounds.top()),
+            egui::vec2(thumb_length, bounds.height()),
+        )
     } else {
-        egui::Rect::from_min_size(egui::pos2(bounds.left(), thumb_start), egui::vec2(bounds.width(), thumb_length))
+        egui::Rect::from_min_size(
+            egui::pos2(bounds.left(), thumb_start),
+            egui::vec2(bounds.width(), thumb_length),
+        )
     };
     let painter = ui.painter().with_clip_rect(ui.clip_rect().intersect(bounds));
     painter.rect_filled(bounds, t.radius_sm, t.panel_header);
-    painter.rect_filled(thumb, t.radius_sm, if response.dragged() || response.hovered() { t.form_primary } else { t.form_dim });
+    painter.rect_filled(
+        thumb,
+        t.radius_sm,
+        if response.dragged() || response.hovered() {
+            t.form_primary
+        } else {
+            t.form_dim
+        },
+    );
     let mut next = None;
     if travel > 0.0
         && let Some(pointer) = response.interact_pointer_pos()
@@ -397,10 +519,14 @@ pub fn panel_host_scrollbar(
         let coordinate = if horizontal { pointer.x } else { pointer.y };
         let grab_id = id.with("scroll_grab");
         if response.drag_started() {
-            ui.ctx().data_mut(|data| data.insert_temp(grab_id, (coordinate - thumb_start).clamp(0.0, thumb_length)));
+            ui.ctx()
+                .data_mut(|data| data.insert_temp(grab_id, (coordinate - thumb_start).clamp(0.0, thumb_length)));
         }
         if response.dragged() || response.clicked() {
-            let grab = ui.ctx().data(|data| data.get_temp::<f32>(grab_id)).unwrap_or(thumb_length / 2.0);
+            let grab = ui
+                .ctx()
+                .data(|data| data.get_temp::<f32>(grab_id))
+                .unwrap_or(thumb_length / 2.0);
             next = Some(((coordinate - start - grab) / travel * maximum).clamp(0.0, maximum));
         }
         if response.drag_stopped() {
@@ -408,11 +534,25 @@ pub fn panel_host_scrollbar(
         }
     }
     if response.has_focus() {
-        painter.rect_stroke(bounds.shrink(t.space_2), t.radius_sm, t.control_border_stroke(t.form_primary), egui::StrokeKind::Inside);
+        painter.rect_stroke(
+            bounds.shrink(t.space_2),
+            t.radius_sm,
+            t.control_border_stroke(t.form_primary),
+            egui::StrokeKind::Inside,
+        );
         let delta = ui.input_mut(|input| {
-            let back = if horizontal { egui::Key::ArrowLeft } else { egui::Key::ArrowUp };
-            let forward = if horizontal { egui::Key::ArrowRight } else { egui::Key::ArrowDown };
-            u8::from(input.consume_key(egui::Modifiers::NONE, forward)) as f32 - u8::from(input.consume_key(egui::Modifiers::NONE, back)) as f32
+            let back = if horizontal {
+                egui::Key::ArrowLeft
+            } else {
+                egui::Key::ArrowUp
+            };
+            let forward = if horizontal {
+                egui::Key::ArrowRight
+            } else {
+                egui::Key::ArrowDown
+            };
+            u8::from(input.consume_key(egui::Modifiers::NONE, forward)) as f32
+                - u8::from(input.consume_key(egui::Modifiers::NONE, back)) as f32
         });
         if delta != 0.0 {
             next = Some((offset + delta * t.control_height).clamp(0.0, maximum));
@@ -424,8 +564,13 @@ pub fn panel_host_scrollbar(
 pub fn panel_host_preview(ui: &egui::Ui, bounds: egui::Rect, valid: bool, reason: Option<&str>, opacity: f32) {
     let t = Tokens::get();
     let ink = if valid { t.form_primary } else { t.form_error };
-    let painter =
-        ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, ui.scope_id().with("panel_preview"))).with_clip_rect(ui.clip_rect());
+    let painter = ui
+        .ctx()
+        .layer_painter(egui::LayerId::new(
+            egui::Order::Tooltip,
+            ui.scope_id().with("panel_preview"),
+        ))
+        .with_clip_rect(ui.clip_rect());
     painter.rect_filled(bounds, t.radius_md, ink.gamma_multiply(0.12 * opacity));
     let mut stroke = t.control_border_stroke(ink);
     stroke.color = stroke.color.gamma_multiply(opacity);
@@ -440,9 +585,16 @@ pub fn panel_host_preview(ui: &egui::Ui, bounds: egui::Rect, valid: bool, reason
         // Keep the rejection legible over the retained content beneath it.
         // This is paint on the existing preview layer, never an input surface.
         let reason_painter = painter.with_clip_rect(bounds.intersect(ui.clip_rect()));
-        let backing = egui::Rect::from_center_size(bounds.center(), galley.size()).expand2(egui::vec2(t.space_8, t.space_4)).intersect(bounds);
+        let backing = egui::Rect::from_center_size(bounds.center(), galley.size())
+            .expand2(egui::vec2(t.space_8, t.space_4))
+            .intersect(bounds);
         reason_painter.rect_filled(backing, t.radius_sm, t.dialog_body.to_opaque());
-        reason_painter.rect_stroke(backing, t.radius_sm, t.control_border_stroke(ink.gamma_multiply(0.65)), egui::StrokeKind::Inside);
+        reason_painter.rect_stroke(
+            backing,
+            t.radius_sm,
+            t.control_border_stroke(ink.gamma_multiply(0.65)),
+            egui::StrokeKind::Inside,
+        );
         reason_painter.galley(bounds.center() - galley.size() / 2.0, galley, t.form_ink);
     }
 }
@@ -457,25 +609,54 @@ pub fn panel_host_drag_title(ui: &egui::Ui, title: &str, at: egui::Pos2, domain:
     }
     let t = Tokens::get();
     let padding = egui::vec2(t.space_8.min(clip.width() / 4.0), t.space_4.min(clip.height() / 4.0));
-    let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, ui.scope_id().with("panel_preview"))).with_clip_rect(clip);
+    let painter = ui
+        .ctx()
+        .layer_painter(egui::LayerId::new(
+            egui::Order::Tooltip,
+            ui.scope_id().with("panel_preview"),
+        ))
+        .with_clip_rect(clip);
     let galley = painter.layout_no_wrap(title.to_owned(), egui::FontId::proportional(t.font_label), t.form_ink);
     let size = (galley.size() + padding * 2.0).min(clip.size());
-    let x = if rtl { at.x - t.space_12 - size.x } else { at.x + t.space_12 };
+    let x = if rtl {
+        at.x - t.space_12 - size.x
+    } else {
+        at.x + t.space_12
+    };
     let min = egui::pos2(
         x.clamp(clip.left(), (clip.right() - size.x).max(clip.left())),
         (at.y + t.space_12).clamp(clip.top(), (clip.bottom() - size.y).max(clip.top())),
     );
     let bounds = egui::Rect::from_min_size(min, size);
     painter.rect_filled(bounds, t.radius_sm, t.dialog_body.to_opaque());
-    painter.rect_stroke(bounds, t.radius_sm, t.control_border_stroke(t.dialog_border), egui::StrokeKind::Inside);
-    let text_at = egui::pos2(if rtl { bounds.right() - padding.x - galley.size().x } else { min.x + padding.x }, min.y + padding.y);
-    painter.with_clip_rect(bounds.intersect(clip)).galley(text_at, galley, t.form_ink);
+    painter.rect_stroke(
+        bounds,
+        t.radius_sm,
+        t.control_border_stroke(t.dialog_border),
+        egui::StrokeKind::Inside,
+    );
+    let text_at = egui::pos2(
+        if rtl {
+            bounds.right() - padding.x - galley.size().x
+        } else {
+            min.x + padding.x
+        },
+        min.y + padding.y,
+    );
+    painter
+        .with_clip_rect(bounds.intersect(clip))
+        .galley(text_at, galley, t.form_ink);
 }
 
 pub fn panel_host_neighbour_preview(ui: &egui::Ui, bounds: egui::Rect, removed: bool, opacity: f32) {
     let t = Tokens::get();
-    let painter =
-        ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, ui.scope_id().with("panel_preview"))).with_clip_rect(ui.clip_rect());
+    let painter = ui
+        .ctx()
+        .layer_painter(egui::LayerId::new(
+            egui::Order::Tooltip,
+            ui.scope_id().with("panel_preview"),
+        ))
+        .with_clip_rect(ui.clip_rect());
     let stroke = egui::Stroke::new(1.0, t.form_primary.gamma_multiply(0.7 * opacity));
     painter.rect_stroke(bounds, t.radius_sm, stroke, egui::StrokeKind::Inside);
     if removed {
@@ -485,16 +666,39 @@ pub fn panel_host_neighbour_preview(ui: &egui::Ui, bounds: egui::Rect, removed: 
 
 /// A panel tab uses the same chip and text treatment as a document tab.
 #[allow(clippy::too_many_arguments)]
-pub fn paint_panel_tab(ui: &egui::Ui, bounds: egui::Rect, label: &str, active: bool, lit: bool, incoming: bool, rtl: bool, label_opacity: f32) {
+pub fn paint_panel_tab(
+    ui: &egui::Ui,
+    bounds: egui::Rect,
+    label: &str,
+    active: bool,
+    lit: bool,
+    incoming: bool,
+    rtl: bool,
+    label_opacity: f32,
+) {
     let t = Tokens::get();
-    let chip = bounds.shrink2(egui::vec2((t.space_2 / 2.0).min(bounds.width() / 2.0), t.space_4.min(bounds.height() / 2.0)));
+    let chip = bounds.shrink2(egui::vec2(
+        (t.space_2 / 2.0).min(bounds.width() / 2.0),
+        t.space_4.min(bounds.height() / 2.0),
+    ));
     let painter = ui.painter().with_clip_rect(ui.clip_rect().intersect(chip));
     crate::app_bar::tab_shape(&painter, &t, chip, active || incoming, lit);
     if incoming {
-        painter.rect_stroke(chip, t.radius_md, t.control_border_stroke(t.form_primary), egui::StrokeKind::Inside);
+        painter.rect_stroke(
+            chip,
+            t.radius_md,
+            t.control_border_stroke(t.form_primary),
+            egui::StrokeKind::Inside,
+        );
     }
-    let ink = t.app_bar_text.gamma_multiply(label_opacity * if active || lit || incoming { 1.0 } else { 0.7 });
-    let font = if active { crate::type_face::semibold(t.font_button) } else { egui::FontId::proportional(t.font_button) };
+    let ink = t
+        .app_bar_text
+        .gamma_multiply(label_opacity * if active || lit || incoming { 1.0 } else { 0.7 });
+    let font = if active {
+        crate::type_face::semibold(t.font_button)
+    } else {
+        egui::FontId::proportional(t.font_button)
+    };
     let mut text = chip.shrink2(egui::vec2(t.space_8.min(chip.width() / 2.0), 0.0));
     if rtl {
         let width = painter.layout_no_wrap(label.to_owned(), font.clone(), ink).size().x;
@@ -515,17 +719,39 @@ pub fn panel_tab(
     label_opacity: f32,
 ) -> egui::Response {
     let enabled = enabled && ui.is_enabled();
-    let response = ui.interact(bounds, id, if enabled { egui::Sense::click_and_drag() } else { egui::Sense::hover() });
+    let response = ui.interact(
+        bounds,
+        id,
+        if enabled {
+            egui::Sense::click_and_drag()
+        } else {
+            egui::Sense::hover()
+        },
+    );
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
     if enabled && response.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
     }
-    paint_panel_tab(ui, bounds, label, active, enabled && (response.hovered() || response.has_focus()), false, rtl, label_opacity);
+    paint_panel_tab(
+        ui,
+        bounds,
+        label,
+        active,
+        enabled && (response.hovered() || response.has_focus()),
+        false,
+        rtl,
+        label_opacity,
+    );
     response.backing_on_hover_text(label)
 }
 
 pub fn panel_host_tab_insertion(ui: &egui::Ui, bounds: egui::Rect, opacity: f32) {
-    let painter =
-        ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, ui.scope_id().with("panel_preview"))).with_clip_rect(ui.clip_rect());
+    let painter = ui
+        .ctx()
+        .layer_painter(egui::LayerId::new(
+            egui::Order::Tooltip,
+            ui.scope_id().with("panel_preview"),
+        ))
+        .with_clip_rect(ui.clip_rect());
     painter.rect_filled(bounds, 0, Tokens::get().form_primary.gamma_multiply(opacity));
 }

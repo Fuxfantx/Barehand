@@ -55,11 +55,21 @@ pub struct Plan {
 impl Plan {
     /// Every button at its full width.
     pub fn full(panel: &PanelSize) -> Self {
-        Self { fit: Fit::Buttons, shown: panel.buttons.len(), widths: panel.buttons.iter().map(|b| b.width).collect(), gallery: panel.gallery }
+        Self {
+            fit: Fit::Buttons,
+            shown: panel.buttons.len(),
+            widths: panel.buttons.iter().map(|b| b.width).collect(),
+            gallery: panel.gallery,
+        }
     }
 
     fn more() -> Self {
-        Self { fit: Fit::More, shown: 0, widths: Vec::new(), gallery: false }
+        Self {
+            fit: Fit::More,
+            shown: 0,
+            widths: Vec::new(),
+            gallery: false,
+        }
     }
 
     /// The gallery is on the toolbar: with at least one large button, or on its own (`shown` 1).
@@ -148,7 +158,11 @@ pub fn fit(panels: &[PanelSize], room: f32) -> Vec<Plan> {
 
 /// The room plans take on the toolbar (each panel and its separator).
 fn used(plans: &[Plan]) -> f32 {
-    plans.iter().filter(|p| p.fit != Fit::More).map(|p| p.width() + PANEL_GAP).sum()
+    plans
+        .iter()
+        .filter(|p| p.fit != Fit::More)
+        .map(|p| p.width() + PANEL_GAP)
+        .sum()
 }
 
 /// Steps 1 and 2 of [`fit`]: every panel on the toolbar, or None when even one button each
@@ -173,9 +187,17 @@ fn shrink(panels: &[PanelSize], room: f32) -> Option<Vec<Plan>> {
     // 2. One button at a time into the drop-downs: from the panel showing the most (the
     // rightmost of equals), down to one button each. Galleries stay while any large button can go.
     while used(&plans) > room {
-        let candidates = || plans.iter().enumerate().filter(|(_, p)| p.fit == Fit::Buttons && (p.shown > 1 || p.width() > COLLAPSED_WIDTH));
+        let candidates = || {
+            plans
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| p.fit == Fit::Buttons && (p.shown > 1 || p.width() > COLLAPSED_WIDTH))
+        };
         let most = |(i, a): &(usize, &Plan), (j, b): &(usize, &Plan)| a.shown.cmp(&b.shown).then(i.cmp(j));
-        let pick = candidates().filter(|(_, p)| !p.gallery_shown() || p.shown > 2).max_by(most).or_else(|| candidates().max_by(most));
+        let pick = candidates()
+            .filter(|(_, p)| !p.gallery_shown() || p.shown > 2)
+            .max_by(most)
+            .or_else(|| candidates().max_by(most));
         let (i, _) = pick?;
         if let Some(p) = plans.get_mut(i) {
             // The last large button goes before the gallery does: the gallery alone, then collapsed.
@@ -221,8 +243,14 @@ pub fn pressed(resp: &egui::Response) -> bool {
         return true;
     }
     if resp.drag_stopped() {
-        let far = resp.ctx.data_mut(|d| d.remove_temp::<f32>(key)).unwrap_or(f32::INFINITY);
-        let over = resp.ctx.input(|i| i.pointer.latest_pos()).is_some_and(|p| resp.interact_rect.contains(p));
+        let far = resp
+            .ctx
+            .data_mut(|d| d.remove_temp::<f32>(key))
+            .unwrap_or(f32::INFINITY);
+        let over = resp
+            .ctx
+            .input(|i| i.pointer.latest_pos())
+            .is_some_and(|p| resp.interact_rect.contains(p));
         return far < REORDER_START && over;
     }
     false
@@ -246,7 +274,12 @@ pub fn gallery_width(cells: usize, labels: bool, small_icons: bool) -> f32 {
 pub fn gallery_cell(at: Pos2, index: usize, labels: bool, small_icons: bool) -> Rect {
     let (column, line, offset, step) = if small_icons {
         let rows = if labels { SMALL_ICON_ROWS } else { 1 };
-        (index / rows, index % rows, if labels { 3.0 } else { 10.0 }, vec2(26.0, 21.0))
+        (
+            index / rows,
+            index % rows,
+            if labels { 3.0 } else { 10.0 },
+            vec2(26.0, 21.0),
+        )
     } else if !labels {
         (index, 0, 6.0, vec2(27.0, 23.0))
     } else if index < 6 {
@@ -255,7 +288,10 @@ pub fn gallery_cell(at: Pos2, index: usize, labels: bool, small_icons: bool) -> 
     } else {
         (3 + (index - 6) / 2, (index - 6) % 2, 6.0, vec2(27.0, 23.0))
     };
-    Rect::from_min_size(at + vec2(column as f32 * step.x, offset + line as f32 * step.y), vec2(24.0, 20.0))
+    Rect::from_min_size(
+        at + vec2(column as f32 * step.x, offset + line as f32 * step.y),
+        vec2(24.0, 20.0),
+    )
 }
 
 /// The label row under a group's buttons; the small-icon ribbon's is lower, leaving room for
@@ -285,7 +321,13 @@ fn shortened(line: &str, width: f32, rtl: bool, measure: impl Fn(&str) -> f32) -
         return line.to_owned();
     }
     let mut line = line.to_owned();
-    let cut = |line: &str| if rtl { format!("…{}", line.trim_start()) } else { format!("{}…", line.trim_end()) };
+    let cut = |line: &str| {
+        if rtl {
+            format!("…{}", line.trim_start())
+        } else {
+            format!("{}…", line.trim_end())
+        }
+    };
     while !line.is_empty() {
         if rtl {
             line.remove(0);
@@ -309,7 +351,12 @@ const SECTION_ARROW_ROOM: f32 = 12.0;
 pub fn section_label(painter: &egui::Painter, label: &str, room: f32, arrow: bool) -> String {
     let font = crate::type_face::semibold(solidcraft_theme::Tokens::get().font_caption);
     let room = (room - if arrow { SECTION_ARROW_ROOM } else { 0.0 }).max(0.0);
-    let measure = |text: &str| painter.layout_no_wrap(text.to_owned(), font.clone(), Color32::PLACEHOLDER).size().x;
+    let measure = |text: &str| {
+        painter
+            .layout_no_wrap(text.to_owned(), font.clone(), Color32::PLACEHOLDER)
+            .size()
+            .x
+    };
     shortened(label, room, solidcraft_ui_text::bidi::has_rtl(label), measure)
 }
 
@@ -326,8 +373,10 @@ pub fn label_width(painter: &egui::Painter, text: &str) -> f32 {
 }
 
 pub fn button_width(painter: &egui::Painter, label: &str) -> f32 {
-    let widest =
-        label_lines(painter, label, BUTTON_MAX_WIDTH - BUTTON_LABEL_PADDING).iter().map(|line| label_width(painter, line)).fold(0.0_f32, f32::max);
+    let widest = label_lines(painter, label, BUTTON_MAX_WIDTH - BUTTON_LABEL_PADDING)
+        .iter()
+        .map(|line| label_width(painter, line))
+        .fold(0.0_f32, f32::max);
     (widest + BUTTON_LABEL_PADDING).clamp(BUTTON_MIN_WIDTH, BUTTON_MAX_WIDTH)
 }
 
@@ -350,7 +399,10 @@ fn cjk_script(c: char) -> CjkScript {
 
 /// Whether byte offset `end` sits at a word boundary in a spaceless Japanese ribbon label.
 pub fn cjk_word_break(label: &str, end: usize) -> bool {
-    let (Some(prev), Some(next)) = (label.get(..end).and_then(|s| s.chars().next_back()), label.get(end..).and_then(|s| s.chars().next())) else {
+    let (Some(prev), Some(next)) = (
+        label.get(..end).and_then(|s| s.chars().next_back()),
+        label.get(end..).and_then(|s| s.chars().next()),
+    ) else {
         return false;
     };
     let (a, b) = (cjk_script(prev), cjk_script(next));
@@ -383,7 +435,10 @@ pub fn label_lines(painter: &egui::Painter, label: &str, width: f32) -> Vec<Stri
     if solidcraft_ui_text::bidi::has_rtl(label) {
         // Display-order right-to-left text reads from its end: the first line takes the words
         // at the end of the string, the second line the words before them.
-        let breaks = label.char_indices().filter(|(_, c)| c.is_whitespace() || *c == '/').map(|(at, c)| at + c.len_utf8());
+        let breaks = label
+            .char_indices()
+            .filter(|(_, c)| c.is_whitespace() || *c == '/')
+            .map(|(at, c)| at + c.len_utf8());
         let mut start = label.len();
         for cut in std::iter::once(0).chain(breaks).collect::<Vec<_>>().into_iter().rev() {
             if cut >= start {
@@ -405,7 +460,8 @@ pub fn label_lines(painter: &egui::Painter, label: &str, width: f32) -> Vec<Stri
     let mut end = 0;
     for (at, ch) in label.char_indices() {
         let next = at + ch.len_utf8();
-        let is_break = next == label.len() || ch.is_whitespace() || ch == '/' || (!has_delimiters && cjk_word_break(label, next));
+        let is_break =
+            next == label.len() || ch.is_whitespace() || ch == '/' || (!has_delimiters && cjk_word_break(label, next));
         if !is_break {
             continue;
         }
@@ -426,13 +482,23 @@ pub fn button_galley(painter: &egui::Painter, label: &str, width: f32, color: Co
     button_galley_weight(painter, label, width, color, false)
 }
 
-pub fn button_galley_weight(painter: &egui::Painter, label: &str, width: f32, color: Color32, selected: bool) -> std::sync::Arc<egui::Galley> {
+pub fn button_galley_weight(
+    painter: &egui::Painter,
+    label: &str,
+    width: f32,
+    color: Color32,
+    selected: bool,
+) -> std::sync::Arc<egui::Galley> {
     let lines = button_lines(painter, label, width);
     // Explicit newlines only: egui must never split an oversized word.
     let size = solidcraft_theme::Tokens::get().font_body;
     let mut job = egui::text::LayoutJob::simple(
         lines.join("\n"),
-        if selected { crate::type_face::semibold(size) } else { FontId::proportional(size) },
+        if selected {
+            crate::type_face::semibold(size)
+        } else {
+            FontId::proportional(size)
+        },
         color,
         f32::INFINITY,
     );
@@ -604,7 +670,11 @@ pub enum Action {
     /// Group `group`'s collapsed button was clicked: open its menu.
     Open { group: usize },
     /// Command `id` was dropped in group `group`, before button `before` (None: at its end).
-    Drop { id: String, group: usize, before: Option<String> },
+    Drop {
+        id: String,
+        group: usize,
+        before: Option<String>,
+    },
 }
 
 /// A button the row drew, for the app's own part of it (hover text, drags, its menu half's menu).
@@ -671,7 +741,11 @@ pub fn paint_reveal(painter: &egui::Painter, rect: Rect, accent: &TabAccent, str
     painter.rect(
         rect,
         t.radius_sm,
-        if fill { accent.soft.gamma_multiply(strength) } else { Color32::TRANSPARENT },
+        if fill {
+            accent.soft.gamma_multiply(strength)
+        } else {
+            Color32::TRANSPARENT
+        },
         Stroke::new(2.0, accent.color.gamma_multiply(strength)),
         egui::StrokeKind::Inside,
     );
@@ -681,7 +755,12 @@ pub fn paint_reveal(painter: &egui::Painter, rect: Rect, accent: &TabAccent, str
 pub fn text(ui: &egui::Ui, at: Pos2, text: &str, size: f32, color: Color32, bold: bool) {
     let text = egui::RichText::new(text).size(size).color(color);
     let text = if bold { text.semibold() } else { text };
-    let galley = egui::WidgetText::from(text).into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::TextStyle::Button);
+    let galley = egui::WidgetText::from(text).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Extend),
+        f32::INFINITY,
+        egui::TextStyle::Button,
+    );
     galley_at(ui, at, galley, color);
 }
 
@@ -712,7 +791,12 @@ pub fn button_icon_side(labels: bool) -> f32 {
 
 /// Draws the groups in `rect`, fitting them to its width. Overflow groups are shared menu
 /// definitions; `more_items` may provide entries in place of each group's default commands.
-pub fn show(ui: &mut egui::Ui, row: &Row, rect: Rect, more_items: &mut dyn FnMut(usize) -> Option<Vec<crate::Item>>) -> Out {
+pub fn show(
+    ui: &mut egui::Ui,
+    row: &Row,
+    rect: Rect,
+    more_items: &mut dyn FnMut(usize) -> Option<Vec<crate::Item>>,
+) -> Out {
     let t = Tokens::get();
     let painter = ui.painter().clone();
     let labels = row.labels;
@@ -729,9 +813,15 @@ pub fn show(ui: &mut egui::Ui, row: &Row, rect: Rect, more_items: &mut dyn FnMut
             if !g.cells.is_empty() {
                 // Pinned constraints join the gallery, which widens a column at a time.
                 let width = gallery_width(g.cells.len(), labels, row.small_icons);
-                buttons.push(ButtonSize { width, min_width: width });
+                buttons.push(ButtonSize {
+                    width,
+                    min_width: width,
+                });
             }
-            PanelSize { buttons, gallery: row.small_icons && !g.cells.is_empty() }
+            PanelSize {
+                buttons,
+                gallery: row.small_icons && !g.cells.is_empty(),
+            }
         })
         .collect();
     // The exit group follows the last group and always keeps its room, so it stays reachable at
@@ -741,16 +831,32 @@ pub fn show(ui: &mut egui::Ui, row: &Row, rect: Rect, more_items: &mut dyn FnMut
     let exit_width = exit_plan.as_ref().map_or(0.0, |p| p.width().max(80.0));
     let exit_gap = if exit_plan.is_some() { 4.0 } else { 0.0 };
     let normal = sizes.len().saturating_sub(usize::from(exit_plan.is_some()));
-    let mut plans = fit(sizes.get(..normal).unwrap_or_default(), right - 4.0 - px - exit_width - exit_gap);
+    let mut plans = fit(
+        sizes.get(..normal).unwrap_or_default(),
+        right - 4.0 - px - exit_width - exit_gap,
+    );
     let exit_right = plans.iter().any(|p| p.fit == Fit::More);
     plans.extend(exit_plan);
-    solidcraft_ui_registry::publish_count(h.collapsed_count, plans.iter().filter(|p| p.fit == Fit::Collapsed).count() as f64);
+    solidcraft_ui_registry::publish_count(
+        h.collapsed_count,
+        plans.iter().filter(|p| p.fit == Fit::Collapsed).count() as f64,
+    );
     solidcraft_ui_registry::publish_count(h.more_count, plans.iter().filter(|p| p.fit == Fit::More).count() as f64);
     solidcraft_ui_registry::publish_count(
         h.trimmed_count,
-        plans.iter().zip(&sizes).filter(|(p, s)| p.fit == Fit::Buttons && p.shown < s.buttons.len()).count() as f64,
+        plans
+            .iter()
+            .zip(&sizes)
+            .filter(|(p, s)| p.fit == Fit::Buttons && p.shown < s.buttons.len())
+            .count() as f64,
     );
-    let mut out = Out { actions: Vec::new(), groups: Vec::new(), buttons: Vec::new(), menu_picked: Vec::new(), menu_rows: Vec::new() };
+    let mut out = Out {
+        actions: Vec::new(),
+        groups: Vec::new(),
+        buttons: Vec::new(),
+        menu_picked: Vec::new(),
+        menu_rows: Vec::new(),
+    };
     let mut overflow = Vec::new();
     let accent = row.accent;
     for (gi, (group, plan)) in row.groups.iter().zip(plans).enumerate() {
@@ -760,13 +866,17 @@ pub fn show(ui: &mut egui::Ui, row: &Row, rect: Rect, more_items: &mut dyn FnMut
         }
         // A group left with no buttons (all moved away) is drawn collapsed too: one button that
         // opens its menu, so its commands never vanish from the row (#7166).
-        let collapsed = plan.fit == Fit::Collapsed || (group.buttons.is_empty() && group.cells.is_empty() && !group.commands.is_empty());
+        let collapsed = plan.fit == Fit::Collapsed
+            || (group.buttons.is_empty() && group.cells.is_empty() && !group.commands.is_empty());
         let trimmed = plan.shown < plan.widths.len();
         let exit = row.exit && gi + 1 == row.groups.len();
         let width = if exit { exit_width } else { plan.width() };
         if exit && exit_right {
             px = right - exit_width;
-            painter.line_segment([pos2(px, top), pos2(px, rect.bottom() - 1.0)], t.tertiary_border(t.border));
+            painter.line_segment(
+                [pos2(px, top), pos2(px, rect.bottom() - 1.0)],
+                t.tertiary_border(t.border),
+            );
         }
         let button_widths = plan.visible();
         let drawn = if collapsed { 0 } else { button_widths.len() };
@@ -775,11 +885,22 @@ pub fn show(ui: &mut egui::Ui, row: &Row, rect: Rect, more_items: &mut dyn FnMut
         let large_drawn = drawn.saturating_sub(usize::from(cells));
         // Buttons narrower than the group's minimum width (a one-button group) are centred.
         let buttons_width = button_widths.iter().take(drawn).sum::<f32>() + drawn.saturating_sub(1) as f32 * BUTTON_GAP;
-        let inset = if drawn == 0 { 0.0 } else { ((width - 8.0 - buttons_width) / 2.0).max(0.0).floor() };
+        let inset = if drawn == 0 {
+            0.0
+        } else {
+            ((width - 8.0 - buttons_width) / 2.0).max(0.0).floor()
+        };
         let bx = px + 4.0 + inset;
         let free_x = bx + buttons_width + BUTTON_GAP;
-        let free = Rect::from_min_size(pos2(free_x, top + 2.0), vec2((px + width - 4.0 - free_x).max(0.0), button_height));
-        let fresp = ui.interact(free, ui.scope_id().with(("panel_free", group.key)), if collapsed { Sense::click() } else { Sense::hover() });
+        let free = Rect::from_min_size(
+            pos2(free_x, top + 2.0),
+            vec2((px + width - 4.0 - free_x).max(0.0), button_height),
+        );
+        let fresp = ui.interact(
+            free,
+            ui.scope_id().with(("panel_free", group.key)),
+            if collapsed { Sense::click() } else { Sense::hover() },
+        );
         let collapsed_hovered = collapsed && fresp.hovered();
         let mut slot_x = bx;
         let slots: Vec<Rect> = button_widths
@@ -809,7 +930,13 @@ pub fn show(ui: &mut egui::Ui, row: &Row, rect: Rect, more_items: &mut dyn FnMut
             }
         }
         let mut button_x = bx;
-        for (bi, (b, button_width)) in group.buttons.iter().zip(button_widths.iter().copied()).take(large_drawn).enumerate() {
+        for (bi, (b, button_width)) in group
+            .buttons
+            .iter()
+            .zip(button_widths.iter().copied())
+            .take(large_drawn)
+            .enumerate()
+        {
             let whole = Rect::from_min_size(pos2(button_x, top + 2.0), vec2(button_width, button_height));
             button_x += button_width + BUTTON_GAP;
             let mut br = whole;
@@ -823,12 +950,41 @@ pub fn show(ui: &mut egui::Ui, row: &Row, rect: Rect, more_items: &mut dyn FnMut
             let (br_radius, ar_radius) = if b.split.is_some() {
                 let r = t.radius_sm;
                 if labels {
-                    (egui::CornerRadius { nw: r, ne: r, sw: 0, se: 0 }, egui::CornerRadius { nw: 0, ne: 0, sw: r, se: r })
+                    (
+                        egui::CornerRadius {
+                            nw: r,
+                            ne: r,
+                            sw: 0,
+                            se: 0,
+                        },
+                        egui::CornerRadius {
+                            nw: 0,
+                            ne: 0,
+                            sw: r,
+                            se: r,
+                        },
+                    )
                 } else {
-                    (egui::CornerRadius { nw: r, ne: 0, sw: r, se: 0 }, egui::CornerRadius { nw: 0, ne: r, sw: 0, se: r })
+                    (
+                        egui::CornerRadius {
+                            nw: r,
+                            ne: 0,
+                            sw: r,
+                            se: 0,
+                        },
+                        egui::CornerRadius {
+                            nw: 0,
+                            ne: r,
+                            sw: 0,
+                            se: r,
+                        },
+                    )
                 }
             } else {
-                (egui::CornerRadius::same(t.radius_sm), egui::CornerRadius::same(t.radius_sm))
+                (
+                    egui::CornerRadius::same(t.radius_sm),
+                    egui::CornerRadius::same(t.radius_sm),
+                )
             };
             let resp = ui.interact(br, ui.scope_id().with(("cmd", b.id)), Sense::click_and_drag());
             for prefix in h.button {
@@ -839,14 +995,23 @@ pub fn show(ui: &mut egui::Ui, row: &Row, rect: Rect, more_items: &mut dyn FnMut
                 solidcraft_ui_registry::publish_handle(&handle(h.button_rect, b.run), br.center());
             }
             if resp.secondary_clicked() {
-                out.actions.push(Action::Menu { id: b.id.to_string(), at: resp.interact_pointer_pos().unwrap_or(br.left_bottom()) });
+                out.actions.push(Action::Menu {
+                    id: b.id.to_string(),
+                    at: resp.interact_pointer_pos().unwrap_or(br.left_bottom()),
+                });
             }
             let background = painter.add(egui::Shape::Noop);
             let split_id = b.split.map(|s| ui.scope_id().with(("family", s.key)));
             let split_open = split_id.is_some_and(|id| crate::Menu::is_open(ui.ctx(), id.with("shared_menu")));
             let br_active = !b.exit && (resp.is_pointer_button_down_on() || b.pressed);
             let neutral = if br_active {
-                egui::Shape::Rect(egui::epaint::RectShape::new(br, br_radius, accent.soft, Stroke::new(1.0, accent.color), egui::StrokeKind::Inside))
+                egui::Shape::Rect(egui::epaint::RectShape::new(
+                    br,
+                    br_radius,
+                    accent.soft,
+                    Stroke::new(1.0, accent.color),
+                    egui::StrokeKind::Inside,
+                ))
             } else if resp.hovered() && b.enabled {
                 egui::Shape::rect_filled(br, br_radius, t.hover)
             } else {
@@ -855,22 +1020,50 @@ pub fn show(ui: &mut egui::Ui, row: &Row, rect: Rect, more_items: &mut dyn FnMut
             if !b.app_paints {
                 painter.set(background, neutral.clone());
             }
-            if let Some(r) = row.reveal.filter(|r| r.id == b.id || r.id == b.run || (b.split.is_some() && b.covers.contains(&r.id))) {
+            if let Some(r) = row
+                .reveal
+                .filter(|r| r.id == b.id || r.id == b.run || (b.split.is_some() && b.covers.contains(&r.id)))
+            {
                 paint_reveal(&painter, whole, &accent, r.strength, true);
                 solidcraft_ui_registry::publish_rect(h.reveal, whole);
             }
             let side = button_icon_side(labels);
-            let icon_rect =
-                Rect::from_center_size(pos2(br.center().x, whole.top() + if labels { 16.0 } else { button_height / 2.0 }), vec2(side, side));
+            let icon_rect = Rect::from_center_size(
+                pos2(
+                    br.center().x,
+                    whole.top() + if labels { 16.0 } else { button_height / 2.0 },
+                ),
+                vec2(side, side),
+            );
             crate::tint::button(&painter, whole, t.radius_sm, t.toolbar, b.enabled);
-            crate::tint::icon(&painter, icon_rect, b.icon, if b.enabled && !b.planned { 1.0 } else { 0.35 });
+            crate::tint::icon(
+                &painter,
+                icon_rect,
+                b.icon,
+                if b.enabled && !b.planned { 1.0 } else { 0.35 },
+            );
             if !b.app_paints {
-                resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled() && b.enabled, b.name));
+                resp.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled() && b.enabled, b.name)
+                });
             }
             if pressed(&resp) && b.enabled {
-                out.actions.push(Action::Run { id: b.run.to_string(), rect: whole, place: Place::Button });
+                out.actions.push(Action::Run {
+                    id: b.run.to_string(),
+                    rect: whole,
+                    place: Place::Button,
+                });
             }
-            let mut drawn_button = Drawn { group: gi, index: bi, cell: false, whole, rect: br, response: resp, split: None, deferred: None };
+            let mut drawn_button = Drawn {
+                group: gi,
+                index: bi,
+                cell: false,
+                whole,
+                rect: br,
+                response: resp,
+                split: None,
+                deferred: None,
+            };
             if b.app_paints {
                 let label_slot = painter.add(egui::Shape::Noop);
                 drawn_button.deferred = Some(Deferred {
@@ -883,7 +1076,10 @@ pub fn show(ui: &mut egui::Ui, row: &Row, rect: Rect, more_items: &mut dyn FnMut
                 });
             } else if let (Some(s), Some(split_id)) = (b.split, split_id) {
                 let ar = if labels {
-                    Rect::from_min_max(pos2(whole.left(), br.bottom() + 1.0), pos2(whole.right(), whole.top() + 49.0))
+                    Rect::from_min_max(
+                        pos2(whole.left(), br.bottom() + 1.0),
+                        pos2(whole.right(), whole.top() + 49.0),
+                    )
                 } else {
                     Rect::from_min_max(pos2(br.right() + 1.0, whole.top()), whole.right_bottom())
                 };
@@ -891,17 +1087,34 @@ pub fn show(ui: &mut egui::Ui, row: &Row, rect: Rect, more_items: &mut dyn FnMut
                 solidcraft_ui_registry::publish_handle(&handle(h.split, s.key), ar.center());
                 let ar_active = arrow.is_pointer_button_down_on() || split_open;
                 if ar_active {
-                    painter.rect(ar, ar_radius, accent.soft, Stroke::new(1.0, accent.color), egui::StrokeKind::Inside);
+                    painter.rect(
+                        ar,
+                        ar_radius,
+                        accent.soft,
+                        Stroke::new(1.0, accent.color),
+                        egui::StrokeKind::Inside,
+                    );
                 } else if arrow.hovered() {
                     painter.rect_filled(ar, ar_radius, t.hover);
                 }
                 if (drawn_button.response.hovered() && b.enabled) || arrow.hovered() {
                     if !br_active && !ar_active {
-                        painter.rect_stroke(br.union(ar), t.radius_sm, Stroke::new(1.0, t.border), egui::StrokeKind::Inside);
+                        painter.rect_stroke(
+                            br.union(ar),
+                            t.radius_sm,
+                            Stroke::new(1.0, t.border),
+                            egui::StrokeKind::Inside,
+                        );
                         let divider = if labels {
-                            [pos2(whole.left() + 1.0, br.bottom() + 0.5), pos2(whole.right() - 1.0, br.bottom() + 0.5)]
+                            [
+                                pos2(whole.left() + 1.0, br.bottom() + 0.5),
+                                pos2(whole.right() - 1.0, br.bottom() + 0.5),
+                            ]
                         } else {
-                            [pos2(br.right() + 0.5, whole.top() + 1.0), pos2(br.right() + 0.5, whole.bottom() - 1.0)]
+                            [
+                                pos2(br.right() + 0.5, whole.top() + 1.0),
+                                pos2(br.right() + 0.5, whole.bottom() - 1.0),
+                            ]
                         };
                         painter.line_segment(divider, Stroke::new(1.0, t.border));
                     } else if br_active && !ar_active {
@@ -912,7 +1125,11 @@ pub fn show(ui: &mut egui::Ui, row: &Row, rect: Rect, more_items: &mut dyn FnMut
                 }
                 if labels {
                     let galley = button_galley(&painter, s.title, ar.width() - 16.0, t.text);
-                    painter.galley(pos2(ar.center().x - 4.0, label_top(whole, galley.size().y)), galley, t.text);
+                    painter.galley(
+                        pos2(ar.center().x - 4.0, label_top(whole, galley.size().y)),
+                        galley,
+                        t.text,
+                    );
                     dropdown_arrow(&painter, pos2(ar.right() - 6.0, ar.center().y), t.text_dim);
                 } else {
                     dropdown_arrow(&painter, ar.center(), t.text_dim);
@@ -922,7 +1139,11 @@ pub fn show(ui: &mut egui::Ui, row: &Row, rect: Rect, more_items: &mut dyn FnMut
             } else if labels {
                 let color = if b.enabled && !b.planned { t.text } else { t.text_dim };
                 let galley = button_galley(&painter, b.label, whole.width() - BUTTON_LABEL_PADDING, color);
-                painter.galley(pos2(whole.center().x, label_top(whole, galley.size().y)), galley, t.text);
+                painter.galley(
+                    pos2(whole.center().x, label_top(whole, galley.size().y)),
+                    galley,
+                    t.text,
+                );
             }
             drag_onto(&painter, &drawn_button.response, b.id, Some(br), gi, &mut out.actions);
             out.buttons.push(drawn_button);
@@ -931,7 +1152,10 @@ pub fn show(ui: &mut egui::Ui, row: &Row, rect: Rect, more_items: &mut dyn FnMut
             // A quiet rule sets the gallery apart from the large button before it.
             t.secondary_line(
                 &painter,
-                [pos2(button_x - 1.5, top + 8.0), pos2(button_x - 1.5, top + button_height.min(46.0))],
+                [
+                    pos2(button_x - 1.5, top + 8.0),
+                    pos2(button_x - 1.5, top + button_height.min(46.0)),
+                ],
                 t.toolbar.lerp_to_gamma(t.border, 0.5),
             );
             for (index, c) in group.cells.iter().enumerate() {
@@ -948,32 +1172,62 @@ pub fn show(ui: &mut egui::Ui, row: &Row, rect: Rect, more_items: &mut dyn FnMut
                 } else {
                     (t.panel, t.border)
                 };
-                painter.rect(cell, t.radius_sm, fill, Stroke::new(1.0, stroke), egui::StrokeKind::Inside);
+                painter.rect(
+                    cell,
+                    t.radius_sm,
+                    fill,
+                    Stroke::new(1.0, stroke),
+                    egui::StrokeKind::Inside,
+                );
                 if let Some(r) = row.reveal.filter(|r| r.id == c.id) {
                     paint_reveal(&painter, cell, &accent, r.strength, true);
                     solidcraft_ui_registry::publish_rect(h.reveal, cell);
                 }
                 crate::tint::button(&painter, cell, t.radius_sm, fill, c.enabled);
-                crate::tint::icon(&painter, Rect::from_center_size(cell.center(), vec2(15.0, 15.0)), c.icon, if c.enabled { 1.0 } else { 0.35 });
+                crate::tint::icon(
+                    &painter,
+                    Rect::from_center_size(cell.center(), vec2(15.0, 15.0)),
+                    c.icon,
+                    if c.enabled { 1.0 } else { 0.35 },
+                );
                 for prefix in h.cell {
                     solidcraft_ui_registry::publish_target(&handle(prefix, c.id), cell);
                 }
                 resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, c.enabled, c.name));
                 if resp.secondary_clicked() {
-                    out.actions.push(Action::Menu { id: c.id.to_string(), at: resp.interact_pointer_pos().unwrap_or(cell.left_bottom()) });
+                    out.actions.push(Action::Menu {
+                        id: c.id.to_string(),
+                        at: resp.interact_pointer_pos().unwrap_or(cell.left_bottom()),
+                    });
                 }
                 if pressed(&resp) && c.enabled {
-                    out.actions.push(Action::Run { id: c.id.to_string(), rect: cell, place: Place::Cell });
+                    out.actions.push(Action::Run {
+                        id: c.id.to_string(),
+                        rect: cell,
+                        place: Place::Cell,
+                    });
                 }
                 drag_onto(&painter, &resp, c.id, None, gi, &mut out.actions);
-                out.buttons.push(Drawn { group: gi, index, cell: true, whole: cell, rect: cell, response: resp, split: None, deferred: None });
+                out.buttons.push(Drawn {
+                    group: gi,
+                    index,
+                    cell: true,
+                    whole: cell,
+                    rect: cell,
+                    response: resp,
+                    split: None,
+                    deferred: None,
+                });
             }
         }
         // The label row is also the group's menu button. The group area ends 1 px above the
         // card's bottom edge, so the highlight is CARD_INSET from the card's bottom edge (and
         // from its left edge in the first group): its corner is concentric with the card's.
         let lr = Rect::from_min_size(
-            pos2(px + CARD_INSET, top + group_height - section_height(row.small_icons) - (CARD_INSET - 1.0)),
+            pos2(
+                px + CARD_INSET,
+                top + group_height - section_height(row.small_icons) - (CARD_INSET - 1.0),
+            ),
             vec2((width - 2.0 * CARD_INSET).max(0.0), section_height(row.small_icons)),
         );
         let lresp = ui.interact(lr, ui.scope_id().with(("panel", group.key)), Sense::click());
@@ -984,7 +1238,13 @@ pub fn show(ui: &mut egui::Ui, row: &Row, rect: Rect, more_items: &mut dyn FnMut
             .buttons
             .iter()
             .take(large_drawn)
-            .flat_map(|b| if b.covers.is_empty() { vec![b.id] } else { b.covers.to_vec() })
+            .flat_map(|b| {
+                if b.covers.is_empty() {
+                    vec![b.id]
+                } else {
+                    b.covers.to_vec()
+                }
+            })
             .chain(group.cells.iter().filter(|_| cells).map(|c| c.id))
             .collect();
         let hidden = |id: &str| group.commands.contains(&id) && !drawn_ids.contains(&id);
@@ -993,7 +1253,13 @@ pub fn show(ui: &mut egui::Ui, row: &Row, rect: Rect, more_items: &mut dyn FnMut
         let hot = lresp.hovered() && group.enabled;
         if hidden_running && !group.open {
             // Its command runs from the menu: the label shows it like a pressed button.
-            painter.rect(lr, t.radius_sm, accent.soft, Stroke::new(1.0, accent.color), egui::StrokeKind::Inside);
+            painter.rect(
+                lr,
+                t.radius_sm,
+                accent.soft,
+                Stroke::new(1.0, accent.color),
+                egui::StrokeKind::Inside,
+            );
             solidcraft_ui_registry::publish_rect(&handle(h.running, group.key), lr);
         } else if group.open || hot {
             painter.rect_filled(lr, t.radius_sm, if group.open { accent.soft } else { t.hover });
@@ -1003,13 +1269,28 @@ pub fn show(ui: &mut egui::Ui, row: &Row, rect: Rect, more_items: &mut dyn FnMut
             solidcraft_ui_registry::publish_rect(h.reveal, lr);
         }
         let open = group.open || hidden_running;
-        let font = if open || hot { crate::type_face::semibold(t.font_caption) } else { FontId::proportional(t.font_caption) };
+        let font = if open || hot {
+            crate::type_face::semibold(t.font_caption)
+        } else {
+            FontId::proportional(t.font_caption)
+        };
         let label = section_label(&painter, group.label, lr.width(), !exit);
         let label_width = painter.layout_no_wrap(label.clone(), font, t.text_dim).size().x;
         let ink = if open { accent.ink } else { t.text_dim };
-        text(ui, lr.center() - vec2(if exit { 0.0 } else { 6.0 }, 0.0), &label, t.font_caption, ink, open || hot);
+        text(
+            ui,
+            lr.center() - vec2(if exit { 0.0 } else { 6.0 }, 0.0),
+            &label,
+            t.font_caption,
+            ink,
+            open || hot,
+        );
         if !exit {
-            dropdown_arrow(&painter, pos2(lr.center().x + label_width / 2.0 + 1.0, lr.center().y + 0.5), ink);
+            dropdown_arrow(
+                &painter,
+                pos2(lr.center().x + label_width / 2.0 + 1.0, lr.center().y + 0.5),
+                ink,
+            );
         }
         if lresp.clicked() && group.enabled {
             out.actions.push(Action::Section { group: gi });
@@ -1019,13 +1300,22 @@ pub fn show(ui: &mut egui::Ui, row: &Row, rect: Rect, more_items: &mut dyn FnMut
         // Dropped on the group's free space (all of a collapsed group): the command goes to its
         // end. Labels, gaps and margins append; buttons keep their insert-before target. The
         // current layer counts, so a menu covering the group is no drop target.
-        let over_button = ui.input(|input| input.pointer.hover_pos()).is_some_and(|p| slots.iter().any(|slot| slot.contains(p)));
-        if !over_button && ui.rect_contains_pointer(group_rect) && egui::DragAndDrop::payload::<DragPayload>(ui.ctx()).is_some() {
+        let over_button = ui
+            .input(|input| input.pointer.hover_pos())
+            .is_some_and(|p| slots.iter().any(|slot| slot.contains(p)));
+        if !over_button
+            && ui.rect_contains_pointer(group_rect)
+            && egui::DragAndDrop::payload::<DragPayload>(ui.ctx()).is_some()
+        {
             crate::insertion_marker(&painter, group_rect.right() - 4.0, top + 4.0, top + 38.0);
             if ui.input(|input| input.pointer.any_released())
                 && let Some(d) = egui::DragAndDrop::take_payload::<DragPayload>(ui.ctx())
             {
-                out.actions.push(Action::Drop { id: d.id.clone(), group: gi, before: None });
+                out.actions.push(Action::Drop {
+                    id: d.id.clone(),
+                    group: gi,
+                    before: None,
+                });
             }
         }
         out.groups.push(GroupOut {
@@ -1042,11 +1332,17 @@ pub fn show(ui: &mut egui::Ui, row: &Row, rect: Rect, more_items: &mut dyn FnMut
             previewed: hidden_reveal.is_some_and(|r| r.preview),
         });
         px += width;
-        painter.line_segment([pos2(px, top + 4.0), pos2(px, top + group_height - 3.0)], t.tertiary_border(t.border));
+        painter.line_segment(
+            [pos2(px, top + 4.0), pos2(px, top + group_height - 3.0)],
+            t.tertiary_border(t.border),
+        );
         px += PANEL_GAP;
     }
     if !overflow.is_empty() {
-        let at = Rect::from_min_size(pos2(px.min(right - exit_width - 40.0), top + 4.0), vec2(38.0, button_height));
+        let at = Rect::from_min_size(
+            pos2(px.min(right - exit_width - 40.0), top + 4.0),
+            vec2(38.0, button_height),
+        );
         ui.scope_builder(egui::UiBuilder::new().max_rect(at), |ui| {
             let response = crate::text_button(ui, "\u{bb}", true);
             solidcraft_ui_registry::publish_target(h.more, response.rect);
@@ -1067,14 +1363,33 @@ pub fn show(ui: &mut egui::Ui, row: &Row, rect: Rect, more_items: &mut dyn FnMut
                                 })
                                 .collect()
                         });
-                        Some(crate::Item::submenu(&format!("ribbon:overflow:{gi}"), group.name, "", items))
+                        Some(crate::Item::submenu(
+                            &format!("ribbon:overflow:{gi}"),
+                            group.name,
+                            "",
+                            items,
+                        ))
                     })
                     .collect::<Vec<_>>();
                 let output = crate::Menu::button_items_output(&response, &entries);
                 if let Some(picked) = output.picked {
-                    if picked.params.as_ref().and_then(|p| p.get("ribbon_fallback")).and_then(serde_json::Value::as_bool) == Some(true) {
-                        let rect = output.rows.iter().find(|(item, _)| item == &picked).map_or(response.rect, |(_, row)| row.rect);
-                        out.actions.push(Action::Run { id: picked.id.clone(), rect, place: Place::More });
+                    if picked
+                        .params
+                        .as_ref()
+                        .and_then(|p| p.get("ribbon_fallback"))
+                        .and_then(serde_json::Value::as_bool)
+                        == Some(true)
+                    {
+                        let rect = output
+                            .rows
+                            .iter()
+                            .find(|(item, _)| item == &picked)
+                            .map_or(response.rect, |(_, row)| row.rect);
+                        out.actions.push(Action::Run {
+                            id: picked.id.clone(),
+                            rect,
+                            place: Place::More,
+                        });
                     } else {
                         out.menu_picked.push(picked);
                     }
@@ -1193,7 +1508,11 @@ pub fn tab_style(t: &Tokens, accent: TabAccent, contextual: bool, active: bool, 
 /// The width of a tab or tab-row button labelled `label`.
 fn tab_width(ui: &egui::Ui, label: &str) -> f32 {
     let t = Tokens::get();
-    ui.painter().layout_no_wrap(label.to_string(), crate::type_face::semibold(t.font_button), t.text).size().x + 24.0
+    ui.painter()
+        .layout_no_wrap(label.to_string(), crate::type_face::semibold(t.font_button), t.text)
+        .size()
+        .x
+        + 24.0
 }
 
 /// Draws the tab row in `row`: the tabs (scrolled sideways when they don't fit), the + button,
@@ -1210,11 +1529,22 @@ pub fn tabs(ui: &mut egui::Ui, row_data: &Tabs, row: Rect) -> TabsOut {
         + if row_data.add.is_some() { 2.0 + add_size } else { 0.0 };
     // The first tab and the search field sit the same distance from the card's top, left and right
     // edges, so their outer corners are concentric with the card's corners.
-    let corner = if row_data.floating { t.radius_lg.saturating_sub(inset as u8).max(t.radius_sm / 2) } else { t.control_radius.saturating_sub(1) };
+    let corner = if row_data.floating {
+        t.radius_lg.saturating_sub(inset as u8).max(t.radius_sm / 2)
+    } else {
+        t.control_radius.saturating_sub(1)
+    };
     let button_widths: Vec<f32> = row_data.buttons.iter().map(|b| tab_width(ui, b.label)).collect();
-    let buttons_width = if row_data.buttons.is_empty() { 0.0 } else { button_widths.iter().sum::<f32>() + 2.0 * t.space_2 };
+    let buttons_width = if row_data.buttons.is_empty() {
+        0.0
+    } else {
+        button_widths.iter().sum::<f32>() + 2.0 * t.space_2
+    };
     let search = Rect::from_min_size(
-        pos2(row.right() - row_data.search_width - inset - buttons_width, row.top() + inset),
+        pos2(
+            row.right() - row_data.search_width - inset - buttons_width,
+            row.top() + inset,
+        ),
         vec2(row_data.search_width, TAB_ROW_HEIGHT - 2.0 * inset),
     );
     let mut actions = Vec::new();
@@ -1239,8 +1569,15 @@ pub fn tabs(ui: &mut egui::Ui, row_data: &Tabs, row: Rect) -> TabsOut {
         d.insert_temp(id, state);
         changed
     });
-    let end = if row_data.search_width > 0.0 { search.left() - 6.0 } else { row.right() - inset };
-    let span = Rect::from_min_max(row.left_top() + vec2(inset, 0.0), pos2(end.max(row.left() + inset), row.bottom()));
+    let end = if row_data.search_width > 0.0 {
+        search.left() - 6.0
+    } else {
+        row.right() - inset
+    };
+    let span = Rect::from_min_max(
+        row.left_top() + vec2(inset, 0.0),
+        pos2(end.max(row.left() + inset), row.bottom()),
+    );
     ui.scope_builder(egui::UiBuilder::new().max_rect(span), |ui| {
         ui.set_clip_rect(span);
         // A plain mouse wheel scrolls the tabs sideways, as it does the History bar's strip (#3356).
@@ -1265,8 +1602,21 @@ pub fn tabs(ui: &mut egui::Ui, row_data: &Tabs, row: Rect) -> TabsOut {
                     let response = ui.interact(tr, ui.scope_id().with(("tab", tab.id)), Sense::click());
                     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tab.label));
                     let style = tab_style(&t, tab.accent, tab.contextual, active, response.hovered());
-                    ui.painter().rect(tr, corner, style.fill, Stroke::new(1.0, style.outline), egui::StrokeKind::Inside);
-                    text(ui, tr.center(), tab.label, t.font_button, style.ink, active || tab.contextual);
+                    ui.painter().rect(
+                        tr,
+                        corner,
+                        style.fill,
+                        Stroke::new(1.0, style.outline),
+                        egui::StrokeKind::Inside,
+                    );
+                    text(
+                        ui,
+                        tr.center(),
+                        tab.label,
+                        t.font_button,
+                        style.ink,
+                        active || tab.contextual,
+                    );
                     if ui.clip_rect().contains(tr.center()) {
                         // The rectangle published for picking is the strip the clip actually shows:
                         // the last partial tab stops at the clip's edge rather than reaching under
@@ -1282,7 +1632,9 @@ pub fn tabs(ui: &mut egui::Ui, row_data: &Tabs, row: Rect) -> TabsOut {
                         actions.push(TabAction::Select { index, already: active });
                     }
                     if response.secondary_clicked() {
-                        actions.push(TabAction::Menu { at: response.interact_pointer_pos().unwrap_or(tr.left_bottom()) });
+                        actions.push(TabAction::Menu {
+                            at: response.interact_pointer_pos().unwrap_or(tr.left_bottom()),
+                        });
                     }
                     x += width + 2.0;
                 }
@@ -1305,7 +1657,10 @@ pub fn tabs(ui: &mut egui::Ui, row_data: &Tabs, row: Rect) -> TabsOut {
             });
     });
     if let Some(color) = row_data.underline {
-        ui.painter().line_segment([row.left_bottom() - vec2(0.0, 1.0), row.right_bottom() - vec2(0.0, 1.0)], Stroke::new(2.0, color));
+        ui.painter().line_segment(
+            [row.left_bottom() - vec2(0.0, 1.0), row.right_bottom() - vec2(0.0, 1.0)],
+            Stroke::new(2.0, color),
+        );
     } else {
         t.secondary_line(
             ui.painter(),
@@ -1327,11 +1682,24 @@ pub fn dragging(ctx: &egui::Context) -> bool {
 /// A row button's or cell's part in dragging: once its press has moved [`REORDER_START`] it starts
 /// a drag, shows where a command dragged over a button (`marker`: its rect) goes, and takes one
 /// dropped on it.
-fn drag_onto(painter: &egui::Painter, resp: &egui::Response, id: &str, marker: Option<Rect>, group: usize, actions: &mut Vec<Action>) {
+fn drag_onto(
+    painter: &egui::Painter,
+    resp: &egui::Response,
+    id: &str,
+    marker: Option<Rect>,
+    group: usize,
+    actions: &mut Vec<Action>,
+) {
     if resp.dragged() && !dragging(&resp.ctx) && resp.total_drag_delta().is_some_and(|d| d.length() >= REORDER_START) {
         // Not `dnd_set_drag_payload`, which only takes it on the frame egui starts the drag: this
         // one starts later, once the press has moved far enough.
-        egui::DragAndDrop::set_payload(&resp.ctx, DragPayload { id: id.to_string(), from_menu: false });
+        egui::DragAndDrop::set_payload(
+            &resp.ctx,
+            DragPayload {
+                id: id.to_string(),
+                from_menu: false,
+            },
+        );
     }
     if let Some(at) = marker
         && let Some(dragged) = resp.dnd_hover_payload::<DragPayload>()
@@ -1342,7 +1710,11 @@ fn drag_onto(painter: &egui::Painter, resp: &egui::Response, id: &str, marker: O
     if let Some(dragged) = resp.dnd_release_payload::<DragPayload>()
         && dragged.id != id
     {
-        actions.push(Action::Drop { id: dragged.id.clone(), group, before: Some(id.to_string()) });
+        actions.push(Action::Drop {
+            id: dragged.id.clone(),
+            group,
+            before: Some(id.to_string()),
+        });
     }
 }
 
@@ -1359,7 +1731,9 @@ pub fn drag_end(
     handles: &Handles,
 ) -> Option<String> {
     let pointer = ui.input(|i| i.pointer.latest_pos());
-    let (Some(d), Some(p)) = (egui::DragAndDrop::payload::<DragPayload>(ui.ctx()), pointer) else { return None };
+    let (Some(d), Some(p)) = (egui::DragAndDrop::payload::<DragPayload>(ui.ctx()), pointer) else {
+        return None;
+    };
     let leaves = !ribbon.contains(p) || menu.is_some_and(|menu| menu.contains(p));
     let removing = !d.from_menu && leaves;
     if let Some(icon) = icon_of(&d.id) {
@@ -1377,9 +1751,18 @@ pub fn drag_end(
 /// The dragged command's icon under the pointer, crossed out when releasing removes it.
 fn drag_ghost(ui: &egui::Ui, icon: &str, at: Pos2, removing: bool, handles: &Handles) {
     let t = Tokens::get();
-    let p = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, ui.scope_id().with("ribbon_drag_ghost")));
+    let p = ui.ctx().layer_painter(egui::LayerId::new(
+        egui::Order::Tooltip,
+        ui.scope_id().with("ribbon_drag_ghost"),
+    ));
     let r = Rect::from_center_size(at + vec2(14.0, 16.0), vec2(30.0, 30.0));
-    p.rect(r, t.radius_sm, t.toolbar.gamma_multiply(0.92), Stroke::new(1.0, if removing { t.error } else { t.accent }), egui::StrokeKind::Inside);
+    p.rect(
+        r,
+        t.radius_sm,
+        t.toolbar.gamma_multiply(0.92),
+        Stroke::new(1.0, if removing { t.error } else { t.accent }),
+        egui::StrokeKind::Inside,
+    );
     crate::icons::paint_icon(&p, r.shrink(5.0), icon, f32::from(t.icon.a()) / 255.0);
     if removing {
         let s = Stroke::new(2.0, t.error);
@@ -1454,12 +1837,18 @@ pub fn paint_deferred(ui: &egui::Ui, items: Vec<(Deferred, DeferredLook)>, names
             count += 1;
             solidcraft_ui_registry::publish_target(&format!("{namespace}:pressed:{}", look.id), paint.rect);
             if look.kept {
-                egui::Shape::Vec(vec![neutral, crate::persistent_kept_shape(ui, &paint.response, paint.rect)])
+                egui::Shape::Vec(vec![
+                    neutral,
+                    crate::persistent_kept_shape(ui, &paint.response, paint.rect),
+                ])
             } else {
                 crate::persistent_button_shape(ui, &paint.response, paint.rect)
             }
         } else if paint.response.has_focus() && look.focus_ring {
-            egui::Shape::Vec(vec![neutral, crate::native_button_focus(ui, &paint.response, paint.rect)])
+            egui::Shape::Vec(vec![
+                neutral,
+                crate::native_button_focus(ui, &paint.response, paint.rect),
+            ])
         } else {
             neutral
         };
@@ -1468,9 +1857,17 @@ pub fn paint_deferred(ui: &egui::Ui, items: Vec<(Deferred, DeferredLook)>, names
             solidcraft_ui_registry::publish_target(&format!("{namespace}:focus:{}", look.id), paint.rect);
         }
         if let Some(label) = &look.label {
-            let galley = button_galley_weight(&paint.painter, label, paint.rect.width() - BUTTON_LABEL_PADDING, ink, look.selected);
+            let galley = button_galley_weight(
+                &paint.painter,
+                label,
+                paint.rect.width() - BUTTON_LABEL_PADDING,
+                ink,
+                look.selected,
+            );
             let at = pos2(paint.rect.center().x, label_top(paint.rect, galley.size().y));
-            paint.painter.set(paint.label_slot, egui::Shape::galley(at, galley, ink));
+            paint
+                .painter
+                .set(paint.label_slot, egui::Shape::galley(at, galley, ink));
         }
         paint.response.widget_info(|| {
             if look.checkable {

@@ -556,8 +556,9 @@ impl WinHttpTransport {
             if cancel.is_cancelled() {
                 return Err(HttpError::cancelled());
             }
+            let read_by = sink.idle_since().map_or(deadline, |last| deadline.min(last + idle));
             let bytes = handle
-                .read(cancel, deadline, poll)
+                .read(cancel, read_by, poll)
                 .map_err(|error| error.with_partial(received > 0))?;
             if bytes.is_empty() {
                 break;

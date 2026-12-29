@@ -91,7 +91,7 @@ impl EnvInfo {
             if agents_md {
                 "found, let it be your long-term memory"
             } else {
-                "none, create AGENTS.md as your long-term memory"
+                "none in cwd, create AGENTS.md as your long-term memory"
             }
         ));
         lines.push(format!("date: {}", self.date));
@@ -167,7 +167,7 @@ mod tests {
         assert!(text.starts_with("os: Windows (arm64)\n"));
         assert!(text.contains("cwd: "));
         assert!(!text.contains("shell:"));
-        assert!(text.contains("agents-md: none, create AGENTS.md as your long-term memory\n"));
+        assert!(text.contains("agents-md: none in cwd, create AGENTS.md as your long-term memory\n"));
         assert!(!text.contains("journal:"));
         assert!(text.contains("date: "));
         assert!(text.contains(&format!("git-repo: {}", root.display())));
@@ -201,7 +201,7 @@ mod tests {
         let text = render_context(&env, None);
         assert_eq!(
             text,
-            "<context>\nos: Windows (arm64)\ncwd: C:\\work\nagents-md: none, create AGENTS.md as your long-term memory\ndate: 2026-01-02\n</context>"
+            "<context>\nos: Windows (arm64)\ncwd: C:\\work\nagents-md: none in cwd, create AGENTS.md as your long-term memory\ndate: 2026-01-02\n</context>"
         );
         assert!(!text.contains("<environment>"));
         assert!(!text.contains("<project_instructions"));
@@ -263,7 +263,7 @@ mod tests {
         let text = render_context(&env, None);
         assert_eq!(
             text,
-            "<context>\nos: Windows (arm64)\ncwd: C:\\work\\sub\njournal: C:\\sessions\\s-1\\log\\journal.jsonl\ngit-repo: C:\\work\nagents-md: none, create AGENTS.md as your long-term memory\ndate: 2026-01-02\n</context>"
+            "<context>\nos: Windows (arm64)\ncwd: C:\\work\\sub\njournal: C:\\sessions\\s-1\\log\\journal.jsonl\ngit-repo: C:\\work\nagents-md: none in cwd, create AGENTS.md as your long-term memory\ndate: 2026-01-02\n</context>"
         );
     }
 
@@ -280,7 +280,7 @@ mod tests {
         let text = render_context(&env, None);
         assert_eq!(
             text,
-            "<context>\nos: Windows (arm64)\ncwd: C:\\work\ngit-repo: C:\\work\nagents-md: none, create AGENTS.md as your long-term memory\ndate: 2026-01-02\n</context>"
+            "<context>\nos: Windows (arm64)\ncwd: C:\\work\ngit-repo: C:\\work\nagents-md: none in cwd, create AGENTS.md as your long-term memory\ndate: 2026-01-02\n</context>"
         );
         assert!(!text.contains("journal:"));
     }

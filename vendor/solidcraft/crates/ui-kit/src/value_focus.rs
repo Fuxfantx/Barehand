@@ -52,7 +52,17 @@ pub(crate) fn add_number<'a>(
                 .data(|data| data.get_temp::<Shown>(key))
                 .is_none_or(|shown| pass > shown.focused + 1 || (shown.value != value && shown.typed != Some(value)));
             if stale && shown_ctx.memory(|memory| memory.has_focus(id)) {
-                shown_ctx.data_mut(|data| data.insert_temp(key, Shown { text: text.clone(), value, focused: pass, typed: None }));
+                shown_ctx.data_mut(|data| {
+                    data.insert_temp(
+                        key,
+                        Shown {
+                            text: text.clone(),
+                            value,
+                            focused: pass,
+                            typed: None,
+                        },
+                    )
+                });
             }
             text
         })
@@ -70,12 +80,25 @@ pub(crate) fn add_number<'a>(
         });
     // The wheel steps a field being edited as the arrow keys do (`DragValue` takes those itself).
     if let Some(host) = crate::expressions(ui.ctx()) {
-        let hovered = ui.ctx().read_response(id).is_some_and(|last| ui.input(|i| i.pointer.hover_pos()).is_some_and(|p| last.rect.contains(p)));
+        let hovered = ui.ctx().read_response(id).is_some_and(|last| {
+            ui.input(|i| i.pointer.hover_pos())
+                .is_some_and(|p| last.rect.contains(p))
+        });
         let notches = host.wheel_steps(ui, id, hovered).clamp(-100, 100);
-        let key = if notches > 0 { egui::Key::ArrowUp } else { egui::Key::ArrowDown };
+        let key = if notches > 0 {
+            egui::Key::ArrowUp
+        } else {
+            egui::Key::ArrowDown
+        };
         ui.ctx().input_mut(|i| {
             for _ in 0..notches.unsigned_abs() {
-                i.events.push(egui::Event::Key { key, physical_key: Some(key), pressed: true, repeat: false, modifiers: egui::Modifiers::NONE });
+                i.events.push(egui::Event::Key {
+                    key,
+                    physical_key: Some(key),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                });
             }
         });
     }
@@ -83,7 +106,9 @@ pub(crate) fn add_number<'a>(
     note_value_focus(ui.ctx(), &response);
     let (pass, focus) = (ui.ctx().cumulative_pass_nr(), ui.memory(|memory| memory.has_focus(id)));
     ui.data_mut(|data| {
-        let Some(shown) = data.get_temp::<Shown>(key) else { return };
+        let Some(shown) = data.get_temp::<Shown>(key) else {
+            return;
+        };
         if focus {
             data.insert_temp(key, Shown { focused: pass, ..shown });
         } else if pass > shown.focused + 2 {
@@ -94,9 +119,18 @@ pub(crate) fn add_number<'a>(
 }
 
 /// [`add_number`] with egui's own number text, for a field without a formatter of its own.
-pub(crate) fn add_plain_number<'a>(ui: &mut egui::Ui, drag: egui::DragValue<'a>, parse: impl 'a + Fn(&str) -> Option<f64>) -> egui::Response {
+pub(crate) fn add_plain_number<'a>(
+    ui: &mut egui::Ui,
+    drag: egui::DragValue<'a>,
+    parse: impl 'a + Fn(&str) -> Option<f64>,
+) -> egui::Response {
     let formatter = ui.style().number_formatter.clone();
-    add_number(ui, drag, move |value, decimals| formatter.format(value, decimals), parse)
+    add_number(
+        ui,
+        drag,
+        move |value, decimals| formatter.format(value, decimals),
+        parse,
+    )
 }
 
 /// Record a numeric editor's text without changing its editing or completion contract.
@@ -114,7 +148,9 @@ pub fn note_numeric_edit(ui: &egui::Ui, response: &egui::Response, text: Option<
         return;
     }
     let previous = previous.filter(|edit| edit.id == response.id);
-    let Some(text) = text.or_else(|| previous.as_ref().map(|edit| edit.text.as_str())) else { return };
+    let Some(text) = text.or_else(|| previous.as_ref().map(|edit| edit.text.as_str())) else {
+        return;
+    };
     if !crate::expressions(ctx).is_some_and(|host| pending_unit(host.as_ref(), text)) {
         ctx.data_mut(|data| data.remove::<NumericEdit>(numeric_edit_id()));
         return;
@@ -129,14 +165,21 @@ pub fn note_numeric_edit(ui: &egui::Ui, response: &egui::Response, text: Option<
         ctx.data_mut(|data| data.remove::<NumericEdit>(numeric_edit_id()));
         return;
     };
-    let edit = NumericEdit { id: response.id, text: text.to_owned(), edited_at, pass: ctx.cumulative_pass_nr() };
+    let edit = NumericEdit {
+        id: response.id,
+        text: text.to_owned(),
+        edited_at,
+        pass: ctx.cumulative_pass_nr(),
+    };
     ctx.data_mut(|data| data.insert_temp(numeric_edit_id(), edit));
 }
 
 /// Whether live previews may consume numeric fields this pass. Enter and focus loss commit
 /// immediately. A pending prefix requests a repaint so a quiet editor publishes after the pause.
 pub fn numeric_preview_ready(ctx: &egui::Context) -> bool {
-    let Some(edit) = ctx.data(|data| data.get_temp::<NumericEdit>(numeric_edit_id())) else { return true };
+    let Some(edit) = ctx.data(|data| data.get_temp::<NumericEdit>(numeric_edit_id())) else {
+        return true;
+    };
     // The viewport schedules its preview before the dialog draws this pass, so it consumes
     // the previous pass's fields. Also allow a host that schedules after drawing its fields.
     if ctx.cumulative_pass_nr().saturating_sub(edit.pass) > 1 || !ctx.memory(|m| m.has_focus(edit.id)) {
@@ -152,7 +195,11 @@ pub fn numeric_preview_ready(ctx: &egui::Context) -> bool {
                 egui::Event::Text(_)
                     | egui::Event::Paste(_)
                     | egui::Event::Cut
-                    | egui::Event::Key { key: egui::Key::Backspace | egui::Key::Delete, pressed: true, .. }
+                    | egui::Event::Key {
+                        key: egui::Key::Backspace | egui::Key::Delete,
+                        pressed: true,
+                        ..
+                    }
             )
         })
     }) {
@@ -176,9 +223,17 @@ pub fn numeric_preview_ready(ctx: &egui::Context) -> bool {
 pub(super) fn pending_unit(host: &dyn crate::Expressions, text: &str) -> bool {
     // A separator terminates the unit. Keep whole identifiers together so a parameter such
     // as `width2m` never looks like a number followed by `m`.
-    let start = text.char_indices().rev().find(|(_, c)| !(c.is_alphanumeric() || *c == '_')).map_or(0, |(at, c)| at + c.len_utf8());
+    let start = text
+        .char_indices()
+        .rev()
+        .find(|(_, c)| !(c.is_alphanumeric() || *c == '_'))
+        .map_or(0, |(at, c)| at + c.len_utf8());
     let word = text.get(start..).unwrap_or_default();
-    let unit_start = word.char_indices().rev().find(|(_, c)| !c.is_alphabetic()).map_or(0, |(at, c)| at + c.len_utf8());
+    let unit_start = word
+        .char_indices()
+        .rev()
+        .find(|(_, c)| !c.is_alphabetic())
+        .map_or(0, |(at, c)| at + c.len_utf8());
     let unit = word.get(unit_start..).unwrap_or_default();
     let number = word.get(..unit_start).unwrap_or_default();
     if unit.is_empty() || !host.unit_is_prefix(unit) {
@@ -187,7 +242,14 @@ pub(super) fn pending_unit(host: &dyn crate::Expressions, text: &str) -> bool {
     if !number.is_empty() {
         return crate::parse_number(number).is_some();
     }
-    host.is_unit(unit) || text.get(..start).unwrap_or_default().trim_end().chars().next_back().is_some_and(|c| c.is_ascii_digit() || c == ')')
+    host.is_unit(unit)
+        || text
+            .get(..start)
+            .unwrap_or_default()
+            .trim_end()
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_ascii_digit() || c == ')')
 }
 
 /// Collect the expression editors drawn by a form, in display order.
@@ -195,13 +257,16 @@ pub fn value_fields(ctx: &egui::Context, draw: impl FnOnce() -> bool) -> (bool, 
     let id = egui::Id::unique("sc_value_fields");
     ctx.data_mut(|data| data.insert_temp(id, Vec::<(egui::Id, usize)>::new()));
     let enter = draw();
-    let fields = ctx.data_mut(|data| data.remove_temp::<Vec<(egui::Id, usize)>>(id)).unwrap_or_default();
+    let fields = ctx
+        .data_mut(|data| data.remove_temp::<Vec<(egui::Id, usize)>>(id))
+        .unwrap_or_default();
     (enter, fields)
 }
 
 /// The expression editor the form drew last so far, in [`value_fields`].
 pub fn last_value_field(ctx: &egui::Context) -> Option<egui::Id> {
-    ctx.data(|data| data.get_temp::<Vec<(egui::Id, usize)>>(egui::Id::unique("sc_value_fields"))).and_then(|fields| fields.last().map(|(id, _)| *id))
+    ctx.data(|data| data.get_temp::<Vec<(egui::Id, usize)>>(egui::Id::unique("sc_value_fields")))
+        .and_then(|fields| fields.last().map(|(id, _)| *id))
 }
 
 /// True while a text editor drawn by the kit holds the keyboard. A dialog uses this to keep at
@@ -237,5 +302,6 @@ pub fn note_value_focus(ctx: &egui::Context, response: &egui::Response) {
 pub fn focused_value_field(ctx: &egui::Context) -> Option<egui::Id> {
     // The last value field to hold the keyboard: ids are per field, so it still holding it means
     // the one holding it now is that value field.
-    ctx.data(|data| data.get_temp::<egui::Id>(value_focus_id())).filter(|id| ctx.memory(|memory| memory.has_focus(*id)))
+    ctx.data(|data| data.get_temp::<egui::Id>(value_focus_id()))
+        .filter(|id| ctx.memory(|memory| memory.has_focus(*id)))
 }

@@ -2,7 +2,13 @@ use super::*;
 
 fn button_at(x: f32) -> Ask {
     let rect = Rect::from_min_size(egui::pos2(x, 0.0), egui::vec2(32.0, 32.0));
-    Ask { region: Region::Button, rect, at: rect.center(), base: Color32::DARK_GRAY, enabled: 1.0 }
+    Ask {
+        region: Region::Button,
+        rect,
+        at: rect.center(),
+        base: Color32::DARK_GRAY,
+        enabled: 1.0,
+    }
 }
 
 #[test]
@@ -26,8 +32,16 @@ fn answers_come_back_for_the_regions_asked_and_off_forgets_them() {
     answer(&ctx, &asked, &[[1.0, 0.0, 0.0, 0.5], [0.0, f32::NAN, 2.0, 1.0]]);
     set_on(&ctx, true);
     assert_eq!(ask(&ctx, button_at(0.0)), Some([1.0, 0.0, 0.0, 0.5]));
-    assert_eq!(ask(&ctx, button_at(200.0)), Some([0.0, 0.0, 1.0, 1.0]), "NaN and out of range are made safe");
-    assert_eq!(ask(&ctx, button_at(10.0)), Some([1.0, 0.0, 0.0, 0.5]), "a moved region takes its nearest answer");
+    assert_eq!(
+        ask(&ctx, button_at(200.0)),
+        Some([0.0, 0.0, 1.0, 1.0]),
+        "NaN and out of range are made safe"
+    );
+    assert_eq!(
+        ask(&ctx, button_at(10.0)),
+        Some([1.0, 0.0, 0.0, 0.5]),
+        "a moved region takes its nearest answer"
+    );
     assert_eq!(ask(&ctx, button_at(600.0)), None);
     set_on(&ctx, false);
     set_on(&ctx, true);

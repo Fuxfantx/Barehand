@@ -6,17 +6,28 @@ use crate::BackingTooltipExt as _;
 use egui::{Response, Ui, accesskit::Role};
 
 fn value_row<R>(ui: &mut Ui, id: egui::Id, title: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
-    crate::row(ui, title, |ui| ui.scope_builder(egui::UiBuilder::new().scope_id(id.with("value")), add).inner)
+    crate::row(ui, title, |ui| {
+        ui.scope_builder(egui::UiBuilder::new().scope_id(id.with("value")), add)
+            .inner
+    })
 }
 
 /// The kit's ranged widgets panic on a minimum above the maximum. `present` may get a
 /// description that never went through validation, so such a value uses the plain editor.
 fn reversed_bounds(ty: &ValueType) -> bool {
     match ty {
-        ValueType::Number { min: Some(lo), max: Some(hi), .. } => {
-            !matches!(lo.partial_cmp(hi), Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal))
-        }
-        ValueType::Integer { min: Some(lo), max: Some(hi) } => lo > hi,
+        ValueType::Number {
+            min: Some(lo),
+            max: Some(hi),
+            ..
+        } => !matches!(
+            lo.partial_cmp(hi),
+            Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal)
+        ),
+        ValueType::Integer {
+            min: Some(lo),
+            max: Some(hi),
+        } => lo > hi,
         _ => false,
     }
 }
@@ -37,13 +48,26 @@ fn display(value: &ValueData) -> String {
 pub(super) fn parse(ctx: &egui::Context, v: &ValueNode, text: &str) -> Option<ValueData> {
     let real = || crate::parse_number(text);
     match &v.ty {
-        ValueType::Number { min, max, .. } => real().filter(|x| min.is_none_or(|m| *x >= m) && max.is_none_or(|m| *x <= m)).map(ValueData::Number),
+        ValueType::Number { min, max, .. } => real()
+            .filter(|x| min.is_none_or(|m| *x >= m) && max.is_none_or(|m| *x <= m))
+            .map(ValueData::Number),
         ValueType::Integer { min, max } => {
-            let digits: String = text.chars().filter(|c| !c.is_whitespace()).map(|c| if c == '\u{2212}' { '-' } else { c }).collect();
-            digits.parse().ok().filter(|x| min.is_none_or(|m| *x >= m) && max.is_none_or(|m| *x <= m)).map(ValueData::Integer)
+            let digits: String = text
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .map(|c| if c == '\u{2212}' { '-' } else { c })
+                .collect();
+            digits
+                .parse()
+                .ok()
+                .filter(|x| min.is_none_or(|m| *x >= m) && max.is_none_or(|m| *x <= m))
+                .map(ValueData::Integer)
         }
         ValueType::Length => match crate::fields::expressions(ctx) {
-            Some(host) => host.parse_length_mm(text, 1.0).filter(|mm| mm.is_finite()).map(ValueData::Length),
+            Some(host) => host
+                .parse_length_mm(text, 1.0)
+                .filter(|mm| mm.is_finite())
+                .map(ValueData::Length),
             None => real().map(ValueData::Length),
         },
         ValueType::Angle => real().map(|degrees| match v.value {
@@ -69,11 +93,15 @@ impl Presenter<'_> {
                     self.post(id, Act::Set(ValueData::Bool(on)), Phase::Commit);
                 }
             }
-            (ValueType::Choice { options, cardinality }, ValueData::Choice(picks)) => self.choice(ui, node, options, *cardinality, picks, label),
+            (ValueType::Choice { options, cardinality }, ValueData::Choice(picks)) => {
+                self.choice(ui, node, options, *cardinality, picks, label)
+            }
             (ValueType::Color, ValueData::Color([r, g, b, a])) => {
                 let mut rgb = [*r, *g, *b];
                 let mut opacity = f64::from(*a) / 255.0;
-                let response = value_row(ui, widget_id(self.instance, id), label, |ui| crate::color_field_with_opacity(ui, &mut rgb, &mut opacity));
+                let response = value_row(ui, widget_id(self.instance, id), label, |ui| {
+                    crate::color_field_with_opacity(ui, &mut rgb, &mut opacity)
+                });
                 self.value_control(id, v, &response, label, Role::ColorWell);
                 let rgba = [rgb[0], rgb[1], rgb[2], (opacity * 255.0).round() as u8];
                 if ValueData::Color(rgba) != v.value {
@@ -85,9 +113,20 @@ impl Presenter<'_> {
                     // Reserve the trailing button's actual translated width, then fill the rest with the picks.
                     let (r, clear) = ui
                         .with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let clear =
-                                (!picks.is_empty()).then(|| crate::button(ui, solidcraft_ui_text::tr_by_id("ui.clear"), crate::Button::Small));
-                            (crate::selection_field(ui, &picks.join(", "), crate::Selection { active: false, filled: !picks.is_empty() }), clear)
+                            let clear = (!picks.is_empty()).then(|| {
+                                crate::button(ui, solidcraft_ui_text::tr_by_id("ui.clear"), crate::Button::Small)
+                            });
+                            (
+                                crate::selection_field(
+                                    ui,
+                                    &picks.join(", "),
+                                    crate::Selection {
+                                        active: false,
+                                        filled: !picks.is_empty(),
+                                    },
+                                ),
+                                clear,
+                            )
                         })
                         .inner;
                     self.value_control(id, v, &r, label, Role::Button);
@@ -133,7 +172,10 @@ impl Presenter<'_> {
         edit.editor.clone().store(ui.ctx(), id);
         if !was_focused
             && ui.memory(|m| m.has_focus(id))
-            && matches!(v.ty, ValueType::Number { .. } | ValueType::Integer { .. } | ValueType::Length | ValueType::Angle)
+            && matches!(
+                v.ty,
+                ValueType::Number { .. } | ValueType::Integer { .. } | ValueType::Length | ValueType::Angle
+            )
         {
             crate::select_all_text(ui.ctx(), id, &edit.buffer);
         }
@@ -155,10 +197,11 @@ impl Presenter<'_> {
         self.value_control(&node.id, v, &r, title, Role::TextInput);
         if let Some(edit) = self.state.edits.get_mut(&node.id) {
             edit.focused = r.has_focus();
-            edit.completion = (edit.focused && !escape && !lost && v.commit == CommitPolicy::OnSubmit).then(|| match &set {
-                Some(value) => (value.clone(), Phase::Commit),
-                None => (original.clone(), Phase::Cancel),
-            });
+            edit.completion =
+                (edit.focused && !escape && !lost && v.commit == CommitPolicy::OnSubmit).then(|| match &set {
+                    Some(value) => (value.clone(), Phase::Commit),
+                    None => (original.clone(), Phase::Cancel),
+                });
         }
         if escape {
             self.post(&node.id, Act::Set(original), Phase::Cancel);
@@ -181,7 +224,10 @@ impl Presenter<'_> {
             return false;
         }
         let id = widget_id(self.instance, &node.id);
-        if self.wants_focus(&node.id) || ui.memory(|m| m.has_focus(id)) || self.state.edits.get(&node.id).is_some_and(|e| e.focused) {
+        if self.wants_focus(&node.id)
+            || ui.memory(|m| m.has_focus(id))
+            || self.state.edits.get(&node.id).is_some_and(|e| e.focused)
+        {
             return false;
         }
         let current = self.state.drags.get(&node.id).map_or(&v.value, |drag| &drag.value);
@@ -190,14 +236,21 @@ impl Presenter<'_> {
                 let mut value = *x;
                 let suffix = unit.as_ref().map(|u| format!(" {u}")).unwrap_or_default();
                 let r = value_row(ui, id, title, |ui| {
-                    crate::number_field_preserving(ui, &mut value, min.unwrap_or(f64::MIN)..=max.unwrap_or(f64::MAX), step.unwrap_or(0.01), &suffix)
+                    crate::number_field_preserving(
+                        ui,
+                        &mut value,
+                        min.unwrap_or(f64::MIN)..=max.unwrap_or(f64::MAX),
+                        step.unwrap_or(0.01),
+                        &suffix,
+                    )
                 });
                 (r, ValueData::Number(value))
             }
             (ValueType::Integer { min, max }, ValueData::Integer(x)) => {
                 let mut value = *x;
-                let r =
-                    value_row(ui, id, title, |ui| crate::whole_number_field(ui, &mut value, min.unwrap_or(i64::MIN)..=max.unwrap_or(i64::MAX), ""));
+                let r = value_row(ui, id, title, |ui| {
+                    crate::whole_number_field(ui, &mut value, min.unwrap_or(i64::MIN)..=max.unwrap_or(i64::MAX), "")
+                });
                 (r, ValueData::Integer(value))
             }
             (ValueType::Length, ValueData::Length(x)) => {
@@ -208,12 +261,20 @@ impl Presenter<'_> {
             (ValueType::Angle, ValueData::Angle(x)) => {
                 let mut degrees = x.to_degrees();
                 let r = value_row(ui, id, title, |ui| crate::angle_field(ui, &mut degrees));
-                (r, ValueData::Angle(if degrees == x.to_degrees() { *x } else { degrees.to_radians() }))
+                (
+                    r,
+                    ValueData::Angle(if degrees == x.to_degrees() {
+                        *x
+                    } else {
+                        degrees.to_radians()
+                    }),
+                )
             }
             _ => return false,
         };
-        let changed =
-            r.changed() && *current != value && (r.has_focus() || r.dragged() || (r.contains_pointer() && ui.input(|i| i.pointer.any_released())));
+        let changed = r.changed()
+            && *current != value
+            && (r.has_focus() || r.dragged() || (r.contains_pointer() && ui.input(|i| i.pointer.any_released())));
         self.value_control(&node.id, v, &r, title, Role::SpinButton);
         self.number_change(ui, &node.id, &r, value, changed, v);
         if r.has_focus() {
@@ -229,27 +290,49 @@ impl Presenter<'_> {
         let current = self.state.drags.get(&node.id).map_or(&v.value, |drag| &drag.value);
         let id = widget_id(self.instance, &node.id);
         let (r, changed) = match (&v.ty, current) {
-            (ValueType::Integer { min: Some(lo), max: Some(hi) }, ValueData::Integer(x)) => {
+            (
+                ValueType::Integer {
+                    min: Some(lo),
+                    max: Some(hi),
+                },
+                ValueData::Integer(x),
+            ) => {
                 let mut value = *x;
                 let r = value_row(ui, id, title, |ui| {
                     crate::fields::slider_with_clamping(
                         ui,
                         &mut value,
                         *lo..=*hi,
-                        crate::Slider { integer: true, show_value: false, ..Default::default() },
+                        crate::Slider {
+                            integer: true,
+                            show_value: false,
+                            ..Default::default()
+                        },
                         true,
                     )
                 });
                 (r, ValueData::Integer(value))
             }
-            (ValueType::Number { min: Some(lo), max: Some(hi), step, .. }, ValueData::Number(x)) => {
+            (
+                ValueType::Number {
+                    min: Some(lo),
+                    max: Some(hi),
+                    step,
+                    ..
+                },
+                ValueData::Number(x),
+            ) => {
                 let mut value = *x;
                 let r = value_row(ui, id, title, |ui| {
                     crate::fields::slider_with_clamping(
                         ui,
                         &mut value,
                         *lo..=*hi,
-                        crate::Slider { step: *step, show_value: false, ..Default::default() },
+                        crate::Slider {
+                            step: *step,
+                            show_value: false,
+                            ..Default::default()
+                        },
                         true,
                     )
                 });
@@ -278,7 +361,13 @@ impl Presenter<'_> {
                     self.post(id, Act::Set(changed.clone()), Phase::Live);
                 }
                 let sent_live = live || self.state.drags.get(id).is_some_and(|drag| drag.sent_live);
-                self.state.drags.insert(id.clone(), super::state::Drag { value: changed, sent_live });
+                self.state.drags.insert(
+                    id.clone(),
+                    super::state::Drag {
+                        value: changed,
+                        sent_live,
+                    },
+                );
             } else {
                 self.state.drags.remove(id);
                 self.post(id, Act::Set(changed), Phase::Commit);
@@ -295,8 +384,19 @@ impl Presenter<'_> {
         }
     }
 
-    fn choice(&mut self, ui: &mut Ui, node: &Node, options: &[ChoiceOption], cardinality: Cardinality, picks: &[String], title: &str) {
-        let options: Vec<_> = options.iter().filter(|o| o.availability != Availability::Hidden).collect();
+    fn choice(
+        &mut self,
+        ui: &mut Ui,
+        node: &Node,
+        options: &[ChoiceOption],
+        cardinality: Cardinality,
+        picks: &[String],
+        title: &str,
+    ) {
+        let options: Vec<_> = options
+            .iter()
+            .filter(|o| o.availability != Availability::Hidden)
+            .collect();
         let selected = options.iter().position(|o| picks.contains(&o.id));
         let labels: Vec<_> = options.iter().map(|o| resolve(&o.label)).collect();
         let mut pick = None;
@@ -306,12 +406,23 @@ impl Presenter<'_> {
             }
             if cardinality == Cardinality::One && options.len() <= 4 {
                 let mut index = selected.unwrap_or(usize::MAX);
-                let enabled: Vec<_> = options.iter().map(|o| o.availability == Availability::Enabled).collect();
+                let enabled: Vec<_> = options
+                    .iter()
+                    .map(|o| o.availability == Availability::Enabled)
+                    .collect();
                 let reasons: Vec<_> = options.iter().map(|o| reason(&o.availability)).collect();
                 let reasons: Vec<_> = reasons.iter().map(Option::as_deref).collect();
                 let labels: Vec<_> = labels.iter().map(String::as_str).collect();
-                if crate::segmented(ui, &mut index, &labels, crate::Segments { enabled: &enabled, disabled_reasons: &reasons, ..Default::default() })
-                {
+                if crate::segmented(
+                    ui,
+                    &mut index,
+                    &labels,
+                    crate::Segments {
+                        enabled: &enabled,
+                        disabled_reasons: &reasons,
+                        ..Default::default()
+                    },
+                ) {
                     pick = options.get(index).copied();
                 }
                 for index in 0..options.len() {
@@ -327,7 +438,11 @@ impl Presenter<'_> {
                         let r = ui
                             .push_id(&o.id, |ui| {
                                 ui.add_enabled_ui(o.availability == Availability::Enabled, |ui| {
-                                    if many { crate::checkbox(ui, label, &mut on) } else { crate::list_picker(ui, &o.id, label, on) }
+                                    if many {
+                                        crate::checkbox(ui, label, &mut on)
+                                    } else {
+                                        crate::list_picker(ui, &o.id, label, on)
+                                    }
                                 })
                                 .inner
                             })
@@ -361,11 +476,23 @@ impl Presenter<'_> {
             }
         });
         if cardinality == Cardinality::Many || options.len() <= 4 {
-            semantics(&group.response, if cardinality == Cardinality::Many { Role::Group } else { Role::RadioGroup }, title);
+            semantics(
+                &group.response,
+                if cardinality == Cardinality::Many {
+                    Role::Group
+                } else {
+                    Role::RadioGroup
+                },
+                title,
+            );
         }
         solidcraft_ui_registry::publish_target(&format!("intent:{}", node.id), group.response.rect);
         if let Some(o) = pick {
-            let mut selected = if cardinality == Cardinality::Many { picks.to_vec() } else { Vec::new() };
+            let mut selected = if cardinality == Cardinality::Many {
+                picks.to_vec()
+            } else {
+                Vec::new()
+            };
             if selected.contains(&o.id) {
                 selected.retain(|p| p != &o.id);
             } else {

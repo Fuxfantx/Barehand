@@ -45,7 +45,11 @@ impl State {
     /// Repaint each animation frame, then once when the leave delay expires.
     pub fn repaint_after(self, now: f64) -> Option<f64> {
         let target = if self.shown { 1.0 } else { 0.0 };
-        if self.from != target && self.started + SLIDE_DURATION > now { Some(0.0) } else { self.hide_at.map(|until| (until - now).max(0.0)) }
+        if self.from != target && self.started + SLIDE_DURATION > now {
+            Some(0.0)
+        } else {
+            self.hide_at.map(|until| (until - now).max(0.0))
+        }
     }
 }
 
@@ -75,7 +79,9 @@ pub fn reveal_step(mut state: State, input: Input, now: f64) -> State {
         state.hide_at = None;
         true
     } else if state.shown {
-        let until = *state.hide_at.get_or_insert(now + input.hide_delay.unwrap_or(HIDE_DELAY));
+        let until = *state
+            .hide_at
+            .get_or_insert(now + input.hide_delay.unwrap_or(HIDE_DELAY));
         if now >= until {
             state.hide_at = None;
             false
@@ -102,9 +108,22 @@ mod tests {
 
     #[test]
     fn ribbon_can_finish_hiding_before_the_top_bar_waits_to_hide() {
-        let instant = Input { reduced_motion: true, ..Input::default() };
-        let shown = reveal_step(State::default(), Input { hovered: true, ..instant }, 0.0);
-        let ribbon = Input { hide_delay: Some(0.12), ..instant };
+        let instant = Input {
+            reduced_motion: true,
+            ..Input::default()
+        };
+        let shown = reveal_step(
+            State::default(),
+            Input {
+                hovered: true,
+                ..instant
+            },
+            0.0,
+        );
+        let ribbon = Input {
+            hide_delay: Some(0.12),
+            ..instant
+        };
         let hiding_ribbon = reveal_step(shown, ribbon, 1.0);
         let hiding_bar = reveal_step(shown, instant, 1.0);
         assert_eq!(reveal_step(hiding_ribbon, ribbon, 1.2).fraction(1.2), 0.0);
@@ -113,11 +132,25 @@ mod tests {
 
     #[test]
     fn hover_and_focus_each_reveal_and_both_must_leave_before_the_delay() {
-        let s = reveal_step(State::default(), Input { hovered: true, ..Input::default() }, 0.0);
+        let s = reveal_step(
+            State::default(),
+            Input {
+                hovered: true,
+                ..Input::default()
+            },
+            0.0,
+        );
         assert_eq!(s.fraction(0.0), 0.0);
         assert!((s.fraction(0.06) - 0.875).abs() < 0.001);
         assert_eq!(s.fraction(0.12), 1.0);
-        let s = reveal_step(s, Input { focused: true, ..Input::default() }, 1.0);
+        let s = reveal_step(
+            s,
+            Input {
+                focused: true,
+                ..Input::default()
+            },
+            1.0,
+        );
         assert_eq!(s.repaint_after(1.0), None);
         let s = reveal_step(s, Input::default(), 2.0);
         assert!((s.repaint_after(2.0).unwrap() - 0.6).abs() < 0.001);
@@ -129,22 +162,51 @@ mod tests {
 
     #[test]
     fn hold_restarts_delay_and_reentry_reverses_without_a_jump() {
-        let s = reveal_step(State::default(), Input { hovered: true, ..Input::default() }, 0.0);
+        let s = reveal_step(
+            State::default(),
+            Input {
+                hovered: true,
+                ..Input::default()
+            },
+            0.0,
+        );
         let s = reveal_step(s, Input::default(), 1.0);
-        let s = reveal_step(s, Input { held: true, ..Input::default() }, 1.5);
+        let s = reveal_step(
+            s,
+            Input {
+                held: true,
+                ..Input::default()
+            },
+            1.5,
+        );
         assert_eq!(s.repaint_after(1.5), None);
         let s = reveal_step(s, Input::default(), 2.0);
         let s = reveal_step(s, Input::default(), 2.6);
         let part_way = s.fraction(2.63);
         assert!(0.0 < part_way && part_way < 1.0);
-        let s = reveal_step(s, Input { hovered: true, ..Input::default() }, 2.63);
+        let s = reveal_step(
+            s,
+            Input {
+                hovered: true,
+                ..Input::default()
+            },
+            2.63,
+        );
         assert_eq!(s.fraction(2.63), part_way);
         assert_eq!(s.fraction(2.76), 1.0);
     }
 
     #[test]
     fn keyboard_hold_can_end_with_focus_and_respects_the_leave_delay() {
-        let mut state = reveal_step(State::default(), Input { keyboard_show: true, reduced_motion: true, ..Input::default() }, 1.0);
+        let mut state = reveal_step(
+            State::default(),
+            Input {
+                keyboard_show: true,
+                reduced_motion: true,
+                ..Input::default()
+            },
+            1.0,
+        );
         state.release_keyboard();
         let released = reveal_step(state, Input::default(), 2.0);
         assert_eq!(released.fraction(2.0), 1.0);
@@ -153,18 +215,59 @@ mod tests {
 
     #[test]
     fn keyboard_reveal_and_escape_respect_chrome_kind_and_reduced_motion() {
-        let instant = Input { reduced_motion: true, ..Input::default() };
-        let s = reveal_step(State::default(), Input { keyboard_show: true, ..instant }, 1.0);
+        let instant = Input {
+            reduced_motion: true,
+            ..Input::default()
+        };
+        let s = reveal_step(
+            State::default(),
+            Input {
+                keyboard_show: true,
+                ..instant
+            },
+            1.0,
+        );
         assert!(s.keyboard());
         assert_eq!(s.fraction(1.0), 1.0);
-        let s = reveal_step(s, Input { focused: true, escape: true, ..instant }, 2.0);
+        let s = reveal_step(
+            s,
+            Input {
+                focused: true,
+                escape: true,
+                ..instant
+            },
+            2.0,
+        );
         assert!(!s.keyboard());
         assert_eq!(s.fraction(2.0), 1.0, "the window still has focus");
-        let s = reveal_step(s, Input { hovered: true, escape: true, dismiss_on_escape: true, ..instant }, 3.0);
+        let s = reveal_step(
+            s,
+            Input {
+                hovered: true,
+                escape: true,
+                dismiss_on_escape: true,
+                ..instant
+            },
+            3.0,
+        );
         assert_eq!(s.fraction(3.0), 0.0);
-        let s = reveal_step(s, Input { hovered: true, ..instant }, 4.0);
+        let s = reveal_step(
+            s,
+            Input {
+                hovered: true,
+                ..instant
+            },
+            4.0,
+        );
         assert_eq!(s.fraction(4.0), 0.0, "leave the edge before revealing again");
-        let s = reveal_step(s, Input { keyboard_show: true, ..instant }, 5.0);
+        let s = reveal_step(
+            s,
+            Input {
+                keyboard_show: true,
+                ..instant
+            },
+            5.0,
+        );
         assert_eq!(s.fraction(5.0), 1.0);
     }
 }

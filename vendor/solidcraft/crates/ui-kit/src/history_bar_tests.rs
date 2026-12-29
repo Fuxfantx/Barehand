@@ -4,7 +4,10 @@ use egui::{Event, Modifiers, PointerButton, RawInput};
 use std::cell::Cell;
 use std::sync::Arc;
 
-const HANDLES: Handles<'static> = Handles { marker: "test:marker", step: "test:" };
+const HANDLES: Handles<'static> = Handles {
+    marker: "test:marker",
+    step: "test:",
+};
 
 thread_local! {
     /// How many times a step's hover text was written.
@@ -79,7 +82,10 @@ impl Contents for Steps {
             }
             let tip = || {
                 TIPS.with(|tips| tips.set(tips.get() + 1));
-                crate::StatusTip { head: format!("{label} tip"), ..Default::default() }
+                crate::StatusTip {
+                    head: format!("{label} tip"),
+                    ..Default::default()
+                }
             };
             let (state, error) = self.marks.get(slot).copied().unwrap_or_default();
             strip.step(&Step {
@@ -143,7 +149,9 @@ impl Rig {
         solidcraft_ui_registry::clear_handles();
         self.time.set(self.time.get() + 1.0 / 60.0);
         let mut actions = Vec::new();
-        let events = std::iter::once(Event::ModifiersChanged(modifiers)).chain(events).collect();
+        let events = std::iter::once(Event::ModifiersChanged(modifiers))
+            .chain(events)
+            .collect();
         let input = RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 300.0))),
             time: Some(self.time.get()),
@@ -153,8 +161,14 @@ impl Rig {
         };
         let output = crate::test_support::raw_frame(&self.ctx, input, |ui| {
             let ready = self.ready.clone();
-            let mut steps =
-                Steps { labels: self.labels.clone(), folded: self.folded, between: self.between, marks: self.marks.clone(), ready, scope: None };
+            let mut steps = Steps {
+                labels: self.labels.clone(),
+                folded: self.folded,
+                between: self.between,
+                marks: self.marks.clone(),
+                ready,
+                scope: None,
+            };
             let out = strip(ui, &self.bar, self.rect, self.rect, "test_strip", &mut steps);
             self.hovered.set(out.hovered);
             self.scope.set(steps.scope);
@@ -173,11 +187,24 @@ impl Rig {
 
     /// The marker's centre (it is published as a rect).
     fn marker(&self) -> Pos2 {
-        solidcraft_ui_registry::rect_of("test:marker").map(|r| r.center()).unwrap_or_else(|| panic!("the marker is drawn"))
+        solidcraft_ui_registry::rect_of("test:marker")
+            .map(|r| r.center())
+            .unwrap_or_else(|| panic!("the marker is drawn"))
     }
 
     fn press(&self, at: Pos2, button: PointerButton, pressed: bool, modifiers: Modifiers) -> Vec<Action> {
-        self.frame_with(vec![Event::PointerMoved(at), Event::PointerButton { pos: at, button, pressed, modifiers }], modifiers)
+        self.frame_with(
+            vec![
+                Event::PointerMoved(at),
+                Event::PointerButton {
+                    pos: at,
+                    button,
+                    pressed,
+                    modifiers,
+                },
+            ],
+            modifiers,
+        )
     }
 
     /// A click well after the last one, so the two are never a double click.
@@ -209,9 +236,25 @@ impl Rig {
 fn a_click_on_a_step_returns_select_with_its_modifiers_and_runs_nothing() {
     let rig = Rig::new(&["A", "B", "C"], 2);
     let b = rig.at("test:B");
-    assert_eq!(rig.click(b), vec![Action::Select { step: 2, modifiers: Modifiers::NONE }]);
-    assert_eq!(rig.click_with(b, PointerButton::Primary, Modifiers::SHIFT), vec![Action::Select { step: 2, modifiers: Modifiers::SHIFT }]);
-    assert_eq!(rig.frame(vec![Event::PointerMoved(b)]), Vec::new(), "a hover chooses nothing");
+    assert_eq!(
+        rig.click(b),
+        vec![Action::Select {
+            step: 2,
+            modifiers: Modifiers::NONE
+        }]
+    );
+    assert_eq!(
+        rig.click_with(b, PointerButton::Primary, Modifiers::SHIFT),
+        vec![Action::Select {
+            step: 2,
+            modifiers: Modifiers::SHIFT
+        }]
+    );
+    assert_eq!(
+        rig.frame(vec![Event::PointerMoved(b)]),
+        Vec::new(),
+        "a hover chooses nothing"
+    );
     assert_eq!(rig.hovered.get(), Some(2), "the step under the pointer is returned");
     assert_eq!(rig.frame(vec![Event::PointerMoved(pos2(790.0, 290.0))]), Vec::new());
     assert_eq!(rig.hovered.get(), None);
@@ -240,7 +283,11 @@ fn moving_the_marker_keeps_flat_and_folded_steps_at_the_same_click_targets() {
         for marker in 0..=4 {
             rig.bar.marker = marker;
             rig.frame(Vec::new());
-            assert_eq!(solidcraft_ui_registry::handles("test:"), original, "marker {marker}, folded {folded:?}");
+            assert_eq!(
+                solidcraft_ui_registry::handles("test:"),
+                original,
+                "marker {marker}, folded {folded:?}"
+            );
             for (name, at) in &original {
                 if name == "test:folded" {
                     continue;
@@ -256,13 +303,22 @@ fn moving_the_marker_keeps_flat_and_folded_steps_at_the_same_click_targets() {
                     for dy in [-13.5, 0.0, 13.5] {
                         assert_eq!(
                             rig.click(*at + vec2(dx, dy)),
-                            vec![Action::Select { step, modifiers: Modifiers::NONE }],
+                            vec![Action::Select {
+                                step,
+                                modifiers: Modifiers::NONE
+                            }],
                             "marker {marker} must not steal clicks on {name} at ({dx}, {dy})"
                         );
                     }
                 }
             }
-            assert_eq!(rig.click(d), vec![Action::Select { step: 4, modifiers: Modifiers::NONE }]);
+            assert_eq!(
+                rig.click(d),
+                vec![Action::Select {
+                    step: 4,
+                    modifiers: Modifiers::NONE
+                }]
+            );
         }
     }
 }
@@ -273,7 +329,14 @@ fn dragging_a_chip_edge_beside_the_marker_reorders_the_chip() {
     let end = rig.at("test:C") + vec2(40.0, 0.0);
     for (label, step, dx) in [("test:A", 1, 13.5), ("test:B", 2, -13.5)] {
         for dy in [-13.5, 0.0, 13.5] {
-            assert_eq!(rig.drag(rig.at(label) + vec2(dx, dy), end), vec![Action::Reorder { step, slot: 3, before: false }]);
+            assert_eq!(
+                rig.drag(rig.at(label) + vec2(dx, dy), end),
+                vec![Action::Reorder {
+                    step,
+                    slot: 3,
+                    before: false
+                }]
+            );
         }
     }
 }
@@ -287,15 +350,33 @@ fn dragging_the_marker_seeks_each_slot_it_crosses_once() {
     let gap_before = |rig: &Rig, name: &str| rig.at(name) - vec2(16.0, 0.0);
     rig.frame(vec![Event::PointerMoved(marker)]);
     assert_eq!(rig.press(marker, PointerButton::Primary, true, Modifiers::NONE), vec![]);
-    assert_eq!(rig.frame(vec![Event::PointerMoved(marker + vec2(0.0, 10.0))]), vec![], "still at its own slot");
+    assert_eq!(
+        rig.frame(vec![Event::PointerMoved(marker + vec2(0.0, 10.0))]),
+        vec![],
+        "still at its own slot"
+    );
     let c = gap_before(&rig, "test:C");
-    assert_eq!(rig.frame(vec![Event::PointerMoved(c)]), vec![Action::Seek { slot: 2, before: true }]);
-    assert_eq!(rig.frame(vec![Event::PointerMoved(c + vec2(1.0, 0.0))]), vec![], "the rebuild has not moved the marker yet");
+    assert_eq!(
+        rig.frame(vec![Event::PointerMoved(c)]),
+        vec![Action::Seek { slot: 2, before: true }]
+    );
+    assert_eq!(
+        rig.frame(vec![Event::PointerMoved(c + vec2(1.0, 0.0))]),
+        vec![],
+        "the rebuild has not moved the marker yet"
+    );
     rig.bar.marker = 2;
     rig.frame(Vec::new());
     let b = gap_before(&rig, "test:B");
-    assert_eq!(rig.frame(vec![Event::PointerMoved(b)]), vec![Action::Seek { slot: 1, before: true }]);
-    assert_eq!(rig.press(b, PointerButton::Primary, false, Modifiers::NONE), vec![], "the drop repeats nothing");
+    assert_eq!(
+        rig.frame(vec![Event::PointerMoved(b)]),
+        vec![Action::Seek { slot: 1, before: true }]
+    );
+    assert_eq!(
+        rig.press(b, PointerButton::Primary, false, Modifiers::NONE),
+        vec![],
+        "the drop repeats nothing"
+    );
 }
 
 #[test]
@@ -346,13 +427,25 @@ fn dropping_the_marker_before_a_wide_open_group_keeps_its_slot() {
         actions
     };
     frame(Vec::new());
-    let marker = solidcraft_ui_registry::rect_of("test:marker").expect("marker is drawn").center();
+    let marker = solidcraft_ui_registry::rect_of("test:marker")
+        .expect("marker is drawn")
+        .center();
     frame(vec![Event::PointerMoved(marker)]);
-    frame(vec![Event::PointerButton { pos: marker, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }]);
+    frame(vec![Event::PointerButton {
+        pos: marker,
+        button: PointerButton::Primary,
+        pressed: true,
+        modifiers: Modifiers::NONE,
+    }]);
     frame(vec![Event::PointerMoved(marker + vec2(0.0, 10.0))]);
     frame(vec![Event::PointerMoved(marker)]);
     assert_eq!(
-        frame(vec![Event::PointerButton { pos: marker, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }]),
+        frame(vec![Event::PointerButton {
+            pos: marker,
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE
+        }]),
         vec![Action::Seek { slot: 1, before: false }]
     );
 }
@@ -365,12 +458,20 @@ fn the_marker_after_a_folded_group_stays_with_its_slot_past_empty_content() {
         rig.between = Some((2, between));
         rig.frame(Vec::new());
         let marker = rig.marker();
-        assert_eq!(rig.drag(marker, marker), vec![Action::Seek { slot: 2, before: false }], "{between:?}");
+        assert_eq!(
+            rig.drag(marker, marker),
+            vec![Action::Seek { slot: 2, before: false }],
+            "{between:?}"
+        );
         let original = solidcraft_ui_registry::handles("test:");
         for slot in 0..=3 {
             rig.bar.marker = slot;
             rig.frame(Vec::new());
-            assert_eq!(solidcraft_ui_registry::handles("test:"), original, "{between:?}, marker {slot}");
+            assert_eq!(
+                solidcraft_ui_registry::handles("test:"),
+                original,
+                "{between:?}, marker {slot}"
+            );
         }
     }
 }
@@ -420,12 +521,18 @@ fn moving_the_marker_keeps_nested_open_groups_trays_and_trailing_content_still()
     }
     let ctx = crate::test_support::context();
     let rect = Rect::from_min_size(pos2(0.0, 100.0), vec2(700.0, 40.0));
-    let mut groups = Groups { rects: Vec::new(), trailing: 0.0 };
+    let mut groups = Groups {
+        rects: Vec::new(),
+        trailing: 0.0,
+    };
     let mut baseline = None;
     for marker in [4, 0, 1, 2, 3, 4] {
         let output = crate::test_support::raw_frame(
             &ctx,
-            RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 300.0))), ..Default::default() },
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 300.0))),
+                ..Default::default()
+            },
             |ui| {
                 strip(ui, &bar(4, marker), rect, rect, "nested", &mut groups);
             },
@@ -447,9 +554,19 @@ fn a_double_click_returns_edit_after_the_select_and_a_right_click_its_menu() {
     let mut actions = rig.click(c);
     actions.extend(rig.press(c, PointerButton::Primary, true, Modifiers::NONE));
     actions.extend(rig.press(c, PointerButton::Primary, false, Modifiers::NONE));
-    let select = Action::Select { step: 3, modifiers: Modifiers::NONE };
-    assert_eq!(actions, vec![select.clone(), select, Action::Edit(3)], "the second click selects again, then edits");
-    assert_eq!(rig.click_with(c, PointerButton::Secondary, Modifiers::NONE), vec![Action::Menu { step: 3, at: c }]);
+    let select = Action::Select {
+        step: 3,
+        modifiers: Modifiers::NONE,
+    };
+    assert_eq!(
+        actions,
+        vec![select.clone(), select, Action::Edit(3)],
+        "the second click selects again, then edits"
+    );
+    assert_eq!(
+        rig.click_with(c, PointerButton::Secondary, Modifiers::NONE),
+        vec![Action::Menu { step: 3, at: c }]
+    );
 }
 
 #[test]
@@ -458,13 +575,45 @@ fn a_dragged_step_returns_reorder_with_the_slot_and_side_of_the_marker() {
     let (a, c) = (rig.at("test:A"), rig.at("test:C"));
     // A..B, the marker, C; the end is one chip past C.
     let end = c + vec2(32.0 - 14.0 + 2.0, 0.0);
-    assert_eq!(rig.drag(a, end), vec![Action::Reorder { step: 1, slot: 3, before: false }], "after C, past the marker");
-    assert_eq!(rig.drag(c, a - vec2(12.0, 0.0)), vec![Action::Reorder { step: 3, slot: 0, before: true }], "before A");
+    assert_eq!(
+        rig.drag(a, end),
+        vec![Action::Reorder {
+            step: 1,
+            slot: 3,
+            before: false
+        }],
+        "after C, past the marker"
+    );
+    assert_eq!(
+        rig.drag(c, a - vec2(12.0, 0.0)),
+        vec![Action::Reorder {
+            step: 3,
+            slot: 0,
+            before: true
+        }],
+        "before A"
+    );
     let marker = rig.marker();
     let left = marker - vec2(5.0, 0.0);
     let right = marker + vec2(5.0, 0.0);
-    assert_eq!(rig.drag(a, left), vec![Action::Reorder { step: 1, slot: 2, before: true }], "the marker's slot, before it");
-    assert_eq!(rig.drag(a, right), vec![Action::Reorder { step: 1, slot: 2, before: false }], "the marker's slot, after it");
+    assert_eq!(
+        rig.drag(a, left),
+        vec![Action::Reorder {
+            step: 1,
+            slot: 2,
+            before: true
+        }],
+        "the marker's slot, before it"
+    );
+    assert_eq!(
+        rig.drag(a, right),
+        vec![Action::Reorder {
+            step: 1,
+            slot: 2,
+            before: false
+        }],
+        "the marker's slot, after it"
+    );
 }
 
 #[test]
@@ -475,29 +624,60 @@ fn without_reorder_a_dragged_step_returns_nothing_and_a_click_still_selects() {
     let end = c + vec2(32.0 - 14.0 + 2.0, 0.0);
     assert_eq!(rig.drag(a, end), Vec::new(), "no reorder");
     assert_eq!(rig.drag(c, a - vec2(12.0, 0.0)), Vec::new());
-    assert_eq!(rig.click(c), vec![Action::Select { step: 3, modifiers: Modifiers::NONE }]);
+    assert_eq!(
+        rig.click(c),
+        vec![Action::Select {
+            step: 3,
+            modifiers: Modifiers::NONE
+        }]
+    );
     // the marker still drags
-    assert_eq!(rig.drag(rig.marker(), a - vec2(12.0, 0.0)), vec![Action::Seek { slot: 0, before: true }]);
+    assert_eq!(
+        rig.drag(rig.marker(), a - vec2(12.0, 0.0)),
+        vec![Action::Seek { slot: 0, before: true }]
+    );
 }
 
 #[test]
 fn the_dragged_marker_returns_seek_and_a_drag_that_leaves_the_window_returns_nothing() {
     let rig = Rig::new(&["A", "B", "C"], 2);
     let (a, marker) = (rig.at("test:A"), rig.marker());
-    assert_eq!(rig.drag(marker, a - vec2(12.0, 0.0)), vec![Action::Seek { slot: 0, before: true }]);
+    assert_eq!(
+        rig.drag(marker, a - vec2(12.0, 0.0)),
+        vec![Action::Seek { slot: 0, before: true }]
+    );
     let marker = rig.marker();
-    assert_eq!(rig.drag(marker, marker), vec![Action::Seek { slot: 2, before: false }], "dropped where it is");
+    assert_eq!(
+        rig.drag(marker, marker),
+        vec![Action::Seek { slot: 2, before: false }],
+        "dropped where it is"
+    );
     // Released as the pointer leaves the window: the drag ends with no drop.
     let marker = rig.marker();
     rig.frame(vec![Event::PointerMoved(marker)]);
     rig.press(marker, PointerButton::Primary, true, Modifiers::NONE);
     rig.frame(vec![Event::PointerMoved(a)]);
     let gone = rig.frame_with(
-        vec![Event::PointerButton { pos: a, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }, Event::PointerGone],
+        vec![
+            Event::PointerButton {
+                pos: a,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            },
+            Event::PointerGone,
+        ],
         Modifiers::NONE,
     );
     assert_eq!(gone, Vec::new());
-    assert_eq!(rig.click(rig.at("test:A")), vec![Action::Select { step: 1, modifiers: Modifiers::NONE }], "nothing is still dragged");
+    assert_eq!(
+        rig.click(rig.at("test:A")),
+        vec![Action::Select {
+            step: 1,
+            modifiers: Modifiers::NONE
+        }],
+        "nothing is still dragged"
+    );
 }
 
 #[test]
@@ -506,11 +686,32 @@ fn a_folded_chip_of_the_apps_own_takes_its_slots_and_the_marker_inside_it_goes_a
     rig.folded = Some((1, 3));
     rig.frame(Vec::new());
     let (a, folded, d) = (rig.at("test:A"), rig.at("test:folded"), rig.at("test:D"));
-    assert!(solidcraft_ui_registry::handle_at("test:B").is_none(), "folded steps have no chip");
+    assert!(
+        solidcraft_ui_registry::handle_at("test:B").is_none(),
+        "folded steps have no chip"
+    );
     let marker = rig.marker();
-    assert!(folded.x < marker.x && marker.x < d.x, "the marker inside a folded chip is drawn after it");
-    assert_eq!(rig.drag(a, folded), vec![Action::Reorder { step: 1, slot: 1, before: true }], "a drop on a folded chip lands before it");
-    assert_eq!(rig.drag(d, folded - vec2(20.0, 0.0)), vec![Action::Reorder { step: 4, slot: 1, before: true }]);
+    assert!(
+        folded.x < marker.x && marker.x < d.x,
+        "the marker inside a folded chip is drawn after it"
+    );
+    assert_eq!(
+        rig.drag(a, folded),
+        vec![Action::Reorder {
+            step: 1,
+            slot: 1,
+            before: true
+        }],
+        "a drop on a folded chip lands before it"
+    );
+    assert_eq!(
+        rig.drag(d, folded - vec2(20.0, 0.0)),
+        vec![Action::Reorder {
+            step: 4,
+            slot: 1,
+            before: true
+        }]
+    );
 }
 
 /// An open chip's first slot is a drop's place both before its tray and after the chip: left of
@@ -520,19 +721,58 @@ fn an_open_chips_first_slot_is_before_its_tray_or_after_the_chip() {
     // Marker places: slot 0 (before step A) at 0, slot 1 at 30 before a tray whose chip spans
     // 36..96 and holds step B (its slot shares the place before the tray), the end at 132.
     let (xs, end) = ([0.0, 30.0], 132.0);
-    let heads = [Head { slot: 1, chip: (36.0, 96.0), inside: 98.0 }];
-    assert_eq!(slot_at(&xs, &[], &heads, &[], end, 31.0), (1, 30.0), "just before the tray");
-    assert_eq!(slot_at(&xs, &[], &heads, &[], end, 40.0), (1, 98.0), "on the chip's left end: after it");
-    assert_eq!(slot_at(&xs, &[], &heads, &[], end, 97.0), (1, 98.0), "between the chip and its step");
+    let heads = [Head {
+        slot: 1,
+        chip: (36.0, 96.0),
+        inside: 98.0,
+    }];
+    assert_eq!(
+        slot_at(&xs, &[], &heads, &[], end, 31.0),
+        (1, 30.0),
+        "just before the tray"
+    );
+    assert_eq!(
+        slot_at(&xs, &[], &heads, &[], end, 40.0),
+        (1, 98.0),
+        "on the chip's left end: after it"
+    );
+    assert_eq!(
+        slot_at(&xs, &[], &heads, &[], end, 97.0),
+        (1, 98.0),
+        "between the chip and its step"
+    );
     assert_eq!(slot_at(&xs, &[], &heads, &[], end, 10.0), (0, 0.0), "before A");
-    assert_eq!(slot_at(&xs, &[], &[], &[], end, 70.0), (1, 30.0), "no open chip: before the tray");
+    assert_eq!(
+        slot_at(&xs, &[], &[], &[], end, 70.0),
+        (1, 30.0),
+        "no open chip: before the tray"
+    );
     // The chip's first slot opens another one: a tray from 100 whose chip spans 104..150, then B
     // (its slot still at 30). On the outer chip the bar goes right after it, before the inner
     // tray, not past it.
     let (xs, end) = ([0.0, 30.0], 184.0);
-    let heads = [Head { slot: 1, chip: (36.0, 96.0), inside: 98.0 }, Head { slot: 1, chip: (104.0, 150.0), inside: 152.0 }];
-    assert_eq!(slot_at(&xs, &[], &heads, &[], end, 60.0), (1, 98.0), "on the outer chip: before the inner tray");
-    assert_eq!(slot_at(&xs, &[], &heads, &[], end, 120.0), (1, 152.0), "on the inner chip: before B");
+    let heads = [
+        Head {
+            slot: 1,
+            chip: (36.0, 96.0),
+            inside: 98.0,
+        },
+        Head {
+            slot: 1,
+            chip: (104.0, 150.0),
+            inside: 152.0,
+        },
+    ];
+    assert_eq!(
+        slot_at(&xs, &[], &heads, &[], end, 60.0),
+        (1, 98.0),
+        "on the outer chip: before the inner tray"
+    );
+    assert_eq!(
+        slot_at(&xs, &[], &heads, &[], end, 120.0),
+        (1, 152.0),
+        "on the inner chip: before B"
+    );
 }
 
 /// An open chip's last slot is a drop's place both inside its tray, right of the last step it
@@ -544,23 +784,82 @@ fn an_open_chips_last_slot_is_inside_its_tray_or_after_it() {
     // Marker places: slot 0 (before step A) at 0, slot 1 (before step B, the tray's last) at 30,
     // slot 2 after the tray at 104 (its right edge at 100), the end at 140. B spans 32..96.
     let (xs, end) = ([0.0, 30.0, 104.0], 140.0);
-    let tails = [Tail { slot: 2, inside: 98.0, right: 100.0 }];
-    assert_eq!(slot_at(&xs, &[], &[], &tails, end, 80.0), (2, 98.0), "on B's right half: inside, after it");
-    assert_eq!(slot_at(&xs, &[], &[], &tails, end, 100.0), (2, 98.0), "on the tray's edge: inside");
-    assert_eq!(slot_at(&xs, &[], &[], &tails, end, 102.0), (2, 104.0), "past the tray's edge: after the tray");
-    assert_eq!(slot_at(&xs, &[], &[], &tails, end, 50.0), (1, 30.0), "on B's left half: before B");
-    assert_eq!(slot_at(&xs, &[], &[], &[], end, 80.0), (2, 104.0), "no open chip: after B");
+    let tails = [Tail {
+        slot: 2,
+        inside: 98.0,
+        right: 100.0,
+    }];
+    assert_eq!(
+        slot_at(&xs, &[], &[], &tails, end, 80.0),
+        (2, 98.0),
+        "on B's right half: inside, after it"
+    );
+    assert_eq!(
+        slot_at(&xs, &[], &[], &tails, end, 100.0),
+        (2, 98.0),
+        "on the tray's edge: inside"
+    );
+    assert_eq!(
+        slot_at(&xs, &[], &[], &tails, end, 102.0),
+        (2, 104.0),
+        "past the tray's edge: after the tray"
+    );
+    assert_eq!(
+        slot_at(&xs, &[], &[], &tails, end, 50.0),
+        (1, 30.0),
+        "on B's left half: before B"
+    );
+    assert_eq!(
+        slot_at(&xs, &[], &[], &[], end, 80.0),
+        (2, 104.0),
+        "no open chip: after B"
+    );
     // Two trays end after B: the inner one's edge at 100, the outer one's at 104, slot 2 at 108.
     let (xs, end) = ([0.0, 30.0, 108.0], 140.0);
-    let tails = [Tail { slot: 2, inside: 98.0, right: 100.0 }, Tail { slot: 2, inside: 102.0, right: 104.0 }];
-    assert_eq!(slot_at(&xs, &[], &[], &tails, end, 99.0), (2, 98.0), "in the inner tray's edge");
-    assert_eq!(slot_at(&xs, &[], &[], &tails, end, 103.0), (2, 102.0), "between the edges: inside the outer tray");
-    assert_eq!(slot_at(&xs, &[], &[], &tails, end, 107.0), (2, 108.0), "past both: after them");
+    let tails = [
+        Tail {
+            slot: 2,
+            inside: 98.0,
+            right: 100.0,
+        },
+        Tail {
+            slot: 2,
+            inside: 102.0,
+            right: 104.0,
+        },
+    ];
+    assert_eq!(
+        slot_at(&xs, &[], &[], &tails, end, 99.0),
+        (2, 98.0),
+        "in the inner tray's edge"
+    );
+    assert_eq!(
+        slot_at(&xs, &[], &[], &tails, end, 103.0),
+        (2, 102.0),
+        "between the edges: inside the outer tray"
+    );
+    assert_eq!(
+        slot_at(&xs, &[], &[], &tails, end, 107.0),
+        (2, 108.0),
+        "past both: after them"
+    );
     // The marker at slot 2 (after the tray, 102..114): a drop inside the tray keeps the bar there.
     let marker = Rect::from_min_max(pos2(102.0, 5.0), pos2(114.0, 35.0));
-    let tails = [Tail { slot: 2, inside: 98.0, right: 100.0 }];
-    assert_eq!(bar_x(2, 98.0, 80.0, Some(marker), &[], &tails), 98.0, "inside the tray, before the marker");
-    assert_eq!(bar_x(2, 104.0, 110.0, Some(marker), &[], &tails), 116.0, "after the tray: beside the marker");
+    let tails = [Tail {
+        slot: 2,
+        inside: 98.0,
+        right: 100.0,
+    }];
+    assert_eq!(
+        bar_x(2, 98.0, 80.0, Some(marker), &[], &tails),
+        98.0,
+        "inside the tray, before the marker"
+    );
+    assert_eq!(
+        bar_x(2, 104.0, 110.0, Some(marker), &[], &tails),
+        116.0,
+        "after the tray: beside the marker"
+    );
 }
 
 /// The drop bar at the marker's slot goes beside the marker, unless the drop is on or past an
@@ -569,11 +868,31 @@ fn an_open_chips_last_slot_is_inside_its_tray_or_after_it() {
 fn the_drop_bar_at_the_marker_before_an_open_chip_shows_a_drop_on_the_chip_inside_it() {
     // The marker at slot 1 spans 24..36 (centred at 30, before the tray), the chip spans 36..96.
     let marker = Rect::from_min_max(pos2(24.0, 5.0), pos2(36.0, 35.0));
-    let heads = [Head { slot: 1, chip: (36.0, 96.0), inside: 98.0 }];
-    assert_eq!(bar_x(1, 98.0, 60.0, Some(marker), &heads, &[]), 98.0, "on the chip: inside, after it");
-    assert_eq!(bar_x(1, 98.0, 97.0, Some(marker), &heads, &[]), 98.0, "past the chip: inside");
-    assert_eq!(bar_x(1, 30.0, 31.0, Some(marker), &heads, &[]), 38.0, "right of the marker's centre: after it");
-    assert_eq!(bar_x(1, 30.0, 26.0, Some(marker), &heads, &[]), 22.0, "left of the marker's centre: before it");
+    let heads = [Head {
+        slot: 1,
+        chip: (36.0, 96.0),
+        inside: 98.0,
+    }];
+    assert_eq!(
+        bar_x(1, 98.0, 60.0, Some(marker), &heads, &[]),
+        98.0,
+        "on the chip: inside, after it"
+    );
+    assert_eq!(
+        bar_x(1, 98.0, 97.0, Some(marker), &heads, &[]),
+        98.0,
+        "past the chip: inside"
+    );
+    assert_eq!(
+        bar_x(1, 30.0, 31.0, Some(marker), &heads, &[]),
+        38.0,
+        "right of the marker's centre: after it"
+    );
+    assert_eq!(
+        bar_x(1, 30.0, 26.0, Some(marker), &heads, &[]),
+        22.0,
+        "left of the marker's centre: before it"
+    );
     assert_eq!(bar_x(1, 98.0, 60.0, None, &heads, &[]), 98.0, "the marker elsewhere");
 }
 
@@ -584,7 +903,14 @@ fn dropping_on_a_folded_chip_at_the_start_lands_before_the_group() {
     rig.frame(Vec::new());
     let (folded, c) = (rig.at("test:folded"), rig.at("test:C"));
     for dx in [0.0, -19.0, 19.0] {
-        assert_eq!(rig.drag(c, folded + vec2(dx, 0.0)), vec![Action::Reorder { step: 3, slot: 0, before: true }]);
+        assert_eq!(
+            rig.drag(c, folded + vec2(dx, 0.0)),
+            vec![Action::Reorder {
+                step: 3,
+                slot: 0,
+                before: true
+            }]
+        );
     }
 }
 
@@ -593,8 +919,14 @@ fn an_empty_bar_has_the_marker_at_its_start_and_returns_only_its_drop() {
     let rig = Rig::new(&[], 0);
     assert_eq!(rig.frame(Vec::new()), Vec::new());
     let marker = rig.marker();
-    assert!((marker.x - rig.rect.left() - Tokens::get().space_12 / 2.0).abs() <= 1.0, "the empty strip starts at its marker");
-    assert_eq!(rig.drag(marker, marker + vec2(80.0, 0.0)), vec![Action::Seek { slot: 0, before: false }]);
+    assert!(
+        (marker.x - rig.rect.left() - Tokens::get().space_12 / 2.0).abs() <= 1.0,
+        "the empty strip starts at its marker"
+    );
+    assert_eq!(
+        rig.drag(marker, marker + vec2(80.0, 0.0)),
+        vec![Action::Seek { slot: 0, before: false }]
+    );
 }
 
 #[test]
@@ -602,9 +934,25 @@ fn a_step_after_the_marker_dropped_at_the_marker_returns_the_side_it_is_dropped_
     let rig = Rig::new(&["A", "B", "C"], 2);
     let c = rig.at("test:C");
     let marker = rig.marker();
-    assert_eq!(rig.drag(c, marker - vec2(5.0, 0.0)), vec![Action::Reorder { step: 3, slot: 2, before: true }], "before it: built");
+    assert_eq!(
+        rig.drag(c, marker - vec2(5.0, 0.0)),
+        vec![Action::Reorder {
+            step: 3,
+            slot: 2,
+            before: true
+        }],
+        "before it: built"
+    );
     let marker = rig.marker();
-    assert_eq!(rig.drag(rig.at("test:C"), marker + vec2(5.0, 0.0)), vec![Action::Reorder { step: 3, slot: 2, before: false }], "after it");
+    assert_eq!(
+        rig.drag(rig.at("test:C"), marker + vec2(5.0, 0.0)),
+        vec![Action::Reorder {
+            step: 3,
+            slot: 2,
+            before: false
+        }],
+        "after it"
+    );
 }
 
 /// Every filled rect and circle a frame painted.
@@ -624,11 +972,26 @@ fn painted(output: &egui::FullOutput) -> (Vec<egui::epaint::RectShape>, Vec<egui
 fn a_steps_state_reaches_its_chip_and_the_floating_card_dots_the_last_done_step() {
     let t = Tokens::get();
     let mut rig = Rig::new(&["A", "B", "C", "D"], 4);
-    let done = StepState { last_done: true, ..StepState::default() };
+    let done = StepState {
+        last_done: true,
+        ..StepState::default()
+    };
     rig.marks = vec![
         (StepState::default(), false),
-        (StepState { highlighted: true, ..StepState::default() }, false),
-        (StepState { rolled_back: true, ..StepState::default() }, false),
+        (
+            StepState {
+                highlighted: true,
+                ..StepState::default()
+            },
+            false,
+        ),
+        (
+            StepState {
+                rolled_back: true,
+                ..StepState::default()
+            },
+            false,
+        ),
         (done, true),
     ];
     rig.frame(Vec::new());
@@ -637,20 +1000,40 @@ fn a_steps_state_reaches_its_chip_and_the_floating_card_dots_the_last_done_step(
     let chip = |label: &str| {
         let centre = rig.at(&format!("test:{label}"));
         let rect = Rect::from_center_size(centre, vec2(28.0, 28.0));
-        rects.iter().find(|r| r.rect == rect).cloned().unwrap_or_else(|| panic!("{label}'s chip is painted"))
+        rects
+            .iter()
+            .find(|r| r.rect == rect)
+            .cloned()
+            .unwrap_or_else(|| panic!("{label}'s chip is painted"))
     };
     let (plain, lit, rolled, failed) = (chip("A"), chip("B"), chip("C"), chip("D"));
     assert_eq!(plain.fill, t.timeline_item);
-    assert_eq!((lit.fill, lit.stroke.color), (t.hover, rig.bar.accent.color), "highlighted: lit as though hovered");
+    assert_eq!(
+        (lit.fill, lit.stroke.color),
+        (t.hover, rig.bar.accent.color),
+        "highlighted: lit as though hovered"
+    );
     assert!(rolled.fill.a() < plain.fill.a(), "rolled back: faded");
-    assert_eq!((failed.fill, failed.stroke.color), (t.form_error_fill, t.form_error), "an error marks the chip");
+    assert_eq!(
+        (failed.fill, failed.stroke.color),
+        (t.form_error_fill, t.form_error),
+        "an error marks the chip"
+    );
     let dot = |rig: &Rig| {
         let d = rig.at("test:D");
         let at = pos2(d.x, d.y + 14.0 + t.space_3);
         let (_, output) = rig.output(Vec::new(), Modifiers::NONE);
-        painted(&output).1.iter().any(|c| c.center == at && c.fill == rig.bar.accent.color)
+        painted(&output)
+            .1
+            .iter()
+            .any(|c| c.center == at && c.fill == rig.bar.accent.color)
     };
-    assert!(!circles.iter().any(|c| c.fill == rig.bar.accent.color && c.radius == t.space_2), "a docked bar draws no dot");
+    assert!(
+        !circles
+            .iter()
+            .any(|c| c.fill == rig.bar.accent.color && c.radius == t.space_2),
+        "a docked bar draws no dot"
+    );
     assert!(!dot(&rig));
     rig.bar.floating = true;
     rig.frame(Vec::new());
@@ -680,17 +1063,34 @@ fn steps_that_bring_their_handles_publish_those_names_shared_at_the_same_points(
     let mut rig = Rig::new(&many(40), 20);
     let built = solidcraft_ui_registry::handles("test:");
     assert_eq!(built.len(), 40, "every step publishes its handle");
-    assert!(built.iter().any(|(_, at)| at.x > rig.rect.right()), "steps out of view among them");
+    assert!(
+        built.iter().any(|(_, at)| at.x > rig.rect.right()),
+        "steps out of view among them"
+    );
     // A spelling the bar never builds itself, so only the names brought can publish it.
-    rig.ready = rig.labels.iter().map(|label| Arc::from(format!("ready:{label}"))).collect();
+    rig.ready = rig
+        .labels
+        .iter()
+        .map(|label| Arc::from(format!("ready:{label}")))
+        .collect();
     let before: Vec<usize> = rig.ready.iter().map(Arc::strong_count).collect();
     rig.frame(Vec::new());
     let ready = solidcraft_ui_registry::handles("ready:");
-    let expected: Vec<(String, Pos2)> = built.iter().map(|(name, at)| (name.replacen("test:", "ready:", 1), *at)).collect();
-    assert_eq!(ready, expected, "the names brought, in the same order and at the same points");
+    let expected: Vec<(String, Pos2)> = built
+        .iter()
+        .map(|(name, at)| (name.replacen("test:", "ready:", 1), *at))
+        .collect();
+    assert_eq!(
+        ready, expected,
+        "the names brought, in the same order and at the same points"
+    );
     assert!(solidcraft_ui_registry::handles("test:").is_empty(), "no name is built");
     let after: Vec<usize> = rig.ready.iter().map(Arc::strong_count).collect();
-    assert_eq!(after, before.iter().map(|n| n + 1).collect::<Vec<_>>(), "the registry holds the names brought, not copies");
+    assert_eq!(
+        after,
+        before.iter().map(|n| n + 1).collect::<Vec<_>>(),
+        "the registry holds the names brought, not copies"
+    );
     rig.ready = Vec::new();
     rig.frame(Vec::new());
     assert_eq!(solidcraft_ui_registry::handles("test:"), built, "built again as before");
@@ -728,10 +1128,21 @@ fn a_step_out_of_view_keeps_its_handle_but_is_neither_painted_nor_hovered() {
         .labels
         .iter()
         .copied()
-        .filter(|label| rig.rect.intersects(Rect::from_center_size(rig.at(&format!("test:{label}")), vec2(28.0, 28.0))))
+        .filter(|label| {
+            rig.rect.intersects(Rect::from_center_size(
+                rig.at(&format!("test:{label}")),
+                vec2(28.0, 28.0),
+            ))
+        })
         .collect();
-    assert_eq!(drawn, visible, "every chip intersecting the viewport is painted, regardless of slot spacing");
-    assert!(!drawn.contains(&"S30") && !drawn.contains(&"S39"), "those out of view are not: {drawn:?}");
+    assert_eq!(
+        drawn, visible,
+        "every chip intersecting the viewport is painted, regardless of slot spacing"
+    );
+    assert!(
+        !drawn.contains(&"S30") && !drawn.contains(&"S39"),
+        "those out of view are not: {drawn:?}"
+    );
     assert_eq!(rig.hovered.get(), None, "nor hovered");
     assert_eq!(rig.at("test:S39"), s39, "it still keeps its place");
 }
@@ -745,10 +1156,18 @@ fn quiet_reads(rig: &Rig) -> usize {
 
 #[test]
 fn steps_out_of_view_read_the_focus_and_popups_once_per_run() {
-    assert_eq!(quiet_reads(&Rig::new(&["A", "B", "C"], 2)), 0, "every step in view: no read");
+    assert_eq!(
+        quiet_reads(&Rig::new(&["A", "B", "C"], 2)),
+        0,
+        "every step in view: no read"
+    );
     let rig = Rig::new(&many(60), 60);
     assert!(rig.at("test:S0").x > rig.rect.left() && rig.at("test:S59").x > rig.rect.right());
-    assert_eq!(quiet_reads(&rig), 1, "one run out of view after those in view: one read");
+    assert_eq!(
+        quiet_reads(&rig),
+        1,
+        "one run out of view after those in view: one read"
+    );
     // Scrolled so steps in view sit between a run out of view on each side.
     let over = rig.at("test:S5");
     for _ in 0..20 {
@@ -768,8 +1187,15 @@ fn steps_out_of_view_read_the_focus_and_popups_once_per_run() {
         rig.frame(Vec::new());
     }
     let (first, last) = (rig.at("test:S0"), rig.at("test:S59"));
-    assert!(first.x < rig.rect.left() - 20.0 && last.x > rig.rect.right() + 20.0, "out of view on both sides: {first:?} {last:?}");
-    assert_eq!(quiet_reads(&rig), 2, "a run out of view on each side of those in view: two reads");
+    assert!(
+        first.x < rig.rect.left() - 20.0 && last.x > rig.rect.right() + 20.0,
+        "out of view on both sides: {first:?} {last:?}"
+    );
+    assert_eq!(
+        quiet_reads(&rig),
+        2,
+        "a run out of view on each side of those in view: two reads"
+    );
 }
 
 /// A chip of the app's own, something inline or a use of the strip's ui between two runs of
@@ -804,8 +1230,14 @@ fn a_focused_or_dragged_step_out_of_view_stays_alive_and_an_open_popup_keeps_eve
     let s31 = scope.with(("feat", 32u64));
     rig.ctx.memory_mut(|m| m.request_focus(s31));
     let focused = alive(&rig);
-    assert!(focused.contains(&"S31") && !focused.contains(&"S30") && !focused.contains(&"S32"), "{focused:?}");
-    assert!(rig.ctx.memory(|m| m.has_focus(s31)), "it keeps the focus while it is out of view");
+    assert!(
+        focused.contains(&"S31") && !focused.contains(&"S30") && !focused.contains(&"S32"),
+        "{focused:?}"
+    );
+    assert!(
+        rig.ctx.memory(|m| m.has_focus(s31)),
+        "it keeps the focus while it is out of view"
+    );
     rig.ctx.memory_mut(|m| m.surrender_focus(s31));
     assert_eq!(alive(&rig), plain, "the focus gone, it is left out again");
     // S35 (id 36) is being dragged.
@@ -824,7 +1256,9 @@ fn a_focused_or_dragged_step_out_of_view_stays_alive_and_an_open_popup_keeps_eve
 /// inside its clip: the marker is part of the scroll range, not cut off past it.
 #[test]
 fn scrolled_to_its_end_the_strip_shows_the_marker_after_the_last_step() {
-    let labels: Vec<&'static str> = (0..40).map(|i| &*Box::leak(format!("Step {i}").into_boxed_str())).collect();
+    let labels: Vec<&'static str> = (0..40)
+        .map(|i| &*Box::leak(format!("Step {i}").into_boxed_str()))
+        .collect();
     let mut rig = Rig::new(&labels, labels.len());
     rig.rect = Rect::from_min_size(pos2(0.0, 100.0), vec2(300.0, 40.0));
     rig.frame(Vec::new());
@@ -843,12 +1277,24 @@ fn scrolled_to_its_end_the_strip_shows_the_marker_after_the_last_step() {
     rig.frame(Vec::new());
     let marker = solidcraft_ui_registry::rect_of("test:marker").expect("the marker is drawn");
     let last = rig.at("test:Step 39");
-    assert!(rig.rect.contains(last), "scrolled to the end: the last step {last:?} shows in {:?}", rig.rect);
-    assert!(marker.left() >= rig.rect.left() && marker.right() <= rig.rect.right(), "the marker {marker:?} lies inside the strip {:?}", rig.rect);
+    assert!(
+        rig.rect.contains(last),
+        "scrolled to the end: the last step {last:?} shows in {:?}",
+        rig.rect
+    );
+    assert!(
+        marker.left() >= rig.rect.left() && marker.right() <= rig.rect.right(),
+        "the marker {marker:?} lies inside the strip {:?}",
+        rig.rect
+    );
     for slot in [0, 20, 39, 40] {
         rig.bar.marker = slot;
         rig.frame(Vec::new());
-        assert_eq!(rig.at("test:Step 39"), last, "moving the marker must not clamp the horizontal scroll position");
+        assert_eq!(
+            rig.at("test:Step 39"),
+            last,
+            "moving the marker must not clamp the horizontal scroll position"
+        );
     }
 }
 
@@ -857,7 +1303,11 @@ fn an_unrelated_shared_menu_keeps_offscreen_history_virtualized() {
     let rig = Rig::new(&many(2000), 2000);
     let (_, before) = rig.output(Vec::new(), Modifiers::NONE);
     let mut menu = rig.ctx.run_ui(
-        RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 300.0))), focused: true, ..Default::default() },
+        RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 300.0))),
+            focused: true,
+            ..Default::default()
+        },
         |ui| {
             crate::Menu::popup(
                 ui.ctx(),

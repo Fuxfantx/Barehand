@@ -6,7 +6,10 @@ pub struct CardSurface(pub Tokens);
 
 impl CardSurface {
     pub fn frame(&self) -> Frame {
-        Frame::NONE.corner_radius(self.0.radius_lg).fill(self.0.card_fill).stroke(self.0.container_border(self.0.dialog_border))
+        Frame::NONE
+            .corner_radius(self.0.radius_lg)
+            .fill(self.0.card_fill)
+            .stroke(self.0.container_border(self.0.dialog_border))
     }
 
     pub fn band_fill(&self) -> egui::Color32 {
@@ -14,7 +17,16 @@ impl CardSurface {
     }
 
     pub fn band(&self, rect: Rect, header: bool) -> Shape {
-        let radius = if header { CornerRadius { nw: self.0.radius_lg, ne: self.0.radius_lg, sw: 0, se: 0 } } else { CornerRadius::ZERO };
+        let radius = if header {
+            CornerRadius {
+                nw: self.0.radius_lg,
+                ne: self.0.radius_lg,
+                sw: 0,
+                se: 0,
+            }
+        } else {
+            CornerRadius::ZERO
+        };
         Shape::rect_filled(rect, radius, self.band_fill())
     }
 
@@ -29,8 +41,17 @@ impl CardSurface {
         if !selection.is_positive() || y <= selection.top() || y >= selection.bottom() {
             return line(row.left(), row.right());
         }
-        let sides = [(row.left(), selection.left().min(row.right())), (selection.right().max(row.left()), row.right())];
-        Shape::Vec(sides.into_iter().filter(|(left, right)| left < right).map(|(left, right)| line(left, right)).collect())
+        let sides = [
+            (row.left(), selection.left().min(row.right())),
+            (selection.right().max(row.left()), row.right()),
+        ];
+        Shape::Vec(
+            sides
+                .into_iter()
+                .filter(|(left, right)| left < right)
+                .map(|(left, right)| line(left, right))
+                .collect(),
+        )
     }
 
     pub fn selection_fill(&self) -> egui::Color32 {
@@ -39,7 +60,15 @@ impl CardSurface {
 
     pub fn selection(&self, rect: Rect, hovered: bool) -> Shape {
         let fill = self.selection_fill();
-        Shape::rect_filled(rect, self.0.radius_md, if hovered { fill.lerp_to_gamma(self.0.form_primary, 0.08) } else { fill })
+        Shape::rect_filled(
+            rect,
+            self.0.radius_md,
+            if hovered {
+                fill.lerp_to_gamma(self.0.form_primary, 0.08)
+            } else {
+                fill
+            },
+        )
     }
 
     pub fn cell_selection(&self, rect: Rect) -> Shape {

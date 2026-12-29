@@ -45,11 +45,29 @@ fn a_growing_form_widens_past_the_cap_and_publishes_the_card_extra() {
         label = registry::rect_of(&format!("dialog:label:{long}"));
     }
     let label = label.unwrap();
-    let measured = ctx.fonts_mut(|f| f.layout_no_wrap(long.to_owned(), egui::FontId::proportional(t.font_label), t.dialog_label)).size().x;
-    assert!(label.width() > t.form_label_width * 1.6, "past the ordinary cap: {label:?}");
-    assert!(label.width() >= measured, "the label fits its column: {label:?} vs {measured}");
+    let measured = ctx
+        .fonts_mut(|f| {
+            f.layout_no_wrap(
+                long.to_owned(),
+                egui::FontId::proportional(t.font_label),
+                t.dialog_label,
+            )
+        })
+        .size()
+        .x;
+    assert!(
+        label.width() > t.form_label_width * 1.6,
+        "past the ordinary cap: {label:?}"
+    );
+    assert!(
+        label.width() >= measured,
+        "the label fits its column: {label:?} vs {measured}"
+    );
     let extra = ctx.data(|d| d.get_temp::<f32>(key)).unwrap();
-    assert!((extra - (label.width() - t.form_label_width * 1.6)).abs() < 0.01, "the card grows only past the cap: {extra}");
+    assert!(
+        (extra - (label.width() - t.form_label_width * 1.6)).abs() < 0.01,
+        "the card grows only past the cap: {extra}"
+    );
 }
 
 #[test]
@@ -82,7 +100,10 @@ fn file_grid_has_only_between_row_gaps_and_recovery_actions_fit_narrow_widths() 
         });
         assert!((rects[1].top() - rects[0].bottom() - solidcraft_theme::Tokens::get().file_grid_gap).abs() < 0.1);
         assert!(
-            (ui.cursor().top() - before - 2.0 * solidcraft_theme::Tokens::get().file_tile_height - solidcraft_theme::Tokens::get().file_grid_gap)
+            (ui.cursor().top()
+                - before
+                - 2.0 * solidcraft_theme::Tokens::get().file_tile_height
+                - solidcraft_theme::Tokens::get().file_grid_gap)
                 .abs()
                 < 0.1
         );
@@ -113,13 +134,20 @@ fn file_grid_cells_use_vertical_layout_even_inside_a_horizontal_parent() {
         ui.set_width(680.0);
         let mut rects = Vec::new();
         FileView::grid(ui, "aligned", 240.0, 2, |ui, index, width| {
-            rects.push(FileView::action_tile(ui, &format!("tile-{index}"), width, "new", "New", "Millimetres", true).rect);
+            rects.push(
+                FileView::action_tile(ui, &format!("tile-{index}"), width, "new", "New", "Millimetres", true).rect,
+            );
         });
         assert!((rects[0].top() - rects[1].top()).abs() < 0.1);
         let (_, discard) = FileView::recovery_banner(
             ui,
             "summary",
-            crate::file_view::RecoveryMessage { title: "2 designs recovered", before_filename: "", filename: "", after_filename: "" },
+            crate::file_view::RecoveryMessage {
+                title: "2 designs recovered",
+                before_filename: "",
+                filename: "",
+                after_filename: "",
+            },
             "Review",
             None,
         );
@@ -155,7 +183,10 @@ fn sample_grid_stretches_each_row_without_clipping_long_descriptions() {
         .expect("the entire description is painted");
     let text_rect = egui::Rect::from_min_size(long.1.pos, long.1.galley.size());
     assert!(cards[1].rect.contains_rect(text_rect));
-    assert!(long.0.contains_rect(text_rect), "the complete description must fit its clip");
+    assert!(
+        long.0.contains_rect(text_rect),
+        "the complete description must fit its clip"
+    );
 }
 
 #[test]
@@ -163,8 +194,16 @@ fn a_tile_taller_than_its_text_area_keeps_the_title_at_the_top() {
     // #7483: centring a title and a two-row caption taller than the tile put the title's top
     // above the tile, where it was clipped.
     let area = egui::Rect::from_min_max(egui::pos2(0.0, 16.0), egui::pos2(100.0, 68.0));
-    assert_eq!(crate::file_view::text_top(area, 40.0), 22.0, "a group that fits is centred");
-    assert_eq!(crate::file_view::text_top(area, 60.0), 16.0, "a taller group starts at the top");
+    assert_eq!(
+        crate::file_view::text_top(area, 40.0),
+        22.0,
+        "a group that fits is centred"
+    );
+    assert_eq!(
+        crate::file_view::text_top(area, 60.0),
+        16.0,
+        "a taller group starts at the top"
+    );
 }
 
 #[test]

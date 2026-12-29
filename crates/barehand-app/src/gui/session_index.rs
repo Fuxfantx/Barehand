@@ -95,6 +95,7 @@ pub(super) fn update_session_index(sessions: &mut Vec<SessionMeta>, meta: Sessio
 #[derive(Default)]
 pub(super) struct DerivedMeta {
     pub updated: Option<f64>,
+    pub asked: Option<f64>,
     pub title: Option<(String, String)>,
 }
 
@@ -106,10 +107,16 @@ pub(super) fn save_derived(store: &SessionStore, edits: HashMap<String, DerivedM
                 .title
                 .as_ref()
                 .is_some_and(|(expected, title)| super::titles::apply(meta, expected, title));
+            if let Some(asked) = edit.asked
+                && meta.asked.is_none_or(|previous| previous < asked)
+            {
+                meta.asked = Some(asked);
+                changed = true;
+            }
             if let Some(updated) = edit.updated
                 && updated > meta.updated
             {
-                meta.updated = updated;
+                meta.touch(updated);
                 changed = true;
             }
             changed

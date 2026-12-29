@@ -45,13 +45,24 @@ impl PresentationState {
         self.modules.get(module)?.visible_rows.get(collection).cloned()
     }
 
-    pub(super) fn module(&mut self, id: &ModuleId, epoch: u64) -> (&mut ModuleState, &mut Option<(InstanceEpoch, NodeId)>) {
+    pub(super) fn module(
+        &mut self,
+        id: &ModuleId,
+        epoch: u64,
+    ) -> (&mut ModuleState, &mut Option<(InstanceEpoch, NodeId)>) {
         let state = self.modules.entry(id.clone()).or_default();
         if state.epoch != epoch {
-            if self.focus_request.as_ref().is_some_and(|(instance, _)| instance.module == id.as_str() && instance.instance != epoch) {
+            if self
+                .focus_request
+                .as_ref()
+                .is_some_and(|(instance, _)| instance.module == id.as_str() && instance.instance != epoch)
+            {
                 self.focus_request = None;
             }
-            *state = ModuleState { epoch, ..Default::default() };
+            *state = ModuleState {
+                epoch,
+                ..Default::default()
+            };
         }
         (state, &mut self.focus_request)
     }

@@ -112,17 +112,37 @@ impl MenuTable {
         let mut rows = vec![Row::System(System::About), Row::Separator];
         rows.extend(self.rows(&bar.app, &app));
         rows.extend([Row::Separator, Row::System(System::Services), Row::Separator]);
-        rows.extend([Row::System(System::Hide), Row::System(System::HideOthers), Row::System(System::ShowAll), Row::Separator]);
+        rows.extend([
+            Row::System(System::Hide),
+            Row::System(System::HideOthers),
+            Row::System(System::ShowAll),
+            Row::Separator,
+        ]);
         rows.extend(self.rows(std::slice::from_ref(&bar.quit), &app));
-        let mut menus = vec![Menu { id: APP, label: &bar.title, enabled: true, rows }];
+        let mut menus = vec![Menu {
+            id: APP,
+            label: &bar.title,
+            enabled: true,
+            rows,
+        }];
         for menu in &bar.menus {
             let within = [menu.id.clone()];
             let mut rows = self.rows(&menu.children, &within);
             if menu.id == WINDOW {
-                rows.extend([Row::Separator, Row::System(System::Minimize), Row::System(System::Zoom), Row::System(System::FullScreen)]);
+                rows.extend([
+                    Row::Separator,
+                    Row::System(System::Minimize),
+                    Row::System(System::Zoom),
+                    Row::System(System::FullScreen),
+                ]);
                 rows.extend([Row::Separator, Row::System(System::BringAllToFront)]);
             }
-            menus.push(Menu { id: &menu.id, label: &menu.label, enabled: menu.enabled, rows });
+            menus.push(Menu {
+                id: &menu.id,
+                label: &menu.label,
+                enabled: menu.enabled,
+                rows,
+            });
         }
         menus
     }
@@ -155,11 +175,19 @@ impl MenuTable {
                     self.submenus.push((item.id.clone(), within.to_vec()));
                     let mut inner = within.to_vec();
                     inner.push(item.id.clone());
-                    Row::Submenu { item, rows: self.rows(&item.children, &inner) }
+                    Row::Submenu {
+                        item,
+                        rows: self.rows(&item.children, &inner),
+                    }
                 } else {
                     self.next += 1;
                     let key = format!("menu-{}", self.next);
-                    self.entries.push(Entry { key: key.clone(), id: item.id.clone(), params: item.params.clone(), within: within.to_vec() });
+                    self.entries.push(Entry {
+                        key: key.clone(),
+                        id: item.id.clone(),
+                        params: item.params.clone(),
+                        within: within.to_vec(),
+                    });
                     Row::Entry { key, item }
                 }
             })
@@ -168,18 +196,26 @@ impl MenuTable {
 
     /// The id and parameters of the entry whose native item has `key`.
     pub fn find(&self, key: &str) -> Option<(&str, Option<&Value>)> {
-        self.entries.iter().find(|e| e.key == key).map(|e| (e.id.as_str(), e.params.as_ref()))
+        self.entries
+            .iter()
+            .find(|e| e.key == key)
+            .map(|e| (e.id.as_str(), e.params.as_ref()))
     }
 
     /// Every entry: (key, id, parameters).
     pub fn entries(&self) -> impl Iterator<Item = (&str, &str, Option<&Value>)> {
-        self.entries.iter().map(|e| (e.key.as_str(), e.id.as_str(), e.params.as_ref()))
+        self.entries
+            .iter()
+            .map(|e| (e.key.as_str(), e.id.as_str(), e.params.as_ref()))
     }
 
     /// The menus the submenu with id `id` sits in, outermost first; `None` for one the bar
     /// doesn't have.
     pub fn within(&self, id: &str) -> Option<&[String]> {
-        self.submenus.iter().find(|(sid, _)| sid == id).map(|(_, w)| w.as_slice())
+        self.submenus
+            .iter()
+            .find(|(sid, _)| sid == id)
+            .map(|(_, w)| w.as_slice())
     }
 }
 
@@ -190,7 +226,9 @@ pub use native::NativeMenu;
 mod native {
     use super::{MenuBar, MenuTable, Row, System, about_label, hide_label};
     use crate::Item;
-    use muda::{AboutMetadata, IsMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu, accelerator::Accelerator};
+    use muda::{
+        AboutMetadata, IsMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu, accelerator::Accelerator,
+    };
     use serde_json::Value;
     use std::sync::mpsc::{Receiver, sync_channel};
 
@@ -222,7 +260,13 @@ mod native {
             // Rows first: the bar is only installed, and taken down on drop, once it is whole.
             let mut table = MenuTable::default();
             let menus = table.layout(bar);
-            let mut rows = Rows { table, title: bar.title.clone(), version: bar.version.clone(), items: Vec::new(), submenus: Vec::new() };
+            let mut rows = Rows {
+                table,
+                title: bar.title.clone(),
+                version: bar.version.clone(),
+                items: Vec::new(),
+                submenus: Vec::new(),
+            };
             let menu = Menu::new();
             for m in menus {
                 let sub = Submenu::new(m.label, m.enabled);
@@ -242,7 +286,11 @@ mod native {
         /// The entries chosen since the last call: (id, parameters).
         pub fn events(&mut self) -> Vec<(String, Option<Value>)> {
             let events: Vec<_> = self.events.try_iter().take(64).collect();
-            events.iter().filter_map(|e| self.rows.table.find(e.id.as_ref())).map(|(id, params)| (id.to_string(), params.cloned())).collect()
+            events
+                .iter()
+                .filter_map(|e| self.rows.table.find(e.id.as_ref()))
+                .map(|(id, params)| (id.to_string(), params.cloned()))
+                .collect()
         }
 
         /// Turns every entry on or off: `enabled(id, parameters)`.
@@ -270,7 +318,9 @@ mod native {
             let laid = table.replace(id, children);
             // What the table forgot goes from the native rows too.
             self.rows.items.retain(|(k, _)| table.find(k).is_some());
-            self.rows.submenus.retain(|(sid, _)| sid == id || table.within(sid).is_some());
+            self.rows
+                .submenus
+                .retain(|(sid, _)| sid == id || table.within(sid).is_some());
             self.rows.table = table;
             let laid = laid?;
             while sub.remove_at(0).is_some() {}
@@ -284,7 +334,11 @@ mod native {
             match s {
                 System::About => PredefinedMenuItem::about(
                     Some(&about_label(title)),
-                    Some(AboutMetadata { name: Some(title.into()), version: Some(self.version.clone()), ..Default::default() }),
+                    Some(AboutMetadata {
+                        name: Some(title.into()),
+                        version: Some(self.version.clone()),
+                        ..Default::default()
+                    }),
                 ),
                 System::Services => PredefinedMenuItem::services(None),
                 System::Hide => PredefinedMenuItem::hide(Some(&hide_label(title))),
@@ -306,7 +360,10 @@ mod native {
                     Row::Entry { key, item } => {
                         let shortcut = match item.shortcut.trim() {
                             "" => None,
-                            s => Some(s.parse::<Accelerator>().map_err(|e| format!("menu entry `{}`: shortcut `{s}`: {e}", item.id))?),
+                            s => Some(
+                                s.parse::<Accelerator>()
+                                    .map_err(|e| format!("menu entry `{}`: shortcut `{s}`: {e}", item.id))?,
+                            ),
                         };
                         let native = MenuItem::with_id(key.as_str(), &item.label, item.enabled, shortcut);
                         self.items.push((key, native.clone()));
@@ -380,13 +437,21 @@ mod tests {
         MenuBar {
             title: "Craft".into(),
             version: "1.0".into(),
-            app: vec![entry("ui.prefs", "Settings…").with(json!({"open": "General"})).key("Cmd+,")],
+            app: vec![
+                entry("ui.prefs", "Settings…")
+                    .with(json!({"open": "General"}))
+                    .key("Cmd+,"),
+            ],
             quit: entry("app.quit", "Quit Craft").key("Cmd+Q"),
             menus: vec![
                 submenu(
                     "menu.file",
                     "File",
-                    vec![entry("file.new", "New").key("Cmd+N"), submenu("menu.file.recent", "Open Recent", recent), Item::sep()],
+                    vec![
+                        entry("file.new", "New").key("Cmd+N"),
+                        submenu("menu.file.recent", "Open Recent", recent),
+                        Item::sep(),
+                    ],
                 ),
                 submenu(WINDOW, "Window", vec![entry("ui.agent_chat", "Agent Chat")]).on_if(false),
             ],
@@ -396,7 +461,10 @@ mod tests {
     #[test]
     fn about_and_hide_name_the_app_from_the_catalog() {
         crate::test_support::install_catalog();
-        assert_eq!((about_label("Craft"), hide_label("Craft")), ("About Craft".to_string(), "Hide Craft".to_string()));
+        assert_eq!(
+            (about_label("Craft"), hide_label("Craft")),
+            ("About Craft".to_string(), "Hide Craft".to_string())
+        );
     }
 
     #[test]
@@ -405,10 +473,51 @@ mod tests {
         let mut table = MenuTable::default();
         let menus = table.layout(&bar);
         let titles: Vec<_> = menus.iter().map(|m| (m.id, m.label, m.enabled)).collect();
-        assert_eq!(titles, [(APP, "Craft", true), ("menu.file", "File", true), (WINDOW, "Window", false)], "a menu that is off stays off");
-        assert_eq!(shape(&menus[0].rows), ["About", "-", "ui.prefs", "-", "Services", "-", "Hide", "HideOthers", "ShowAll", "-", "app.quit"]);
-        assert_eq!(shape(&menus[1].rows), ["file.new", "[menu.file.recent: ui.file.open_recent - ui.file.clear_recent]", "-"]);
-        assert_eq!(shape(&menus[2].rows), ["ui.agent_chat", "-", "Minimize", "Zoom", "FullScreen", "-", "BringAllToFront"]);
+        assert_eq!(
+            titles,
+            [
+                (APP, "Craft", true),
+                ("menu.file", "File", true),
+                (WINDOW, "Window", false)
+            ],
+            "a menu that is off stays off"
+        );
+        assert_eq!(
+            shape(&menus[0].rows),
+            [
+                "About",
+                "-",
+                "ui.prefs",
+                "-",
+                "Services",
+                "-",
+                "Hide",
+                "HideOthers",
+                "ShowAll",
+                "-",
+                "app.quit"
+            ]
+        );
+        assert_eq!(
+            shape(&menus[1].rows),
+            [
+                "file.new",
+                "[menu.file.recent: ui.file.open_recent - ui.file.clear_recent]",
+                "-"
+            ]
+        );
+        assert_eq!(
+            shape(&menus[2].rows),
+            [
+                "ui.agent_chat",
+                "-",
+                "Minimize",
+                "Zoom",
+                "FullScreen",
+                "-",
+                "BringAllToFront"
+            ]
+        );
         // Menu ids are never entries.
         assert!(table.entries().all(|(_, id, _)| !id.starts_with("menu.")));
         assert_eq!(table.entries().count(), 6);
@@ -423,7 +532,10 @@ mod tests {
         keys(&menus[1].rows, &mut file);
         let file: Vec<String> = file.into_iter().map(str::to_string).collect();
         assert_eq!(table.find(&file[0]), Some(("file.new", None)));
-        assert_eq!(table.find(&file[1]), Some(("ui.file.open_recent", Some(&json!({"path": "/a.solidcraft"})))));
+        assert_eq!(
+            table.find(&file[1]),
+            Some(("ui.file.open_recent", Some(&json!({"path": "/a.solidcraft"}))))
+        );
         assert_eq!(table.find(&file[2]), Some(("ui.file.clear_recent", None)));
         assert_eq!(table.find("menu-999"), None);
         assert_eq!(table.within("menu.file.recent"), Some(&["menu.file".to_string()][..]));
@@ -433,13 +545,23 @@ mod tests {
         let mut new = vec![];
         keys(&rows, &mut new);
         assert_eq!(new.len(), 1);
-        assert_eq!(table.find(new[0]), Some(("ui.file.open_recent", Some(&json!({"path": "/b.solidcraft"})))));
-        assert_eq!((table.find(&file[1]), table.find(&file[2])), (None, None), "the old recent entries are gone");
+        assert_eq!(
+            table.find(new[0]),
+            Some(("ui.file.open_recent", Some(&json!({"path": "/b.solidcraft"}))))
+        );
+        assert_eq!(
+            (table.find(&file[1]), table.find(&file[2])),
+            (None, None),
+            "the old recent entries are gone"
+        );
         assert_eq!(table.find(&file[0]), Some(("file.new", None)), "the rest of File stays");
         assert_eq!(table.entries().count(), 5);
         assert!(table.replace("menu.nothing", &fresh).is_err());
         for menu in [APP, "menu.file", WINDOW] {
-            assert!(table.replace(menu, &fresh).is_err(), "{menu} is a menu of the bar, built once");
+            assert!(
+                table.replace(menu, &fresh).is_err(),
+                "{menu} is a menu of the bar, built once"
+            );
         }
         assert_eq!(table.entries().count(), 5, "a refused replace forgets nothing");
     }
@@ -447,12 +569,19 @@ mod tests {
     #[test]
     fn a_submenu_empty_at_build_time_stays_a_submenu_and_can_be_filled_later() {
         let mut bar = bar();
-        bar.menus[0].children.push(submenu("menu.file.empty", "Nothing yet", vec![submenu("menu.file.empty.inner", "Nor here", vec![])]));
+        bar.menus[0].children.push(submenu(
+            "menu.file.empty",
+            "Nothing yet",
+            vec![submenu("menu.file.empty.inner", "Nor here", vec![])],
+        ));
         let mut table = MenuTable::default();
         table.layout(&bar);
         for id in ["menu.file.empty", "menu.file.empty.inner"] {
             assert!(table.within(id).is_some(), "{id} is a submenu");
-            assert!(table.entries().all(|(_, entry, _)| entry != id), "{id} is never dispatched");
+            assert!(
+                table.entries().all(|(_, entry, _)| entry != id),
+                "{id} is never dispatched"
+            );
         }
         let before = table.entries().count();
 

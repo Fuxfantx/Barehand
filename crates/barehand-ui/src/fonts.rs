@@ -42,6 +42,9 @@ pub const EMOJI: &str = "emoji";
 
 const REGULAR_KEY: &str = "ui-regular";
 const SYMBOL_KEY: &str = "ui-symbol";
+/// System reading face, with unhinted CJK contours, distinct from pixel-fitted controls.
+pub const READING: &str = "reading";
+pub const READING_HEADING: &str = "reading-heading";
 const CJK_KEY: &str = "ui-cjk";
 const CJK_BOLD_KEY: &str = "ui-cjk-bold";
 const SEMIBOLD_KEY: &str = "ui-semibold";
@@ -99,8 +102,16 @@ fn read_blob(file: &str) -> Option<Blob> {
 /// Keep the font's own metrics; the host chooses line heights through TextFormat.
 fn insert(defs: &mut FontDefinitions, name: &str, file: &str) {
     if let Some(blob) = read_blob(file) {
-        defs.font_data
-            .insert(name.to_owned(), Arc::new(FontData::from_blob(blob, 0)));
+        let face = FontData::from_blob(blob, 0);
+        // YaHei's grid fitting can collapse entire rows of strokes at small and
+        // fractional log sizes (e.g. 地 at 14 px). Rasterize its original contours;
+        // keep the Latin/UI faces hinted and the existing advances and atlas cache.
+        if matches!(name, CJK_KEY | CJK_BOLD_KEY) {
+            let mut reading = face.clone(); // shares the same file mapping
+            reading.tweak.hinting = Some(false);
+            defs.font_data.insert(format!("reading-{name}"), Arc::new(reading));
+        }
+        defs.font_data.insert(name.to_owned(), Arc::new(face));
     }
 }
 
@@ -134,6 +145,8 @@ fn definitions() -> FontDefinitions {
         return defs;
     }
 
+    let cjk = "reading-ui-cjk";
+    let bold = "reading-ui-cjk-bold";
     let ordered = |names: &[&str]| -> Vec<String> {
         names
             .iter()
@@ -145,32 +158,56 @@ fn definitions() -> FontDefinitions {
         FontFamily::Proportional,
         ordered(&[REGULAR_KEY, SYMBOL_KEY, CJK_KEY, EMOJI_KEY]),
     );
+    defs.families
+        .insert(named(READING), ordered(&[REGULAR_KEY, SYMBOL_KEY, cjk, EMOJI_KEY]));
+    defs.families.insert(
+        named(READING_HEADING),
+        ordered(&[SEMIBOLD_KEY, SYMBOL_KEY, bold, cjk, EMOJI_KEY]),
+    );
     for family in [FontFamily::Monospace, named(MONO), named(INLINE_MONO)] {
-        defs.families.insert(family, ordered(&[MONO_KEY, CJK_KEY, REGULAR_KEY, SYMBOL_KEY]));
+        defs.families
+            .insert(family, ordered(&[MONO_KEY, cjk, REGULAR_KEY, SYMBOL_KEY]));
     }
     for family in [named(MONO_BOLD), named(INLINE_MONO_BOLD)] {
-        defs.families.insert(family, ordered(&[MONO_BOLD_KEY, MONO_KEY, CJK_BOLD_KEY, CJK_KEY, REGULAR_KEY]));
+        defs.families
+            .insert(family, ordered(&[MONO_BOLD_KEY, MONO_KEY, bold, cjk, REGULAR_KEY]));
     }
     defs.families.insert(
         named(SEMIBOLD),
         ordered(&[SEMIBOLD_KEY, SYMBOL_KEY, CJK_BOLD_KEY, CJK_KEY, EMOJI_KEY]),
     );
     defs.families
-        .insert(named(BOLD), ordered(&[BOLD_KEY, SYMBOL_KEY, CJK_BOLD_KEY, EMOJI_KEY]));
+        .insert(named(BOLD), ordered(&[BOLD_KEY, SYMBOL_KEY, bold, EMOJI_KEY]));
     defs.families
-        .insert(named(ITALIC), ordered(&[ITALIC_KEY, REGULAR_KEY, SYMBOL_KEY, CJK_KEY]));
+        .insert(named(ITALIC), ordered(&[ITALIC_KEY, REGULAR_KEY, SYMBOL_KEY, cjk]));
+    defs.families.insert(named(SERIF), ordered(&[SERIF_KEY, cjk]));
     defs.families
-        .insert(named(SERIF), ordered(&[SERIF_KEY, CJK_KEY]));
-    defs.families
-        .insert(named(SERIF_BOLD), ordered(&[SERIF_BOLD_KEY, CJK_BOLD_KEY, CJK_KEY]));
-    defs.families
-        .insert(named(EMOJI), ordered(&[EMOJI_KEY, SYMBOL_KEY]));
+        .insert(named(SERIF_BOLD), ordered(&[SERIF_BOLD_KEY, bold, cjk]));
+    defs.families.insert(named(EMOJI), ordered(&[EMOJI_KEY, SYMBOL_KEY]));
     defs
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn yahei_keeps_the_full_height_of_small_log_glyphs() {
+        let defs = definitions();
+        if !defs.font_data.contains_key(CJK_KEY) {
+            return; // Optional Windows language pack.
+        }
+        let mut fonts = egui::epaint::Fonts::new(Default::default(), defs);
+        for size in [12.5, 13.0, 13.5, 14.0, 16.25, 17.5, 21.0] {
+            let galley = fonts.with_pixels_per_point(1.0).layout_no_wrap(
+                "地".into(),
+                font_named(size, READING),
+                egui::Color32::WHITE,
+            );
+            let glyph = &galley.rows[0].row.glyphs[0];
+            assert!(glyph.uv_rect.size.y >= size * 0.85, "{size}: {:?}", glyph.uv_rect);
+        }
+    }
 
     #[test]
     fn inline_code_shares_the_exact_face_and_baseline_with_code_blocks() {

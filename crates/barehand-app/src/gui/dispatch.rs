@@ -4,21 +4,44 @@ use super::*;
 use crate::gui::background::Worker;
 
 impl App {
-    pub(super) fn retry_draft(&mut self, ctx: &Context, session: &str, draft: ComposerDraft) {
-        let previous = self.replace_composer(draft);
-        // A retry is already expanded user text, not a new slash command.
-        self.send_message(ctx, false);
-        let submitted = self.replace_composer(previous);
-        if let Some(send) = self.send_preps.iter_mut().find_map(|prep| match &mut prep.kind {
-            SendPrepKind::Direct(send) if send.draft() == session => Some(send),
-            _ => None,
-        }) {
-            // The worker only owns media bytes. Transfer draft ownership until the worker
-            // either hands it to the running turn or returns it on failure/cancellation.
-            send.input = DirectInput::Retry(submitted);
-        } else if !self.workers.contains_key(session) {
-            self.restore_submitted_draft(session, submitted);
+    /// Continue the failed request against its saved transcript. No user input, media
+    /// preparation, history truncation or composer swap belongs to a retry.
+    pub(super) fn retry_turn(&mut self, failed_at: f64) {
+        self.dismiss_model_picker();
+        let Some(mut meta) = self.current_meta().cloned() else {
+            return;
+        };
+        if self.conversation_busy(&meta.id) {
+            self.notice_l(
+                "Wait for the conversation to finish working before trying again.",
+                "请等待对话结束后再重试。",
+            );
+            return;
         }
+        let Some(choice) = self.current_model() else {
+            if let Some(reference) = self.unavailable_model() {
+                self.notice_unavailable_model(&reference, true);
+            } else {
+                self.notice_l("Connect a model before trying again.", "请先连接模型再重试。");
+            }
+            return;
+        };
+        if let Err(error) = self.validate_turnable(&choice) {
+            self.notice(&error);
+            return;
+        }
+        if !self.set_dispatch_target(&mut meta, &choice) {
+            return;
+        }
+        if let Err(error) =
+            self.spawn_session_turn(&meta, &choice, Start::Retry { failed_at }, &mut SendPrepared::default())
+        {
+            self.notice(&error);
+            return;
+        }
+        self.clear_session_unread(&meta.id);
+        self.index_session(meta);
+        self.scroll_conversation_to_latest();
     }
 
     fn composer_audio_sources(&self) -> Vec<attachments::PendingAudio> {
@@ -84,7 +107,7 @@ impl App {
         &mut self,
         meta: &SessionMeta,
         choice: &ModelChoice,
-        text: String,
+        start: Start,
         prepared: &mut SendPrepared,
     ) -> Result<(), String> {
         if self.storage.transferring(Path::new(&meta.cwd)) {
@@ -95,11 +118,23 @@ impl App {
             )
             .to_owned());
         }
+        // Encoding can outlive a settings edit. Use the current limits and fitted
+        // effort, but never send media encoded for a different set of modalities.
+        let current = resolve_model(&self.connections, &choice.reference).map_err(|error| error.to_string())?;
+        if current.model.input_type() != choice.model.input_type() {
+            return Err(t(
+                self.cfg.language,
+                "Model inputs changed. Send the draft again.",
+                "模型输入类型已更改，请重新发送草稿。",
+            )
+            .into());
+        }
+        let effort = fitted_session_effort(meta, &self.connections[current.connection_index], &current, &self.cfg);
         let files = self.store.files(&meta.id).map_err(|error| error.to_string())?;
         let mut turn = self.gui_turn(
             Some(meta),
-            choice,
-            meta.effort.clone(),
+            &current,
+            effort,
             files.transcript(),
             PathBuf::from(&meta.cwd),
             meta.id.clone(),
@@ -108,7 +143,7 @@ impl App {
         let published = prepared.publish()?;
         let managed = self.paths.root().join("conversations").join(&meta.id) == turn.cwd;
         turn.new_user_audio = std::mem::take(&mut prepared.audio);
-        let images = std::mem::take(&mut prepared.images);
+        turn.progress_updates = self.cfg.progress_updates;
         if turn.shell_env_policy.is_none() {
             let context = format!("{:?}|{:?}", Some(&turn.cwd), Some(&meta.id));
             turn.shared_shell = self
@@ -152,13 +187,7 @@ impl App {
                     };
                 }
                 prepare_context(&mut turn);
-                run_turn_with_steer(
-                    turn,
-                    Start::NewUser { text, images },
-                    &worker_cancel,
-                    &steer_rx,
-                    &mut emit,
-                )
+                run_turn_with_steer(turn, start, &worker_cancel, &steer_rx, &mut emit)
             }))
             .unwrap_or_else(|_| {
                 // There is no safe rollback point if unwinding interrupted a successful save.
@@ -206,14 +235,7 @@ impl App {
                 ..LiveTurn::default()
             },
         );
-        if self.view_new || self.view_session.as_deref() == Some(meta.id.as_str()) {
-            self.conversation_ui.live_work_open = true;
-        }
         Ok(())
-    }
-
-    pub(super) fn send_current(&mut self, ctx: &Context) {
-        self.send_message(ctx, true);
     }
 
     pub(super) fn draft_in_flight(&mut self) -> bool {
@@ -227,7 +249,7 @@ impl App {
         preparing
     }
 
-    fn send_message(&mut self, ctx: &Context, parse_commands: bool) {
+    pub(super) fn send_current(&mut self, ctx: &Context) {
         if self.draft_in_flight() {
             return;
         }
@@ -252,7 +274,7 @@ impl App {
         if typed.is_empty() && self.composer_attachments.is_empty() {
             return;
         }
-        if parse_commands && self.composer.starts_with('/') {
+        if self.composer.starts_with('/') {
             match slash::parse(&typed) {
                 slash::Parsed::Command(command) => {
                     self.composer.clear();
@@ -317,7 +339,6 @@ impl App {
             self.notice(&message);
             return;
         }
-        let (_, effort) = self.effort_options(&choice);
         let mut meta = if self.view_new {
             let mut meta = self.store.new_interactive_meta("");
             if let Some(folder) = &self.pending_folder {
@@ -350,13 +371,7 @@ impl App {
             self.notice_l("That conversation is no longer available.", "该对话已不存在。");
             return;
         };
-        meta.updated = now_unix();
-        meta.interactive = true;
-        meta.provider = Some(choice.reference.provider.clone());
-        meta.model = Some(choice.reference.model.clone());
-        meta.effort = effort;
-        self.capture_connection(&mut meta, &choice);
-        if !self.view_new && !self.save_dispatch_target(&meta) {
+        if !self.set_dispatch_target(&mut meta, &choice) {
             return;
         }
         self.start_direct_send(
@@ -371,6 +386,16 @@ impl App {
                 input: DirectInput::Composer,
             },
         );
+    }
+
+    fn set_dispatch_target(&mut self, meta: &mut SessionMeta, choice: &ModelChoice) -> bool {
+        meta.touch(now_unix());
+        meta.interactive = true;
+        meta.provider = Some(choice.reference.provider.clone());
+        meta.model = Some(choice.reference.model.clone());
+        meta.effort = self.effort_options(choice).1;
+        self.capture_connection(meta, choice);
+        self.view_new || self.save_dispatch_target(meta)
     }
 
     // A model change must be durable before dispatch. Ordinary sends change only
@@ -455,12 +480,11 @@ impl App {
         match prep.kind {
             SendPrepKind::Direct(send) => {
                 if send.draft() != self.draft_id() {
-                    self.discard_direct_send(&send.meta.id, send.input);
                     return;
                 }
                 match result {
                     Ok(prepared) => self.finish_direct_send(*send, prepared),
-                    Err(error) => self.restore_direct_send(*send, error),
+                    Err(error) => self.notice_with("The message could not be prepared", "无法准备消息", error),
                 }
             }
             SendPrepKind::Queued(send) => {
@@ -483,7 +507,7 @@ impl App {
         let result = result.and_then(|mut prepared| {
             let mut text = queued_outgoing_text(&send.message, send.choice.model.supports_audio());
             prepared.append_paths(&mut text);
-            self.spawn_session_turn(&send.meta, &send.choice, text, &mut prepared)
+            self.spawn_session_turn(&send.meta, &send.choice, prepared.new_user(text), &mut prepared)
         });
         if let Err(error) = result {
             self.waiting.entry(id.clone()).or_default().insert(0, send.message);
@@ -569,15 +593,10 @@ impl App {
         else {
             return;
         };
-        let prep = self.send_preps.swap_remove(index);
-        drop(prep.job);
-        if let SendPrepKind::Direct(send) = prep.kind {
-            self.discard_direct_send(&send.meta.id, send.input);
-        }
+        self.send_preps.swap_remove(index);
     }
 
-    /// Cancel a steering preview that was being prepared for a finished turn: the turn can no
-    /// longer accept it, and its message is still in the outbox for the normal queue handling.
+    // The turn can no longer accept this steer. Its message still belongs to the outbox.
     pub(super) fn cancel_steer_preps(&mut self, session_id: &str) {
         self.send_preps
             .retain(|prep| !matches!(&prep.kind, SendPrepKind::Steer(send) if send.session_id == session_id));
@@ -673,9 +692,16 @@ impl App {
 
     fn finish_direct_send(&mut self, send: DirectSend, mut prepared: SendPrepared) {
         self.keep_project_in_sidebar();
+        // First-send images belong to the published session even before InputAccepted.
+        // Preserve their names before direct_text moves non-native images into the prompt.
+        let published_images = send.was_new.then(|| prepared.image_names.clone());
         let outgoing_text = prepared.direct_text(send.text);
-        if let Err(error) = self.spawn_session_turn(&send.meta, &send.choice, outgoing_text.clone(), &mut prepared) {
-            self.discard_direct_send(&send.meta.id, send.input);
+        if let Err(error) = self.spawn_session_turn(
+            &send.meta,
+            &send.choice,
+            prepared.new_user(outgoing_text.clone()),
+            &mut prepared,
+        ) {
             self.notice(&error);
             return;
         }
@@ -715,7 +741,15 @@ impl App {
         self.clear_session_unread(&send.meta.id);
         self.history_nav = None;
         let publish = send.was_new || matches!(send.input, DirectInput::Composer);
-        let original = self.consume_direct_input(send.input, &send.typed);
+        let mut original = self.consume_direct_input(send.input, &send.typed);
+        if let Some(names) = published_images {
+            let mut names = names.into_iter();
+            for item in &mut original.attachments {
+                if let attachments::PendingKind::Image(image) = &mut item.kind {
+                    image.returned_file = names.next();
+                }
+            }
+        }
         self.remember_sent(send.typed);
         if let Some(worker) = self.workers.get_mut(&send.meta.id) {
             worker.unconfirmed = Some(Submitted::Draft(original));
@@ -732,7 +766,6 @@ impl App {
     /// the submitted parts; an edit or a later attachment belongs to the next draft.
     pub(super) fn consume_direct_input(&mut self, input: DirectInput, typed: &str) -> ComposerDraft {
         let original = match input {
-            DirectInput::Retry(original) => return original,
             DirectInput::Composer => self.replace_composer(ComposerDraft::default()),
             DirectInput::Pending { verbatim, ids } => {
                 let attachments = if self.composer_attachments.iter().map(|a| a.id).eq(ids.iter().copied()) {
@@ -760,17 +793,6 @@ impl App {
         self.focus_composer = true;
         self.nav_open = false;
         original
-    }
-
-    pub(super) fn discard_direct_send(&mut self, session: &str, input: DirectInput) {
-        if let DirectInput::Retry(original) = input {
-            self.restore_submitted_draft(session, original);
-        }
-    }
-
-    fn restore_direct_send(&mut self, send: DirectSend, error: String) {
-        self.discard_direct_send(&send.meta.id, send.input);
-        self.notice_with("The message could not be prepared", "无法准备消息", error);
     }
 
     /// Ctrl+Enter: ask a temporary Side Chat question without interrupting the main turn.
@@ -1327,7 +1349,11 @@ impl App {
         };
 
         self.activity_badges = None;
-        if let Some(input) = self.workers.remove(&session_id).and_then(|handle| handle.unconfirmed) {
+        // Stop can arrive after the final reply while the checkpoint comparison is running.
+        // The reply is still valid, but it must not authorize another turn.
+        let worker = self.workers.remove(&session_id);
+        let stopped = worker.as_ref().is_some_and(|worker| worker.cancel.is_cancelled());
+        if let Some(input) = worker.and_then(|handle| handle.unconfirmed) {
             // Local preflight failed before the user message entered either history. Recover
             // the actual composer contents (including unexpanded slash commands and media).
             match input {
@@ -1364,26 +1390,19 @@ impl App {
             TurnStatus::Error | TurnStatus::ContextFull | TurnStatus::Refused
         ) {
             self.failed_sessions.insert(session_id.clone());
-            // UserSteer acknowledgements are delivered before Done on the same
-            // FIFO. Only unconsumed messages remain; never auto-send on failure.
-            if let Some(messages) = self.waiting.remove(&session_id) {
-                self.restore_unsent(&session_id, messages);
-            }
         } else {
             self.failed_sessions.remove(&session_id);
         }
 
-        if let Some(index) = self.sessions.iter().position(|session| session.id == session_id) {
-            let mut meta = self.sessions.remove(index);
-            meta.updated = now_unix();
+        // Only Activity follows completion. The conversation's slot and age
+        // still belong to the last user message.
+        if let Some(meta) = self.sessions.iter_mut().find(|session| session.id == session_id) {
+            meta.touch(now_unix());
             self.profile_writes
                 .derived
                 .entry(session_id.clone())
                 .or_default()
                 .updated = Some(meta.updated);
-            self.sidebar_rows.update_one(&meta);
-            let at = self.sessions.partition_point(|item| item.list_order(&meta).is_lt());
-            self.sessions.insert(at, meta);
             self.invalidate_session_queries();
         }
         if current {
@@ -1421,7 +1440,8 @@ impl App {
         }
         // A queued follow-up is not a finished conversation: keep the busy indicator and wait
         // for the last turn in the chain before drawing attention to it.
-        if !self.start_next_waiting(ctx, &session_id) {
+        if stopped || outcome.status != TurnStatus::Replied || !self.start_next_waiting(ctx, &session_id) {
+            // UserSteer acknowledgements precede Done on the same FIFO; only unsent entries remain.
             // A preflight failure (missing connection, unreadable attachment,
             // worker startup) leaves the entire batch unsent too.
             if let Some(messages) = self.waiting.remove(&session_id) {

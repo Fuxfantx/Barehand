@@ -121,8 +121,15 @@ fn raw_priority_records(envelope: &LayoutEnvelope) -> PanelResult<ExtentPriority
         Ok(())
     };
     for (id, snapshot) in &envelope.section_snapshots {
-        let section: Section = serde_json::from_value(snapshot.data.clone()).map_err(|_| error(Rule::Schema, "invalid priority snapshot"))?;
-        add(ExtentPriorityTarget::Section(id.clone()), &section.location, &section.column, section.preferred_extent, section.extent_priority)?;
+        let section: Section = serde_json::from_value(snapshot.data.clone())
+            .map_err(|_| error(Rule::Schema, "invalid priority snapshot"))?;
+        add(
+            ExtentPriorityTarget::Section(id.clone()),
+            &section.location,
+            &section.column,
+            section.preferred_extent,
+            section.extent_priority,
+        )?;
         if let SectionLocation::Window { return_to, .. } = &section.location {
             add(
                 ExtentPriorityTarget::SectionReturn(id.clone()),
@@ -170,8 +177,8 @@ fn raw_priority_records(envelope: &LayoutEnvelope) -> PanelResult<ExtentPriority
         }
     }
     for item in &envelope.quarantine {
-        let panel: PanelInstance =
-            serde_json::from_value(item.instance_data.clone()).map_err(|_| error(Rule::Schema, "invalid priority quarantine"))?;
+        let panel: PanelInstance = serde_json::from_value(item.instance_data.clone())
+            .map_err(|_| error(Rule::Schema, "invalid priority quarantine"))?;
         add(
             ExtentPriorityTarget::Memory(panel.id.clone()),
             &panel.memory.location,
@@ -189,7 +196,10 @@ fn raw_priority_records(envelope: &LayoutEnvelope) -> PanelResult<ExtentPriority
             )?;
         }
     }
-    let context = ExtentPriorityContext { records: records.into_values().collect(), complete: true };
+    let context = ExtentPriorityContext {
+        records: records.into_values().collect(),
+        complete: true,
+    };
     context.validate()?;
     Ok(context)
 }
@@ -211,7 +221,12 @@ pub(super) fn typed_priority(layout: &Layout, target: &ExtentPriorityTarget) -> 
 
 pub(super) fn synchronize_priority_context(layout: &mut Layout) -> PanelResult<()> {
     layout.extent_priority_context.validate()?;
-    let priorities: Vec<_> = layout.extent_priority_context.records.iter().map(|record| typed_priority(layout, &record.target)).collect();
+    let priorities: Vec<_> = layout
+        .extent_priority_context
+        .records
+        .iter()
+        .map(|record| typed_priority(layout, &record.target))
+        .collect();
     for (record, priority) in layout.extent_priority_context.records.iter_mut().zip(priorities) {
         if let Some(priority) = priority {
             record.priority = priority;
@@ -268,7 +283,8 @@ fn effective_priority_context(envelope: &LayoutEnvelope) -> PanelResult<ExtentPr
             .iter_mut()
             .find(|r| r.target == saved.target)
             .ok_or_else(|| error(Rule::MissingTarget, "priority override has no raw preference"))?;
-        if record.zone != saved.zone || record.column != saved.column || record.stored_priority != saved.stored_priority {
+        if record.zone != saved.zone || record.column != saved.column || record.stored_priority != saved.stored_priority
+        {
             return Err(error(Rule::Schema, "priority override disagrees with raw source"));
         }
         record.priority = saved.priority;
@@ -356,36 +372,63 @@ fn authors_priority(envelope: &LayoutEnvelope, layout: &Layout, context: &Extent
     type Intent<'a> = (Zone, Option<&'a ColumnId>, f32, u16);
     fn section_intents(section: &Section) -> [Option<Intent<'_>>; 2] {
         [
-            section.preferred_extent.map(|extent| (section.location.zone(), section.column.as_ref(), extent, section.extent_priority)),
+            section.preferred_extent.map(|extent| {
+                (
+                    section.location.zone(),
+                    section.column.as_ref(),
+                    extent,
+                    section.extent_priority,
+                )
+            }),
             match &section.location {
-                SectionLocation::Window { return_to, .. } => {
-                    return_to.preferred_extent.map(|extent| (return_to.zone, return_to.column.as_ref(), extent, return_to.extent_priority))
-                }
+                SectionLocation::Window { return_to, .. } => return_to.preferred_extent.map(|extent| {
+                    (
+                        return_to.zone,
+                        return_to.column.as_ref(),
+                        extent,
+                        return_to.extent_priority,
+                    )
+                }),
                 _ => None,
             },
         ]
     }
     fn memory_intents(panel: &PanelInstance) -> [Option<Intent<'_>>; 2] {
         [
-            panel
-                .memory
-                .preferred_extent
-                .map(|extent| (panel.memory.location.zone(), panel.memory.column.as_ref(), extent, panel.memory.extent_priority)),
+            panel.memory.preferred_extent.map(|extent| {
+                (
+                    panel.memory.location.zone(),
+                    panel.memory.column.as_ref(),
+                    extent,
+                    panel.memory.extent_priority,
+                )
+            }),
             match &panel.memory.location {
-                SectionLocation::Window { return_to, .. } => {
-                    return_to.preferred_extent.map(|extent| (return_to.zone, return_to.column.as_ref(), extent, return_to.extent_priority))
-                }
+                SectionLocation::Window { return_to, .. } => return_to.preferred_extent.map(|extent| {
+                    (
+                        return_to.zone,
+                        return_to.column.as_ref(),
+                        extent,
+                        return_to.extent_priority,
+                    )
+                }),
                 _ => None,
             },
         ]
     }
     let mut sections = envelope.layout.sections.clone();
     for snapshot in envelope.section_snapshots.values() {
-        sections.push(serde_json::from_value(snapshot.data.clone()).map_err(|_| error(Rule::Schema, "invalid inherited priority snapshot"))?);
+        sections.push(
+            serde_json::from_value(snapshot.data.clone())
+                .map_err(|_| error(Rule::Schema, "invalid inherited priority snapshot"))?,
+        );
     }
     let mut panels = envelope.layout.instances.clone();
     for item in &envelope.quarantine {
-        panels.push(serde_json::from_value(item.instance_data.clone()).map_err(|_| error(Rule::Schema, "invalid inherited priority memory"))?);
+        panels.push(
+            serde_json::from_value(item.instance_data.clone())
+                .map_err(|_| error(Rule::Schema, "invalid inherited priority memory"))?,
+        );
     }
     for section in &mut sections {
         apply_section_priorities(context, section);
@@ -394,21 +437,35 @@ fn authors_priority(envelope: &LayoutEnvelope, layout: &Layout, context: &Extent
         apply_memory_priorities(context, panel);
     }
     for section in &layout.sections {
-        for intent in section_intents(section).into_iter().flatten().filter(|(_, _, _, rank)| *rank > 0) {
+        for intent in section_intents(section)
+            .into_iter()
+            .flatten()
+            .filter(|(_, _, _, rank)| *rank > 0)
+        {
             let inherited = sections.iter().any(|old| {
-                (old.id == section.id || old.tabs.iter().any(|id| section.tabs.contains(id))) && section_intents(old).contains(&Some(intent))
-            }) || panels.iter().any(|old| section.tabs.contains(&old.id) && memory_intents(old).contains(&Some(intent)));
+                (old.id == section.id || old.tabs.iter().any(|id| section.tabs.contains(id)))
+                    && section_intents(old).contains(&Some(intent))
+            }) || panels
+                .iter()
+                .any(|old| section.tabs.contains(&old.id) && memory_intents(old).contains(&Some(intent)));
             if !inherited {
                 return Ok(true);
             }
         }
     }
     for panel in &layout.instances {
-        for intent in memory_intents(panel).into_iter().flatten().filter(|(_, _, _, rank)| *rank > 0) {
-            let inherited = panels.iter().any(|old| old.id == panel.id && memory_intents(old).contains(&Some(intent)))
-                || sections
-                    .iter()
-                    .any(|old| (old.id == panel.memory.section || old.tabs.contains(&panel.id)) && section_intents(old).contains(&Some(intent)));
+        for intent in memory_intents(panel)
+            .into_iter()
+            .flatten()
+            .filter(|(_, _, _, rank)| *rank > 0)
+        {
+            let inherited = panels
+                .iter()
+                .any(|old| old.id == panel.id && memory_intents(old).contains(&Some(intent)))
+                || sections.iter().any(|old| {
+                    (old.id == panel.memory.section || old.tabs.contains(&panel.id))
+                        && section_intents(old).contains(&Some(intent))
+                });
             if !inherited {
                 return Ok(true);
             }
@@ -462,7 +519,8 @@ pub fn preparation_context(envelope: &LayoutEnvelope) -> PanelResult<LayoutPrepa
         reserve_context_location(&mut context, &panel.memory.location);
     }
     for item in &envelope.quarantine {
-        let panel: PanelInstance = serde_json::from_value(item.instance_data.clone()).map_err(|_| error(Rule::Schema, "invalid context instance"))?;
+        let panel: PanelInstance = serde_json::from_value(item.instance_data.clone())
+            .map_err(|_| error(Rule::Schema, "invalid context instance"))?;
         context.sections.insert(panel.memory.section.clone());
         if let Some(id) = &panel.memory.column {
             context.columns.insert(id.clone());
@@ -470,7 +528,8 @@ pub fn preparation_context(envelope: &LayoutEnvelope) -> PanelResult<LayoutPrepa
         reserve_context_location(&mut context, &panel.memory.location);
     }
     for (id, snapshot) in &envelope.section_snapshots {
-        let section: Section = serde_json::from_value(snapshot.data.clone()).map_err(|_| error(Rule::Schema, "invalid context section"))?;
+        let section: Section = serde_json::from_value(snapshot.data.clone())
+            .map_err(|_| error(Rule::Schema, "invalid context section"))?;
         context.sections.insert(id.clone());
         if let Some(id) = &section.column {
             context.columns.insert(id.clone());
@@ -516,14 +575,20 @@ fn encode_record(envelope: &LayoutEnvelope) -> PanelResult<Vec<u8>> {
             if let Some(layout) = raw.get_mut("layout") {
                 if let Some(sections) = layout.get_mut("sections").and_then(|v| v.as_array_mut()) {
                     sections.retain(|section| {
-                        !envelope.section_snapshots.keys().any(|id| section.get("id").and_then(|v| v.as_str()) == Some(id.0.as_str()))
+                        !envelope
+                            .section_snapshots
+                            .keys()
+                            .any(|id| section.get("id").and_then(|v| v.as_str()) == Some(id.0.as_str()))
                     });
                 }
                 if let Some(instances) = layout.get_mut("instances").and_then(|v| v.as_array_mut()) {
                     instances.retain(|instance| {
                         let id = instance.get("id").and_then(|v| v.as_str());
                         !envelope.retained_data.values().any(|data| {
-                            data.get("instance").and_then(|p| p.get("id")).and_then(|v| v.as_str()).is_some_and(|saved| Some(saved) == id)
+                            data.get("instance")
+                                .and_then(|p| p.get("id"))
+                                .and_then(|v| v.as_str())
+                                .is_some_and(|saved| Some(saved) == id)
                         })
                     });
                 }
@@ -536,7 +601,8 @@ fn encode_record(envelope: &LayoutEnvelope) -> PanelResult<Vec<u8>> {
     // budget before serialization; the writer separately enforces the byte cap.
     bounded_json(&value)?;
     let mut writer = BoundedEnvelopeWriter { bytes: Vec::new() };
-    serde_json::to_writer(&mut writer, &value).map_err(|_| error(Rule::CollectionLimit, "cannot encode panel envelope within byte cap"))?;
+    serde_json::to_writer(&mut writer, &value)
+        .map_err(|_| error(Rule::CollectionLimit, "cannot encode panel envelope within byte cap"))?;
     Ok(writer.bytes)
 }
 
@@ -558,7 +624,10 @@ fn overlay_wire(saved: &serde_json::Value, current: serde_json::Value) -> serde_
             new.into_iter()
                 .map(|current| {
                     let identity = current.get("id").or_else(|| current.get("instance"));
-                    match identity.and_then(|id| old.iter().find(|entry| entry.get("id").or_else(|| entry.get("instance")) == Some(id))) {
+                    match identity.and_then(|id| {
+                        old.iter()
+                            .find(|entry| entry.get("id").or_else(|| entry.get("instance")) == Some(id))
+                    }) {
                         Some(saved) => overlay_wire(saved, current),
                         None => current,
                     }
@@ -592,17 +661,28 @@ fn overlay_preference_record(saved: &serde_json::Value, current: serde_json::Val
     if clear_priority && let Some(object) = merged.as_object_mut() {
         object.remove("extent_priority");
     }
-    if clear_native && let Some(object) = merged.get_mut("location").and_then(|v| v.get_mut("return_to")).and_then(|v| v.as_object_mut()) {
+    if clear_native
+        && let Some(object) = merged
+            .get_mut("location")
+            .and_then(|v| v.get_mut("return_to"))
+            .and_then(|v| v.as_object_mut())
+    {
         object.remove("preferred_extent");
     }
-    if clear_native_priority && let Some(object) = merged.get_mut("location").and_then(|v| v.get_mut("return_to")).and_then(|v| v.as_object_mut()) {
+    if clear_native_priority
+        && let Some(object) = merged
+            .get_mut("location")
+            .and_then(|v| v.get_mut("return_to"))
+            .and_then(|v| v.as_object_mut())
+    {
         object.remove("extent_priority");
     }
     merged
 }
 
 fn retain_unknown_wire(envelope: &mut LayoutEnvelope, raw: serde_json::Value) -> PanelResult<()> {
-    let typed = serde_json::to_value(&*envelope).map_err(|_| error(Rule::Schema, "cannot compare panel wire semantics"))?;
+    let typed =
+        serde_json::to_value(&*envelope).map_err(|_| error(Rule::Schema, "cannot compare panel wire semantics"))?;
     envelope.recovery_wire = unknown_wire(&raw, &typed);
     Ok(())
 }
@@ -664,7 +744,10 @@ struct BoundedEnvelopeWriter {
 impl std::io::Write for BoundedEnvelopeWriter {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
         if self.bytes.len().saturating_add(bytes.len()) > MAX_ENVELOPE_BYTES {
-            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "panel envelope byte cap"));
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "panel envelope byte cap",
+            ));
         }
         self.bytes.extend_from_slice(bytes);
         Ok(bytes.len())
@@ -722,8 +805,8 @@ fn validate_envelope_metadata_for_read(envelope: &LayoutEnvelope, migrated_v1: b
         if !ids.insert(&item.instance) || envelope.layout.instances.iter().any(|p| p.id == item.instance) {
             return Err(error(Rule::DuplicateId, "quarantine identity or index invalid"));
         }
-        let instance: PanelInstance =
-            serde_json::from_value(item.instance_data.clone()).map_err(|_| error(Rule::Schema, "invalid quarantined instance"))?;
+        let instance: PanelInstance = serde_json::from_value(item.instance_data.clone())
+            .map_err(|_| error(Rule::Schema, "invalid quarantined instance"))?;
         if instance.id != item.instance || instance.kind != item.kind {
             return Err(error(Rule::Id, "quarantine identity mismatch"));
         }
@@ -745,10 +828,17 @@ fn validate_envelope_metadata_for_read(envelope: &LayoutEnvelope, migrated_v1: b
             return Err(error(Rule::CollectionLimit, "quarantine placement cap"));
         }
         if let Some(id) = &item.section {
-            let snapshot = envelope.section_snapshots.get(id).ok_or_else(|| error(Rule::MissingTarget, "quarantined section snapshot absent"))?;
-            let section: Section = serde_json::from_value(snapshot.data.clone()).map_err(|_| error(Rule::Schema, "invalid quarantined section"))?;
+            let snapshot = envelope
+                .section_snapshots
+                .get(id)
+                .ok_or_else(|| error(Rule::MissingTarget, "quarantined section snapshot absent"))?;
+            let section: Section = serde_json::from_value(snapshot.data.clone())
+                .map_err(|_| error(Rule::Schema, "invalid quarantined section"))?;
             if !section.tabs.contains(&item.instance) {
-                return Err(error(Rule::ExactlyOnce, "quarantined instance absent from section snapshot"));
+                return Err(error(
+                    Rule::ExactlyOnce,
+                    "quarantined instance absent from section snapshot",
+                ));
             }
         }
     }
@@ -800,7 +890,8 @@ fn validate_snapshot_for_read(id: &SectionId, snapshot: &SectionSnapshot, migrat
     if !migrated_v1 {
         bounded_json(&snapshot.data)?;
     }
-    let section: Section = serde_json::from_value(snapshot.data.clone()).map_err(|_| error(Rule::Schema, "invalid shared section snapshot"))?;
+    let section: Section = serde_json::from_value(snapshot.data.clone())
+        .map_err(|_| error(Rule::Schema, "invalid shared section snapshot"))?;
     if section.id != *id || snapshot.index > MAX_SECTIONS {
         return Err(error(Rule::Id, "section snapshot identity/index mismatch"));
     }
@@ -835,7 +926,9 @@ fn merge_visible_order<T: Clone + Ord>(saved: &[T], live: &[T], dormant: &std::c
             continue;
         }
         let before = live.iter().skip(index + 1).find(|next| survivors.contains(*next));
-        let at = before.and_then(|next| merged.iter().position(|old| old == next)).unwrap_or(merged.len());
+        let at = before
+            .and_then(|next| merged.iter().position(|old| old == next))
+            .unwrap_or(merged.len());
         merged.insert(at, id.clone());
     }
     merged
@@ -857,8 +950,17 @@ fn refresh_section_memory(
     for (id, snapshot) in &envelope.section_snapshots {
         validate_snapshot_for_read(id, snapshot, migrated_v1)?;
     }
-    let dormant_sections: std::collections::BTreeSet<_> = envelope.quarantine.iter().filter_map(|item| item.section.clone()).collect();
-    let live_order: Vec<_> = envelope.layout.sections.iter().map(|section| section.id.clone()).collect();
+    let dormant_sections: std::collections::BTreeSet<_> = envelope
+        .quarantine
+        .iter()
+        .filter_map(|item| item.section.clone())
+        .collect();
+    let live_order: Vec<_> = envelope
+        .layout
+        .sections
+        .iter()
+        .map(|section| section.id.clone())
+        .collect();
     let mut saved_order = envelope.section_order.clone();
     if saved_order.is_empty() {
         // Read earlier v1 envelopes without the complete rank list. Sort missing
@@ -866,7 +968,10 @@ fn refresh_section_memory(
         saved_order = live_order.clone();
         let mut missing = Vec::new();
         for id in &dormant_sections {
-            let snapshot = envelope.section_snapshots.get(id).ok_or_else(|| error(Rule::MissingTarget, "dormant section snapshot missing"))?;
+            let snapshot = envelope
+                .section_snapshots
+                .get(id)
+                .ok_or_else(|| error(Rule::MissingTarget, "dormant section snapshot missing"))?;
             if !saved_order.contains(id) {
                 missing.push((snapshot.index, id.clone()));
             }
@@ -892,16 +997,23 @@ fn refresh_section_memory(
                 .and_then(|sections| sections.get(index))
                 .cloned()
                 .ok_or_else(|| error(Rule::Schema, "saved section raw data missing"))?,
-            None => serde_json::to_value(section).map_err(|_| error(Rule::Schema, "cannot encode live section semantics"))?,
+            None => serde_json::to_value(section)
+                .map_err(|_| error(Rule::Schema, "cannot encode live section semantics"))?,
         };
         let (mut data, projected) = match previous {
             Some(previous) => (previous.data.clone(), previous.projected.clone()),
             None => (serde_json::json!({}), None),
         };
-        let dormant_tabs: std::collections::BTreeSet<_> =
-            envelope.quarantine.iter().filter(|item| item.section.as_ref() == Some(&section.id)).map(|item| item.instance.clone()).collect();
+        let dormant_tabs: std::collections::BTreeSet<_> = envelope
+            .quarantine
+            .iter()
+            .filter(|item| item.section.as_ref() == Some(&section.id))
+            .map(|item| item.instance.clone())
+            .collect();
         let previous_section: Option<Section> = previous
-            .map(|snapshot| serde_json::from_value(snapshot.data.clone()).map_err(|_| error(Rule::Schema, "invalid section memory")))
+            .map(|snapshot| {
+                serde_json::from_value(snapshot.data.clone()).map_err(|_| error(Rule::Schema, "invalid section memory"))
+            })
             .transpose()?;
         let tabs = match &previous_section {
             Some(saved) if !dormant_tabs.is_empty() => merge_visible_order(&saved.tabs, &section.tabs, &dormant_tabs),
@@ -923,7 +1035,11 @@ fn refresh_section_memory(
         // Overlay current fields, preserving opaque keys absent from the typed
         // layout. A current raw value for the same key is the latest saved intent.
         let raw_priority = data.get("extent_priority").cloned();
-        let raw_return_priority = data.get("location").and_then(|v| v.get("return_to")).and_then(|v| v.get("extent_priority")).cloned();
+        let raw_return_priority = data
+            .get("location")
+            .and_then(|v| v.get("return_to"))
+            .and_then(|v| v.get("extent_priority"))
+            .cloned();
         data = overlay_preference_record(&data, current);
         if section.preferred_extent.is_some()
             && let Some(object) = data.as_object_mut()
@@ -939,7 +1055,10 @@ fn refresh_section_memory(
         }
         if let SectionLocation::Window { return_to, .. } = &section.location
             && return_to.preferred_extent.is_some()
-            && let Some(object) = data.get_mut("location").and_then(|v| v.get_mut("return_to")).and_then(|v| v.as_object_mut())
+            && let Some(object) = data
+                .get_mut("location")
+                .and_then(|v| v.get_mut("return_to"))
+                .and_then(|v| v.as_object_mut())
         {
             match raw_return_priority {
                 Some(priority) => {
@@ -950,15 +1069,30 @@ fn refresh_section_memory(
                 }
             }
         }
-        let object = data.as_object_mut().ok_or_else(|| error(Rule::Schema, "section memory must be an object"))?;
-        object.insert("tabs".into(), serde_json::to_value(tabs).map_err(|_| error(Rule::Schema, "cannot encode complete tab order"))?);
-        object.insert("active".into(), serde_json::to_value(active).map_err(|_| error(Rule::Schema, "cannot encode complete activation"))?);
+        let object = data
+            .as_object_mut()
+            .ok_or_else(|| error(Rule::Schema, "section memory must be an object"))?;
+        object.insert(
+            "tabs".into(),
+            serde_json::to_value(tabs).map_err(|_| error(Rule::Schema, "cannot encode complete tab order"))?,
+        );
+        object.insert(
+            "active".into(),
+            serde_json::to_value(active).map_err(|_| error(Rule::Schema, "cannot encode complete activation"))?,
+        );
         let rank = envelope
             .section_order
             .iter()
             .position(|id| *id == section.id)
             .ok_or_else(|| error(Rule::MissingTarget, "live section has no complete rank"))?;
-        envelope.section_snapshots.insert(section.id.clone(), SectionSnapshot { data, index: rank, projected });
+        envelope.section_snapshots.insert(
+            section.id.clone(),
+            SectionSnapshot {
+                data,
+                index: rank,
+                projected,
+            },
+        );
     }
     for (id, snapshot) in &mut envelope.section_snapshots {
         if let Some(rank) = envelope.section_order.iter().position(|known| known == id) {
@@ -979,12 +1113,19 @@ fn record_section_projections(envelope: &mut LayoutEnvelope) {
 /// the live layout shows again. Its dormant identity would refuse every later edit of that
 /// panel, so callers restore the quarantine before staging against the record.
 pub fn holds_live_quarantine(envelope: &LayoutEnvelope, live: &Layout, registry: &PanelRegistry) -> bool {
-    envelope.quarantine.iter().any(|item| live.instance(&item.instance).is_ok() && registry.get(&item.kind).is_ok())
+    envelope
+        .quarantine
+        .iter()
+        .any(|item| live.instance(&item.instance).is_ok() && registry.get(&item.kind).is_ok())
 }
 
 /// Stage live edits without losing dormant order, projected activation or opaque
 /// fields. The caller publishes only after its guarded layout dispatch succeeds.
-pub fn with_live_layout(envelope: &LayoutEnvelope, mut layout: Layout, registry: &PanelRegistry) -> PanelResult<LayoutEnvelope> {
+pub fn with_live_layout(
+    envelope: &LayoutEnvelope,
+    mut layout: Layout,
+    registry: &PanelRegistry,
+) -> PanelResult<LayoutEnvelope> {
     let restored;
     let envelope = if holds_live_quarantine(envelope, &layout, registry) {
         let mut copy = envelope.clone();
@@ -1001,41 +1142,64 @@ pub fn with_live_layout(envelope: &LayoutEnvelope, mut layout: Layout, registry:
     let unresolved = |old: &ExtentPriorityRecord| {
         typed_priority(&envelope.layout, &old.target).is_none()
             || !(match &old.target {
-                ExtentPriorityTarget::Section(id) | ExtentPriorityTarget::SectionReturn(id) => envelope
-                    .layout
-                    .section(id)
-                    .is_ok_and(|s| s.tabs.iter().any(|id| envelope.layout.instance(id).is_ok_and(|p| registry.get(&p.kind).is_ok()))),
-                ExtentPriorityTarget::Memory(id) | ExtentPriorityTarget::MemoryReturn(id) => {
-                    envelope.layout.instance(id).is_ok_and(|p| registry.get(&p.kind).is_ok())
+                ExtentPriorityTarget::Section(id) | ExtentPriorityTarget::SectionReturn(id) => {
+                    envelope.layout.section(id).is_ok_and(|s| {
+                        s.tabs.iter().any(|id| {
+                            envelope
+                                .layout
+                                .instance(id)
+                                .is_ok_and(|p| registry.get(&p.kind).is_ok())
+                        })
+                    })
                 }
+                ExtentPriorityTarget::Memory(id) | ExtentPriorityTarget::MemoryReturn(id) => envelope
+                    .layout
+                    .instance(id)
+                    .is_ok_and(|p| registry.get(&p.kind).is_ok()),
             })
     };
     if authors_priority
         && full.extent_priorities.records.iter().any(&unresolved)
         && (!layout.extent_priority_context.complete
-            || full.extent_priorities.records.iter().filter(|old| unresolved(old)).any(|old| {
-                !layout.extent_priority_context.records.iter().any(|record| {
+            || full
+                .extent_priorities
+                .records
+                .iter()
+                .filter(|old| unresolved(old))
+                .any(|old| {
+                    !layout.extent_priority_context.records.iter().any(|record| {
+                        record.target == old.target
+                            && record.zone == old.zone
+                            && record.column == old.column
+                            && record.stored_priority == old.stored_priority
+                    })
+                }))
+    {
+        return Err(error(
+            Rule::Capability,
+            "authored priority requires full recovery context",
+        ));
+    }
+    if authors_priority
+        && full
+            .extent_priorities
+            .records
+            .iter()
+            .filter(|old| unresolved(old))
+            .any(|old| {
+                layout.extent_priority_context.records.iter().any(|record| {
                     record.target == old.target
                         && record.zone == old.zone
                         && record.column == old.column
                         && record.stored_priority == old.stored_priority
+                        && record.priority > old.priority
                 })
-            }))
-    {
-        return Err(error(Rule::Capability, "authored priority requires full recovery context"));
-    }
-    if authors_priority
-        && full.extent_priorities.records.iter().filter(|old| unresolved(old)).any(|old| {
-            layout.extent_priority_context.records.iter().any(|record| {
-                record.target == old.target
-                    && record.zone == old.zone
-                    && record.column == old.column
-                    && record.stored_priority == old.stored_priority
-                    && record.priority > old.priority
             })
-        })
     {
-        return Err(error(Rule::Revision, "stale recovery context would promote an older opaque preference"));
+        return Err(error(
+            Rule::Revision,
+            "stale recovery context would promote an older opaque preference",
+        ));
     }
     let mut priorities = full.extent_priorities;
     for record in &mut priorities.records {
@@ -1054,7 +1218,8 @@ pub fn with_live_layout(envelope: &LayoutEnvelope, mut layout: Layout, registry:
     validate_incoming_reservations(&envelope.layout, &reserved, &layout)?;
     let mut dormant = std::collections::BTreeSet::new();
     for item in &envelope.quarantine {
-        let p: PanelInstance = serde_json::from_value(item.instance_data.clone()).map_err(|_| error(Rule::Schema, "invalid dormant placement"))?;
+        let p: PanelInstance = serde_json::from_value(item.instance_data.clone())
+            .map_err(|_| error(Rule::Schema, "invalid dormant placement"))?;
         if let Some(column) = p.memory.column {
             dormant.insert(column);
         }
@@ -1064,7 +1229,12 @@ pub fn with_live_layout(envelope: &LayoutEnvelope, mut layout: Layout, registry:
             dormant.insert(column);
         }
     }
-    if let Some(columns) = envelope.recovery_wire.as_ref().and_then(|raw| raw.get("layout")).and_then(|l| l.get("columns")).and_then(|v| v.as_array())
+    if let Some(columns) = envelope
+        .recovery_wire
+        .as_ref()
+        .and_then(|raw| raw.get("layout"))
+        .and_then(|l| l.get("columns"))
+        .and_then(|v| v.as_array())
     {
         for column in columns {
             if let Some(id) = column.get("id").and_then(|v| v.as_str()) {
@@ -1073,7 +1243,11 @@ pub fn with_live_layout(envelope: &LayoutEnvelope, mut layout: Layout, registry:
         }
     }
     for section in &layout.sections {
-        let restoring = envelope.layout.instances.iter().any(|p| !p.requested_open && p.memory.section == section.id && section.tabs.contains(&p.id));
+        let restoring = envelope
+            .layout
+            .instances
+            .iter()
+            .any(|p| !p.requested_open && p.memory.section == section.id && section.tabs.contains(&p.id));
         let remembered = reserved.instances.iter().any(|p| {
             p.memory.section == section.id
                 || matches!(&p.memory.location, SectionLocation::Window { return_to, .. }
@@ -1096,14 +1270,19 @@ pub fn with_live_layout(envelope: &LayoutEnvelope, mut layout: Layout, registry:
             && envelope.layout.section(&section.id).is_err()
             && (remembered || native_return || reserved.sections.iter().any(|saved| saved.id == section.id))
         {
-            return Err(error(Rule::DuplicateId, "new section collides with quarantined section identity"));
+            return Err(error(
+                Rule::DuplicateId,
+                "new section collides with quarantined section identity",
+            ));
         }
     }
     for column in &layout.columns {
         let restoring = envelope.layout.instances.iter().any(|p| {
             !p.requested_open
                 && p.memory.column.as_ref() == Some(&column.id)
-                && layout.containing(&p.id).is_ok_and(|s| s.column.as_ref() == Some(&column.id) && s.id == p.memory.section)
+                && layout
+                    .containing(&p.id)
+                    .is_ok_and(|s| s.column.as_ref() == Some(&column.id) && s.id == p.memory.section)
         });
         let native_reserved = reserved
             .instances
@@ -1128,15 +1307,25 @@ pub fn with_live_layout(envelope: &LayoutEnvelope, mut layout: Layout, registry:
             && envelope.layout.column(&column.id).is_err()
             && (native_reserved || reserved.columns.iter().any(|saved| saved.id == column.id))
         {
-            return Err(error(Rule::DuplicateId, "new column collides with quarantined column identity"));
+            return Err(error(
+                Rule::DuplicateId,
+                "new column collides with quarantined column identity",
+            ));
         }
         if !restoring
             && !native_restoring
             && dormant.contains(&column.id)
-            && !envelope.layout.sections.iter().any(|s| s.column.as_ref() == Some(&column.id))
+            && !envelope
+                .layout
+                .sections
+                .iter()
+                .any(|s| s.column.as_ref() == Some(&column.id))
             && layout.sections.iter().any(|s| s.column.as_ref() == Some(&column.id))
         {
-            return Err(error(Rule::DuplicateId, "new live column reuses dormant extension identity"));
+            return Err(error(
+                Rule::DuplicateId,
+                "new live column reuses dormant extension identity",
+            ));
         }
     }
     // Keep opaque dormant column records and their width/order slots even when
@@ -1146,7 +1335,12 @@ pub fn with_live_layout(envelope: &LayoutEnvelope, mut layout: Layout, registry:
     let order = merge_visible_order(&saved, &live, &dormant);
     let mut columns = Vec::new();
     for id in order {
-        if let Some(column) = layout.columns.iter().chain(&envelope.layout.columns).find(|c| c.id == id) {
+        if let Some(column) = layout
+            .columns
+            .iter()
+            .chain(&envelope.layout.columns)
+            .find(|c| c.id == id)
+        {
             columns.push(column.clone());
         }
     }
@@ -1168,7 +1362,10 @@ fn reserve_owners<T: Ord + Clone>(
     id: &T,
     owners: &[InstanceId],
 ) {
-    reservations.entry(id.clone()).or_default().extend(owners.iter().cloned());
+    reservations
+        .entry(id.clone())
+        .or_default()
+        .extend(owners.iter().cloned());
 }
 
 fn reserve_native_owners(
@@ -1216,16 +1413,22 @@ fn validate_incoming_reservations(before: &Layout, reserved: &Layout, incoming: 
         reserve_native_owners(&mut sections, &mut columns, &panel.memory.location, owners);
     }
     let owned = |owners: &[InstanceId], previous: &std::collections::BTreeSet<InstanceId>| {
-        owners
-            .iter()
-            .any(|id| previous.contains(id) && reserved.instance(id).is_ok_and(|old| incoming.instance(id).is_ok_and(|new| old.kind == new.kind)))
+        owners.iter().any(|id| {
+            previous.contains(id)
+                && reserved
+                    .instance(id)
+                    .is_ok_and(|old| incoming.instance(id).is_ok_and(|new| old.kind == new.kind))
+        })
     };
     let section_claim = |id: &SectionId, owners: &[InstanceId]| -> PanelResult<()> {
         if let Some(previous) = sections.get(id)
             && before.section(id).is_err()
             && !owned(owners, previous)
         {
-            return Err(error(Rule::DuplicateId, "incoming latent section steals a dormant identity"));
+            return Err(error(
+                Rule::DuplicateId,
+                "incoming latent section steals a dormant identity",
+            ));
         }
         Ok(())
     };
@@ -1234,7 +1437,10 @@ fn validate_incoming_reservations(before: &Layout, reserved: &Layout, incoming: 
             && !before.sections.iter().any(|s| s.column.as_ref() == Some(id))
             && !owned(owners, previous)
         {
-            return Err(error(Rule::DuplicateId, "incoming latent column steals a dormant identity"));
+            return Err(error(
+                Rule::DuplicateId,
+                "incoming latent column steals a dormant identity",
+            ));
         }
         Ok(())
     };
@@ -1258,13 +1464,19 @@ fn validate_incoming_reservations(before: &Layout, reserved: &Layout, incoming: 
     for panel in &incoming.instances {
         let owner = std::slice::from_ref(&panel.id);
         let group = incoming.containing(&panel.id).ok().filter(|_| panel.requested_open);
-        let section_owners = group.filter(|s| s.id == panel.memory.section).map_or(owner, |s| s.tabs.as_slice());
+        let section_owners = group
+            .filter(|s| s.id == panel.memory.section)
+            .map_or(owner, |s| s.tabs.as_slice());
         section_claim(&panel.memory.section, section_owners)?;
         if let Some(id) = &panel.memory.column {
-            let column_owners = group.filter(|s| s.column.as_ref() == Some(id)).map_or(owner, |s| s.tabs.as_slice());
+            let column_owners = group
+                .filter(|s| s.column.as_ref() == Some(id))
+                .map_or(owner, |s| s.tabs.as_slice());
             column_claim(id, column_owners)?;
         }
-        let native_owners = group.filter(|s| s.location == panel.memory.location).map_or(owner, |s| s.tabs.as_slice());
+        let native_owners = group
+            .filter(|s| s.location == panel.memory.location)
+            .map_or(owner, |s| s.tabs.as_slice());
         native_claim(&panel.memory.location, native_owners)?;
     }
     Ok(())
@@ -1284,9 +1496,24 @@ fn retain_displaced_wire(envelope: &mut LayoutEnvelope, next: &Layout) -> PanelR
                 continue;
             }
             let previous = envelope.layout.section(&id)?;
-            let data = overlay_wire(record, serde_json::to_value(previous).map_err(|_| error(Rule::Schema, "cannot retain displaced section"))?);
-            let index = envelope.layout.sections.iter().position(|s| s.id == id).unwrap_or(MAX_SECTIONS);
-            envelope.section_snapshots.insert(id, SectionSnapshot { data, index, projected: None });
+            let data = overlay_wire(
+                record,
+                serde_json::to_value(previous).map_err(|_| error(Rule::Schema, "cannot retain displaced section"))?,
+            );
+            let index = envelope
+                .layout
+                .sections
+                .iter()
+                .position(|s| s.id == id)
+                .unwrap_or(MAX_SECTIONS);
+            envelope.section_snapshots.insert(
+                id,
+                SectionSnapshot {
+                    data,
+                    index,
+                    projected: None,
+                },
+            );
         }
     }
     if let Some(records) = raw.get("instances").and_then(|v| v.as_array()) {
@@ -1299,7 +1526,10 @@ fn retain_displaced_wire(envelope: &mut LayoutEnvelope, next: &Layout) -> PanelR
                 continue;
             }
             let previous = envelope.layout.instance(&id)?;
-            let instance = overlay_wire(record, serde_json::to_value(previous).map_err(|_| error(Rule::Schema, "cannot retain displaced instance"))?);
+            let instance = overlay_wire(
+                record,
+                serde_json::to_value(previous).map_err(|_| error(Rule::Schema, "cannot retain displaced instance"))?,
+            );
             let data = serde_json::json!({"instance":instance,"section":previous.memory.section});
             if envelope.retained_data.get(&id).is_some_and(|old| *old != data) {
                 return Err(error(Rule::DuplicateId, "displaced instance opaque intent collision"));
@@ -1316,12 +1546,13 @@ pub fn reserve_envelope_identities(envelope: &LayoutEnvelope) -> PanelResult<Lay
     validate_envelope_metadata(envelope)?;
     let mut layout = envelope.layout.clone();
     for item in &envelope.quarantine {
-        let instance: PanelInstance =
-            serde_json::from_value(item.instance_data.clone()).map_err(|_| error(Rule::Schema, "invalid reserved instance"))?;
+        let instance: PanelInstance = serde_json::from_value(item.instance_data.clone())
+            .map_err(|_| error(Rule::Schema, "invalid reserved instance"))?;
         layout.instances.push(instance);
     }
     for snapshot in envelope.section_snapshots.values() {
-        let section: Section = serde_json::from_value(snapshot.data.clone()).map_err(|_| error(Rule::Schema, "invalid reserved section"))?;
+        let section: Section = serde_json::from_value(snapshot.data.clone())
+            .map_err(|_| error(Rule::Schema, "invalid reserved section"))?;
         if layout.section(&section.id).is_err() {
             layout.sections.push(section);
         }
@@ -1341,15 +1572,28 @@ pub fn reserve_envelope_identities(envelope: &LayoutEnvelope) -> PanelResult<Lay
         if let Some(id) = &section.column
             && !layout.columns.iter().any(|c| c.id == *id)
         {
-            layout.columns.push(Column { id: id.clone(), zone: section.location.zone(), width: section.size.width });
+            layout.columns.push(Column {
+                id: id.clone(),
+                zone: section.location.zone(),
+                width: section.size.width,
+            });
         }
     }
-    for location in layout.sections.iter().map(|s| &s.location).chain(layout.instances.iter().map(|p| &p.memory.location)) {
+    for location in layout
+        .sections
+        .iter()
+        .map(|s| &s.location)
+        .chain(layout.instances.iter().map(|p| &p.memory.location))
+    {
         if let SectionLocation::Window { return_to, .. } = location
             && let Some(id) = &return_to.column
             && !layout.columns.iter().any(|column| column.id == *id)
         {
-            layout.columns.push(Column { id: id.clone(), zone: return_to.zone, width: return_to.column_width.unwrap_or(return_to.size.width) });
+            layout.columns.push(Column {
+                id: id.clone(),
+                zone: return_to.zone,
+                width: return_to.column_width.unwrap_or(return_to.size.width),
+            });
         }
     }
     Ok(layout)
@@ -1383,7 +1627,9 @@ pub fn bounded_json(value: &serde_json::Value) -> PanelResult<()> {
                     stack.push((value, depth + 1));
                 }
             }
-            serde_json::Value::Number(n) if n.as_f64().is_some_and(|n| !n.is_finite()) => return Err(error(Rule::Bounds, "nonfinite JSON value")),
+            serde_json::Value::Number(n) if n.as_f64().is_some_and(|n| !n.is_finite()) => {
+                return Err(error(Rule::Bounds, "nonfinite JSON value"));
+            }
             _ => {}
         }
         if bytes > MAX_ENVELOPE_BYTES {
@@ -1405,15 +1651,27 @@ impl MigrationColumns {
         if let Some(column) = section.and_then(|id| self.sections.get(id))
             && self.columns.iter().any(|c| c.id == *column && c.zone == zone)
         {
-            let rank = self.columns.iter().filter(|c| c.zone == zone).position(|c| c.id == *column).unwrap_or(0);
+            let rank = self
+                .columns
+                .iter()
+                .filter(|c| c.zone == zone)
+                .position(|c| c.id == *column)
+                .unwrap_or(0);
             return Ok((column.clone(), rank));
         }
-        let (min, max) = section.and_then(|id| self.section_bounds.get(id)).copied().unwrap_or((width, width));
+        let (min, max) = section
+            .and_then(|id| self.section_bounds.get(id))
+            .copied()
+            .unwrap_or((width, width));
         // Preserve the v1 vertical stack and every preferred size. A shared
         // column width is independently clamped to the composite interval.
         // Only genuinely incompatible old sections require a further column.
         let existing = self.columns.iter().rev().find(|c| c.zone == zone).and_then(|column| {
-            let (lower, upper) = self.bounds.get(&column.id).copied().unwrap_or((column.width, column.width));
+            let (lower, upper) = self
+                .bounds
+                .get(&column.id)
+                .copied()
+                .unwrap_or((column.width, column.width));
             (lower.max(min) <= upper.min(max)).then_some((column.id.clone(), lower.max(min), upper.min(max)))
         });
         let column = match existing {
@@ -1428,7 +1686,11 @@ impl MigrationColumns {
                 let rank = self.columns.iter().filter(|c| c.zone == zone).count();
                 let side = if zone == Zone::Left { "left" } else { "right" };
                 let column = ColumnId::new(format!("column-v1-{side}-{}", rank + 1))?;
-                self.columns.push(Column { id: column.clone(), zone, width });
+                self.columns.push(Column {
+                    id: column.clone(),
+                    zone,
+                    width,
+                });
                 self.bounds.insert(column.clone(), (min, max));
                 column
             }
@@ -1436,28 +1698,42 @@ impl MigrationColumns {
         if let Some(section) = section {
             self.sections.entry(section.clone()).or_insert_with(|| column.clone());
         }
-        let rank = self.columns.iter().filter(|c| c.zone == zone).position(|c| c.id == column).unwrap_or(0);
+        let rank = self
+            .columns
+            .iter()
+            .filter(|c| c.zone == zone)
+            .position(|c| c.id == column)
+            .unwrap_or(0);
         Ok((column, rank))
     }
 }
 
 fn migrate_location(location: &mut serde_json::Value, columns: &mut MigrationColumns) -> PanelResult<()> {
     if location.get("type").and_then(|v| v.as_str()) == Some("window") {
-        let destination = location.get_mut("return_to").ok_or_else(|| error(Rule::Schema, "native return absent"))?;
+        let destination = location
+            .get_mut("return_to")
+            .ok_or_else(|| error(Rule::Schema, "native return absent"))?;
         let mut destination_typed: DockReturn =
             serde_json::from_value(destination.clone()).map_err(|_| error(Rule::Schema, "invalid v1 native return"))?;
         if destination_typed.zone.side() && destination_typed.column.is_none() {
-            let section = destination_typed.section.as_ref().or_else(|| destination_typed.join.as_ref().map(|join| &join.section));
+            let section = destination_typed
+                .section
+                .as_ref()
+                .or_else(|| destination_typed.join.as_ref().map(|join| &join.section));
             let (column, rank) = columns.assign(destination_typed.zone, section, destination_typed.size.width)?;
             destination_typed.column = Some(column);
             destination_typed.column_index = rank;
             destination_typed.column_width = Some(destination_typed.size.width);
         }
         if destination.get("weight").is_none() {
-            destination_typed.weight =
-                if destination_typed.zone == Zone::Bottom { destination_typed.size.width } else { destination_typed.size.height };
+            destination_typed.weight = if destination_typed.zone == Zone::Bottom {
+                destination_typed.size.width
+            } else {
+                destination_typed.size.height
+            };
         }
-        let current = serde_json::to_value(destination_typed).map_err(|_| error(Rule::Schema, "cannot migrate native return"))?;
+        let current =
+            serde_json::to_value(destination_typed).map_err(|_| error(Rule::Schema, "cannot migrate native return"))?;
         *destination = overlay_preference_record(destination, current);
     }
     Ok(())
@@ -1467,13 +1743,18 @@ fn migrate_section(value: &mut serde_json::Value, columns: &mut MigrationColumns
     if let Some(location) = value.get_mut("location") {
         migrate_location(location, columns)?;
     }
-    let mut section: Section = serde_json::from_value(value.clone()).map_err(|_| error(Rule::Schema, "invalid v1 section"))?;
+    let mut section: Section =
+        serde_json::from_value(value.clone()).map_err(|_| error(Rule::Schema, "invalid v1 section"))?;
     let zone = section.location.zone();
     if zone.side() && section.column.is_none() {
         section.column = Some(columns.assign(zone, Some(&section.id), section.size.width)?.0);
     }
     if value.get("weight").is_none() {
-        section.weight = if zone == Zone::Bottom { section.size.width } else { section.size.height };
+        section.weight = if zone == Zone::Bottom {
+            section.size.width
+        } else {
+            section.size.height
+        };
     }
     let current = serde_json::to_value(section).map_err(|_| error(Rule::Schema, "cannot migrate section"))?;
     *value = overlay_preference_record(value, current);
@@ -1481,11 +1762,14 @@ fn migrate_section(value: &mut serde_json::Value, columns: &mut MigrationColumns
 }
 
 fn migrate_instance(value: &mut serde_json::Value, columns: &mut MigrationColumns) -> PanelResult<()> {
-    let memory = value.get_mut("memory").ok_or_else(|| error(Rule::Schema, "v1 placement memory absent"))?;
+    let memory = value
+        .get_mut("memory")
+        .ok_or_else(|| error(Rule::Schema, "v1 placement memory absent"))?;
     if let Some(location) = memory.get_mut("location") {
         migrate_location(location, columns)?;
     }
-    let mut typed: PlacementMemory = serde_json::from_value(memory.clone()).map_err(|_| error(Rule::Schema, "invalid v1 placement memory"))?;
+    let mut typed: PlacementMemory =
+        serde_json::from_value(memory.clone()).map_err(|_| error(Rule::Schema, "invalid v1 placement memory"))?;
     let zone = typed.location.zone();
     if zone.side() && typed.column.is_none() {
         let (column, rank) = columns.assign(zone, Some(&typed.section), typed.size.width)?;
@@ -1494,7 +1778,11 @@ fn migrate_instance(value: &mut serde_json::Value, columns: &mut MigrationColumn
         typed.column_width = Some(typed.size.width);
     }
     if memory.get("weight").is_none() {
-        typed.weight = if zone == Zone::Bottom { typed.size.width } else { typed.size.height };
+        typed.weight = if zone == Zone::Bottom {
+            typed.size.width
+        } else {
+            typed.size.height
+        };
     }
     let current = serde_json::to_value(typed).map_err(|_| error(Rule::Schema, "cannot migrate placement memory"))?;
     *memory = overlay_preference_record(memory, current);
@@ -1504,9 +1792,15 @@ fn migrate_instance(value: &mut serde_json::Value, columns: &mut MigrationColumn
 /// Migrate the existing Rust envelope only. Opaque extension keys are overlaid,
 /// not deserialized away; a failed migration leaves the exact bytes recoverable.
 fn migrate_wire(raw: &mut serde_json::Value, registry: &PanelRegistry) -> PanelResult<()> {
-    let envelope_version = raw.get("version").and_then(|v| v.as_u64()).ok_or_else(|| error(Rule::Version, "envelope version absent"))?;
-    let layout_version =
-        raw.get("layout").and_then(|l| l.get("version")).and_then(|v| v.as_u64()).ok_or_else(|| error(Rule::Version, "layout version absent"))?;
+    let envelope_version = raw
+        .get("version")
+        .and_then(|v| v.as_u64())
+        .ok_or_else(|| error(Rule::Version, "envelope version absent"))?;
+    let layout_version = raw
+        .get("layout")
+        .and_then(|l| l.get("version"))
+        .and_then(|v| v.as_u64())
+        .ok_or_else(|| error(Rule::Version, "layout version absent"))?;
     if envelope_version == u64::from(ENVELOPE_VERSION) && layout_version == u64::from(LAYOUT_VERSION) {
         return Ok(());
     }
@@ -1515,29 +1809,44 @@ fn migrate_wire(raw: &mut serde_json::Value, registry: &PanelRegistry) -> PanelR
     }
     let mut columns = MigrationColumns::default();
     let mut kinds = std::collections::BTreeMap::new();
-    if let Some(instances) = raw.get("layout").and_then(|l| l.get("instances")).and_then(|v| v.as_array()) {
+    if let Some(instances) = raw
+        .get("layout")
+        .and_then(|l| l.get("instances"))
+        .and_then(|v| v.as_array())
+    {
         for instance in instances {
-            if let (Some(id), Some(kind)) = (instance.get("id").and_then(|v| v.as_str()), instance.get("kind").and_then(|v| v.as_str())) {
+            if let (Some(id), Some(kind)) = (
+                instance.get("id").and_then(|v| v.as_str()),
+                instance.get("kind").and_then(|v| v.as_str()),
+            ) {
                 kinds.insert(id.to_owned(), PanelKind::new(kind)?);
             }
         }
     }
     if let Some(quarantine) = raw.get("quarantine").and_then(|v| v.as_array()) {
         for instance in quarantine.iter().filter_map(|item| item.get("instance_data")) {
-            if let (Some(id), Some(kind)) = (instance.get("id").and_then(|v| v.as_str()), instance.get("kind").and_then(|v| v.as_str())) {
+            if let (Some(id), Some(kind)) = (
+                instance.get("id").and_then(|v| v.as_str()),
+                instance.get("kind").and_then(|v| v.as_str()),
+            ) {
                 kinds.entry(id.to_owned()).or_insert(PanelKind::new(kind)?);
             }
         }
     }
     let mut records = Vec::new();
-    if let Some(sections) = raw.get("layout").and_then(|l| l.get("sections")).and_then(|v| v.as_array()) {
+    if let Some(sections) = raw
+        .get("layout")
+        .and_then(|l| l.get("sections"))
+        .and_then(|v| v.as_array())
+    {
         records.extend(sections.iter());
     }
     if let Some(snapshots) = raw.get("section_snapshots").and_then(|v| v.as_object()) {
         records.extend(snapshots.values().filter_map(|v| v.get("data")));
     }
     for record in records {
-        let section: Section = serde_json::from_value(record.clone()).map_err(|_| error(Rule::Schema, "invalid v1 section limits"))?;
+        let section: Section =
+            serde_json::from_value(record.clone()).map_err(|_| error(Rule::Schema, "invalid v1 section limits"))?;
         let mut min: f32 = 0.0;
         let mut max = MAX_LOGICAL;
         for tab in &section.tabs {
@@ -1560,9 +1869,14 @@ fn migrate_wire(raw: &mut serde_json::Value, registry: &PanelRegistry) -> PanelR
     // first cannot later insert an incompatible dormant B between them.
     let mut records = std::collections::BTreeMap::new();
     let mut live_order = Vec::new();
-    if let Some(sections) = raw.get("layout").and_then(|l| l.get("sections")).and_then(|v| v.as_array()) {
+    if let Some(sections) = raw
+        .get("layout")
+        .and_then(|l| l.get("sections"))
+        .and_then(|v| v.as_array())
+    {
         for value in sections {
-            let section: Section = serde_json::from_value(value.clone()).map_err(|_| error(Rule::Schema, "invalid migration section"))?;
+            let section: Section =
+                serde_json::from_value(value.clone()).map_err(|_| error(Rule::Schema, "invalid migration section"))?;
             live_order.push(section.id.clone());
             records.insert(section.id, value.clone());
         }
@@ -1582,16 +1896,25 @@ fn migrate_wire(raw: &mut serde_json::Value, registry: &PanelRegistry) -> PanelR
             if !dormant.contains(&id) {
                 continue;
             }
-            let data = snapshot.get("data").ok_or_else(|| error(Rule::Schema, "dormant migration snapshot absent"))?;
+            let data = snapshot
+                .get("data")
+                .ok_or_else(|| error(Rule::Schema, "dormant migration snapshot absent"))?;
             records.entry(id.clone()).or_insert_with(|| data.clone());
-            let rank = snapshot.get("index").and_then(|v| v.as_u64()).and_then(|v| usize::try_from(v).ok()).unwrap_or(MAX_SECTIONS);
+            let rank = snapshot
+                .get("index")
+                .and_then(|v| v.as_u64())
+                .and_then(|v| usize::try_from(v).ok())
+                .unwrap_or(MAX_SECTIONS);
             missing.push((rank, id));
         }
     }
     let mut complete = Vec::new();
     if let Some(order) = raw.get("section_order").and_then(|v| v.as_array()) {
         for id in order {
-            let id = SectionId::new(id.as_str().ok_or_else(|| error(Rule::Id, "invalid complete migration rank"))?)?;
+            let id = SectionId::new(
+                id.as_str()
+                    .ok_or_else(|| error(Rule::Id, "invalid complete migration rank"))?,
+            )?;
             if records.contains_key(&id) && !complete.contains(&id) {
                 complete.push(id);
             }
@@ -1612,13 +1935,20 @@ fn migrate_wire(raw: &mut serde_json::Value, registry: &PanelRegistry) -> PanelR
         return Err(error(Rule::CollectionLimit, "complete migration section cap"));
     }
     for id in &complete {
-        let record = records.get_mut(id).ok_or_else(|| error(Rule::MissingTarget, "complete migration record absent"))?;
-        let section: Section = serde_json::from_value(record.clone()).map_err(|_| error(Rule::Schema, "invalid complete migration record"))?;
+        let record = records
+            .get_mut(id)
+            .ok_or_else(|| error(Rule::MissingTarget, "complete migration record absent"))?;
+        let section: Section = serde_json::from_value(record.clone())
+            .map_err(|_| error(Rule::Schema, "invalid complete migration record"))?;
         if section.location.zone().side() {
             migrate_section(record, &mut columns)?;
         }
     }
-    if let Some(sections) = raw.get_mut("layout").and_then(|l| l.get_mut("sections")).and_then(|v| v.as_array_mut()) {
+    if let Some(sections) = raw
+        .get_mut("layout")
+        .and_then(|l| l.get_mut("sections"))
+        .and_then(|v| v.as_array_mut())
+    {
         for section in sections {
             migrate_section(section, &mut columns)?;
         }
@@ -1635,7 +1965,11 @@ fn migrate_wire(raw: &mut serde_json::Value, registry: &PanelRegistry) -> PanelR
             }
         }
     }
-    if let Some(instances) = raw.get_mut("layout").and_then(|l| l.get_mut("instances")).and_then(|v| v.as_array_mut()) {
+    if let Some(instances) = raw
+        .get_mut("layout")
+        .and_then(|l| l.get_mut("instances"))
+        .and_then(|v| v.as_array_mut())
+    {
         for instance in instances {
             migrate_instance(instance, &mut columns)?;
         }
@@ -1654,11 +1988,23 @@ fn migrate_wire(raw: &mut serde_json::Value, registry: &PanelRegistry) -> PanelR
             }
         }
     }
-    let layout = raw.get_mut("layout").and_then(|v| v.as_object_mut()).ok_or_else(|| error(Rule::Schema, "layout must be object"))?;
-    let saved_columns: Vec<_> = columns.columns.into_iter().filter(|c| saved_columns.contains(&c.id)).collect();
-    layout.insert("columns".into(), serde_json::to_value(saved_columns).map_err(|_| error(Rule::Schema, "cannot migrate columns"))?);
+    let layout = raw
+        .get_mut("layout")
+        .and_then(|v| v.as_object_mut())
+        .ok_or_else(|| error(Rule::Schema, "layout must be object"))?;
+    let saved_columns: Vec<_> = columns
+        .columns
+        .into_iter()
+        .filter(|c| saved_columns.contains(&c.id))
+        .collect();
+    layout.insert(
+        "columns".into(),
+        serde_json::to_value(saved_columns).map_err(|_| error(Rule::Schema, "cannot migrate columns"))?,
+    );
     layout.insert("version".into(), LAYOUT_VERSION.into());
-    let envelope = raw.as_object_mut().ok_or_else(|| error(Rule::Schema, "envelope must be object"))?;
+    let envelope = raw
+        .as_object_mut()
+        .ok_or_else(|| error(Rule::Schema, "envelope must be object"))?;
     envelope.insert("version".into(), ENVELOPE_VERSION.into());
     // The caller bounded the ORIGINAL v1 tree. Added typed fields/columns are
     // bounded by semantic collection limits; v2 encoding budgets apply at staging.
@@ -1671,11 +2017,19 @@ fn migrate_wire(raw: &mut serde_json::Value, registry: &PanelRegistry) -> PanelR
 pub fn decode(bytes: &[u8], registry: &PanelRegistry, fallback: &Layout) -> PanelResult<LoadOutcome> {
     validate(fallback, registry)?;
     match decode_inner(bytes, registry, &fallback.workspace, true) {
-        Ok(envelope) => Ok(LoadOutcome { envelope, notice: None, rejected: None }),
+        Ok(envelope) => Ok(LoadOutcome {
+            envelope,
+            notice: None,
+            rejected: None,
+        }),
         Err(reason) => Ok(LoadOutcome {
             envelope: LayoutEnvelope::new(fallback.clone()),
             notice: Some(reason),
-            rejected: if bytes.len() <= MAX_ENVELOPE_BYTES { Some(bytes.to_vec()) } else { None },
+            rejected: if bytes.len() <= MAX_ENVELOPE_BYTES {
+                Some(bytes.to_vec())
+            } else {
+                None
+            },
         }),
     }
 }
@@ -1689,11 +2043,13 @@ pub fn decode_retained_record(bytes: &[u8], registry: &PanelRegistry) -> PanelRe
     if bytes.len() > MAX_ENVELOPE_BYTES {
         return Err(error(Rule::CollectionLimit, "panel envelope exceeds byte cap"));
     }
-    let mut raw: serde_json::Value = serde_json::from_slice(bytes).map_err(|_| error(Rule::Schema, "invalid panel envelope JSON"))?;
+    let mut raw: serde_json::Value =
+        serde_json::from_slice(bytes).map_err(|_| error(Rule::Schema, "invalid panel envelope JSON"))?;
     bounded_json(&raw)?;
     let migrated_v1 = raw.get("version").and_then(|v| v.as_u64()) == Some(1);
     migrate_wire(&mut raw, registry)?;
-    let mut envelope: LayoutEnvelope = serde_json::from_value(raw.clone()).map_err(|_| error(Rule::Schema, "invalid panel envelope shape"))?;
+    let mut envelope: LayoutEnvelope =
+        serde_json::from_value(raw.clone()).map_err(|_| error(Rule::Schema, "invalid panel envelope shape"))?;
     retain_unknown_wire(&mut envelope, raw)?;
     if migrated_v1 {
         envelope.retained_v1 = Some(std::sync::Arc::from(bytes));
@@ -1732,26 +2088,42 @@ pub fn decode_retained(bytes: &[u8], registry: &PanelRegistry, workspace: &Works
 /// reappearance obligations. Newly absent kinds move to the foundation's
 /// lossless quarantine. Metadata expansion can fail at the existing caps; the
 /// original record remains available for retry and no live state is published.
-pub fn project_retained_record(bytes: &[u8], registry: &PanelRegistry, workspace: &WorkspaceId) -> PanelResult<LayoutEnvelope> {
+pub fn project_retained_record(
+    bytes: &[u8],
+    registry: &PanelRegistry,
+    workspace: &WorkspaceId,
+) -> PanelResult<LayoutEnvelope> {
     let envelope = decode_retained(bytes, registry, workspace)?;
-    if envelope.layout.instances.iter().any(|instance| registry.get(&instance.kind).is_err()) {
+    if envelope
+        .layout
+        .instances
+        .iter()
+        .any(|instance| registry.get(&instance.kind).is_err())
+    {
         decode_inner(bytes, registry, workspace, false)
     } else {
         Ok(envelope)
     }
 }
 
-fn decode_inner(bytes: &[u8], registry: &PanelRegistry, workspace: &WorkspaceId, restore: bool) -> PanelResult<LayoutEnvelope> {
+fn decode_inner(
+    bytes: &[u8],
+    registry: &PanelRegistry,
+    workspace: &WorkspaceId,
+    restore: bool,
+) -> PanelResult<LayoutEnvelope> {
     if bytes.len() > MAX_ENVELOPE_BYTES {
         return Err(error(Rule::CollectionLimit, "panel envelope exceeds byte cap"));
     }
     // serde_json's recursion limit remains enabled. Parsing starts only after the
     // byte bound, so oversized arrays/strings cannot allocate without a bound.
-    let mut raw: serde_json::Value = serde_json::from_slice(bytes).map_err(|_| error(Rule::Schema, "invalid panel envelope JSON"))?;
+    let mut raw: serde_json::Value =
+        serde_json::from_slice(bytes).map_err(|_| error(Rule::Schema, "invalid panel envelope JSON"))?;
     bounded_json(&raw)?;
     let migrated_v1 = raw.get("version").and_then(|v| v.as_u64()) == Some(1);
     migrate_wire(&mut raw, registry)?;
-    let mut envelope: LayoutEnvelope = serde_json::from_value(raw.clone()).map_err(|_| error(Rule::Schema, "invalid panel envelope shape"))?;
+    let mut envelope: LayoutEnvelope =
+        serde_json::from_value(raw.clone()).map_err(|_| error(Rule::Schema, "invalid panel envelope shape"))?;
     retain_unknown_wire(&mut envelope, raw.clone())?;
     if migrated_v1 {
         envelope.retained_v1 = Some(std::sync::Arc::from(bytes));
@@ -1772,7 +2144,13 @@ fn decode_inner(bytes: &[u8], registry: &PanelRegistry, workspace: &WorkspaceId,
     validate_retained_layout(&envelope.layout, registry)?;
     validate_envelope_metadata_for_read(&envelope, migrated_v1)?;
     seed_priority_context(&mut envelope)?;
-    let unknown: Vec<_> = envelope.layout.instances.iter().filter(|p| registry.get(&p.kind).is_err()).cloned().collect();
+    let unknown: Vec<_> = envelope
+        .layout
+        .instances
+        .iter()
+        .filter(|p| registry.get(&p.kind).is_err())
+        .cloned()
+        .collect();
     let capture: std::collections::BTreeSet<_> = envelope
         .layout
         .sections
@@ -1785,21 +2163,39 @@ fn decode_inner(bytes: &[u8], registry: &PanelRegistry, workspace: &WorkspaceId,
     // authority that can overwrite intervening saved edits.
     refresh_section_memory(&mut envelope, Some(&raw), &capture, migrated_v1)?;
     for instance in unknown {
-        let section_index = envelope.layout.sections.iter().position(|s| s.tabs.contains(&instance.id));
+        let section_index = envelope
+            .layout
+            .sections
+            .iter()
+            .position(|s| s.tabs.contains(&instance.id));
         let instance_data = raw
             .get("layout")
             .and_then(|l| l.get("instances"))
             .and_then(|a| a.as_array())
-            .and_then(|a| a.iter().find(|v| v.get("id").and_then(|s| s.as_str()) == Some(instance.id.0.as_str())))
+            .and_then(|a| {
+                a.iter()
+                    .find(|v| v.get("id").and_then(|s| s.as_str()) == Some(instance.id.0.as_str()))
+            })
             .cloned()
             .ok_or_else(|| error(Rule::Schema, "unknown instance raw data missing"))?;
         let section = if let Some(index) = section_index {
-            let id = envelope.layout.sections.get(index).ok_or_else(|| error(Rule::MissingTarget, "unknown section absent"))?.id.clone();
+            let id = envelope
+                .layout
+                .sections
+                .get(index)
+                .ok_or_else(|| error(Rule::MissingTarget, "unknown section absent"))?
+                .id
+                .clone();
             Some(id)
         } else {
             None
         };
-        envelope.quarantine.push(QuarantinedPanel { instance: instance.id.clone(), kind: instance.kind, instance_data, section });
+        envelope.quarantine.push(QuarantinedPanel {
+            instance: instance.id.clone(),
+            kind: instance.kind,
+            instance_data,
+            section,
+        });
         envelope.layout.instances.retain(|p| p.id != instance.id);
     }
     let retained: std::collections::BTreeSet<_> = envelope.layout.instances.iter().map(|p| p.id.clone()).collect();
@@ -1873,13 +2269,17 @@ fn restore_quarantine_for_read(
     // quarantine instead of invalidating the known layout or erasing its wire data.
     let mut remaining = Vec::new();
     for item in &envelope.quarantine {
-        if registry.get(&item.kind).is_err() || availability.get(&item.instance).is_some_and(|state| *state != Availability::Available) {
+        if registry.get(&item.kind).is_err()
+            || availability
+                .get(&item.instance)
+                .is_some_and(|state| *state != Availability::Available)
+        {
             remaining.push(item.clone());
             continue;
         }
         let mut candidate = working.layout.clone();
-        let mut instance: PanelInstance =
-            serde_json::from_value(item.instance_data.clone()).map_err(|_| error(Rule::Schema, "invalid quarantined instance"))?;
+        let mut instance: PanelInstance = serde_json::from_value(item.instance_data.clone())
+            .map_err(|_| error(Rule::Schema, "invalid quarantined instance"))?;
         apply_memory_priorities(&working.layout.extent_priority_context, &mut instance);
         candidate.instances.push(instance.clone());
         if instance.requested_open {
@@ -1887,11 +2287,20 @@ fn restore_quarantine_for_read(
                 remaining.push(item.clone());
                 continue;
             };
-            let snapshot = working.section_snapshots.get(section_id).ok_or_else(|| error(Rule::MissingTarget, "shared snapshot missing"))?;
-            let mut saved: Section = serde_json::from_value(snapshot.data.clone()).map_err(|_| error(Rule::Schema, "invalid quarantined section"))?;
+            let snapshot = working
+                .section_snapshots
+                .get(section_id)
+                .ok_or_else(|| error(Rule::MissingTarget, "shared snapshot missing"))?;
+            let mut saved: Section = serde_json::from_value(snapshot.data.clone())
+                .map_err(|_| error(Rule::Schema, "invalid quarantined section"))?;
             apply_section_priorities(&working.layout.extent_priority_context, &mut saved);
             if let Some(section) = candidate.sections.iter_mut().find(|s| s.id == saved.id) {
-                let members: std::collections::BTreeSet<_> = section.tabs.iter().cloned().chain(std::iter::once(instance.id.clone())).collect();
+                let members: std::collections::BTreeSet<_> = section
+                    .tabs
+                    .iter()
+                    .cloned()
+                    .chain(std::iter::once(instance.id.clone()))
+                    .collect();
                 section.tabs = saved
                     .tabs
                     .iter()
@@ -1916,9 +2325,14 @@ fn restore_quarantine_for_read(
                         .nth(rank)
                         .map(|(i, _)| i)
                         .unwrap_or(candidate.columns.len());
-                    candidate
-                        .columns
-                        .insert(index, Column { id: column.clone(), zone, width: instance.memory.column_width.unwrap_or(saved.size.width) });
+                    candidate.columns.insert(
+                        index,
+                        Column {
+                            id: column.clone(),
+                            zone,
+                            width: instance.memory.column_width.unwrap_or(saved.size.width),
+                        },
+                    );
                 }
                 saved.tabs = vec![instance.id.clone()];
                 saved.active = instance.id.clone();
@@ -1927,7 +2341,13 @@ fn restore_quarantine_for_read(
         }
         // Rank against the full saved order, not an index clamped into a partial
         // list. Sorting also includes surviving sections with no snapshot.
-        candidate.sections.sort_by_key(|section| working.section_order.iter().position(|id| *id == section.id).unwrap_or(MAX_SECTIONS));
+        candidate.sections.sort_by_key(|section| {
+            working
+                .section_order
+                .iter()
+                .position(|id| *id == section.id)
+                .unwrap_or(MAX_SECTIONS)
+        });
         if validate(&candidate, registry).is_ok() {
             if working.retained_data.len() >= MAX_INSTANCES && !working.retained_data.contains_key(&item.instance) {
                 remaining.push(item.clone());
@@ -1961,7 +2381,11 @@ fn restore_quarantine_for_read(
 /// validation input only: it is never returned, encoded, or dispatched.
 fn validate_retained_layout(layout: &Layout, registry: &PanelRegistry) -> PanelResult<()> {
     validate_wire_structure(layout)?;
-    if layout.instances.iter().all(|instance| registry.get(&instance.kind).is_ok()) {
+    if layout
+        .instances
+        .iter()
+        .all(|instance| registry.get(&instance.kind).is_ok())
+    {
         return validate(layout, registry);
     }
     let mut edges = std::collections::BTreeSet::new();
@@ -2002,7 +2426,10 @@ fn validate_wire_structure(layout: &Layout) -> PanelResult<()> {
         return Err(error(Rule::Version, "unsupported layout version"));
     }
     valid_workspace_id(&layout.workspace.0)?;
-    if layout.instances.len() > MAX_INSTANCES || layout.sections.len() > MAX_SECTIONS || layout.columns.len() > MAX_SECTIONS {
+    if layout.instances.len() > MAX_INSTANCES
+        || layout.sections.len() > MAX_SECTIONS
+        || layout.columns.len() > MAX_SECTIONS
+    {
         return Err(error(Rule::CollectionLimit, "layout collection limit"));
     }
     let mut instances = std::collections::BTreeSet::new();
@@ -2106,9 +2533,11 @@ pub fn decode_action(bytes: &[u8]) -> PanelResult<LayoutAction> {
     if bytes.len() > MAX_ENVELOPE_BYTES {
         return Err(error(Rule::CollectionLimit, "action byte cap"));
     }
-    let value: serde_json::Value = serde_json::from_slice(bytes).map_err(|_| error(Rule::Schema, "invalid action JSON"))?;
+    let value: serde_json::Value =
+        serde_json::from_slice(bytes).map_err(|_| error(Rule::Schema, "invalid action JSON"))?;
     bounded_json(&value)?;
-    let action: LayoutAction = serde_json::from_value(value).map_err(|_| error(Rule::Schema, "invalid action shape"))?;
+    let action: LayoutAction =
+        serde_json::from_value(value).map_err(|_| error(Rule::Schema, "invalid action shape"))?;
     if let LayoutAction::Apply { mutations, .. } = &action
         && (mutations.is_empty() || mutations.len() > MAX_MUTATIONS)
     {

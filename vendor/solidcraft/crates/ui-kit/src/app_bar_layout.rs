@@ -54,7 +54,15 @@ pub struct Item {
 impl Item {
     /// An unlocked, fixed item.
     pub fn new(id: &str, zone: Zone, ladder: &[f32], priority: u8) -> Self {
-        Self { id: id.to_owned(), zone, ladder: ladder.to_vec(), priority, locked: false, never_overflow: false, flexible: false }
+        Self {
+            id: id.to_owned(),
+            zone,
+            ladder: ladder.to_vec(),
+            priority,
+            locked: false,
+            never_overflow: false,
+            flexible: false,
+        }
     }
 
     /// This item locked.
@@ -146,7 +154,11 @@ struct Work {
 impl Work {
     fn width(&self) -> f32 {
         // A Centre item counts at its least width while the row is fitted.
-        let step = if self.zone == Zone::Centre { self.ladder.len().saturating_sub(1) } else { self.step };
+        let step = if self.zone == Zone::Centre {
+            self.ladder.len().saturating_sub(1)
+        } else {
+            self.step
+        };
         self.ladder.get(step).copied().unwrap_or(0.0)
     }
 
@@ -209,7 +221,11 @@ fn layout_row(spec: &Spec) -> Placed {
             }
             let taken = index < limit && seen.insert(item.id.as_str());
             let second_centre = taken && item.zone == Zone::Centre && std::mem::replace(&mut centre_taken, true);
-            let state = if taken && !second_centre { State::Placed } else { State::Out };
+            let state = if taken && !second_centre {
+                State::Placed
+            } else {
+                State::Out
+            };
             Work {
                 zone: item.zone,
                 ladder,
@@ -243,7 +259,12 @@ fn layout_row(spec: &Spec) -> Placed {
     }
     // Still too wide: leave out the lowest-priority placed items, locked ones included.
     while total(&work, gap, button) > room {
-        let pick = work.iter().enumerate().filter(|(_, w)| w.state == State::Placed).min_by_key(|(i, w)| (w.priority, *i)).map(|(i, _)| i);
+        let pick = work
+            .iter()
+            .enumerate()
+            .filter(|(_, w)| w.state == State::Placed)
+            .min_by_key(|(i, w)| (w.priority, *i))
+            .map(|(i, _)| i);
         let Some(i) = pick else { break };
         if let Some(w) = work.get_mut(i) {
             w.state = State::Out;
@@ -276,7 +297,11 @@ fn layout_row(spec: &Spec) -> Placed {
             let width = w.width();
             let at = (edge - width).max(left);
             if let Some(slot) = placements.get_mut(i) {
-                *slot = Some(Placement { x: at, width, step: w.step });
+                *slot = Some(Placement {
+                    x: at,
+                    width,
+                    step: w.step,
+                });
             }
             end_left = at;
             edge = end_left - gap;
@@ -292,13 +317,21 @@ fn layout_row(spec: &Spec) -> Placed {
     }
     // The Centre item takes what is left between them.
     let mut centre = None;
-    if let Some((i, w)) = work.iter().enumerate().find(|(_, w)| w.zone == Zone::Centre && w.state == State::Placed) {
+    if let Some((i, w)) = work
+        .iter()
+        .enumerate()
+        .find(|(_, w)| w.zone == Zone::Centre && w.state == State::Placed)
+    {
         let min = w.width();
         let from = if starts > 0 { start_end + gap } else { start_end };
         let to = if ends > 0 { end_left - gap } else { left + room };
         let width = if w.flexible { (to - from).max(min) } else { min };
         if let Some(slot) = placements.get_mut(i) {
-            *slot = Some(Placement { x: from, width, step: 0 });
+            *slot = Some(Placement {
+                x: from,
+                width,
+                step: 0,
+            });
         }
         centre = Some((from, width));
     }
@@ -307,7 +340,13 @@ fn layout_row(spec: &Spec) -> Placed {
         .filter(|&&i| work.get(i).is_some_and(|w| w.state == State::Overflow))
         .filter_map(|&i| spec.items.get(i).map(|item| item.id.clone()))
         .collect();
-    Placed { placements, overflow, overflow_button, centre, application: None }
+    Placed {
+        placements,
+        overflow,
+        overflow_button,
+        centre,
+        application: None,
+    }
 }
 
 /// The application's measured bar and the projection from fitted slots to drawing geometry.
@@ -371,7 +410,10 @@ pub mod application {
 
     impl Span {
         fn new(left: f32, width: f32) -> Self {
-            Self { left, right: left + width }
+            Self {
+                left,
+                right: left + width,
+            }
         }
 
         pub fn centre(self) -> f32 {
@@ -416,13 +458,27 @@ pub mod application {
     }
 
     fn slot(spec: &Spec, placed: &Placed, id: &str) -> Option<Placement> {
-        spec.items.iter().position(|i| i.id == id).and_then(|i| placed.placements.get(i)).copied().flatten()
+        spec.items
+            .iter()
+            .position(|i| i.id == id)
+            .and_then(|i| placed.placements.get(i))
+            .copied()
+            .flatten()
     }
 
-    fn build(width: f32, left: f32, right: f32, m: Measurements, saved: Option<(&Layout, &[&str], &[&str], &[&str])>) -> Spec {
+    fn build(
+        width: f32,
+        left: f32,
+        right: f32,
+        m: Measurements,
+        saved: Option<(&Layout, &[&str], &[&str], &[&str])>,
+    ) -> Spec {
         let quick_count = m.quick.min(24);
         let action_count = m.actions.len().min(MAX_ITEMS.saturating_sub(16 + quick_count));
-        let pill_count = m.pills.len().min(MAX_ITEMS.saturating_sub(14 + action_count + quick_count));
+        let pill_count = m
+            .pills
+            .len()
+            .min(MAX_ITEMS.saturating_sub(14 + action_count + quick_count));
         let name = clean(m.name);
         let mut slots = Vec::new();
         if m.leading.is_some() {
@@ -431,30 +487,62 @@ pub mod application {
         slots.push(Item::new("home", Zone::Start, &[ICON_WIDTH], 85));
         slots.push(Item::new("file", Zone::Start, &[clean(m.file).max(ICON_WIDTH)], 255).never_overflow());
         for (i, wide) in m.actions.iter().take(action_count).enumerate() {
-            slots.push(Item::new(&format!("action:{i}"), Zone::Start, &[ICON_WIDTH], if *wide { 80 } else { 90 }));
+            slots.push(Item::new(
+                &format!("action:{i}"),
+                Zone::Start,
+                &[ICON_WIDTH],
+                if *wide { 80 } else { 90 },
+            ));
         }
         for i in 0..quick_count {
-            slots.push(Item::new(&format!("quick:{i}"), Zone::Start, &[ICON_WIDTH], 70_u8.saturating_sub(i as u8)));
+            slots.push(Item::new(
+                &format!("quick:{i}"),
+                Zone::Start,
+                &[ICON_WIDTH],
+                70_u8.saturating_sub(i as u8),
+            ));
         }
         for (i, w) in m.pills.iter().take(pill_count).enumerate() {
-            slots.push(Item::new(&format!("pill:{i}"), Zone::End, &[clean(*w).max(PILL_MIN), PILL_MIN], 20));
+            slots.push(Item::new(
+                &format!("pill:{i}"),
+                Zone::End,
+                &[clean(*w).max(PILL_MIN), PILL_MIN],
+                20,
+            ));
         }
         if m.assistant {
             slots.push(Item::new("assistant", Zone::End, &[ICON_WIDTH], 60));
         }
         if let Some((full, _)) = m.search {
-            slots.push(Item::new("search", Zone::End, &[clean(full).max(ICON_WIDTH), ICON_WIDTH], 30));
+            slots.push(Item::new(
+                "search",
+                Zone::End,
+                &[clean(full).max(ICON_WIDTH), ICON_WIDTH],
+                30,
+            ));
         }
         slots.push(Item::new("settings", Zone::End, &[ICON_WIDTH], 90));
         slots.push(Item::new("help", Zone::End, &[ICON_WIDTH], 90));
         let report_full = CONTENT_PADDING * 2.0 + PILL_ICON + GAP + clean(m.report);
-        let report = if m.report_icon_only { vec![PILL_HEIGHT] } else { vec![report_full, PILL_HEIGHT] };
+        let report = if m.report_icon_only {
+            vec![PILL_HEIGHT]
+        } else {
+            vec![report_full, PILL_HEIGHT]
+        };
         slots.push(Item::new("report", Zone::End, &report, 40));
         if let Some(w) = m.version {
             slots.push(Item::new("version", Zone::End, &[clean(w) + VERSION_PADDING * 2.0], 10));
         }
 
-        let mut items = vec![Item::new("logo", Zone::Start, &[ICON_WIDTH + if name > 0.0 { GAP + name } else { 0.0 }, ICON_WIDTH], 0).locked()];
+        let mut items = vec![
+            Item::new(
+                "logo",
+                Zone::Start,
+                &[ICON_WIDTH + if name > 0.0 { GAP + name } else { 0.0 }, ICON_WIDTH],
+                0,
+            )
+            .locked(),
+        ];
         if let Some((saved, actions, quick, pills)) = saved {
             let defaults = Layout::default_for(quick.iter().copied());
             let mut saved = saved.clone();
@@ -475,7 +563,11 @@ pub mod application {
                 id.to_owned()
             };
             for p in saved.items.iter().filter(|p| p.shown) {
-                let zone = if p.zone == SavedZone::Start { Zone::Start } else { Zone::End };
+                let zone = if p.zone == SavedZone::Start {
+                    Zone::Start
+                } else {
+                    Zone::End
+                };
                 let object_width = if p.id.starts_with("separator:") {
                     Some(SEPARATOR_WIDTH)
                 } else if p.id.starts_with("space:") {
@@ -519,7 +611,14 @@ pub mod application {
             gap: GAP,
             overflow_button_width: ICON_WIDTH,
             items,
-            application: Some(Policy { editing: false, name: name > 0.0, action_count, quick_count, pill_count, report_label: !m.report_icon_only }),
+            application: Some(Policy {
+                editing: false,
+                name: name > 0.0,
+                action_count,
+                quick_count,
+                pill_count,
+                report_label: !m.report_icon_only,
+            }),
         }
     }
 
@@ -527,8 +626,21 @@ pub mod application {
         build(width, captions_left, captions_right, m, None)
     }
 
-    pub fn spec_with_items(dimensions: (f32, f32, f32), m: Measurements, saved: &Layout, actions: &[&str], quick: &[&str], pills: &[&str]) -> Spec {
-        build(dimensions.0, dimensions.1, dimensions.2, m, Some((saved, actions, quick, pills)))
+    pub fn spec_with_items(
+        dimensions: (f32, f32, f32),
+        m: Measurements,
+        saved: &Layout,
+        actions: &[&str],
+        quick: &[&str],
+        pills: &[&str],
+    ) -> Spec {
+        build(
+            dimensions.0,
+            dimensions.1,
+            dimensions.2,
+            m,
+            Some((saved, actions, quick, pills)),
+        )
     }
 
     /// Editing changes only separator slots. Card decoration uses existing gaps; saved data and
@@ -552,10 +664,21 @@ pub mod application {
             .overflow_button
             .map(|b| b.0)
             .into_iter()
-            .chain(spec.items.iter().zip(&p.placements).filter(|(i, _)| i.zone == Zone::End).filter_map(|(_, p)| p.map(|p| p.x)))
-            .fold((clean(spec.width) - clean(spec.captions_right) - clean(spec.gap)).max(clean(spec.captions_left)), f32::min);
+            .chain(
+                spec.items
+                    .iter()
+                    .zip(&p.placements)
+                    .filter(|(i, _)| i.zone == Zone::End)
+                    .filter_map(|(_, p)| p.map(|p| p.x)),
+            )
+            .fold(
+                (clean(spec.width) - clean(spec.captions_right) - clean(spec.gap)).max(clean(spec.captions_left)),
+                f32::min,
+            );
         let tabs = span("tabs").unwrap_or(Span::new(end, 0.0));
-        let quick_slots: Vec<_> = (0..policy.quick_count).filter_map(|i| at(&format!("quick:{i}")).map(|p| (i, p.x + p.width / 2.0))).collect();
+        let quick_slots: Vec<_> = (0..policy.quick_count)
+            .filter_map(|i| at(&format!("quick:{i}")).map(|p| (i, p.x + p.width / 2.0)))
+            .collect();
         let quick = quick_slots.first().map(|&(_, x)| (x, ICON_WIDTH + GAP));
         let report = at("report");
         let offer = at("offered");
@@ -568,13 +691,20 @@ pub mod application {
                     && super::card_item(item)
                     && let Some(slot) = slot
                 {
-                    edges = Some(edges.map_or((slot.x, slot.right()), |(lo, hi)| (lo.min(slot.x), hi.max(slot.right()))));
+                    edges = Some(edges.map_or((slot.x, slot.right()), |(lo, hi)| {
+                        (lo.min(slot.x), hi.max(slot.right()))
+                    }));
                 }
             }
             edges.map(|(lo, hi)| {
                 let mut left = (lo - CARD_PADDING).max(clean(spec.captions_left));
                 let mut right = (hi + CARD_PADDING).min((clean(spec.width) - clean(spec.captions_right)).max(left));
-                let fixed = spec.items.iter().zip(&p.placements).filter(|(i, _)| !super::card_item(i)).filter_map(|(_, p)| *p);
+                let fixed = spec
+                    .items
+                    .iter()
+                    .zip(&p.placements)
+                    .filter(|(i, _)| !super::card_item(i))
+                    .filter_map(|(_, p)| *p);
                 for fixed in fixed.chain(p.overflow_button.map(|(x, width)| Placement { x, width, step: 0 })) {
                     if fixed.right() <= lo {
                         left = left.max(fixed.right());
@@ -590,13 +720,21 @@ pub mod application {
             cards,
             compact: false,
             name_visible: policy.name && logo.is_some_and(|p| p.step == 0),
-            visible: spec.items.iter().zip(&p.placements).filter(|(_, p)| p.is_some()).map(|(i, _)| i.id.clone()).collect(),
+            visible: spec
+                .items
+                .iter()
+                .zip(&p.placements)
+                .filter(|(_, p)| p.is_some())
+                .map(|(i, _)| i.id.clone())
+                .collect(),
             mark: logo.map_or(0.0, |p| p.x + ICON_WIDTH / 2.0),
             name: logo.map_or(0.0, |p| p.x + ICON_WIDTH + GAP),
             leading: span("leading"),
             home: span("home").unwrap_or_default(),
             file: span("file").unwrap_or_default(),
-            actions: (0..policy.action_count).map(|i| at(&format!("action:{i}")).map(|p| p.x + p.width / 2.0)).collect(),
+            actions: (0..policy.action_count)
+                .map(|i| at(&format!("action:{i}")).map(|p| p.x + p.width / 2.0))
+                .collect(),
             quick,
             quick_count: quick_slots.len(),
             quick_slots,
@@ -610,7 +748,9 @@ pub mod application {
             search: span("search"),
             assistant: span("assistant"),
             version: span("version"),
-            pills: (0..policy.pill_count).map(|i| span(&format!("pill:{i}")).unwrap_or_default()).collect(),
+            pills: (0..policy.pill_count)
+                .map(|i| span(&format!("pill:{i}")).unwrap_or_default())
+                .collect(),
             offer: span("offered").unwrap_or(Span::new(end, 0.0)),
             offer_labeled: offer.is_some_and(|p| p.step == 0),
             managed: span("managed"),

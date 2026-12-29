@@ -8,4 +8,3 @@
 fn main() {
     barehand_app::run();
 }
-

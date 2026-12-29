@@ -40,8 +40,11 @@ fn choice_row(ui: &mut Ui, choices: &[SettingsChoice<'_>], selected: &mut usize,
         .filter_map(|index| choices.get(*index))
         .map(|choice| super::ContentWidth::name(ui, choice.title) + t.space_24 * 2.0)
         .fold(t.form_label_width * 2.0, f32::max);
-    let columns = (((dimension(ui.available_width()) + t.space_8) / (minimum + t.space_8)).floor() as usize).clamp(1, count);
-    let width = ((dimension(ui.available_width()) - t.space_8 * columns.saturating_sub(1) as f32) / columns as f32).floor().max(0.0);
+    let columns =
+        (((dimension(ui.available_width()) + t.space_8) / (minimum + t.space_8)).floor() as usize).clamp(1, count);
+    let width = ((dimension(ui.available_width()) - t.space_8 * columns.saturating_sub(1) as f32) / columns as f32)
+        .floor()
+        .max(0.0);
     let mut changed = false;
     for row in keep.chunks(columns) {
         ui.horizontal_top(|ui| {
@@ -69,19 +72,28 @@ fn choice_card(ui: &mut Ui, width: f32, choice: &SettingsChoice<'_>, selected: b
     let selected_bg = if row { accent.soft } else { t.selected_bg };
     let selected_ink = if row { accent.ink } else { t.selected_ink };
     let primary = if row { accent.color } else { t.form_primary };
-    let icon_width = if choice.icon.is_some() { t.space_14 + t.space_6 } else { 0.0 };
+    let icon_width = if choice.icon.is_some() {
+        t.space_14 + t.space_6
+    } else {
+        0.0
+    };
     let title_galley = ui.painter().layout(
         choice.title.to_owned(),
         crate::type_face::semibold(t.font_label),
         if selected { selected_ink } else { t.form_ink },
         (width - t.space_24 * 2.0 - icon_width).max(1.0),
     );
-    let summary_galley =
-        ui.painter().layout(choice.summary.to_owned(), FontId::proportional(t.font_small), t.form_dim, (width - t.space_12 * 2.0).max(1.0));
+    let summary_galley = ui.painter().layout(
+        choice.summary.to_owned(),
+        FontId::proportional(t.font_small),
+        t.form_dim,
+        (width - t.space_12 * 2.0).max(1.0),
+    );
     let height = if row {
         t.space_24 + t.space_16
     } else {
-        (t.space_10 + title_galley.size().y + t.space_6 + summary_galley.size().y + t.space_10).max(t.space_24 * 2.0 + t.space_16 + 1.0)
+        (t.space_10 + title_galley.size().y + t.space_6 + summary_galley.size().y + t.space_10)
+            .max(t.space_24 * 2.0 + t.space_16 + 1.0)
     };
     let (rect, response) = ui.allocate_exact_size(vec2(width, height), Sense::click());
     ui.painter().rect(
@@ -94,26 +106,61 @@ fn choice_card(ui: &mut Ui, width: f32, choice: &SettingsChoice<'_>, selected: b
         } else {
             t.control_fill
         },
-        if selected { Stroke::new(if row { 1.0 } else { 2.0 }, primary) } else { t.control_border_stroke(t.control_border) },
+        if selected {
+            Stroke::new(if row { 1.0 } else { 2.0 }, primary)
+        } else {
+            t.control_border_stroke(t.control_border)
+        },
         egui::StrokeKind::Inside,
     );
-    let radio = pos2(rect.left() + t.space_16, if row { rect.center().y } else { rect.top() + t.space_16 });
+    let radio = pos2(
+        rect.left() + t.space_16,
+        if row { rect.center().y } else { rect.top() + t.space_16 },
+    );
     ui.painter().circle(
         radio,
         t.space_6,
         t.control_fill,
-        if selected { Stroke::new(1.0, primary) } else { t.control_border_stroke(t.control_border) },
+        if selected {
+            Stroke::new(1.0, primary)
+        } else {
+            t.control_border_stroke(t.control_border)
+        },
     );
     if selected {
         ui.painter().circle_filled(radio, t.space_3, primary);
     }
     if row {
-        let title = Rect::from_min_max(pos2(radio.x + t.space_12, rect.top()), pos2(rect.right() - t.space_8, rect.bottom()));
-        let summary_width = ui.painter().layout_no_wrap(choice.summary.into(), FontId::proportional(t.font_small), t.form_dim).size().x;
+        let title = Rect::from_min_max(
+            pos2(radio.x + t.space_12, rect.top()),
+            pos2(rect.right() - t.space_8, rect.bottom()),
+        );
+        let summary_width = ui
+            .painter()
+            .layout_no_wrap(choice.summary.into(), FontId::proportional(t.font_small), t.form_dim)
+            .size()
+            .x;
         let title = Rect::from_min_max(title.min, title.max - vec2(summary_width + t.space_8, 0.0));
-        paint_text(ui, title, choice.title, crate::type_face::semibold(t.font_label), if selected { selected_ink } else { t.form_ink }, false);
-        let body = Rect::from_min_max(pos2(rect.right() - t.space_8 - summary_width, rect.top()), rect.max - vec2(t.space_8, 0.0));
-        paint_text(ui, body, choice.summary, FontId::proportional(t.font_small), t.form_dim, false);
+        paint_text(
+            ui,
+            title,
+            choice.title,
+            crate::type_face::semibold(t.font_label),
+            if selected { selected_ink } else { t.form_ink },
+            false,
+        );
+        let body = Rect::from_min_max(
+            pos2(rect.right() - t.space_8 - summary_width, rect.top()),
+            rect.max - vec2(t.space_8, 0.0),
+        );
+        paint_text(
+            ui,
+            body,
+            choice.summary,
+            FontId::proportional(t.font_small),
+            t.form_dim,
+            false,
+        );
     } else {
         let mut at = pos2(radio.x + t.space_12, rect.top() + t.space_10);
         if let Some(icon) = choice.icon {
@@ -123,21 +170,32 @@ fn choice_card(ui: &mut Ui, width: f32, choice: &SettingsChoice<'_>, selected: b
             at.x += icon_width;
         }
         let summary_at = pos2(rect.left() + t.space_12, at.y + title_galley.size().y + t.space_6);
-        ui.painter().galley(at, title_galley, if selected { selected_ink } else { t.form_ink });
+        ui.painter()
+            .galley(at, title_galley, if selected { selected_ink } else { t.form_ink });
         ui.painter().galley(summary_at, summary_galley, t.form_dim);
     }
     let texts = [choice.title, choice.summary];
-    if let Some(text) = texts.iter().find(|text| super::settings_search::texts_hit(ui, &[*text])) {
+    if let Some(text) = texts
+        .iter()
+        .find(|text| super::settings_search::texts_hit(ui, &[*text]))
+    {
         super::settings_search::remember(ui, text, rect);
     }
     for text in texts {
         super::settings_search::follow(ui, text, rect);
     }
     response.widget_info(|| {
-        egui::WidgetInfo::selected(egui::Role::RadioButton, ui.is_enabled(), selected, format!("{}: {}", choice.title, choice.detail))
+        egui::WidgetInfo::selected(
+            egui::Role::RadioButton,
+            ui.is_enabled(),
+            selected,
+            format!("{}: {}", choice.title, choice.detail),
+        )
     });
     solidcraft_ui_registry::publish_target(choice.key, rect);
-    response.backing_on_hover_text(choice.detail).on_hover_cursor(egui::CursorIcon::PointingHand)
+    response
+        .backing_on_hover_text(choice.detail)
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 /// One muted metadata line; full commands, endpoints and tool lists remain available on hover.

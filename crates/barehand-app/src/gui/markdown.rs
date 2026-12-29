@@ -480,10 +480,10 @@ impl ParagraphStyle {
 pub(crate) fn reading_font(choice: FontChoice, face: ReadingFace) -> (FontFamily, bool) {
     match choice {
         FontChoice::System => match face {
-            ReadingFace::Regular => (fonts::regular(), false),
+            ReadingFace::Regular => (fonts::named(fonts::READING), false),
             ReadingFace::Bold => (fonts::named(fonts::BOLD), false),
             ReadingFace::Italic => (fonts::named(fonts::ITALIC), false),
-            ReadingFace::Heading => (fonts::named(fonts::SEMIBOLD), false),
+            ReadingFace::Heading => (fonts::named(fonts::READING_HEADING), false),
         },
         FontChoice::Serif => match face {
             ReadingFace::Regular => (fonts::named(fonts::SERIF), false),
@@ -2122,7 +2122,7 @@ impl<'resources> Renderer<'resources> {
             ui.skip_ahead_auto_ids(1); // the selectable galley's scope
             return;
         }
-        self.paint_text(ui, rect, &text);
+        self.paint_text(ui, rect, rect.min, &text);
     }
 
     fn layout_text<'a>(&self, ui: &Ui, spans: &'a [Span], width: f32, style: ParagraphStyle) -> LaidOutText<'a> {
@@ -2135,14 +2135,15 @@ impl<'resources> Renderer<'resources> {
         }
     }
 
-    fn paint_text(&self, ui: &mut Ui, rect: Rect, text: &LaidOutText<'_>) {
+    fn paint_text(&self, ui: &mut Ui, cell: Rect, pos: Pos2, text: &LaidOutText<'_>) {
         let galley = &text.layout.galley;
+        let rect = Rect::from_min_size(pos, galley.size());
         for run in &text.layout.runs {
             let chip = inline_chip_rect(galley, run).translate(rect.min.to_vec2());
             ui.painter()
                 .rect_filled(chip, widgets::inline_code_metrics(run.size).1, self.palette.fill_strong);
         }
-        let response = super::selectable::galley(ui, rect, galley.clone());
+        let response = super::selectable::galley_in_cell(ui, cell, pos, galley.clone());
         if let Some(math) = &text.math {
             paint_math_images(ui.painter(), rect, galley, text.spans, math);
         }
@@ -2573,7 +2574,12 @@ impl<'resources> Renderer<'resources> {
             return;
         }
         let line_height = self.size * SAY_LINE;
-        let marker_width = 24.0;
+        let task_size = self.size.max(14.0);
+        let marker_width = if items.iter().any(|item| item.task.is_some()) {
+            task_size + 6.0
+        } else {
+            24.0
+        };
         for (index, item) in items.iter().enumerate() {
             if index > 0 {
                 ui.add_space(4.0);
@@ -2583,22 +2589,24 @@ impl<'resources> Renderer<'resources> {
                 let (marker_rect, _) = ui.allocate_exact_size(Vec2::new(marker_width, line_height), Sense::hover());
                 let palette = self.palette;
                 if let Some(checked) = item.task {
-                    let box_rect = Rect::from_center_size(
-                        Pos2::new(marker_rect.left() + 10.0, marker_rect.top() + line_height * 0.5),
-                        Vec2::new(13.0, 13.0),
-                    );
+                    let box_rect = Rect::from_center_size(marker_rect.center(), Vec2::splat(task_size));
+                    let radius = task_size * 0.26;
                     if checked {
-                        ui.painter().rect_filled(box_rect, 3.0, palette.ink);
-                        self.icons.paint(
+                        ui.painter().rect_filled(box_rect, radius, palette.ink);
+                        self.icons.paint_styled(
                             ui.ctx(),
                             ui.painter(),
-                            "check",
-                            Rect::from_center_size(box_rect.center(), Vec2::new(10.0, 10.0)),
+                            "penCheck",
+                            box_rect,
                             palette.bg,
+                            barehand_ui::icons::GlyphStyle {
+                                weight: Some(0.5),
+                                fill: true,
+                            },
                         );
                     } else {
                         ui.painter()
-                            .rect_stroke(box_rect, 3.0, Stroke::new(1.5, palette.muted), StrokeKind::Inside);
+                            .rect_stroke(box_rect, radius, Stroke::new(1.5, palette.muted), StrokeKind::Inside);
                     }
                 } else if ordered {
                     let label = format!("{}.", start + index as u64);
@@ -2736,8 +2744,7 @@ impl<'resources> Renderer<'resources> {
                     let mut cell_ui = ui.new_child(egui::UiBuilder::new().max_rect(column));
                     cell_ui.set_clip_rect(ui.clip_rect().intersect(column));
                     let pad = PAD_X.min(((column_width - 1.0) * 0.5).max(0.0));
-                    let cell_rect = Rect::from_min_size(Pos2::new(x + pad, y + PAD_Y), text.layout.galley.size());
-                    self.paint_text(&mut cell_ui, cell_rect, text);
+                    self.paint_text(&mut cell_ui, column, Pos2::new(x + pad, y + PAD_Y), text);
                 }
                 x += column_width;
             }

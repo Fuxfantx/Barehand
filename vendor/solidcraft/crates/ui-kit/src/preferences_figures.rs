@@ -15,7 +15,10 @@ impl Canvas {
         width * (self.rect.width() / 120.0).min(self.rect.height() / 80.0)
     }
     fn project(&self, origin: (f32, f32), x: f32, y: f32, z: f32, scale: f32) -> Pos2 {
-        self.at(origin.0 + (x - y) * 0.866_025_4 * scale, origin.1 + ((x + y) * 0.5 - z) * scale)
+        self.at(
+            origin.0 + (x - y) * 0.866_025_4 * scale,
+            origin.1 + ((x + y) * 0.5 - z) * scale,
+        )
     }
 }
 
@@ -34,12 +37,23 @@ fn solid(p: &Painter, c: &Canvas, centre: (f32, f32), size: f32, height: f32, sc
     let bottom_left = at(-h, h, 0.0);
     let bottom_front = at(h, h, 0.0);
     let bottom_right = at(h, -h, 0.0);
-    face(p, [left, front, bottom_front, bottom_left], t.body.lerp_to_gamma(t.body_edge, 0.15));
-    face(p, [front, right, bottom_right, bottom_front], t.body.lerp_to_gamma(t.body_edge, 0.30));
+    face(
+        p,
+        [left, front, bottom_front, bottom_left],
+        t.body.lerp_to_gamma(t.body_edge, 0.15),
+    );
+    face(
+        p,
+        [front, right, bottom_right, bottom_front],
+        t.body.lerp_to_gamma(t.body_edge, 0.30),
+    );
     face(p, [back, right, front, left], t.body);
     let edge = t.body_edge.lerp_to_gamma(t.form_dim, 0.35);
     let stroke = Stroke::new(c.width(1.2), edge);
-    p.add(Shape::closed_line(vec![back, right, bottom_right, bottom_front, bottom_left, left], stroke));
+    p.add(Shape::closed_line(
+        vec![back, right, bottom_right, bottom_front, bottom_left, left],
+        stroke,
+    ));
     p.add(Shape::line(vec![left, front, right], stroke));
     p.line_segment([front, bottom_front], stroke);
     [at(-h, -h, 0.0), bottom_right, bottom_front, bottom_left]
@@ -50,7 +64,11 @@ fn arrow(p: &Painter, a: Pos2, b: Pos2, ink: Color32, width: f32, head: f32) {
     let normal = vec2(-tangent.y, tangent.x);
     let base = b - tangent * head;
     p.line_segment([a, base + tangent * width], Stroke::new(width, ink));
-    p.add(Shape::convex_polygon(vec![b, base + normal * head * 0.44, base - normal * head * 0.44], ink, Stroke::NONE));
+    p.add(Shape::convex_polygon(
+        vec![b, base + normal * head * 0.44, base - normal * head * 0.44],
+        ink,
+        Stroke::NONE,
+    ));
 }
 
 fn radial_shadow(p: &Painter, centre: Pos2, radius: Vec2, ink: Color32) {
@@ -59,7 +77,10 @@ fn radial_shadow(p: &Painter, centre: Pos2, radius: Vec2, ink: Color32) {
     mesh.colored_vertex(centre, ink);
     for i in 0..=SEGMENTS {
         let angle = std::f32::consts::TAU * i as f32 / SEGMENTS as f32;
-        mesh.colored_vertex(centre + vec2(angle.cos() * radius.x, angle.sin() * radius.y), Color32::TRANSPARENT);
+        mesh.colored_vertex(
+            centre + vec2(angle.cos() * radius.x, angle.sin() * radius.y),
+            Color32::TRANSPARENT,
+        );
     }
     for i in 1..=SEGMENTS {
         mesh.add_triangle(0, i, i + 1);
@@ -75,7 +96,12 @@ pub fn paint_orbit(p: &Painter, rect: Rect, pivot: usize) {
     let c = Canvas { rect };
     let p = p.with_clip_rect(rect);
     let model_centre = (61.0, 53.0);
-    radial_shadow(&p, c.at(61.0, 59.0), vec2(c.width(25.0), c.width(5.0)), t.body_edge.gamma_multiply(0.12));
+    radial_shadow(
+        &p,
+        c.at(61.0, 59.0),
+        vec2(c.width(25.0), c.width(5.0)),
+        t.body_edge.gamma_multiply(0.12),
+    );
     solid(&p, &c, model_centre, 24.0, 24.0, 0.9, &t);
     let (x, y) = match pivot {
         0 => (22.0, 60.0),
@@ -93,7 +119,11 @@ pub fn paint_orbit(p: &Painter, rect: Rect, pivot: usize) {
     if pivot == 1 {
         // A restrained screen-space crosshair makes "View center" distinct from origin.
         let guide = Stroke::new(c.width(1.0), t.form_dim.gamma_multiply(0.7));
-        for (a, b) in [((x - 9.0, y), (x - 5.0, y)), ((x + 5.0, y), (x + 9.0, y)), ((x, y - 9.0), (x, y - 5.0))] {
+        for (a, b) in [
+            ((x - 9.0, y), (x - 5.0, y)),
+            ((x + 5.0, y), (x + 9.0, y)),
+            ((x, y - 9.0), (x, y - 5.0)),
+        ] {
             p.line_segment([c.at(a.0, a.1), c.at(b.0, b.1)], guide);
         }
     }
@@ -106,12 +136,28 @@ pub fn paint_orbit(p: &Painter, rect: Rect, pivot: usize) {
     let end = c.at(x + 15.0 * end_angle.cos(), y + 5.0 + 8.5 * end_angle.sin());
     let direction = vec2(15.0 * end_angle.sin(), -8.5 * end_angle.cos()).normalized();
     p.add(Shape::line(arc, Stroke::new(c.width(1.8), orange)));
-    arrow(&p, end - direction * c.width(5.0), end + direction * c.width(1.0), orange, c.width(1.8), c.width(5.5));
+    arrow(
+        &p,
+        end - direction * c.width(5.0),
+        end + direction * c.width(1.0),
+        orange,
+        c.width(1.8),
+        c.width(5.5),
+    );
     p.circle_filled(centre, c.width(4.4), t.viewport_top);
     p.circle_filled(centre, c.width(3.0), orange);
     if pivot == 2 {
         // Seven straight vertices describe a cursor with a clean neck and substantial stem.
-        let points = [(88.0, 35.0), (88.0, 49.0), (91.5, 45.8), (95.2, 53.0), (98.2, 51.5), (94.4, 44.5), (99.0, 44.5)].map(|(x, y)| c.at(x, y));
+        let points = [
+            (88.0, 35.0),
+            (88.0, 49.0),
+            (91.5, 45.8),
+            (95.2, 53.0),
+            (98.2, 51.5),
+            (94.4, 44.5),
+            (99.0, 44.5),
+        ]
+        .map(|(x, y)| c.at(x, y));
         let mut mesh = egui::Mesh::default();
         for point in points {
             mesh.colored_vertex(point, t.form_ink);
@@ -143,16 +189,33 @@ pub fn paint_orientation(p: &Painter, rect: Rect, y_up: bool) {
     let centre = c.at(60.0, 48.0);
     let ground = [c.at(60.0, 32.0), c.at(97.0, 50.5), c.at(60.0, 69.0), c.at(23.0, 50.5)];
     face(&p, ground, t.form_dim.gamma_multiply(0.035));
-    p.add(Shape::closed_line(ground.to_vec(), Stroke::new(c.width(0.8), t.form_dim.gamma_multiply(0.20))));
+    p.add(Shape::closed_line(
+        ground.to_vec(),
+        Stroke::new(c.width(0.8), t.form_dim.gamma_multiply(0.20)),
+    ));
     for (x, y, index, label) in orientation_axes(y_up) {
         let colour = t.axes().get(index).copied().unwrap_or(t.form_ink);
         let end = c.at(x, y);
         // A halo keeps every shaft distinct from the subtle ground and the other axes.
         p.line_segment([centre, end], Stroke::new(c.width(4.2), t.viewport_top));
         arrow(&p, centre, end, colour, c.width(2.3), c.width(6.5));
-        let text_pos = if y < 20.0 { c.at(x, y - 6.0) } else { c.at(x + if x < 60.0 { -7.0 } else { 7.0 }, y + 3.0) };
-        let ink = if solidcraft_theme::contrast_ratio(colour, t.viewport_top) >= 4.5 { colour } else { t.form_ink };
-        p.text(text_pos, egui::Align2::CENTER_CENTER, label, crate::type_face::semibold(t.font_small), ink);
+        let text_pos = if y < 20.0 {
+            c.at(x, y - 6.0)
+        } else {
+            c.at(x + if x < 60.0 { -7.0 } else { 7.0 }, y + 3.0)
+        };
+        let ink = if solidcraft_theme::contrast_ratio(colour, t.viewport_top) >= 4.5 {
+            colour
+        } else {
+            t.form_ink
+        };
+        p.text(
+            text_pos,
+            egui::Align2::CENTER_CENTER,
+            label,
+            crate::type_face::semibold(t.font_small),
+            ink,
+        );
     }
     p.circle_filled(centre, c.width(2.7), t.form_ink);
     p.circle_filled(centre, c.width(1.2), t.viewport_top);
@@ -169,17 +232,35 @@ pub fn paint_contact_shading(p: &Painter, rect: Rect, on: bool) {
     let ground = [c.at(61.0, 37.0), c.at(105.0, 59.0), c.at(61.0, 80.0), c.at(17.0, 59.0)];
     face(&p, ground, t.form_dim.gamma_multiply(0.035));
     if on {
-        radial_shadow(&p, c.at(61.0, 60.0), vec2(c.width(35.0), c.width(12.5)), t.body_edge.gamma_multiply(0.24));
-        radial_shadow(&p, c.at(61.0, 60.0), vec2(c.width(25.0), c.width(7.5)), t.body_edge.gamma_multiply(0.35));
+        radial_shadow(
+            &p,
+            c.at(61.0, 60.0),
+            vec2(c.width(35.0), c.width(12.5)),
+            t.body_edge.gamma_multiply(0.24),
+        );
+        radial_shadow(
+            &p,
+            c.at(61.0, 60.0),
+            vec2(c.width(25.0), c.width(7.5)),
+            t.body_edge.gamma_multiply(0.35),
+        );
     } else {
-        radial_shadow(&p, c.at(61.0, 60.0), vec2(c.width(28.0), c.width(7.0)), t.body_edge.gamma_multiply(0.07));
+        radial_shadow(
+            &p,
+            c.at(61.0, 60.0),
+            vec2(c.width(28.0), c.width(7.0)),
+            t.body_edge.gamma_multiply(0.07),
+        );
     }
     let footprint = solid(&p, &c, centre, 28.0, 25.0, 0.9, &t);
     if on {
         // The front two contact edges align exactly with the projected solid, never an
         // arbitrary ellipse painted over the faces.
         let [_, right, front, left] = footprint;
-        p.add(Shape::line(vec![left, front, right], Stroke::new(c.width(2.0), t.body_edge.gamma_multiply(0.38))));
+        p.add(Shape::line(
+            vec![left, front, right],
+            Stroke::new(c.width(2.0), t.body_edge.gamma_multiply(0.38)),
+        ));
     }
 }
 
@@ -197,8 +278,19 @@ pub fn paint_layout(ui: &mut egui::Ui, state: super::preferences::LayoutPreview,
     let r = outer.shrink(t.space_8);
     let c = Canvas { rect: r };
     // The view's own background, gradient and middle colour included (#9230), not just its top.
-    paint_view_background(&p, r, f32::from(t.control_radius), [t.viewport_top, t.viewport_bottom], t.viewport_middle);
-    p.rect_stroke(r, t.control_radius, t.control_border_stroke(t.control_border), egui::StrokeKind::Inside);
+    paint_view_background(
+        &p,
+        r,
+        f32::from(t.control_radius),
+        [t.viewport_top, t.viewport_bottom],
+        t.viewport_middle,
+    );
+    p.rect_stroke(
+        r,
+        t.control_radius,
+        t.control_border_stroke(t.control_border),
+        egui::StrokeKind::Inside,
+    );
     let inset = if state.compact { 0.0 } else { 4.0 };
     let gap = if state.compact { 0.0 } else { 3.0 };
     let ribbon_height = if state.labels { 16.0 } else { 10.0 };
@@ -206,13 +298,27 @@ pub fn paint_layout(ui: &mut egui::Ui, state: super::preferences::LayoutPreview,
     let bottom = 80.0 - inset;
     let bx = inset;
     let bw = 30.0;
-    let viewport_bottom = if state.history_in_browser { bottom } else { bottom - 10.0 - gap };
+    let viewport_bottom = if state.history_in_browser {
+        bottom
+    } else {
+        bottom - 10.0 - gap
+    };
     let browser_height = viewport_bottom - top;
     let panel = |x: f32, y: f32, w: f32, h: f32, label: &str, fill: Color32| {
         let rect = Rect::from_min_max(c.at(x, y), c.at(x + w, y + h));
-        p.rect(rect, if state.compact { 0 } else { t.radius_sm }, fill, t.control_border_stroke(t.control_border), egui::StrokeKind::Inside);
+        p.rect(
+            rect,
+            if state.compact { 0 } else { t.radius_sm },
+            fill,
+            t.control_border_stroke(t.control_border),
+            egui::StrokeKind::Inside,
+        );
         if !label.is_empty() {
-            let centre = if h > 20.0 { c.at(x + w * 0.5, y + 7.0) } else { rect.center() };
+            let centre = if h > 20.0 {
+                c.at(x + w * 0.5, y + 7.0)
+            } else {
+                rect.center()
+            };
             p.with_clip_rect(rect.intersect(p.clip_rect())).text(
                 centre,
                 egui::Align2::CENTER_CENTER,
@@ -233,14 +339,20 @@ pub fn paint_layout(ui: &mut egui::Ui, state: super::preferences::LayoutPreview,
         let y = inset + if state.labels { 5.5 } else { ribbon_height * 0.5 };
         p.circle_filled(c.at(x, y), c.width(1.8), quiet);
         if state.labels {
-            p.line_segment([c.at(x - 3.0, y + 4.5), c.at(x + 3.0, y + 4.5)], Stroke::new(c.width(0.65), quiet));
+            p.line_segment(
+                [c.at(x - 3.0, y + 4.5), c.at(x + 3.0, y + 4.5)],
+                Stroke::new(c.width(0.65), quiet),
+            );
         }
     }
     for index in 0..3 {
         let y = top + 15.0 + index as f32 * 5.0;
         if y < top + browser_height - 3.0 {
             let indent = if index == 1 { 2.5 } else { 0.0 };
-            p.line_segment([c.at(bx + 5.0 + indent, y), c.at(bx + bw - 5.0, y)], Stroke::new(c.width(0.7), t.form_dim.gamma_multiply(0.4)));
+            p.line_segment(
+                [c.at(bx + 5.0 + indent, y), c.at(bx + bw - 5.0, y)],
+                Stroke::new(c.width(0.7), t.form_dim.gamma_multiply(0.4)),
+            );
         }
     }
     let viewport_left = bx + bw + gap;
@@ -248,13 +360,32 @@ pub fn paint_layout(ui: &mut egui::Ui, state: super::preferences::LayoutPreview,
     crate::icons::glyphs::brand_mark_silhouette(&p, object_centre, c.width(22.0), quiet);
     p.circle_filled(c.at(110.0 - inset, top + 7.0), c.width(3.5), quiet);
     if !state.history_in_browser {
-        let history = panel(inset, bottom - 10.0, 120.0 - inset * 2.0, 10.0, "History", t.selected_bg);
+        let history = panel(
+            inset,
+            bottom - 10.0,
+            120.0 - inset * 2.0,
+            10.0,
+            "History",
+            t.selected_bg,
+        );
         solidcraft_ui_registry::publish_rect("prefs:layout_preview:history", history);
     }
-    let dialog = panel(120.0 - inset - bw, top, bw, (viewport_bottom - top) * 0.65, "Dialogs", t.dialog_footer);
+    let dialog = panel(
+        120.0 - inset - bw,
+        top,
+        bw,
+        (viewport_bottom - top) * 0.65,
+        "Dialogs",
+        t.dialog_footer,
+    );
     solidcraft_ui_registry::publish_rect("prefs:layout_preview:dialog", dialog);
     solidcraft_ui_registry::publish_rect("prefs:layout_preview", outer);
-    ui.interact(outer, ui.make_persistent_id("layout_preview_help"), egui::Sense::hover()).backing_on_hover_text(note);
+    ui.interact(
+        outer,
+        ui.make_persistent_id("layout_preview_help"),
+        egui::Sense::hover(),
+    )
+    .backing_on_hover_text(note);
 }
 
 /// A rounded `rect` filled the way the 3D view fills its background: `top` at the top edge,
@@ -309,13 +440,25 @@ use super::preferences_figure_ops::paint;
 #[allow(dead_code, reason = "painted by the Preferences pages of #9875 to #9883")]
 /// A theme card's miniature application window, drawn with the theme's own `sample` colours.
 pub fn paint_theme_thumbnail(p: &Painter, rect: Rect, sample: &ThemeSample) {
-    paint(p, rect, &super::preferences_figure_data::THEME_THUMBNAIL, Some(sample), None);
+    paint(
+        p,
+        rect,
+        &super::preferences_figure_data::THEME_THUMBNAIL,
+        Some(sample),
+        None,
+    );
 }
 
 /// The theme picker's thumbnails have an inner radius matching their card's border.
 /// Keep other thumbnail callers' existing sizing and painting unchanged.
 pub fn paint_theme_thumbnail_rounded(p: &Painter, rect: Rect, sample: &ThemeSample, radius: f32) {
-    super::preferences_figure_ops::paint_rounded(p, rect, &super::preferences_figure_data::THEME_THUMBNAIL, sample, radius);
+    super::preferences_figure_ops::paint_rounded(
+        p,
+        rect,
+        &super::preferences_figure_data::THEME_THUMBNAIL,
+        sample,
+        radius,
+    );
 }
 
 #[cfg(test)]
@@ -326,7 +469,11 @@ mod tests {
     fn live_layout_preview_follows_each_choice_in_both_themes() {
         use crate::LayoutPreview;
         let previous = solidcraft_theme::is_dark();
-        let baseline = LayoutPreview { compact: false, labels: true, history_in_browser: false };
+        let baseline = LayoutPreview {
+            compact: false,
+            labels: true,
+            history_in_browser: false,
+        };
         for dark in [false, true] {
             solidcraft_theme::set_dark(dark);
             let draw = |state| {
@@ -340,9 +487,18 @@ mod tests {
             };
             let original = draw(baseline);
             for state in [
-                LayoutPreview { compact: true, ..baseline },
-                LayoutPreview { labels: false, ..baseline },
-                LayoutPreview { history_in_browser: true, ..baseline },
+                LayoutPreview {
+                    compact: true,
+                    ..baseline
+                },
+                LayoutPreview {
+                    labels: false,
+                    ..baseline
+                },
+                LayoutPreview {
+                    history_in_browser: true,
+                    ..baseline
+                },
             ] {
                 assert_ne!(original, draw(state), "each actual choice changes the schematic");
             }
@@ -350,8 +506,14 @@ mod tests {
             let browser = solidcraft_ui_registry::rect_of("prefs:layout_preview:browser").unwrap();
             let history = solidcraft_ui_registry::rect_of("prefs:layout_preview:history").unwrap();
             let dialog = solidcraft_ui_registry::rect_of("prefs:layout_preview:dialog").unwrap();
-            assert!(dialog.left() > browser.right(), "the floating editor opens at the right edge");
-            assert!(dialog.bottom() < history.top(), "the editor leaves the History strip visible");
+            assert!(
+                dialog.left() > browser.right(),
+                "the floating editor opens at the right edge"
+            );
+            assert!(
+                dialog.bottom() < history.top(),
+                "the editor leaves the History strip visible"
+            );
         }
         solidcraft_theme::set_dark(previous);
     }
@@ -365,28 +527,66 @@ mod tests {
         use egui::Color32;
         let previous = solidcraft_theme::is_dark();
         let (top, middle, bottom) = ([250, 200, 120], [90, 160, 60], [20, 40, 90]);
-        solidcraft_theme::set_viewport_background(Some(solidcraft_theme::ViewBackground { top, middle: Some(middle), bottom }));
+        solidcraft_theme::set_viewport_background(Some(solidcraft_theme::ViewBackground {
+            top,
+            middle: Some(middle),
+            bottom,
+        }));
         for dark in [false, true] {
             solidcraft_theme::set_dark(dark);
             let ctx = crate::test_support::context();
             let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
                 ui.set_width(262.0);
-                super::paint_layout(ui, LayoutPreview { compact: false, labels: true, history_in_browser: false }, "Where the panels go");
+                super::paint_layout(
+                    ui,
+                    LayoutPreview {
+                        compact: false,
+                        labels: true,
+                        history_in_browser: false,
+                    },
+                    "Where the panels go",
+                );
             });
             output.textures_delta.clear();
             let background = output
                 .shapes
                 .iter()
                 .find_map(|shape| match &shape.shape {
-                    egui::Shape::Mesh(mesh) if mesh.vertices.iter().any(|v| v.color == Color32::from_rgb(90, 160, 60)) => Some(mesh.clone()),
+                    egui::Shape::Mesh(mesh)
+                        if mesh.vertices.iter().any(|v| v.color == Color32::from_rgb(90, 160, 60)) =>
+                    {
+                        Some(mesh.clone())
+                    }
                     _ => None,
                 })
                 .expect("the middle colour is painted");
-            let (high, low) = background.vertices.iter().fold((f32::MAX, f32::MIN), |(a, b), v| (a.min(v.pos.y), b.max(v.pos.y)));
-            let at = |y: f32| background.vertices.iter().filter(|v| (v.pos.y - y).abs() < 0.01).map(|v| v.color).collect::<Vec<_>>();
-            assert_eq!(at(high), vec![Color32::from_rgb(250, 200, 120); 2], "dark {dark}: the top colour at the top");
-            assert_eq!(at(low), vec![Color32::from_rgb(20, 40, 90); 2], "dark {dark}: the bottom colour at the bottom");
-            assert_eq!(at((high + low) / 2.0), vec![Color32::from_rgb(90, 160, 60); 2], "dark {dark}: the middle colour halfway down");
+            let (high, low) = background
+                .vertices
+                .iter()
+                .fold((f32::MAX, f32::MIN), |(a, b), v| (a.min(v.pos.y), b.max(v.pos.y)));
+            let at = |y: f32| {
+                background
+                    .vertices
+                    .iter()
+                    .filter(|v| (v.pos.y - y).abs() < 0.01)
+                    .map(|v| v.color)
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(
+                at(high),
+                vec![Color32::from_rgb(250, 200, 120); 2],
+                "dark {dark}: the top colour at the top"
+            );
+            assert_eq!(
+                at(low),
+                vec![Color32::from_rgb(20, 40, 90); 2],
+                "dark {dark}: the bottom colour at the bottom"
+            );
+            assert_eq!(
+                at((high + low) / 2.0),
+                vec![Color32::from_rgb(90, 160, 60); 2],
+                "dark {dark}: the middle colour halfway down"
+            );
         }
         solidcraft_theme::set_viewport_background(None);
         solidcraft_theme::set_dark(previous);
@@ -405,7 +605,12 @@ mod tests {
             for i in 0..2 {
                 let (a, b) = (v[i], v[i + 1]);
                 let cross = a.0 * b.1 - a.1 * b.0;
-                assert!(cross < 0.0, "y_up {y_up}: {} to {} turns clockwise (mirrored figure)", axes[i].3, axes[i + 1].3);
+                assert!(
+                    cross < 0.0,
+                    "y_up {y_up}: {} to {} turns clockwise (mirrored figure)",
+                    axes[i].3,
+                    axes[i + 1].3
+                );
             }
         }
     }
@@ -418,10 +623,15 @@ mod tests {
     /// Shapes a figure paints into `rect` on a fresh frame, in the given theme.
     fn shapes(rect: Rect, paint: impl Fn(&egui::Painter, Rect)) -> Vec<egui::epaint::ClippedShape> {
         let ctx = crate::test_support::context();
-        let mut output =
-            ctx.run_ui(egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 300.0))), ..Default::default() }, |ui| {
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 300.0))),
+                ..Default::default()
+            },
+            |ui| {
                 paint(ui.painter(), rect);
-            });
+            },
+        );
         output.textures_delta.clear();
         output.shapes
     }
@@ -460,7 +670,11 @@ mod tests {
                                     vertex.pos.x.clamp(centre_rect.left(), centre_rect.right()),
                                     vertex.pos.y.clamp(centre_rect.top(), centre_rect.bottom()),
                                 );
-                                assert!(vertex.pos.distance(nearest) <= radius + 0.05, "thumbnail fill leaks outside rounded clip: {:?}", vertex.pos);
+                                assert!(
+                                    vertex.pos.distance(nearest) <= radius + 0.05,
+                                    "thumbnail fill leaks outside rounded clip: {:?}",
+                                    vertex.pos
+                                );
                                 vertices += 1;
                             }
                         }
@@ -485,11 +699,18 @@ mod tests {
                 }
                 let rect = Rect::from_min_size(Pos2::new(20.0, 10.0), vec2(size[0] * 2.0, size[1] * 2.0));
                 let painted = shapes(rect, paint);
-                assert!(!painted.is_empty() && painted.len() < 700, "{name}: {} shapes", painted.len());
+                assert!(
+                    !painted.is_empty() && painted.len() < 700,
+                    "{name}: {} shapes",
+                    painted.len()
+                );
                 for shape in &painted {
                     let bounds = shape.shape.visual_bounding_rect().intersect(shape.clip_rect);
                     if bounds.is_positive() {
-                        assert!(rect.expand(1.0).contains_rect(bounds), "{name}: {bounds:?} outside {rect:?}");
+                        assert!(
+                            rect.expand(1.0).contains_rect(bounds),
+                            "{name}: {bounds:?} outside {rect:?}"
+                        );
                     }
                 }
             }
@@ -519,7 +740,10 @@ mod tests {
 
     #[test]
     fn theme_thumbnails_paint_with_the_sample_colours() {
-        let (light, dark) = (ThemeSample::from_tokens(&Tokens::light()), ThemeSample::from_tokens(&Tokens::dark()));
+        let (light, dark) = (
+            ThemeSample::from_tokens(&Tokens::light()),
+            ThemeSample::from_tokens(&Tokens::dark()),
+        );
         assert_ne!(light, dark);
         let rect = Rect::from_min_size(Pos2::new(4.0, 4.0), vec2(124.0, 76.0));
         for rect in rects().into_iter().chain([rect]) {
@@ -529,7 +753,10 @@ mod tests {
         assert!(!single.is_empty());
         for shape in single {
             let bounds = shape.shape.visual_bounding_rect().intersect(shape.clip_rect);
-            assert!(!bounds.is_positive() || rect.expand(1.0).contains_rect(bounds), "{bounds:?}");
+            assert!(
+                !bounds.is_positive() || rect.expand(1.0).contains_rect(bounds),
+                "{bounds:?}"
+            );
         }
     }
 }

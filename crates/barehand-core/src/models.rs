@@ -131,6 +131,8 @@ pub struct ModelEntry {
     pub input_modalities: Vec<String>,
     /// Whether the model reasons.
     pub reasoning: bool,
+    /// Advertise to `-h` and allow `-d`. Older catalogues opt in by default.
+    pub delegate_allowed: bool,
 }
 
 impl Default for ModelEntry {
@@ -143,6 +145,7 @@ impl Default for ModelEntry {
             efforts: Vec::new(),
             input_modalities: vec!["text".into()],
             reasoning: false,
+            delegate_allowed: true,
         }
     }
 }
@@ -158,6 +161,7 @@ impl ModelEntry {
             efforts: model.efforts.iter().map(|s| (*s).to_owned()).collect(),
             input_modalities: model.input_modalities.iter().map(|s| (*s).to_owned()).collect(),
             reasoning: model.reasoning,
+            delegate_allowed: true,
         }
     }
 
@@ -253,6 +257,12 @@ pub struct ServiceDef {
 pub struct ConnectionConfig {
     /// A person-facing name for this profile, when it has one.
     pub label: Option<String>,
+    /// Optional profile monogram; empty uses the service mark or profile initial.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    /// Optional opaque #RRGGBB monogram background.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
     /// The service this profile belongs to. Absent for a profile whose key is the service id, so
     /// existing configs keep their meaning.
     pub service: Option<String>,
@@ -284,6 +294,8 @@ impl Default for ConnectionConfig {
     fn default() -> Self {
         Self {
             label: None,
+            icon: None,
+            color: None,
             service: None,
             api_base: None,
             api_style: None,

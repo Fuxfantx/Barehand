@@ -1,6 +1,94 @@
 //! Sidebar navigation, history, filtering and project rows.
 
+use barehand_ui::theme::ROW_RADIUS;
+
 use super::*;
+
+fn sidebar_search(
+    ui: &mut Ui,
+    icons: &mut IconCache,
+    rect: Rect,
+    edit: egui::TextEdit<'_>,
+    palette: Palette,
+) -> egui::Response {
+    let response = ui.place(rect, edit);
+    widgets::focus_ring(
+        ui,
+        response.id.with("field"),
+        rect.shrink(0.5),
+        f32::from(barehand_ui::theme::INPUT_RADIUS),
+        response.has_focus(),
+        palette,
+    );
+    icons.paint_optical(
+        ui.ctx(),
+        ui.painter(),
+        "search",
+        Rect::from_center_size(Pos2::new(rect.left() + 16.0, rect.center().y), Vec2::splat(14.0)),
+        palette.muted,
+    );
+    response
+}
+
+// Keep hit targets and drag slots contiguous. Only the surface needs a gutter,
+// including while hover and selection are fading on neighbouring rows.
+fn session_surface(row: Rect) -> Rect {
+    row.shrink2(Vec2::new(0.0, 1.0))
+}
+
+#[test]
+fn sidebar_search_leaves_room_for_the_icon_and_centres_the_hint() {
+    let ctx = Context::default();
+    barehand_ui::install(&ctx, true);
+    let rect = Rect::from_min_size(Pos2::new(12.0, 40.0), Vec2::new(235.0, widgets::SEARCH_HEIGHT));
+    for hint in ["Search sessions", "搜索对话"] {
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            let mut query = String::new();
+            let inset = egui::Margin {
+                left: 29,
+                right: 10,
+                ..Default::default()
+            };
+            let edit = widgets::search_edit(&mut query, Id::unique("fixture"), hint, Palette::dark(), inset);
+            let response = sidebar_search(ui, &mut IconCache::new(), rect, edit, Palette::dark());
+            assert_eq!(response.rect, rect);
+        });
+        out.textures_delta.clear();
+        let label = out
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == hint => Some(t),
+                _ => None,
+            })
+            .unwrap();
+        assert!(label.pos.x >= rect.left() + 28.0);
+        let axis = label.pos.y + widgets::ink_bounds(&label.galley).center().y;
+        assert!(
+            (axis - rect.center().y).abs() <= 2.0,
+            "{hint}: {axis} vs {}",
+            rect.center().y
+        );
+    }
+}
+
+#[test]
+fn adjacent_session_surfaces_keep_a_gutter_without_moving_the_title_axis() {
+    for density in [Density::Compact, Density::Comfortable] {
+        let h = sidebar_session_height(density);
+        let row = Rect::from_min_size(Pos2::new(4.0, 12.25), Vec2::new(200.0, h));
+        let next = row.translate(Vec2::new(0.0, h));
+        let plate = session_surface(row);
+        assert_eq!(plate.center(), row.center());
+        assert!(session_surface(next).top() - plate.bottom() >= 1.99);
+    }
+}
+
+struct SessionGroup<'a> {
+    key: &'a str,
+    rows: &'a [SidebarSession],
+    indices: &'a [usize],
+}
 
 /// Lay out the two counters from the shortcut edge inward. A fading badge gives its
 /// space back to its neighbour and retains its last nonzero number until it is gone.
@@ -260,9 +348,11 @@ impl App {
             filter_visible = false;
         }
         let history_visible = self.sidebar_history.is_open() && !filter_visible;
-        if !filter_visible && !self.any_modal() {
-            let focus = self.sidebar_history.take_focus();
-            Self::request_sidebar_focus(&ctx, focus);
+        if !filter_visible
+            && !self.any_modal()
+            && let Some(id) = self.sidebar_history.take_focus()
+        {
+            ctx.memory_mut(|memory| memory.request_focus(id));
         }
         // Opening the filter pushes the session list down on the shared slide clock instead of
         // jumping it. The field itself settles at the top of that band and fades in on its own.
@@ -593,6 +683,47 @@ impl App {
         if settings_clicked {
             self.pending_service = Some("settings");
         }
+
+        // Share the composer's cached resolution (including unavailable profiles).
+        let right = sidebar_width - SIDEBAR_PAD;
+        let available = right - settings_rect.right() - 8.0;
+        if self.cfg.show_sidebar_provider && available >= 48.0 {
+            self.model_chip = self.take_model_chip();
+            if let Some((_, chip)) = &self.model_chip
+                && let Some(connection) = self.connections.iter().find(|c| c.id == chip.provider)
+            {
+                let label = widgets::truncated_line(
+                    &ctx,
+                    &connection.label,
+                    fonts::font_named(12.0, fonts::READING),
+                    palette.muted,
+                    available - 38.0,
+                );
+                let mut button = settings_rect;
+                button.set_right(right);
+                button.set_left(right - (label.size().x + 38.0).min(available));
+                let response = ui
+                    .interact(button, Id::unique("sidebar-connection"), Sense::click())
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .on_hover_text(&connection.label);
+                widgets::paint_button(ui, button, &response, widgets::ButtonKind::Quiet, palette);
+                let mark =
+                    Rect::from_center_size(Pos2::new(button.left() + 16.0, button.center().y), Vec2::splat(20.0));
+                settings::draw_connection_mark(
+                    &mut self.icons,
+                    ui,
+                    mark,
+                    connection.service.id,
+                    &connection.label,
+                    self.cfg.connections.get(&connection.id),
+                    palette,
+                );
+                widgets::paint_galley_midline_centered(&painter, button.left() + 31.0, button.center().y, label);
+                if response.clicked() {
+                    self.pending_service = Some("models");
+                }
+            }
+        }
     }
 
     fn nav_row(&mut self, ui: &mut Ui, rect: Rect, navigation: Navigation) -> bool {
@@ -885,7 +1016,7 @@ impl App {
             });
             if focus_inside
                 && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
-                && self.sidebar_history.request_pop()
+                && self.sidebar_history.request_pop(true)
             {
                 ctx.request_repaint();
             }
@@ -898,7 +1029,7 @@ impl App {
         let header_start = motion::mark(ctx, layer);
         let header_entrance = motion::Entrance::swift(sidebar_history::history_header_entrance_id(serial));
         let header_opacity = header_entrance.opacity(ctx);
-        let mut back_clicked = false;
+        let mut back_source = None;
         let mut search_changed = false;
         let mut open_first_search = false;
         ui.scope_builder(UiBuilder::new().max_rect(header_rect), |ui| {
@@ -913,14 +1044,12 @@ impl App {
             let response = ui.interact(back, back_id, Sense::click());
             let _ = widgets::paint_row(ui, back, &response, false, palette);
             let nudge = motion::hover(ctx, response.id.with("chevron"), response.hovered());
-            self.icons.paint(
+            let axis = back.center().y;
+            self.icons.paint_optical(
                 ctx,
                 painter,
                 "back",
-                Rect::from_center_size(
-                    Pos2::new(back.left() + 12.0 - 2.0 * nudge, back.center().y),
-                    Vec2::splat(17.0),
-                ),
+                Rect::from_center_size(Pos2::new(back.left() + 12.0 - 2.0 * nudge, axis), Vec2::splat(17.0)),
                 palette.soft,
             );
             let count = line(ctx, &count_text, FontId::new(12.0, fonts::regular()), palette.muted);
@@ -934,9 +1063,12 @@ impl App {
                 palette.ink,
                 title_width,
             );
-            widgets::paint_galley_midline_centered(painter, title_x, back.center().y, title);
-            widgets::paint_galley_midline_centered(painter, back.right() - 8.0 - count_width, back.center().y, count);
-            back_clicked = response.clicked();
+            // Align both faces to the SVG's path centre. CJK fallback strokes belong
+            // to the body; Latin descenders hang below it.
+            for (x, label) in [(title_x, title), (back.right() - 8.0 - count_width, count)] {
+                painter.galley(widgets::label_body_top(&label, x, axis), label, Color32::PLACEHOLDER);
+            }
+            back_source = NavSource::clicked(&response);
             response
                 .on_hover_cursor(CursorIcon::PointingHand)
                 .on_hover_text(back_tip);
@@ -953,43 +1085,22 @@ impl App {
                 open_first_search =
                     ctx.input_mut(|input| consume_key_exact(input, egui::Modifiers::NONE, egui::Key::Enter));
             }
-            painter.rect_filled(field, 8.0, palette.bg);
-            painter.rect_stroke(
-                field,
-                8.0,
-                Stroke::new(1.0, if focused { palette.edge } else { palette.hair }),
-                StrokeKind::Inside,
-            );
-            self.icons.paint(
-                ctx,
-                painter,
-                "search",
-                Rect::from_center_size(Pos2::new(field.left() + 15.0, field.center().y), Vec2::splat(14.0)),
-                palette.faint,
-            );
-            let edit_rect = Rect::from_min_max(
-                Pos2::new(field.left() + 27.0, field.top() + 3.0),
-                Pos2::new(field.right() - 6.0, field.bottom() - 3.0),
-            );
-            let field_response = ui.put(
-                edit_rect,
-                egui::TextEdit::singleline(&mut query)
-                    .id(search_id)
-                    .frame(egui::Frame::NONE)
-                    .margin(egui::Margin::ZERO)
-                    .hint_text(placeholder)
-                    .font(FontId::new(12.5, fonts::regular()))
-                    .text_color(palette.ink)
-                    .desired_width(f32::INFINITY),
-            );
-            search_changed = field_response.changed();
+            let inset = egui::Margin {
+                left: 29,
+                right: 10,
+                ..Default::default()
+            };
+            let edit = widgets::search_edit(&mut query, search_id, placeholder, palette, inset);
+            search_changed = sidebar_search(ui, &mut self.icons, field, edit, palette).changed();
         });
         let header_end = motion::mark(ctx, layer);
-        if back_clicked && self.sidebar_history.request_pop() {
+        if let Some(source) = back_source
+            && self.sidebar_history.request_pop(source.transfer_focus)
+        {
             ctx.request_repaint();
         }
 
-        let mut actions = HistoryRowActions::default();
+        let mut actions = SidebarActions::default();
         if open_first_search && !self.sidebar_history.has_pending() {
             // Enter can beat the debounce (including paste + Enter in one input batch).
             // Never open the first row left on-screen by the previous query.
@@ -1144,8 +1255,8 @@ impl App {
         }
 
         self.sidebar_rows = rows;
-        if let Some((kind, project, focus)) = actions.browse {
-            if self.sidebar_history.request_push(kind, project, focus, 0.0) {
+        if let Some((kind, project, source)) = actions.browse {
+            if self.sidebar_history.request_push(kind, project, source, 0.0) {
                 ctx.request_repaint();
             }
         } else {
@@ -1205,7 +1316,7 @@ impl App {
         y: &mut f32,
         last_period: &mut Option<sidebar_history::HistoryPeriod>,
         navigation: &mut Option<Vec<(Id, Rect)>>,
-        actions: &mut HistoryRowActions,
+        actions: &mut SidebarActions,
     ) {
         let palette = self.palette;
         let language = self.cfg.language;
@@ -1249,12 +1360,8 @@ impl App {
                         *here,
                         ProjectHead::Browse(*count),
                     ) {
-                        ProjectHeadAction::Browse => {
-                            actions.browse = Some((
-                                PageKind::Sessions,
-                                Some(project.path.clone()),
-                                FocusToken::Project(project.path.clone()),
-                            ));
+                        ProjectHeadAction::Browse(source) => {
+                            actions.browse = Some((PageKind::Sessions, Some(project.path.clone()), source));
                         }
                         ProjectHeadAction::NewConversation => actions.new_in_project = Some(project.path.clone()),
                         ProjectHeadAction::Menu(anchor) => actions.project_menu = Some(((*project).clone(), anchor)),
@@ -1264,20 +1371,6 @@ impl App {
                 }
             }
         }
-    }
-
-    /// Consume a restoration token by focusing the same addressable row. The compact and history
-    /// surfaces share these widget ids, so no extra focus plumbing is needed.
-    fn request_sidebar_focus(ctx: &Context, focus: Option<FocusToken>) {
-        let Some(focus) = focus else {
-            return;
-        };
-        let id = match focus {
-            FocusToken::Back(serial) => sidebar_history::history_back_id(serial),
-            FocusToken::ViewAll { kind, project } => sidebar_view_all_id(kind, project.as_deref()),
-            FocusToken::Project(path) => sidebar_project_head_id(&path),
-        };
-        ctx.memory_mut(|memory| memory.request_focus(id));
     }
 
     fn refresh_sidebar_filter(&mut self, ctx: &Context) {
@@ -1328,35 +1421,29 @@ impl App {
     ) {
         let palette = self.palette;
         let language = self.cfg.language;
-        let rect = Rect::from_min_size(Pos2::new(x, top), Vec2::new(width, 30.0));
+        let rect = Rect::from_min_size(Pos2::new(x, top), Vec2::new(width, widgets::SEARCH_HEIGHT));
         let id = Id::unique("sidebar-session-filter");
         if self.sidebar_filter_focus {
             ctx.memory_mut(|memory| memory.request_focus(id));
             self.sidebar_filter_focus = false;
         }
-        let focused = ctx.memory(|memory| memory.has_focus(id));
         let arrival = motion::Entrance::swift(Id::unique("sidebar-filter-field"));
         let opacity = arrival.opacity(ctx);
         let layer = ui.layer_id();
         let mark = motion::mark(ctx, layer);
         let mut field = painter.clone();
         field.set_opacity(opacity);
-        // The fill stays quiet; the focus state eases through the shared focus ring and a soft
-        // hover wash on the quick clock, so focusing or pointing at the field never snaps.
-        let hovered = ui.rect_contains_pointer(rect);
-        let hover = motion::hover(ctx, id.with("field-hover"), hovered);
-        field.rect_filled(rect, 8.0, palette.bg.lerp_to_gamma(palette.hover, 0.35 * hover));
-        field.rect_stroke(rect, 8.0, Stroke::new(1.0, palette.hair), StrokeKind::Inside);
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
         child.multiply_opacity(opacity);
-        widgets::focus_ring(&child, id.with("field"), rect.shrink(0.5), 8.0, focused, palette);
-        self.icons.paint(
-            ctx,
-            &field,
-            "search",
-            Rect::from_center_size(Pos2::new(rect.left() + 16.0, rect.center().y), Vec2::splat(13.0)),
-            palette.muted,
-        );
+        let edit = widgets::search_edit(
+            &mut self.sidebar_filter,
+            id,
+            t(language, "Filter sessions", "筛选对话"),
+            palette,
+            egui::Margin::symmetric(29, 0),
+        )
+        .event_filter(widgets::escape_owning_filter());
+        sidebar_search(&mut child, &mut self.icons, rect, edit, palette);
         let close_rect = Rect::from_center_size(Pos2::new(rect.right() - 14.0, rect.center().y), Vec2::splat(22.0));
         let close = child
             .interact(close_rect, Id::unique("sidebar-session-filter-close"), Sense::click())
@@ -1364,24 +1451,6 @@ impl App {
         let close_color = widgets::paint_button(&child, close_rect, &close, widgets::ButtonKind::Quiet, palette);
         self.icons
             .paint(ctx, &field, "close", centered_square(close_rect, 12.0), close_color);
-        let edit_rect = Rect::from_min_max(
-            Pos2::new(rect.left() + 28.0, rect.top() + 3.0),
-            Pos2::new(close_rect.left() - 4.0, rect.bottom() - 3.0),
-        );
-        let _ = child.put(
-            edit_rect,
-            egui::TextEdit::singleline(&mut self.sidebar_filter)
-                .id(id)
-                .frame(egui::Frame::NONE)
-                .margin(egui::Margin::ZERO)
-                .hint_text(t(language, "Filter sessions", "筛选对话"))
-                .font(FontId::new(12.5, fonts::regular()))
-                .text_color(palette.ink)
-                // Keep caret navigation in the editor. The filter consumes Escape before
-                // focus can fall through to the composer.
-                .event_filter(barehand_ui::widgets::escape_owning_filter())
-                .desired_width(f32::INFINITY),
-        );
         arrival.settle(ctx, layer, mark, Vec2::new(0.0, motion::RISE_FROM));
         let end = motion::mark(ctx, layer);
         motion::remember_slide_in(
@@ -1471,7 +1540,7 @@ impl App {
                 Sense::click(),
             );
             let current = self.view_session.as_deref() == Some(session.id.as_str());
-            let row_color = widgets::paint_row(ui, row, &response, current, palette);
+            let row_color = widgets::paint_row(ui, session_surface(row), &response, current, palette);
             let RowStatus {
                 busy, unread, draft, ..
             } = self.row_status(&session.id);
@@ -1563,33 +1632,22 @@ impl App {
         let (content_x, content_w) = (canvas.x, canvas.width);
         let palette = self.palette;
         let language = self.cfg.language;
-        let rows = self.sidebar_rows_snapshot();
+        let mut rows = self.sidebar_rows_snapshot();
+        rows.prepare_compact(self.cfg.sidebar_limits, &self.ui_state);
+        let mut drag = sidebar_order::Drag::begin(ctx, self.sidebar_drag.take());
+        let mut actions = SidebarActions::default();
         let projects = &rows.projects;
-        let current = &rows.selected;
-        let pinned = &rows.pinned;
+        let compact = &rows.compact;
         let loose = &rows.loose;
-        let project_rows = &rows.project_rows;
         let (conversations_busy, conversations_unread) = rows.loose_activity;
-
-        let mut open: Option<String> = None;
+        let line_h = 12.0 * BODY_LINE;
+        let row_height = sidebar_session_height(self.cfg.density);
+        let projects_more = projects.len() > compact.projects.len();
         let mut new_conversation = false;
         let mut add_project = false;
         let mut toggle_fold: Option<String> = None;
-        let mut session_menu: Option<(String, Pos2)> = None;
-        let mut project_menu: Option<(Project, Pos2)> = None;
-        let mut new_in_project: Option<String> = None;
-        let mut browse: Option<(PageKind, Option<String>, FocusToken)> = None;
-        let sidebar_limits = self.cfg.sidebar_limits;
-        let loose_visible = sidebar_history::recent_indices(
-            loose.len(),
-            sidebar_limits.conversations as usize,
-            rows.selected_row.filter(|_| rows.selected_project.is_none()),
-        );
-        let projects_visible =
-            sidebar_history::recent_indices(projects.len(), sidebar_limits.projects as usize, rows.selected_project);
-        let projects_more = projects.len() > projects_visible.len();
 
-        if !pinned.is_empty() {
+        if !compact.pinned.is_empty() {
             self.side_head(
                 ui,
                 painter,
@@ -1598,26 +1656,26 @@ impl App {
                 None,
             );
             *y += 30.0;
-            for row in pinned {
-                match self.side_session_row(
-                    &mut SidebarCanvas {
-                        ui: &mut *ui,
-                        ctx,
-                        painter,
-                        x: content_x,
-                        width: content_w,
-                        now: canvas.now,
-                    },
-                    *y,
-                    row,
-                    current.as_deref() == Some(row.id.as_str()),
-                ) {
-                    SessionRowAction::Open => open = Some(row.id.clone()),
-                    SessionRowAction::Menu(anchor) => session_menu = Some((row.id.clone(), anchor)),
-                    SessionRowAction::None => {}
-                }
-                *y += sidebar_session_height(self.cfg.density);
-            }
+            self.side_session_group(
+                &mut SidebarCanvas {
+                    ui,
+                    ctx,
+                    painter,
+                    x: content_x,
+                    width: content_w,
+                    now: canvas.now,
+                },
+                *y,
+                SessionGroup {
+                    key: sidebar_order::PINNED,
+                    rows: &rows.pinned,
+                    indices: &compact.pinned,
+                },
+                rows.selected.as_deref(),
+                &mut drag,
+                &mut actions,
+            );
+            *y += compact.pinned.len() as f32 * row_height;
             *y += SIDEBAR_SECTION_GAP;
         }
 
@@ -1717,8 +1775,7 @@ impl App {
         }
         *y += 30.0;
         let conversations_start = *y;
-        let line_h = 12.0 * BODY_LINE;
-        let row_height = sidebar_session_height(self.cfg.density);
+        let loose_visible = &compact.loose;
         let loose_more = loose.len() > loose_visible.len();
         let conversations_height = if loose.is_empty() {
             3.0 + line_h + 4.0
@@ -1754,30 +1811,28 @@ impl App {
                     ),
                 );
             } else {
-                let mut row_y = conversations_start;
-                for index in loose_visible {
-                    let row = &loose[index];
-                    match self.side_session_row(
-                        &mut SidebarCanvas {
-                            ui: &mut *ui,
-                            ctx,
-                            painter: &body_painter,
-                            x: content_x,
-                            width: content_w,
-                            now: canvas.now,
-                        },
-                        row_y,
-                        row,
-                        current.as_deref() == Some(row.id.as_str()),
-                    ) {
-                        SessionRowAction::Open => open = Some(row.id.clone()),
-                        SessionRowAction::Menu(anchor) => session_menu = Some((row.id.clone(), anchor)),
-                        SessionRowAction::None => {}
-                    }
-                    row_y += row_height;
-                }
+                self.side_session_group(
+                    &mut SidebarCanvas {
+                        ui,
+                        ctx,
+                        painter: &body_painter,
+                        x: content_x,
+                        width: content_w,
+                        now: canvas.now,
+                    },
+                    conversations_start,
+                    SessionGroup {
+                        key: sidebar_order::LOOSE,
+                        rows: &rows.loose,
+                        indices: loose_visible,
+                    },
+                    rows.selected.as_deref(),
+                    &mut drag,
+                    &mut actions,
+                );
+                let row_y = conversations_start + loose_visible.len() as f32 * row_height;
                 if loose_more
-                    && self.side_view_all_row(
+                    && let Some(source) = self.side_view_all_row(
                         ui,
                         &body_painter,
                         Rect::from_min_size(
@@ -1788,14 +1843,7 @@ impl App {
                         None,
                     )
                 {
-                    browse = Some((
-                        PageKind::Conversations,
-                        None,
-                        FocusToken::ViewAll {
-                            kind: PageKind::Conversations,
-                            project: None,
-                        },
-                    ));
+                    actions.browse = Some((PageKind::Conversations, None, source));
                 }
             }
             ui.set_clip_rect(old_clip);
@@ -1828,44 +1876,68 @@ impl App {
             );
             *y += 3.0 + line_h + 4.0;
         }
-        for index in projects_visible {
+        // Measure each expanded group once, including its animated clip and View all row.
+        let project_top = *y;
+        let mut bounds = [(0.0, 0.0); barehand_core::config::SIDEBAR_LIMIT_MAX as usize];
+        for (slot, &index) in compact.projects.iter().enumerate() {
+            let path = &projects[index].path;
+            let len = rows.project_rows[index].len();
+            let count = compact.sessions[slot].len();
+            let height = if len == 0 {
+                3.0 + line_h + 4.0
+            } else {
+                count as f32 * row_height + if len > count { SIDEBAR_VIEW_ALL_HEIGHT } else { 0.0 }
+            };
+            let progress = motion::fraction(
+                ctx,
+                Id::unique(("sidebar-project-open", path.as_str())),
+                if self.folded_projects.contains(path) { 0.0 } else { 1.0 },
+            );
+            let visible = height * progress;
+            bounds[slot] = (*y, visible);
+            *y += 30.0 + visible + 6.0;
+        }
+        let placement = sidebar_order::Placement::new(
+            ctx,
+            &mut drag,
+            project_top,
+            content_x..=content_x + content_w,
+            compact
+                .projects
+                .iter()
+                .enumerate()
+                .map(|(slot, &i)| (sidebar_project_head_id(&projects[i].path), 36.0 + bounds[slot].1)),
+        );
+        for (slot, dy, lifted) in placement.rows(compact.projects.len()) {
+            let index = compact.projects[slot];
+            let (base, visible) = bounds[slot];
+            let top = base + dy;
             let project = &projects[index];
-            let group = &project_rows[index];
+            let group = &rows.project_rows[index];
             let open_project = !self.folded_projects.contains(&project.path);
             let here = rows.selected_project == Some(index);
-            let visible_sessions = sidebar_history::recent_indices(
-                group.len(),
-                sidebar_limits.sessions as usize,
-                rows.selected_row.filter(|_| here),
-            );
+            let visible_sessions = &compact.sessions[slot];
             let sessions_more = group.len() > visible_sessions.len();
+            let head = Rect::from_min_size(Pos2::new(content_x, top), Vec2::new(content_w, 30.0));
+            if lifted {
+                let block = Rect::from_min_max(head.min, head.max + Vec2::new(0.0, visible));
+                card(painter, block, ROW_RADIUS, palette.raised, palette.edge);
+            }
             match self.project_head(
                 ui,
                 painter,
-                Rect::from_min_size(Pos2::new(content_x, *y), Vec2::new(content_w, 30.0)),
+                head,
                 project,
                 here,
                 ProjectHead::Compact { open: open_project },
             ) {
                 ProjectHeadAction::Toggle => toggle_fold = Some(project.path.clone()),
-                ProjectHeadAction::NewConversation => new_in_project = Some(project.path.clone()),
-                ProjectHeadAction::Menu(anchor) => project_menu = Some((project.clone(), anchor)),
-                ProjectHeadAction::Browse => {}
+                ProjectHeadAction::NewConversation => actions.new_in_project = Some(project.path.clone()),
+                ProjectHeadAction::Menu(anchor) => actions.project_menu = Some((project.clone(), anchor)),
+                ProjectHeadAction::Browse(_) => {}
                 ProjectHeadAction::None => {}
             }
-            *y += 30.0;
-            let content_start = *y;
-            let content_height = if group.is_empty() {
-                3.0 + line_h + 4.0
-            } else {
-                visible_sessions.len() as f32 * row_height + if sessions_more { SIDEBAR_VIEW_ALL_HEIGHT } else { 0.0 }
-            };
-            let progress = motion::fraction(
-                ctx,
-                Id::unique(("sidebar-project-open", project.path.as_str())),
-                if open_project { 1.0 } else { 0.0 },
-            );
-            let visible = content_height * progress;
+            let content_start = top + 30.0;
             if visible > 0.0 {
                 let old_clip = ui.clip_rect();
                 let body_clip = Rect::from_min_max(
@@ -1889,30 +1961,28 @@ impl App {
                         ),
                     );
                 } else {
-                    let mut row_y = content_start;
-                    for row_index in visible_sessions {
-                        let row = &group[row_index];
-                        match self.side_session_row(
-                            &mut SidebarCanvas {
-                                ui: &mut *ui,
-                                ctx,
-                                painter: &body_painter,
-                                x: content_x,
-                                width: content_w,
-                                now: canvas.now,
-                            },
-                            row_y,
-                            row,
-                            current.as_deref() == Some(row.id.as_str()),
-                        ) {
-                            SessionRowAction::Open => open = Some(row.id.clone()),
-                            SessionRowAction::Menu(anchor) => session_menu = Some((row.id.clone(), anchor)),
-                            SessionRowAction::None => {}
-                        }
-                        row_y += row_height;
-                    }
+                    self.side_session_group(
+                        &mut SidebarCanvas {
+                            ui,
+                            ctx,
+                            painter: &body_painter,
+                            x: content_x,
+                            width: content_w,
+                            now: canvas.now,
+                        },
+                        content_start,
+                        SessionGroup {
+                            key: &project.path,
+                            rows: &rows.project_rows[index],
+                            indices: visible_sessions,
+                        },
+                        rows.selected.as_deref(),
+                        &mut drag,
+                        &mut actions,
+                    );
+                    let row_y = content_start + visible_sessions.len() as f32 * row_height;
                     if sessions_more
-                        && self.side_view_all_row(
+                        && let Some(source) = self.side_view_all_row(
                             ui,
                             &body_painter,
                             Rect::from_min_size(
@@ -1923,41 +1993,50 @@ impl App {
                             Some(project.path.as_str()),
                         )
                     {
-                        browse = Some((
-                            PageKind::Sessions,
-                            Some(project.path.clone()),
-                            FocusToken::ViewAll {
-                                kind: PageKind::Sessions,
-                                project: Some(project.path.clone()),
-                            },
-                        ));
+                        actions.browse = Some((PageKind::Sessions, Some(project.path.clone()), source));
                     }
                 }
                 ui.set_clip_rect(old_clip);
             }
-            *y = content_start + visible + 6.0;
         }
+        if let Some((from, to)) = placement.commit {
+            // Move only visible slots: the selected project can occupy the last slot by exception.
+            let slots = &compact.projects[from.min(to)..=from.max(to)];
+            let mut pairs = slots.windows(2);
+            while let Some(pair) = if from < to { pairs.next() } else { pairs.next_back() } {
+                self.cfg.projects.swap(pair[0], pair[1]);
+            }
+            self.save_config();
+        }
+        placement.finish(&mut drag);
         if projects_more {
-            if self.side_view_all_row(
+            if let Some(source) = self.side_view_all_row(
                 ui,
                 painter,
                 Rect::from_min_size(Pos2::new(content_x, *y), Vec2::new(content_w, SIDEBAR_VIEW_ALL_HEIGHT)),
                 PageKind::Projects,
                 None,
             ) {
-                browse = Some((
-                    PageKind::Projects,
-                    None,
-                    FocusToken::ViewAll {
-                        kind: PageKind::Projects,
-                        project: None,
-                    },
-                ));
+                actions.browse = Some((PageKind::Projects, None, source));
             }
             *y += SIDEBAR_VIEW_ALL_HEIGHT;
         }
 
+        if let Some(drag) = drag {
+            drag.finish(ctx, ui.clip_rect(), self);
+        }
+        if actions.reordered {
+            rows.compact.invalidate();
+        }
         self.sidebar_rows = rows;
+        let SidebarActions {
+            open,
+            session_menu,
+            project_menu,
+            new_in_project,
+            browse,
+            ..
+        } = actions;
         if let Some(id) = open {
             self.open_session(&id);
         }
@@ -1981,9 +2060,9 @@ impl App {
         if let Some(path) = new_in_project {
             self.new_conversation_in_project(&path);
         }
-        if let Some((kind, project, focus)) = browse {
+        if let Some((kind, project, source)) = browse {
             let compact_scroll = self.sidebar_scroll;
-            if self.sidebar_history.request_push(kind, project, focus, compact_scroll) {
+            if self.sidebar_history.request_push(kind, project, source, compact_scroll) {
                 ctx.request_repaint();
             }
         }
@@ -2037,12 +2116,12 @@ impl App {
         area: Rect,
         kind: PageKind,
         project: Option<&str>,
-    ) -> bool {
+    ) -> Option<NavSource> {
         let ctx = ui.ctx();
         let palette = self.palette;
         let row = area.shrink2(Vec2::new(4.0, 0.0));
         if !ui.is_rect_visible(row) {
-            return false;
+            return None;
         }
         let response = ui.interact(row, sidebar_view_all_id(kind, project), Sense::click());
         let color = widgets::paint_row(ui, row, &response, false, palette);
@@ -2068,9 +2147,61 @@ impl App {
             ),
             color,
         );
-        let clicked = response.clicked();
+        let clicked = NavSource::clicked(&response);
         response.on_hover_cursor(CursorIcon::PointingHand);
         clicked
+    }
+
+    fn side_session_group(
+        &mut self,
+        canvas: &mut SidebarCanvas,
+        top: f32,
+        section: SessionGroup<'_>,
+        current: Option<&str>,
+        drag: &mut Option<sidebar_order::Drag>,
+        actions: &mut SidebarActions,
+    ) {
+        let SessionGroup {
+            key,
+            rows: group,
+            indices,
+        } = section;
+        let h = sidebar_session_height(self.cfg.density);
+        let placement = sidebar_order::Placement::new(
+            canvas.ctx,
+            drag,
+            top,
+            canvas.x..=canvas.x + canvas.width,
+            indices.iter().map(|&i| (sidebar_session_row_id(&group[i].id), h)),
+        );
+        for (slot, dy, lifted) in placement.rows(indices.len()) {
+            let row = &group[indices[slot]];
+            let y = top + h * slot as f32 + dy;
+            if lifted {
+                let rect = Rect::from_min_size(Pos2::new(canvas.x + 4.0, y), Vec2::new(canvas.width - 8.0, h));
+                card(
+                    canvas.painter,
+                    session_surface(rect),
+                    ROW_RADIUS,
+                    self.palette.raised,
+                    self.palette.edge,
+                );
+            }
+            match self.side_session_row(canvas, y, row, current == Some(&row.id)) {
+                SessionRowAction::Open => actions.open = Some(row.id.clone()),
+                SessionRowAction::Menu(anchor) => actions.session_menu = Some((row.id.clone(), anchor)),
+                SessionRowAction::None => {}
+            }
+        }
+        if let Some((from, to)) = placement.commit {
+            let mut ids: Vec<_> = indices.iter().map(|&i| group[i].id.clone()).collect();
+            let id = ids.remove(from);
+            ids.insert(to, id);
+            self.ui_state.sidebar_order.insert(key.to_owned(), ids);
+            self.save_ui_state();
+            actions.reordered = true;
+        }
+        placement.finish(drag);
     }
 
     fn side_session_row(
@@ -2091,13 +2222,25 @@ impl App {
         if !ui.is_rect_visible(row) {
             return SessionRowAction::None;
         }
-        let response = ui.interact(row, sidebar_session_row_id(&session.id), Sense::click());
+        let sense = if self.sidebar_history.is_open() {
+            Sense::click()
+        } else {
+            Sense::click_and_drag()
+        };
+        let response = ui.interact(row, sidebar_session_row_id(&session.id), sense);
         let menu_open = self.menu.as_ref().is_some_and(|menu| menu.is_session(&session.id));
         let more = widgets::trailing_action(ui, &response, response.id.with("more"));
         let more_rect = more.rect;
         let axis = more_rect.center().y;
         let reveal = widgets::trailing_reveal(&response, &more, menu_open);
-        let name_color = widgets::paint_row(ui, row, &response, current, palette);
+        // The trailing action shares the row surface but owns its clicks and drags.
+        let name_color = widgets::paint_row(
+            ui,
+            session_surface(row),
+            &response.union(more.clone()),
+            current,
+            palette,
+        );
         // Independent channels let the status strip change color without blinking off.
         let busy = session.busy;
         let failed = session.failed && !busy;
@@ -2193,7 +2336,14 @@ impl App {
             Pos2::new(row.right() - 5.0 - 24.0, row.center().y - 12.0),
             Vec2::splat(24.0),
         );
-        let response = ui.interact(row, sidebar_project_head_id(&project.path), Sense::click());
+        // Match both senses on the overlaid actions so the row cannot steal a drag
+        // (or show its own tooltip) while the pointer is on a button.
+        let sense = if browse {
+            Sense::click()
+        } else {
+            Sense::click_and_drag()
+        };
+        let response = ui.interact(row, sidebar_project_head_id(&project.path), sense);
         // The buttons take exclusive widget hover. Their parent must still keep them mounted.
         let hovered = response.container_hovered();
         let menu_open = self.menu.as_ref().is_some_and(|menu| menu.is_project(&project.path));
@@ -2281,11 +2431,7 @@ impl App {
         let mut plus_clicked = false;
         let mut anchor = Pos2::new(row.right() - 5.0, row.center().y + 12.0 + 2.0);
         if show_tools || tools_t > 0.01 {
-            let more = ui.interact(
-                more_rect,
-                Id::unique(("project-more", project.path.as_str())),
-                Sense::click(),
-            );
+            let more = ui.interact(more_rect, Id::unique(("project-more", project.path.as_str())), sense);
             let more_color = widgets::paint_button(ui, more_rect, &more, widgets::ButtonKind::Quiet, palette);
             self.icons.paint(
                 ctx,
@@ -2302,11 +2448,7 @@ impl App {
             ));
             anchor = Pos2::new(more_rect.right(), more_rect.bottom() + 2.0);
             if exists {
-                let plus = ui.interact(
-                    plus_rect,
-                    Id::unique(("project-plus", project.path.as_str())),
-                    Sense::click(),
-                );
+                let plus = ui.interact(plus_rect, Id::unique(("project-plus", project.path.as_str())), sense);
                 let plus_color = widgets::paint_button(ui, plus_rect, &plus, widgets::ButtonKind::Quiet, palette);
                 self.icons.paint(
                     ctx,
@@ -2324,7 +2466,7 @@ impl App {
             }
         }
         let secondary = response.secondary_clicked();
-        let clicked = response.clicked();
+        let clicked = NavSource::clicked(&response);
         let response = response.on_hover_cursor(CursorIcon::PointingHand);
         if response.hovered() && !menu_open && self.ui_state.project_names.contains_key(&project.path) {
             response.on_hover_text(&project.path);
@@ -2333,10 +2475,12 @@ impl App {
             ProjectHeadAction::Menu(anchor)
         } else if plus_clicked || on_plus {
             ProjectHeadAction::NewConversation
-        } else if clicked && browse {
-            ProjectHeadAction::Browse
-        } else if clicked {
-            ProjectHeadAction::Toggle
+        } else if let Some(source) = clicked {
+            if browse {
+                ProjectHeadAction::Browse(source)
+            } else {
+                ProjectHeadAction::Toggle
+            }
         } else {
             ProjectHeadAction::None
         }

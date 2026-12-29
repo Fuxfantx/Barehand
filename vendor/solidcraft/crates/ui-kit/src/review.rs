@@ -22,11 +22,19 @@ pub struct ReviewAndApply<'a> {
 }
 
 impl ReviewAndApply<'_> {
-    pub fn show(&self, ctx: &egui::Context, valid: bool, acknowledged: &mut bool, content: impl FnOnce(&mut egui::Ui)) -> (bool, Action) {
+    pub fn show(
+        &self,
+        ctx: &egui::Context,
+        valid: bool,
+        acknowledged: &mut bool,
+        content: impl FnOnce(&mut egui::Ui),
+    ) -> (bool, Action) {
         Confirm::new(egui::Id::unique("render_review_apply"), "inspect", self.title)
             .actions(self.apply, tr_by_id("ui.cancel"), self.secondary)
             .secondary_left()
-            .show(ctx, valid && *acknowledged, |ui| self.content(ui, acknowledged, content))
+            .show(ctx, valid && *acknowledged, |ui| {
+                self.content(ui, acknowledged, content)
+            })
     }
 
     pub fn content(&self, ui: &mut egui::Ui, acknowledged: &mut bool, content: impl FnOnce(&mut egui::Ui)) {
@@ -35,7 +43,11 @@ impl ReviewAndApply<'_> {
                 sphere_thumbnail(
                     ui,
                     "review:sphere",
-                    Sphere { color: solidcraft_theme::Tokens::get().body, kind: super::FinishKind::Satin, opacity: None },
+                    Sphere {
+                        color: solidcraft_theme::Tokens::get().body,
+                        kind: super::FinishKind::Satin,
+                        opacity: None,
+                    },
                     40.0,
                 );
                 ui.vertical(|ui| {
@@ -48,14 +60,20 @@ impl ReviewAndApply<'_> {
             let t = solidcraft_theme::Tokens::get();
             crate::Container::show_backing(
                 ui,
-                egui::Frame::NONE.fill(t.accent_soft).corner_radius(t.control_radius).inner_margin(egui::Margin::same(t.space_8 as i8)),
+                egui::Frame::NONE
+                    .fill(t.accent_soft)
+                    .corner_radius(t.control_radius)
+                    .inner_margin(egui::Margin::same(t.space_8 as i8)),
                 |ui| {
                     text(ui, notice, Text::Note("review:physical"));
                 },
             );
         }
         content(ui);
-        for (label, value, key) in [(self.replaces_label, self.replaces, "review:replaces"), (self.kept_label, self.kept, "review:kept")] {
+        for (label, value, key) in [
+            (self.replaces_label, self.replaces, "review:replaces"),
+            (self.kept_label, self.kept, "review:kept"),
+        ] {
             // Impact text wraps independently of ordinary one-line form rows.
             ui.horizontal_top(|ui| {
                 ui.vertical(|ui| {

@@ -134,7 +134,11 @@ pub fn paint_slots(
                         ui.interact(
                             slot.rect,
                             ui.scope_id().with("separator"),
-                            if editing.is_some() { egui::Sense::click_and_drag() } else { egui::Sense::click() },
+                            if editing.is_some() {
+                                egui::Sense::click_and_drag()
+                            } else {
+                                egui::Sense::click()
+                            },
                         )
                     } else {
                         let button = crate::NavigationButton {
@@ -164,7 +168,10 @@ pub fn paint_slots(
         if slot.dot && editing.is_none() {
             let t = Tokens::get();
             let icon = crate::NavigationMetrics::for_size(size).icon;
-            let at = pos2(slot.rect.left() + crate::NAV_MENU_LEFT + icon - 1.0, slot.rect.center().y - icon / 2.0 + 1.0);
+            let at = pos2(
+                slot.rect.left() + crate::NAV_MENU_LEFT + icon - 1.0,
+                slot.rect.center().y - icon / 2.0 + 1.0,
+            );
             ui.painter().circle_filled(at, 3.8, t.dialog_body);
             ui.painter().circle_filled(at, 2.7, t.form_primary);
         }
@@ -213,22 +220,46 @@ pub fn show_requested(
     let dragging = ui.ctx().dragged_id().is_some() || ui.ctx().drag_stopped_id().is_some();
     let active = bar.active || (!dragging && ui.rect_contains_pointer(bar.rect)) || !open.is_empty();
     let opacity = crate::navigation_opacity(bar.idle, active);
-    let background = ui.interact(bar.rect, ui.scope_id().with("navigation_bar_context"), egui::Sense::click());
+    let background = ui.interact(
+        bar.rect,
+        ui.scope_id().with("navigation_bar_context"),
+        egui::Sense::click(),
+    );
     let opacity = if bar.idle == NavigationIdle::Hide {
-        ui.ctx().animate_value_with_time(menu_id.with("opacity"), opacity, if active { crate::NAV_FADE_SECONDS } else { 0.0 })
+        ui.ctx().animate_value_with_time(
+            menu_id.with("opacity"),
+            opacity,
+            if active { crate::NAV_FADE_SECONDS } else { 0.0 },
+        )
     } else {
         opacity
     };
     let mut anchor = bar.more;
     ui.scope(|ui| {
         ui.set_opacity(opacity);
-        let shown: Vec<_> = bar.slots.iter().map(|s| SlotView { selected: s.selected || open == s.id, ..s.clone() }).collect();
-        for (slot, response) in shown.iter().zip(paint_slots(ui, bar.rect, bar.size, bar.edge, &shown, None)) {
+        let shown: Vec<_> = bar
+            .slots
+            .iter()
+            .map(|s| SlotView {
+                selected: s.selected || open == s.id,
+                ..s.clone()
+            })
+            .collect();
+        for (slot, response) in shown
+            .iter()
+            .zip(paint_slots(ui, bar.rect, bar.size, bar.edge, &shown, None))
+        {
             solidcraft_ui_registry::publish_target(&format!("nav:slot:{}", slot.id), response.rect);
             if let Some(alias) = slot.alias {
                 solidcraft_ui_registry::publish_handle(alias, response.rect.center());
             }
-            context_menu(&response, (slot.index != usize::MAX).then_some(slot.index), Some((slot.id, &slot.context)), &bar.labels, &mut action);
+            context_menu(
+                &response,
+                (slot.index != usize::MAX).then_some(slot.index),
+                Some((slot.id, &slot.context)),
+                &bar.labels,
+                &mut action,
+            );
             if response.clicked() && slot.kind != NavigationKind::Separator {
                 if slot.kind == NavigationKind::Menu {
                     open = if open == slot.id {
@@ -263,7 +294,11 @@ pub fn show_requested(
             solidcraft_ui_registry::publish_target("nav:more", response.rect);
             context_menu(&response, None, None, &bar.labels, &mut action);
             if response.clicked() {
-                open = if open == "more" { String::new() } else { "more".to_owned() };
+                open = if open == "more" {
+                    String::new()
+                } else {
+                    "more".to_owned()
+                };
             }
         }
     });
@@ -271,7 +306,10 @@ pub fn show_requested(
     // the slot under it before offering the same event to the background menu.
     let child_context = ui.input(|input| {
         input.pointer.button_released(egui::PointerButton::Secondary)
-            && input.pointer.interact_pos().is_some_and(|at| bar.more.contains(at) || bar.slots.iter().any(|slot| slot.rect.contains(at)))
+            && input
+                .pointer
+                .interact_pos()
+                .is_some_and(|at| bar.more.contains(at) || bar.slots.iter().any(|slot| slot.rect.contains(at)))
     });
     if child_context {
         crate::Menu::dismiss(ui.ctx(), background.id.with("shared_menu"));
@@ -299,7 +337,11 @@ pub fn show_requested(
                         item.children = menu_items(slot.id, &contents.entries, !contents.close_on_pick);
                         item.enabled = !item.children.is_empty();
                     }
-                    item.context = context_items((slot.index != usize::MAX).then_some(slot.index), Some((slot.id, &slot.context)), &bar.labels);
+                    item.context = context_items(
+                        (slot.index != usize::MAX).then_some(slot.index),
+                        Some((slot.id, &slot.context)),
+                        &bar.labels,
+                    );
                     item
                 })
                 .collect::<Vec<_>>()
@@ -310,7 +352,13 @@ pub fn show_requested(
         if entries.is_empty() {
             open.clear();
         } else {
-            let out = crate::Menu::popup(ui.ctx(), menu_id.with(("popup", &open)), crate::MenuAnchor::Rect(anchor), &entries, previous_open != open);
+            let out = crate::Menu::popup(
+                ui.ctx(),
+                menu_id.with(("popup", &open)),
+                crate::MenuAnchor::Rect(anchor),
+                &entries,
+                previous_open != open,
+            );
             if let Some(picked) = out.picked {
                 action = Some(nav_action(&open, &picked));
             }
@@ -335,7 +383,11 @@ fn context_items(index: Option<usize>, slot: Option<(&str, &[crate::Item])>, lab
         entries.push(crate::Item::sep());
     }
     let choices: Vec<(&str, &str)> = match index {
-        None => vec![("customise", &labels.customise), ("hide", &labels.hide), ("reset", &labels.reset)],
+        None => vec![
+            ("customise", &labels.customise),
+            ("hide", &labels.hide),
+            ("reset", &labels.reset),
+        ],
         Some(_) => vec![("remove", &labels.remove)],
     };
     entries.extend(choices.into_iter().map(|(id, label)| {
@@ -372,18 +424,36 @@ fn nav_action(menu: &str, picked: &crate::Item) -> NavAction {
             "customise" => ContextItem::Customise,
             "hide" => ContextItem::Hide,
             "reset" => ContextItem::Reset,
-            _ => ContextItem::Remove(params.and_then(|p| p.get("index")).and_then(serde_json::Value::as_u64).unwrap_or_default() as usize),
+            _ => ContextItem::Remove(
+                params
+                    .and_then(|p| p.get("index"))
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or_default() as usize,
+            ),
         });
     }
     if let Some(slot) = picked.id.strip_prefix("__slot:") {
         return NavAction::Slot(slot.to_string());
     }
-    let menu = params.and_then(|p| p.get("nav_menu")).and_then(serde_json::Value::as_str).unwrap_or(menu).to_string();
+    let menu = params
+        .and_then(|p| p.get("nav_menu"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(menu)
+        .to_string();
     if picked.number.is_some() {
-        let percent = params.and_then(|p| p.get("value")).and_then(serde_json::Value::as_f64).unwrap_or_default();
-        return NavAction::Percent { menu, tenths: (percent * 10.0).round().clamp(0.0, u32::MAX as f64) as u32 };
+        let percent = params
+            .and_then(|p| p.get("value"))
+            .and_then(serde_json::Value::as_f64)
+            .unwrap_or_default();
+        return NavAction::Percent {
+            menu,
+            tenths: (percent * 10.0).round().clamp(0.0, u32::MAX as f64) as u32,
+        };
     }
-    NavAction::Item { menu, item: picked.id.clone() }
+    NavAction::Item {
+        menu,
+        item: picked.id.clone(),
+    }
 }
 
 /// Attach routing metadata to the same Item definition used by every menu.
@@ -395,7 +465,11 @@ fn menu_items(menu: &str, entries: &[crate::Item], keep_open: bool) -> Vec<crate
             item.keep_open |= keep_open;
             item.children = menu_items(menu, &item.children, item.keep_open);
             if !item.is_sep() && !item.is_heading() {
-                let mut params = item.params.take().filter(serde_json::Value::is_object).unwrap_or_else(|| serde_json::json!({}));
+                let mut params = item
+                    .params
+                    .take()
+                    .filter(serde_json::Value::is_object)
+                    .unwrap_or_else(|| serde_json::json!({}));
                 if let Some(params) = params.as_object_mut() {
                     params.insert("nav_menu".into(), serde_json::Value::String(menu.into()));
                 }

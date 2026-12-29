@@ -59,7 +59,15 @@ pub struct Prop {
 
 impl Prop {
     const fn new(name: &'static str, kind: Kind, fallback: Fallback, doc: &'static str) -> Self {
-        Self { name, kind, doc, required: false, fallback, bindable: true, since: 2 }
+        Self {
+            name,
+            kind,
+            doc,
+            required: false,
+            fallback,
+            bindable: true,
+            since: 2,
+        }
     }
     pub const fn text(name: &'static str, doc: &'static str) -> Self {
         Self::new(name, Kind::Text, Fallback::Text(""), doc)
@@ -86,7 +94,10 @@ impl Prop {
     }
     /// Only a literal value: the prop shapes the control, so it is not read from data.
     pub const fn fixed(self) -> Self {
-        Self { bindable: false, ..self }
+        Self {
+            bindable: false,
+            ..self
+        }
     }
 }
 
@@ -105,9 +116,16 @@ pub struct Event {
 }
 
 impl Event {
-    pub const PRESS: Self = Self { kind: EventKind::Press, prop: "on_press", doc: "The entry run when it is pressed." };
-    pub const CHANGE: Self =
-        Self { kind: EventKind::Change, prop: "on_change", doc: "The entry run with the new value, once per change the user makes." };
+    pub const PRESS: Self = Self {
+        kind: EventKind::Press,
+        prop: "on_press",
+        doc: "The entry run when it is pressed.",
+    };
+    pub const CHANGE: Self = Self {
+        kind: EventKind::Change,
+        prop: "on_change",
+        doc: "The entry run with the new value, once per change the user makes.",
+    };
 }
 
 /// A kit control a plugin may name: its marker.
@@ -179,12 +197,17 @@ impl std::fmt::Display for Refusal {
             Self::NotANode => write!(f, "ui.not-a-node: each node is an object with a control and an id"),
             Self::UnknownControl { control } => write!(f, "ui.unknown-control: `{control}`"),
             Self::UnknownProp { control, prop } => write!(f, "ui.unknown-prop: `{control}` has no `{prop}`"),
-            Self::UnknownValue { control, prop, value } => write!(f, "ui.unknown-value: `{control}.{prop}` can't be `{value}`"),
+            Self::UnknownValue { control, prop, value } => {
+                write!(f, "ui.unknown-value: `{control}.{prop}` can't be `{value}`")
+            }
             Self::BadValue { id, prop, expected } => write!(f, "ui.bad-value: `{id}.{prop}` must be {expected}"),
             Self::MissingProp { id, prop } => write!(f, "ui.missing-prop: `{id}` needs `{prop}`"),
             Self::NoChildren { control } => write!(f, "ui.no-children: `{control}` holds no other controls"),
             Self::DuplicateId { id } => write!(f, "ui.duplicate-id: `{id}`"),
-            Self::UnknownEntry { id, entry } => write!(f, "ui.unknown-entry: `{id}` names `{entry}`, which the plugin doesn't declare"),
+            Self::UnknownEntry { id, entry } => write!(
+                f,
+                "ui.unknown-entry: `{id}` names `{entry}`, which the plugin doesn't declare"
+            ),
             Self::TooMany => write!(f, "limit-exceeded: at most {MAX_NODES} nodes"),
             Self::TooDeep => write!(f, "limit-exceeded: at most {MAX_DEPTH} levels"),
         }
@@ -227,7 +250,11 @@ fn check_node<'a>(
         match key.as_str() {
             "control" | "id" => {}
             "children" if control.children => {
-                for child in value.as_array().ok_or(Refusal::BadValue { id: id.into(), prop: key.clone(), expected: "a list of nodes" })? {
+                for child in value.as_array().ok_or(Refusal::BadValue {
+                    id: id.into(),
+                    prop: key.clone(),
+                    expected: "a list of nodes",
+                })? {
                     check_node(child, depth + 1, ids, count, entry)?;
                 }
             }
@@ -236,18 +263,27 @@ fn check_node<'a>(
                 if let Some(event) = control.events.iter().find(|event| event.prop == key) {
                     let named = value.as_str().unwrap_or_default();
                     if !entry(named) {
-                        return Err(Refusal::UnknownEntry { id: id.into(), entry: format!("{}={named}", event.prop) });
+                        return Err(Refusal::UnknownEntry {
+                            id: id.into(),
+                            entry: format!("{}={named}", event.prop),
+                        });
                     }
                     continue;
                 }
-                let prop = control.prop(key).ok_or_else(|| Refusal::UnknownProp { control: name.into(), prop: key.into() })?;
+                let prop = control.prop(key).ok_or_else(|| Refusal::UnknownProp {
+                    control: name.into(),
+                    prop: key.into(),
+                })?;
                 check_value(control, prop, id, value)?;
             }
         }
     }
     for prop in control.props.iter().filter(|prop| prop.required) {
         if !object.contains_key(prop.name) {
-            return Err(Refusal::MissingProp { id: id.into(), prop: prop.name.into() });
+            return Err(Refusal::MissingProp {
+                id: id.into(),
+                prop: prop.name.into(),
+            });
         }
     }
     Ok(())
@@ -258,7 +294,10 @@ fn bind_path(value: &Value) -> Option<&str> {
     if object.len() != 1 {
         return None;
     }
-    object.get("bind")?.as_str().filter(|path| path.starts_with('/') && path.len() <= 1024)
+    object
+        .get("bind")?
+        .as_str()
+        .filter(|path| path.starts_with('/') && path.len() <= 1024)
 }
 
 /// Text a prop may show: at most [`MAX_TEXT`] characters, none of them control characters.
@@ -270,17 +309,33 @@ fn check_value(control: &Control, prop: &Prop, id: &str, value: &Value) -> Resul
     if prop.bindable && bind_path(value).is_some() {
         return Ok(());
     }
-    let bad = |expected| Refusal::BadValue { id: id.into(), prop: prop.name.into(), expected };
+    let bad = |expected| Refusal::BadValue {
+        id: id.into(),
+        prop: prop.name.into(),
+        expected,
+    };
     match prop.kind {
-        Kind::Text => value.as_str().filter(|text| printable(text)).map(|_| ()).ok_or(bad("text")),
+        Kind::Text => value
+            .as_str()
+            .filter(|text| printable(text))
+            .map(|_| ())
+            .ok_or(bad("text")),
         Kind::Flag => value.as_bool().map(|_| ()).ok_or(bad("true or false")),
-        Kind::Number => value.as_f64().filter(|number| number.is_finite()).map(|_| ()).ok_or(bad("a number")),
+        Kind::Number => value
+            .as_f64()
+            .filter(|number| number.is_finite())
+            .map(|_| ())
+            .ok_or(bad("a number")),
         Kind::Choice(values) => {
             let text = value.as_str().ok_or(bad("one of its choices"))?;
             if values.contains(&text) {
                 Ok(())
             } else {
-                Err(Refusal::UnknownValue { control: control.name.into(), prop: prop.name.into(), value: text.into() })
+                Err(Refusal::UnknownValue {
+                    control: control.name.into(),
+                    prop: prop.name.into(),
+                    value: text.into(),
+                })
             }
         }
     }
@@ -348,7 +403,12 @@ impl<'a> Node<'a> {
     }
 
     pub fn number(&self, name: &str, out: &Out<'_>) -> f64 {
-        match self.value(name, out).as_ref().and_then(Value::as_f64).filter(|number| number.is_finite()) {
+        match self
+            .value(name, out)
+            .as_ref()
+            .and_then(Value::as_f64)
+            .filter(|number| number.is_finite())
+        {
             Some(number) => number,
             None => match self.fallback(name) {
                 Some(Fallback::Number(number)) => number,
@@ -359,7 +419,13 @@ impl<'a> Node<'a> {
 
     /// Draw the node's children, one after the other in the current layout.
     pub fn children(&self, ui: &mut egui::Ui, out: &mut Out<'_>) {
-        for child in self.object.get("children").and_then(Value::as_array).into_iter().flatten() {
+        for child in self
+            .object
+            .get("children")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
             draw_node(ui, child, self.depth + 1, out);
         }
     }
@@ -405,9 +471,11 @@ impl Out<'_> {
     /// Keep the user's `value` on screen until the plugin's value moves from `source`.
     pub fn hold(&self, ui: &egui::Ui, node: &Node<'_>, source: Value, value: Value) {
         let at = ui.input(|input| input.time);
-        ui.ctx().data_mut(|data| data.insert_temp(Self::draft_id(ui, node), Draft { source, value, at }));
+        ui.ctx()
+            .data_mut(|data| data.insert_temp(Self::draft_id(ui, node), Draft { source, value, at }));
         // Draw again when the draft runs out, so a value the plugin refused goes back.
-        ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(DRAFT_SECONDS));
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_secs_f64(DRAFT_SECONDS));
     }
 
     /// The node's plugin-scoped handle, `<prefix>:<id>`.
@@ -421,9 +489,16 @@ impl Out<'_> {
     }
 
     fn fire(&mut self, node: &Node<'_>, kind: EventKind, value: Option<Value>) {
-        let Some(event) = node.control.events.iter().find(|event| event.kind == kind) else { return };
+        let Some(event) = node.control.events.iter().find(|event| event.kind == kind) else {
+            return;
+        };
         if let Some(entry) = node.object.get(event.prop).and_then(Value::as_str) {
-            self.fired.push(Fired { id: node.id.into(), kind, entry: entry.into(), value });
+            self.fired.push(Fired {
+                id: node.id.into(),
+                kind,
+                entry: entry.into(),
+                value,
+            });
         }
     }
 
@@ -438,20 +513,38 @@ impl Out<'_> {
 
 fn draw_node(ui: &mut egui::Ui, value: &Value, depth: usize, out: &mut Out<'_>) {
     let Some(object) = value.as_object() else { return };
-    let (Some(name), Some(id)) = (object.get("control").and_then(Value::as_str), object.get("id").and_then(Value::as_str)) else { return };
+    let (Some(name), Some(id)) = (
+        object.get("control").and_then(Value::as_str),
+        object.get("id").and_then(Value::as_str),
+    ) else {
+        return;
+    };
     let Some(control) = control(name) else { return };
     if depth >= MAX_DEPTH {
         return;
     }
-    let node = Node { control, object, id, depth };
+    let node = Node {
+        control,
+        object,
+        id,
+        depth,
+    };
     ui.push_id(id, |ui| (control.draw)(ui, &node, out));
 }
 
 /// Check `root` and draw it, returning the events the user sent this frame. A refused tree draws
 /// the refusal instead, in the panel's note style, and sends nothing.
-pub fn draw(ui: &mut egui::Ui, root: &Value, host: &Host<'_>, entry: &dyn Fn(&str) -> bool) -> Result<Vec<Fired>, Refusal> {
+pub fn draw(
+    ui: &mut egui::Ui,
+    root: &Value,
+    host: &Host<'_>,
+    entry: &dyn Fn(&str) -> bool,
+) -> Result<Vec<Fired>, Refusal> {
     check(root, entry)?;
-    let mut out = Out { host, fired: Vec::new() };
+    let mut out = Out {
+        host,
+        fired: Vec::new(),
+    };
     draw_node(ui, root, 0, &mut out);
     Ok(out.fired)
 }

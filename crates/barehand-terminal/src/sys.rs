@@ -34,8 +34,7 @@ pub(crate) fn is_open(handle: &HANDLE) -> bool {
 pub(crate) fn in_job(process: &HANDLE, job: &HANDLE) -> io::Result<bool> {
     let mut result = BOOL::from(false);
     // SAFETY: both handles are live; `result` is an out parameter.
-    unsafe { IsProcessInJob(*process, Some(*job), &mut result) }
-        .map_err(|error| io_err(error, "IsProcessInJob"))?;
+    unsafe { IsProcessInJob(*process, Some(*job), &mut result) }.map_err(|error| io_err(error, "IsProcessInJob"))?;
     Ok(result.as_bool())
 }
 

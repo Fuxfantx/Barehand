@@ -16,10 +16,17 @@ pub struct Sample {
 }
 
 /// The style names a host passes to [`text_emphasis`].
-const SAMPLE_EMPHASIS: EmphasisLabels<'static> = EmphasisLabels { bold: "Bold", italic: "Italic", no_bold: "This font has no bold face" };
+const SAMPLE_EMPHASIS: EmphasisLabels<'static> = EmphasisLabels {
+    bold: "Bold",
+    italic: "Italic",
+    no_bold: "This font has no bold face",
+};
 
 /// The paging arrows' names a host passes to [`theme_browser`].
-const SAMPLE_ARROWS: PageLabels<'static> = PageLabels { previous: "Previous themes", next: "Next themes" };
+const SAMPLE_ARROWS: PageLabels<'static> = PageLabels {
+    previous: "Previous themes",
+    next: "Next themes",
+};
 
 /// The grid specimen's rows: names, units, expressions and a read-only value.
 struct GallerySheet;
@@ -40,7 +47,10 @@ impl GridSource for GallerySheet {
         std::borrow::Cow::Borrowed(if row == 0 { "width" } else { "height" })
     }
     fn text(&self, row: usize, col: usize) -> std::borrow::Cow<'_, str> {
-        let cells = [["width", "mm", "40 mm", "40 mm"], ["height", "mm", "width / 2", "20 mm"]];
+        let cells = [
+            ["width", "mm", "40 mm", "40 mm"],
+            ["height", "mm", "width / 2", "20 mm"],
+        ];
         std::borrow::Cow::Borrowed(cells.get(row).and_then(|r| r.get(col)).copied().unwrap_or(""))
     }
 }
@@ -59,7 +69,12 @@ pub struct Element {
 #[macro_export]
 macro_rules! element {
     ($name:literal, $rect:literal, $handle:expr, $draw:expr) => {
-        $crate::gallery::Element { name: $name, rect: $rect, handle: $handle, draw: $draw }
+        $crate::gallery::Element {
+            name: $name,
+            rect: $rect,
+            handle: $handle,
+            draw: $draw,
+        }
     };
     ($name:literal, $draw:expr) => {
         $crate::element!($name, "gallery:allocation", None, $draw)
@@ -71,17 +86,40 @@ fn navigation_sample(ui: &mut Ui, size: NavigationSize) {
     let metrics = NavigationMetrics::for_size(size);
     let inset = NAV_PADDING + NAV_BORDER;
     let menu_width = metrics.icon + NAV_MENU_LEFT + NAV_MENU_RIGHT + NAV_MENU_GAP + NAV_CHEVRON;
-    let (rect, _) =
-        ui.allocate_exact_size(vec2(2.0 * metrics.button + menu_width + 2.0 * NAV_GAP + 2.0 * inset, metrics.height()), egui::Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(
+        vec2(
+            2.0 * metrics.button + menu_width + 2.0 * NAV_GAP + 2.0 * inset,
+            metrics.height(),
+        ),
+        egui::Sense::hover(),
+    );
     navigation_surface(ui, rect, size, true);
     let mut x = rect.left() + inset;
     for (id, icon, kind, selected, width) in [
         ("pan", "pan", NavigationKind::Tool, true, metrics.button),
         ("fit", "fit", NavigationKind::Action, false, metrics.button),
-        ("visual_style", "style_shaded_edges", NavigationKind::Menu, false, menu_width),
+        (
+            "visual_style",
+            "style_shaded_edges",
+            NavigationKind::Menu,
+            false,
+            menu_width,
+        ),
     ] {
         let bounds = egui::Rect::from_min_size(egui::pos2(x, rect.top() + inset), vec2(width, metrics.button));
-        navigation_button(ui, bounds, NavigationButton { id, icon, label: id, kind, selected, labels: false, menu: kind == NavigationKind::Menu });
+        navigation_button(
+            ui,
+            bounds,
+            NavigationButton {
+                id,
+                icon,
+                label: id,
+                kind,
+                selected,
+                labels: false,
+                menu: kind == NavigationKind::Menu,
+            },
+        );
         if id == "fit" {
             navigation_edit_outline(ui, bounds, true, false);
         }
@@ -92,19 +130,35 @@ fn navigation_sample(ui: &mut Ui, size: NavigationSize) {
 // One entry per element/variant: names, rendering and geometry expectations stay together.
 #[cfg(any(test, feature = "test-support"))]
 pub const ELEMENTS: &[Element] = &[
-    element!("cell_selection", "dialog:table:cell_sample:selection", None, |ui, _| selection_sample(ui, "cell_sample", SelectionMode::Cell)),
-    element!("range_selection", "dialog:table:range_sample:selection", None, |ui, _| selection_sample(ui, "range_sample", SelectionMode::Range)),
+    element!("cell_selection", "dialog:table:cell_sample:selection", None, |ui, _| {
+        selection_sample(ui, "cell_sample", SelectionMode::Cell)
+    }),
+    element!(
+        "range_selection",
+        "dialog:table:range_sample:selection",
+        None,
+        |ui, _| selection_sample(ui, "range_sample", SelectionMode::Range)
+    ),
     element!("theme_mode_segments", |ui, _| {
         theme_segments(
             ui,
             "gallery_mode",
-            &[ThemeSegment::new("One theme", ThemeGlyph::Monitor, None), ThemeSegment::new("Follow system", ThemeGlyph::Contrast, None)],
+            &[
+                ThemeSegment::new("One theme", ThemeGlyph::Monitor, None),
+                ThemeSegment::new("Follow system", ThemeGlyph::Contrast, None),
+            ],
             Some(1),
             false,
         );
     }),
     element!("theme_imported_filter", |ui, _| {
-        theme_segments(ui, "gallery_imported", &[ThemeSegment::new("Imported", ThemeGlyph::None, Some(2))], Some(0), false);
+        theme_segments(
+            ui,
+            "gallery_imported",
+            &[ThemeSegment::new("Imported", ThemeGlyph::None, Some(2))],
+            Some(0),
+            false,
+        );
     }),
     element!("theme_toolbar", |ui, _| {
         theme_toolbar(
@@ -116,7 +170,10 @@ pub const ELEMENTS: &[Element] = &[
                 theme_segments(
                     ui,
                     "gallery_tone",
-                    &[ThemeSegment::new("Light", ThemeGlyph::Sun, Some(9)), ThemeSegment::new("Dark", ThemeGlyph::Moon, Some(17))],
+                    &[
+                        ThemeSegment::new("Light", ThemeGlyph::Sun, Some(9)),
+                        ThemeSegment::new("Dark", ThemeGlyph::Moon, Some(17)),
+                    ],
                     Some(0),
                     false,
                 );
@@ -125,7 +182,10 @@ pub const ELEMENTS: &[Element] = &[
                 theme_segments(
                     ui,
                     "gallery_view",
-                    &[ThemeSegment::new("Carousel", ThemeGlyph::Carousel, None), ThemeSegment::new("Grid", ThemeGlyph::Grid, None)],
+                    &[
+                        ThemeSegment::new("Carousel", ThemeGlyph::Carousel, None),
+                        ThemeSegment::new("Grid", ThemeGlyph::Grid, None),
+                    ],
                     Some(0),
                     true,
                 );
@@ -155,7 +215,10 @@ pub const ELEMENTS: &[Element] = &[
         theme_segments(
             ui,
             "gallery",
-            &[ThemeSegment::new("Light", ThemeGlyph::Sun, Some(10)), ThemeSegment::new("Dark", ThemeGlyph::Moon, Some(17))],
+            &[
+                ThemeSegment::new("Light", ThemeGlyph::Sun, Some(10)),
+                ThemeSegment::new("Dark", ThemeGlyph::Moon, Some(17)),
+            ],
             Some(0),
             false,
         );
@@ -216,25 +279,40 @@ pub const ELEMENTS: &[Element] = &[
             );
         });
     }),
-    element!("viewport_status_item", "viewport_status:sample:item", Some("viewport_status:sample:close"), |ui, _| {
-        let item = StatusItem {
-            id: "sample".into(),
-            kind: StatusKind::Mode,
-            name: "Draft".into(),
-            setting: "Z · 1°".into(),
-            has_key: true,
-            editable: false,
-            clear_key: None,
-        };
-        viewport_status_item(ui, &item, &mut StatusPresentation::default());
-    }),
+    element!(
+        "viewport_status_item",
+        "viewport_status:sample:item",
+        Some("viewport_status:sample:close"),
+        |ui, _| {
+            let item = StatusItem {
+                id: "sample".into(),
+                kind: StatusKind::Mode,
+                name: "Draft".into(),
+                setting: "Z · 1°".into(),
+                has_key: true,
+                editable: false,
+                clear_key: None,
+            };
+            viewport_status_item(ui, &item, &mut StatusPresentation::default());
+        }
+    ),
     element!("sphere_thumbnail", |ui, _| {
         ui.horizontal(|ui| {
-            for kind in [FinishKind::Matte, FinishKind::Satin, FinishKind::Gloss, FinishKind::Metal, FinishKind::Glass] {
+            for kind in [
+                FinishKind::Matte,
+                FinishKind::Satin,
+                FinishKind::Gloss,
+                FinishKind::Metal,
+                FinishKind::Glass,
+            ] {
                 sphere_thumbnail(
                     ui,
                     &format!("gallery:sphere:{kind:?}"),
-                    Sphere { color: Tokens::get().render_accent, kind, opacity: None },
+                    Sphere {
+                        color: Tokens::get().render_accent,
+                        kind,
+                        opacity: None,
+                    },
                     Tokens::get().space_24 * 2.0,
                 );
             }
@@ -248,18 +326,38 @@ pub const ELEMENTS: &[Element] = &[
             ["Face", "Body", "Component", "Material"],
             [
                 None,
-                Some(Sphere { color: t.render_accent, kind: FinishKind::Satin, opacity: None }),
+                Some(Sphere {
+                    color: t.render_accent,
+                    kind: FinishKind::Satin,
+                    opacity: None,
+                }),
                 None,
-                Some(Sphere { color: t.control_border, kind: FinishKind::Metal, opacity: None }),
+                Some(Sphere {
+                    color: t.control_border,
+                    kind: FinishKind::Metal,
+                    opacity: None,
+                }),
             ],
             LookStep::Body,
         );
     }),
     element!("look_chain_empty", |ui, _| {
-        look_chain(ui, "gallery:empty-chain", ["Face", "Body", "Component", "Material"], [None; 4], LookStep::Face);
+        look_chain(
+            ui,
+            "gallery:empty-chain",
+            ["Face", "Body", "Component", "Material"],
+            [None; 4],
+            LookStep::Face,
+        );
     }),
-    element!("navigation_regular", |ui, _| navigation_sample(ui, NavigationSize::Regular)),
-    element!("navigation_compact", |ui, _| navigation_sample(ui, NavigationSize::Compact)),
+    element!("navigation_regular", |ui, _| navigation_sample(
+        ui,
+        NavigationSize::Regular
+    )),
+    element!("navigation_compact", |ui, _| navigation_sample(
+        ui,
+        NavigationSize::Compact
+    )),
     element!("navigation_popup", |ui, _| {
         let mut shaded = Item::action("shaded", "Shaded", "style_shaded");
         shaded.checked = Some(true);
@@ -269,22 +367,37 @@ pub const ELEMENTS: &[Element] = &[
             shaded,
             Item::sep(),
             Item::action("fit", "Fit", "fit"),
-            Item::action("translucent", "Translucent", "style_translucent").key("Later").on_if(false),
+            Item::action("translucent", "Translucent", "style_translucent")
+                .key("Later")
+                .on_if(false),
         ];
         Menu::items(ui, ui.scope_id().with("navigation_popup"), &rows, false);
     }),
     element!("navigation_settings", |ui, state| {
         settings_section(ui, "gallery_navigation", "Navigation bar", |ui| {
-            text(ui, "Choose the controls on the bar at the bottom of the 3D view.", Text::Hint("gallery_navigation"));
+            text(
+                ui,
+                "Choose the controls on the bar at the bottom of the 3D view.",
+                Text::Hint("gallery_navigation"),
+            );
             let width = ui.available_width();
             navigation_stage(ui, width);
             settings_card(ui, |ui| {
                 text(ui, "Fit", Text::NameCell(true));
-                text(ui, "Action · Runs once and never stays lit.", Text::Hint("gallery_navigation_action"));
+                text(
+                    ui,
+                    "Action · Runs once and never stays lit.",
+                    Text::Hint("gallery_navigation_action"),
+                );
             });
             navigation_tile(ui, "grid", "Grid", "style", false);
             row(ui, "Position", |ui| {
-                segmented(ui, &mut state.selected, &["Left", "Center", "Right"], Default::default());
+                segmented(
+                    ui,
+                    &mut state.selected,
+                    &["Left", "Center", "Right"],
+                    Default::default(),
+                );
             });
             checkbox(ui, "Show navigation bar", &mut state.checked);
             button(ui, "Reset to default", Button::Normal);
@@ -303,16 +416,27 @@ pub const ELEMENTS: &[Element] = &[
             ui,
             &mut state.selected,
             &["World", "Colour", "Gradient", "Clear"],
-            Segments { enabled: &[false, true, false, true], compact: true, ..Default::default() },
+            Segments {
+                enabled: &[false, true, false, true],
+                compact: true,
+                ..Default::default()
+            },
         );
     }),
     element!("read_only_text", |ui, _| {
         read_only_text(ui, "{\n  \"samples\": 256\n}");
     }),
     element!("method_section_sampling", |ui, state| {
-        method_section(ui, "gallery_method", "Path tracing", "GPU", Some("Needs GPU path tracing"), |ui| {
-            checkbox(ui, "Reduce noise", &mut state.checked);
-        });
+        method_section(
+            ui,
+            "gallery_method",
+            "Path tracing",
+            "GPU",
+            Some("Needs GPU path tracing"),
+            |ui| {
+                checkbox(ui, "Reduce noise", &mut state.checked);
+            },
+        );
     }),
     element!("icon_action", |ui, _| {
         icon_action(ui, "Duplicate", "copy", true, false);
@@ -322,15 +446,39 @@ pub const ELEMENTS: &[Element] = &[
         aspect_grid(
             ui,
             &[
-                AspectTile { id: "gallery:aspect:wide", label: "16:9", aspect: 16.0 / 9.0, selected: true },
-                AspectTile { id: "gallery:aspect:square", label: "1:1", aspect: 1.0, selected: false },
-                AspectTile { id: "gallery:aspect:tall", label: "9:16", aspect: 9.0 / 16.0, selected: false },
+                AspectTile {
+                    id: "gallery:aspect:wide",
+                    label: "16:9",
+                    aspect: 16.0 / 9.0,
+                    selected: true,
+                },
+                AspectTile {
+                    id: "gallery:aspect:square",
+                    label: "1:1",
+                    aspect: 1.0,
+                    selected: false,
+                },
+                AspectTile {
+                    id: "gallery:aspect:tall",
+                    label: "9:16",
+                    aspect: 9.0 / 16.0,
+                    selected: false,
+                },
             ],
         );
     }),
     element!("frame_guides", |ui, _| {
         let (viewport, _) = ui.allocate_exact_size(vec2(200.0, 150.0), egui::Sense::hover());
-        frame_guides(ui, viewport, viewport.shrink(20.0), FrameGuides { thirds: true, safe_area: true, centre_mark: true });
+        frame_guides(
+            ui,
+            viewport,
+            viewport.shrink(20.0),
+            FrameGuides {
+                thirds: true,
+                safe_area: true,
+                centre_mark: true,
+            },
+        );
     }),
     element!("comparison_divider", |ui, _| {
         let (rect, _) = ui.allocate_exact_size(vec2(220.0, 100.0), egui::Sense::hover());
@@ -343,15 +491,30 @@ pub const ELEMENTS: &[Element] = &[
     }),
     element!("tree_row_rect", |ui, _| {
         for (index, row) in [
-            Row { label: "Objects", ..Default::default() },
-            Row { label: "Output", subtitle: "1920 × 1080 · PNG", ..Default::default() },
-            Row { compact: true, label: "Environment", subtitle: "Studio Soft 2K", ..Default::default() },
+            Row {
+                label: "Objects",
+                ..Default::default()
+            },
+            Row {
+                label: "Output",
+                subtitle: "1920 × 1080 · PNG",
+                ..Default::default()
+            },
+            Row {
+                compact: true,
+                label: "Environment",
+                subtitle: "Studio Soft 2K",
+                ..Default::default()
+            },
         ]
         .iter()
         .enumerate()
         {
             let rect = tree_row_rect(ui, row);
-            assert_eq!(tree_row(ui, ui.scope_id().with(("tree_geometry", index)), row).rect, Some(rect));
+            assert_eq!(
+                tree_row(ui, ui.scope_id().with(("tree_geometry", index)), row).rect,
+                Some(rect)
+            );
         }
     }),
     element!("editor_section", |ui, _| {
@@ -360,9 +523,16 @@ pub const ELEMENTS: &[Element] = &[
         });
     }),
     element!("method_section", |ui, _| {
-        method_section(ui, "gpu_section", "Glass and absorption", "GPU", Some("Needs GPU path tracing"), |ui| {
-            checkbox(ui, "Use physical glass", &mut false);
-        });
+        method_section(
+            ui,
+            "gpu_section",
+            "Glass and absorption",
+            "GPU",
+            Some("Needs GPU path tracing"),
+            |ui| {
+                checkbox(ui, "Use physical glass", &mut false);
+            },
+        );
     }),
     element!("vector3_field", |ui, _| {
         row(ui, "Origin", |ui| vector3_field(ui, &mut [0.0; 3], -1e6..=1e6, " mm"));
@@ -371,7 +541,17 @@ pub const ELEMENTS: &[Element] = &[
         pending_section(ui, "upcoming", "Textures", "Soon");
     }),
     element!("inspector_header", |ui, _| {
-        inspector_header(ui, "body", "Boss", "Body", InspectorNames { close: "sample:close", remove: "sample.remove", remove_label: "Remove" });
+        inspector_header(
+            ui,
+            "body",
+            "Boss",
+            "Body",
+            InspectorNames {
+                close: "sample:close",
+                remove: "sample.remove",
+                remove_label: "Remove",
+            },
+        );
     }),
     element!("workspace_chip", |ui, _| {
         workspace_chip(ui, "Body");
@@ -396,7 +576,11 @@ pub const ELEMENTS: &[Element] = &[
             "1.2.0",
             "Adds a parametric gear feature.",
             &mut sample.checked,
-            &PluginCardLabels { show_in_folder: "Show in folder", enabled: "Enabled", update: None },
+            &PluginCardLabels {
+                show_in_folder: "Show in folder",
+                enabled: "Enabled",
+                update: None,
+            },
         );
     }),
     element!("text_button", |ui, _| {
@@ -418,7 +602,13 @@ pub const ELEMENTS: &[Element] = &[
     element!("settings_choice_row", |ui, _| {
         settings_choice_row(
             ui,
-            &SettingsChoice { icon: None, key: "gallery:radio_row", title: "Preview", summary: "1280 × 720", detail: "Preview size" },
+            &SettingsChoice {
+                icon: None,
+                key: "gallery:radio_row",
+                title: "Preview",
+                summary: "1280 × 720",
+                detail: "Preview size",
+            },
             true,
         );
     }),
@@ -430,20 +620,52 @@ pub const ELEMENTS: &[Element] = &[
         completion_text(ui, "No completed image", false);
     }),
     element!("tree_row", |ui, _| {
-        let actions = [TreeAction { icon: "plus", hover_only: false, label: "Add", reason: None, target: "gallery:tree:add" }];
-        tree_row(ui, ui.scope_id().with("tree_plain"), &Row { label: "Objects", fold: Some(true), actions: &actions, ..Default::default() });
+        let actions = [TreeAction {
+            icon: "plus",
+            hover_only: false,
+            label: "Add",
+            reason: None,
+            target: "gallery:tree:add",
+        }];
+        tree_row(
+            ui,
+            ui.scope_id().with("tree_plain"),
+            &Row {
+                label: "Objects",
+                fold: Some(true),
+                actions: &actions,
+                ..Default::default()
+            },
+        );
         tree_row(
             ui,
             ui.scope_id().with("tree_subtitle"),
-            &Row { label: "Output", subtitle: "1920 × 1080 · PNG", selected: true, ..Default::default() },
+            &Row {
+                label: "Output",
+                subtitle: "1920 × 1080 · PNG",
+                selected: true,
+                ..Default::default()
+            },
         );
     }),
     element!("tree_header", |ui, state| {
-        tree_header(ui, "Scene", &mut state.selected, &["By object", "By look"], "Search objects");
+        tree_header(
+            ui,
+            "Scene",
+            &mut state.selected,
+            &["By object", "By look"],
+            "Search objects",
+        );
         tree_row(
             ui,
             ui.scope_id().with("compact_environment"),
-            &Row { compact: true, label: "Environment", icon: "environment_map", subtitle: "Studio Soft 2K", ..Default::default() },
+            &Row {
+                compact: true,
+                label: "Environment",
+                icon: "environment_map",
+                subtitle: "Studio Soft 2K",
+                ..Default::default()
+            },
         );
         tree_row(
             ui,
@@ -462,58 +684,120 @@ pub const ELEMENTS: &[Element] = &[
     }),
     element!("browser", |ui, _| {
         let mut state = browser::BrowserState::default();
-        let header = browser::Header { title: "Objects", count: "2 objects", collapsible: true, search: Some("Search objects") };
-        let _ = browser::Browser::new(&mut state, browser::Style::default(), 0).header(header).show(ui, |rows| {
-            rows.row(browser::Node {
-                id: 1,
-                key: "layer",
-                row: Row { fold: Some(true), eye: Some(true), icon: "folder", label: "Default", radio: Some(true), count: "2", ..Default::default() },
-                click_folds: true,
-                ..Default::default()
-            });
-            for (id, label, selected) in [(2, "Body 1", true), (3, "Body 2", false)] {
+        let header = browser::Header {
+            title: "Objects",
+            count: "2 objects",
+            collapsible: true,
+            search: Some("Search objects"),
+        };
+        let _ = browser::Browser::new(&mut state, browser::Style::default(), 0)
+            .header(header)
+            .show(ui, |rows| {
                 rows.row(browser::Node {
-                    id,
-                    key: label,
+                    id: 1,
+                    key: "layer",
                     row: Row {
-                        depth: 1,
+                        fold: Some(true),
                         eye: Some(true),
-                        icon: "body",
-                        label,
-                        name: true,
-                        selected,
-                        mark: if selected { Mark::Here } else { Mark::None },
+                        icon: "folder",
+                        label: "Default",
+                        radio: Some(true),
+                        count: "2",
                         ..Default::default()
                     },
-                    select: browser::Selectable::Yes(0),
-                    rename: browser::Rename::Inline,
+                    click_folds: true,
                     ..Default::default()
                 });
-            }
-        });
+                for (id, label, selected) in [(2, "Body 1", true), (3, "Body 2", false)] {
+                    rows.row(browser::Node {
+                        id,
+                        key: label,
+                        row: Row {
+                            depth: 1,
+                            eye: Some(true),
+                            icon: "body",
+                            label,
+                            name: true,
+                            selected,
+                            mark: if selected { Mark::Here } else { Mark::None },
+                            ..Default::default()
+                        },
+                        select: browser::Selectable::Yes(0),
+                        rename: browser::Rename::Inline,
+                        ..Default::default()
+                    });
+                }
+            });
     }),
     element!("tree_row_disabled_actions", |ui, _| {
-        let actions =
-            [TreeAction { icon: "lookat", hover_only: true, label: "Solo", reason: Some("Not available yet"), target: "gallery:tree:solo" }];
-        tree_row(ui, ui.scope_id().with("tree_actions"), &Row { label: "Light", actions: &actions, ..Default::default() });
+        let actions = [TreeAction {
+            icon: "lookat",
+            hover_only: true,
+            label: "Solo",
+            reason: Some("Not available yet"),
+            target: "gallery:tree:solo",
+        }];
+        tree_row(
+            ui,
+            ui.scope_id().with("tree_actions"),
+            &Row {
+                label: "Light",
+                actions: &actions,
+                ..Default::default()
+            },
+        );
     }),
     element!("selection_actions", |ui, _| {
         let actions = [
-            StageAction { icon: Some("chain"), label: "Appearance Chain", enabled: true, primary: false, reason: None },
-            StageAction { icon: Some("reorder"), label: "Replace All", enabled: true, primary: false, reason: None },
-            StageAction { icon: Some("star"), label: "Favorite Look", enabled: true, primary: true, reason: None },
-            StageAction { icon: Some("suppress"), label: "Hide", enabled: true, primary: false, reason: None },
+            StageAction {
+                icon: Some("chain"),
+                label: "Appearance Chain",
+                enabled: true,
+                primary: false,
+                reason: None,
+            },
+            StageAction {
+                icon: Some("reorder"),
+                label: "Replace All",
+                enabled: true,
+                primary: false,
+                reason: None,
+            },
+            StageAction {
+                icon: Some("star"),
+                label: "Favorite Look",
+                enabled: true,
+                primary: true,
+                reason: None,
+            },
+            StageAction {
+                icon: Some("suppress"),
+                label: "Hide",
+                enabled: true,
+                primary: false,
+                reason: None,
+            },
         ];
         selection_actions(ui, "Boss", &actions);
     }),
     element!("catalog_scope", |ui, state| {
         catalog_scope(ui, |ui| {
-            search_field(ui, ui.scope_id().with("catalog_search"), &mut state.value, "Search appearances");
+            search_field(
+                ui,
+                ui.scope_id().with("catalog_search"),
+                &mut state.value,
+                "Search appearances",
+            );
             segmented(
                 ui,
                 &mut state.selected,
                 &["In Design", "Library", "Recent", "★"],
-                Segments { compact: true, proportional: true, workspace_accent: true, ..Default::default() },
+                Segments {
+                    compact: true,
+                    proportional: true,
+                    workspace_accent: true,
+                    ..Default::default()
+                },
             );
             ui.horizontal(|ui| {
                 choice_chip(ui, "catalog_all", "All", true);
@@ -529,7 +813,11 @@ pub const ELEMENTS: &[Element] = &[
         sphere_preview(
             ui,
             "gallery:preview",
-            Sphere { color: Tokens::get().render_accent, kind: FinishKind::Satin, opacity: None },
+            Sphere {
+                color: Tokens::get().render_accent,
+                kind: FinishKind::Satin,
+                opacity: None,
+            },
             "Satin",
             ["Library", "Used by 2"],
             |ui| searchable_icon_dropdown(ui, "spin", "Replace…", &mut String::new(), &[]),
@@ -539,7 +827,11 @@ pub const ELEMENTS: &[Element] = &[
         sphere_preview_with_source(
             ui,
             "gallery:preview-source",
-            Sphere { color: Tokens::get().render_accent, kind: FinishKind::Satin, opacity: None },
+            Sphere {
+                color: Tokens::get().render_accent,
+                kind: FinishKind::Satin,
+                opacity: None,
+            },
             "Satin",
             "Used by 2",
             |ui| {
@@ -561,19 +853,37 @@ pub const ELEMENTS: &[Element] = &[
         check_line(ui, "gallery:check_warning", "Transparency approximation", true);
     }),
     element!("check_line_error", |ui, _s| {
-        check_status_line(ui, "gallery:check_error", "Image size exceeds the renderer limit", CheckStatus::Error);
+        check_status_line(
+            ui,
+            "gallery:check_error",
+            "Image size exceeds the renderer limit",
+            CheckStatus::Error,
+        );
     }),
     element!("check_status_line", |ui, _| {
         check_status_line(ui, "gallery:status_ok", "Ready", CheckStatus::Ok);
-        check_status_line(ui, "gallery:status_warning", "Transparency approximation", CheckStatus::Warning);
-        check_status_line(ui, "gallery:status_error", "Image size exceeds the renderer limit", CheckStatus::Error);
+        check_status_line(
+            ui,
+            "gallery:status_warning",
+            "Transparency approximation",
+            CheckStatus::Warning,
+        );
+        check_status_line(
+            ui,
+            "gallery:status_error",
+            "Image size exceeds the renderer limit",
+            CheckStatus::Error,
+        );
     }),
     element!("segmented_unavailable", |ui, s| {
         segmented(
             ui,
             &mut s.selected,
             &["Draft", "Custom"],
-            Segments { disabled_reasons: &[Some("waiting for the quality contract"), None], ..Default::default() },
+            Segments {
+                disabled_reasons: &[Some("waiting for the quality contract"), None],
+                ..Default::default()
+            },
         );
     }),
     element!("review_and_apply", |ui, state| {
@@ -596,17 +906,29 @@ pub const ELEMENTS: &[Element] = &[
     element!("catalog_footer_height", |ui, _| {
         let expected = catalog_footer_height(ui);
         catalog_footer(ui, "Click to apply to the selection.");
-        assert_eq!(solidcraft_ui_registry::rect_of("catalog:footer").unwrap().height(), expected);
+        assert_eq!(
+            solidcraft_ui_registry::rect_of("catalog:footer").unwrap().height(),
+            expected
+        );
     }),
     element!("catalog_footer_with_tip", |ui, _| {
-        catalog_footer_with_tip(ui, "Click to apply to the selection.", "Paint and drag assignment are not supported yet.");
+        catalog_footer_with_tip(
+            ui,
+            "Click to apply to the selection.",
+            "Paint and drag assignment are not supported yet.",
+        );
     }),
     element!("catalog_layout", |ui, _| {
         ui.allocate_ui(egui::vec2(ui.available_width(), 300.0), |ui| {
             let layout = CatalogLayout::new(ui, "gallery:catalog", 3);
             layout.body(ui, |ui| {
                 for index in 0..12 {
-                    MenuItem::new("catalog_item", &format!("Surface {index}"), "grid").search_row(ui, "", "Authored map", None);
+                    MenuItem::new("catalog_item", &format!("Surface {index}"), "grid").search_row(
+                        ui,
+                        "",
+                        "Authored map",
+                        None,
+                    );
                 }
             });
             layout.footer(ui, |ui| {
@@ -615,7 +937,11 @@ pub const ELEMENTS: &[Element] = &[
         });
     }),
     element!("sphere_grid", |ui, _| {
-        let sphere = Sphere { color: Tokens::get().render_accent, kind: FinishKind::Satin, opacity: None };
+        let sphere = Sphere {
+            color: Tokens::get().render_accent,
+            kind: FinishKind::Satin,
+            opacity: None,
+        };
         let tiles = ["gallery:grid:a", "gallery:grid:b", "gallery:grid:c"].map(|id| SphereTile {
             id,
             name: "Satin",
@@ -631,7 +957,11 @@ pub const ELEMENTS: &[Element] = &[
         let tiles = [SphereTile {
             id: "gallery:drag-grid",
             name: "Copper",
-            sphere: Sphere { color: Tokens::get().render_accent, kind: FinishKind::Metal, opacity: None },
+            sphere: Sphere {
+                color: Tokens::get().render_accent,
+                kind: FinishKind::Metal,
+                opacity: None,
+            },
             selected: true,
             users: 1,
             tip: "Drag to apply",
@@ -640,7 +970,11 @@ pub const ELEMENTS: &[Element] = &[
         sphere_grid_drag(ui, &tiles);
     }),
     element!("sphere_cursor", |ui, _| {
-        let sphere = Sphere { color: Tokens::get().render_accent, kind: FinishKind::Satin, opacity: None };
+        let sphere = Sphere {
+            color: Tokens::get().render_accent,
+            kind: FinishKind::Satin,
+            opacity: None,
+        };
         sphere_thumbnail(ui, "gallery:cursor-sample", sphere, Tokens::get().control_height);
         sphere_cursor(ui, sphere);
     }),
@@ -653,7 +987,11 @@ pub const ELEMENTS: &[Element] = &[
         SphereTile {
             id: "gallery:tile",
             name: "Satin metal",
-            sphere: Sphere { color: Tokens::get().render_accent, kind: FinishKind::Metal, opacity: None },
+            sphere: Sphere {
+                color: Tokens::get().render_accent,
+                kind: FinishKind::Metal,
+                opacity: None,
+            },
             selected: true,
             users: 3,
             tip: "Satin metal",
@@ -683,8 +1021,25 @@ pub const ELEMENTS: &[Element] = &[
     }),
     element!("thumbnail_choice", |ui, _| {
         ui.horizontal(|ui| {
-            thumbnail_choice(ui, "hero", "Hero", ThumbnailChoice { selected: true, modified: true, ..Default::default() });
-            thumbnail_choice(ui, "front", "Front", ThumbnailChoice { progress: Some(0.6), ..Default::default() });
+            thumbnail_choice(
+                ui,
+                "hero",
+                "Hero",
+                ThumbnailChoice {
+                    selected: true,
+                    modified: true,
+                    ..Default::default()
+                },
+            );
+            thumbnail_choice(
+                ui,
+                "front",
+                "Front",
+                ThumbnailChoice {
+                    progress: Some(0.6),
+                    ..Default::default()
+                },
+            );
             add_choice(ui, "Save Shot");
         });
     }),
@@ -700,19 +1055,34 @@ pub const ELEMENTS: &[Element] = &[
             row(ui, "Autosave every", |ui| {
                 field(ui, &mut state.value);
             });
-            below_row_control(ui, "Autosave every", 260.0, |ui| settings_inline_note(ui, "Every 5 minutes"));
+            below_row_control(ui, "Autosave every", 260.0, |ui| {
+                settings_inline_note(ui, "Every 5 minutes")
+            });
         });
     }),
-    element!("named_control", "dialog:widget:Profile name", Some("dialog:Profile name"), |ui, state| {
-        named_control(ui, "Profile name", |ui| {
-            text_field(ui, &mut state.value, "Name this setup");
-        });
-    }),
+    element!(
+        "named_control",
+        "dialog:widget:Profile name",
+        Some("dialog:Profile name"),
+        |ui, state| {
+            named_control(ui, "Profile name", |ui| {
+                text_field(ui, &mut state.value, "Name this setup");
+            });
+        }
+    ),
     element!("settings_row_card", |ui, _| {
         let t = Tokens::get();
         for selected in [true, false] {
             settings_row_card(ui, selected, t.control_height + t.space_14, |ui| {
-                text(ui, "Default", if selected { Text::SelectedNameCell } else { Text::NameCell(false) });
+                text(
+                    ui,
+                    "Default",
+                    if selected {
+                        Text::SelectedNameCell
+                    } else {
+                        Text::NameCell(false)
+                    },
+                );
                 if selected {
                     settings_badge(ui, "Active", false);
                 } else {
@@ -730,24 +1100,57 @@ pub const ELEMENTS: &[Element] = &[
                 |ui| {
                     text(ui, "Controls", Text::Inline);
                 },
-                |ui, ()| layout_preview(ui, LayoutPreview { compact: true, labels: false, history_in_browser: false }, "Where the panels go"),
+                |ui, ()| {
+                    layout_preview(
+                        ui,
+                        LayoutPreview {
+                            compact: true,
+                            labels: false,
+                            history_in_browser: false,
+                        },
+                        "Where the panels go",
+                    )
+                },
             )
         });
     }),
     element!("settings_picture_choices", |ui, state| {
         let choices = [
-            PictureChoice { key: "bottom", label: "Bottom", figure: super::preferences_figure_data::paint_history_bottom },
-            PictureChoice { key: "left", label: "Left", figure: super::preferences_figure_data::paint_history_left },
+            PictureChoice {
+                key: "bottom",
+                label: "Bottom",
+                figure: super::preferences_figure_data::paint_history_bottom,
+            },
+            PictureChoice {
+                key: "left",
+                label: "Left",
+                figure: super::preferences_figure_data::paint_history_left,
+            },
         ];
-        if let Some(selected) = settings_picture_choices(ui, "gallery_history", "History", &choices, state.selected % choices.len(), true) {
+        if let Some(selected) = settings_picture_choices(
+            ui,
+            "gallery_history",
+            "History",
+            &choices,
+            state.selected % choices.len(),
+            true,
+        ) {
             state.selected = selected;
         }
         settings_picture_choices(ui, "gallery_history_disabled", "Disabled history", &choices, 0, false);
     }),
     element!("settings_picture_choices_sized", |ui, state| {
         let choices = [
-            PictureChoice { key: "origin", label: "Origin", figure: super::preferences_figure_data::paint_orbit_origin },
-            PictureChoice { key: "centre", label: "View center", figure: super::preferences_figure_data::paint_orbit_centre },
+            PictureChoice {
+                key: "origin",
+                label: "Origin",
+                figure: super::preferences_figure_data::paint_orbit_origin,
+            },
+            PictureChoice {
+                key: "centre",
+                label: "View center",
+                figure: super::preferences_figure_data::paint_orbit_centre,
+            },
         ];
         let t = Tokens::get();
         if let Some(selected) = settings_picture_choices_sized(
@@ -757,7 +1160,11 @@ pub const ELEMENTS: &[Element] = &[
             &choices,
             state.selected % choices.len(),
             true,
-            PictureChoiceSize { width: t.space_24 * 8.0 + t.space_4, aspect: 184.0 / 99.5, caption: false },
+            PictureChoiceSize {
+                width: t.space_24 * 8.0 + t.space_4,
+                aspect: 184.0 / 99.5,
+                caption: false,
+            },
         ) {
             state.selected = selected;
         }
@@ -904,11 +1311,14 @@ pub const ELEMENTS: &[Element] = &[
         });
     }),
     element!("preset_card", |ui, _| {
-        let icon = |p: &egui::Painter, r: egui::Rect, ink: egui::Color32| super::icons::paint_ink(p, r, "settings", ink);
+        let icon =
+            |p: &egui::Painter, r: egui::Rect, ink: egui::Color32| super::icons::paint_ink(p, r, "settings", ink);
         let width = ui.available_width();
-        for (name, word, selected, enabled) in
-            [("Performance", "Fastest", false, true), ("Quality", "Sharpest", true, true), ("Custom", "Your own mix", false, false)]
-        {
+        for (name, word, selected, enabled) in [
+            ("Performance", "Fastest", false, true),
+            ("Quality", "Sharpest", true, true),
+            ("Custom", "Your own mix", false, false),
+        ] {
             preset_card(ui, name, word, selected, enabled, &icon, width);
         }
     }),
@@ -919,7 +1329,10 @@ pub const ELEMENTS: &[Element] = &[
         });
     }),
     element!("preference_theme_thumbnails", |ui, _| {
-        let (light, dark) = (ThemeSample::from_tokens(&Tokens::light()), ThemeSample::from_tokens(&Tokens::dark()));
+        let (light, dark) = (
+            ThemeSample::from_tokens(&Tokens::light()),
+            ThemeSample::from_tokens(&Tokens::dark()),
+        );
         ui.horizontal(|ui| {
             for kind in 0..2 {
                 let (rect, _) = ui.allocate_exact_size(vec2(88.0, 88.0 * 76.0 / 124.0), egui::Sense::hover());
@@ -935,7 +1348,8 @@ pub const ELEMENTS: &[Element] = &[
         ui.horizontal_wrapped(|ui| {
             for (name, size, paint) in super::preferences_figure_data::FIGURES {
                 let width = 96.0;
-                let (rect, response) = ui.allocate_exact_size(vec2(width, width * size[1] / size[0]), egui::Sense::hover());
+                let (rect, response) =
+                    ui.allocate_exact_size(vec2(width, width * size[1] / size[0]), egui::Sense::hover());
                 paint(ui.painter(), rect);
                 response.backing_on_hover_text(*name);
             }
@@ -948,10 +1362,22 @@ pub const ELEMENTS: &[Element] = &[
             }
             let t = Tokens::get();
             let width = t.space_24 * 5.0 + t.space_10;
-            for (label, figure) in [("Fine", paint_tess_fine as fn(&egui::Painter, egui::Rect)), ("8×", paint_aa_8x)] {
+            for (label, figure) in [
+                ("Fine", paint_tess_fine as fn(&egui::Painter, egui::Rect)),
+                ("8×", paint_aa_8x),
+            ] {
                 picture_card(
                     ui,
-                    &Card { label, sub: None, selected: true, enabled: true, options: None, check: true, aspect: 120.0 / 64.0, figure: &figure },
+                    &Card {
+                        label,
+                        sub: None,
+                        selected: true,
+                        enabled: true,
+                        options: None,
+                        check: true,
+                        aspect: 120.0 / 64.0,
+                        figure: &figure,
+                    },
                     width,
                 );
             }
@@ -976,7 +1402,12 @@ pub const ELEMENTS: &[Element] = &[
             settings_font_row(ui, "Font", |ui, part| {
                 if part == 0 {
                     named_control(ui, "Interface font", |ui| {
-                        dropdown(ui, "gallery_preferences_font", &mut sample.selected, &["IBM Plex Sans (built in)", "Custom font"]);
+                        dropdown(
+                            ui,
+                            "gallery_preferences_font",
+                            &mut sample.selected,
+                            &["IBM Plex Sans (built in)", "Custom font"],
+                        );
                     });
                 } else {
                     button(ui, "Choose font file…", Button::Normal);
@@ -990,7 +1421,11 @@ pub const ELEMENTS: &[Element] = &[
         let t = Tokens::get();
         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), t.space_14), egui::Sense::hover());
         live_axis_bar_in(ui, rect, 0.6, [0.1, 0.2]);
-        settings_mouse_mapping(ui, &[(vec!["Shift".into(), "Middle drag".into()], "Orbit".into())], |_| {});
+        settings_mouse_mapping(
+            ui,
+            &[(vec!["Shift".into(), "Middle drag".into()], "Orbit".into())],
+            |_| {},
+        );
     }),
     element!("assistant_entry", |ui, _| {
         let t = Tokens::get();
@@ -1006,7 +1441,10 @@ pub const ELEMENTS: &[Element] = &[
                     AssistantEntryState::BusyCount(2),
                     AssistantEntryState::UnreadDone,
                 ] {
-                    let (_, response) = ui.allocate_exact_size(vec2(t.space_24 + t.space_8, t.space_24 + t.space_8), egui::Sense::click());
+                    let (_, response) = ui.allocate_exact_size(
+                        vec2(t.space_24 + t.space_8, t.space_24 + t.space_8),
+                        egui::Sense::click(),
+                    );
                     assistant_entry(ui, &response, state, false, false);
                 }
             });
@@ -1050,7 +1488,12 @@ pub const ELEMENTS: &[Element] = &[
     }),
     element!("assistant_tool_status", |ui, _| {
         ui.horizontal(|ui| {
-            for state in [AssistantToolState::Pending, AssistantToolState::Running, AssistantToolState::Done, AssistantToolState::Failed] {
+            for state in [
+                AssistantToolState::Pending,
+                AssistantToolState::Running,
+                AssistantToolState::Done,
+                AssistantToolState::Failed,
+            ] {
                 assistant_tool_status(ui, state);
             }
         });
@@ -1083,7 +1526,12 @@ pub const ELEMENTS: &[Element] = &[
     element!("assistant_composer", |ui, s| {
         assistant_composer_footer(ui, |ui| {
             assistant_composer(ui, false, |ui| {
-                assistant_input(ui, ui.scope_id().with("assistant_gallery"), &mut s.value, "Ask for a change…");
+                assistant_input(
+                    ui,
+                    ui.scope_id().with("assistant_gallery"),
+                    &mut s.value,
+                    "Ask for a change…",
+                );
             });
         });
     }),
@@ -1100,9 +1548,14 @@ pub const ELEMENTS: &[Element] = &[
         });
     }),
     element!("assistant_empty", |ui, _| {
-        assistant_empty(ui, "Set up an assistant", "Choose an installed agent in Preferences.", |ui| {
-            button(ui, "Open Preferences", Button::Normal);
-        });
+        assistant_empty(
+            ui,
+            "Set up an assistant",
+            "Choose an installed agent in Preferences.",
+            |ui| {
+                button(ui, "Open Preferences", Button::Normal);
+            },
+        );
     }),
     element!("assistant_banner", |ui, _| {
         assistant_banner(ui, AssistantTone::Warning, |ui| {
@@ -1120,7 +1573,15 @@ pub const ELEMENTS: &[Element] = &[
             let side = Tokens::get().space_24;
             for control in HistoryTransport::ALL {
                 let (rect, _) = ui.allocate_exact_size(vec2(side, side), egui::Sense::hover());
-                control.show(ui, rect, false, PlayLabels { play: "Play", stop: "Stop" });
+                control.show(
+                    ui,
+                    rect,
+                    false,
+                    PlayLabels {
+                        play: "Play",
+                        stop: "Stop",
+                    },
+                );
             }
         });
     }),
@@ -1146,7 +1607,15 @@ pub const ELEMENTS: &[Element] = &[
         });
     }),
     element!("file_action", |ui, _| {
-        FileView::action_tile(ui, "gallery:file:new", ui.available_width(), "new", "New design", "Millimeters · opens in Design", true);
+        FileView::action_tile(
+            ui,
+            "gallery:file:new",
+            ui.available_width(),
+            "new",
+            "New design",
+            "Millimeters · opens in Design",
+            true,
+        );
     }),
     element!("file_recovery_banner", |ui, _| {
         FileView::recovery_banner(
@@ -1163,7 +1632,14 @@ pub const ELEMENTS: &[Element] = &[
         );
     }),
     element!("file_recovery_review", |ui, _| {
-        FileView::recovery_review(ui, "gallery:recovery-review", "Sample Plate", " · 14 features · 2 minutes ago", "Recover", "Discard");
+        FileView::recovery_review(
+            ui,
+            "gallery:recovery-review",
+            "Sample Plate",
+            " · 14 features · 2 minutes ago",
+            "Recover",
+            "Discard",
+        );
     }),
     element!("file_recent_list", |ui, _| {
         FileView::recent_list(ui, |ui| {
@@ -1203,14 +1679,24 @@ pub const ELEMENTS: &[Element] = &[
         FileView::sample_grid(
             ui,
             "gallery:file:sample",
-            &[SampleCard { title: "Sample Plate", description: "Parametric plate with holes and a bored boss", icon: "new".into(), thumbnail: None }],
+            &[SampleCard {
+                title: "Sample Plate",
+                description: "Parametric plate with holes and a bored boss",
+                icon: "new".into(),
+                thumbnail: None,
+            }],
         );
     }),
     element!("file_recovery", |ui, _| {
         FileView::recovery_banner(
             ui,
             "gallery:recovery-summary",
-            super::file_view::RecoveryMessage { title: "2 designs have unsaved changes", before_filename: "", filename: "", after_filename: "" },
+            super::file_view::RecoveryMessage {
+                title: "2 designs have unsaved changes",
+                before_filename: "",
+                filename: "",
+                after_filename: "",
+            },
             "Review",
             None,
         );
@@ -1252,7 +1738,9 @@ pub const ELEMENTS: &[Element] = &[
             Item::action("gallery:normal", "Properties", "measure"),
             hide,
             Item::submenu("gallery:open", "Appearance", "appearance", vec![swatch.clone()]),
-            Item::action("gallery:disabled", "Paste", "paste").key("Ctrl+V").on_if(false),
+            Item::action("gallery:disabled", "Paste", "paste")
+                .key("Ctrl+V")
+                .on_if(false),
             Item::action("gallery:checked", "Show Origin", "origin").checked(true),
             Item::action("gallery:unchecked", "Show Origin", "origin").checked(false),
             swatch,
@@ -1265,7 +1753,12 @@ pub const ELEMENTS: &[Element] = &[
         let [r, g, b, _] = Tokens::get().control_border.to_array();
         let mut swatch = Item::action("look", "Aluminum - Satin", "appearance");
         swatch.swatch = Some([r, g, b]);
-        let rows = [Item::submenu("parent", "Appearance", "appearance", vec![Item::heading("Appearance"), swatch])];
+        let rows = [Item::submenu(
+            "parent",
+            "Appearance",
+            "appearance",
+            vec![Item::heading("Appearance"), swatch],
+        )];
         Menu::items(ui, ui.scope_id().with("menu_submenu"), &rows, false);
     }),
     element!("rename_menu", |ui, s| {
@@ -1275,7 +1768,9 @@ pub const ELEMENTS: &[Element] = &[
         // The marking menu's eight slots, as a host fills them outside a sketch.
         let (r, _) = ui.allocate_exact_size(vec2(360.0, 360.0), egui::Sense::hover());
         let items = [
-            Item::action("sample.action_a", "Repeat", "placeholder").key("R").on_if(false),
+            Item::action("sample.action_a", "Repeat", "placeholder")
+                .key("R")
+                .on_if(false),
             Item::action("sample.action_b", "Delete", "placeholder").key("Del"),
             Item::action("sample.action_c", "Action C", "placeholder"),
             Item::action("sample.action_d", "Action D", "placeholder"),
@@ -1342,9 +1837,15 @@ pub const ELEMENTS: &[Element] = &[
             });
     }),
     element!("confirm_info", "dialog:footer", Some("dialog:ok"), |ui, _| {
-        Confirm::new(ui.scope_id().with("confirm"), "help", "Replace file?").actions("Replace", "Cancel", None).content(ui, true, |ui| {
-            text(ui, "A file with this name already exists.", Text::Report("message", false));
-        });
+        Confirm::new(ui.scope_id().with("confirm"), "help", "Replace file?")
+            .actions("Replace", "Cancel", None)
+            .content(ui, true, |ui| {
+                text(
+                    ui,
+                    "A file with this name already exists.",
+                    Text::Report("message", false),
+                );
+            });
     }),
     element!("mono_note", |ui, _| {
         text(ui, "solid.fillet · replayable", Text::MonoNote("sample"));
@@ -1358,18 +1859,36 @@ pub const ELEMENTS: &[Element] = &[
         });
     }),
     element!("segmented_primary", |ui, s| {
-        segmented(ui, &mut s.selected, &["U8", "F"], Segments { primary: true, ..Default::default() });
+        segmented(
+            ui,
+            &mut s.selected,
+            &["U8", "F"],
+            Segments {
+                primary: true,
+                ..Default::default()
+            },
+        );
     }),
     element!("color_popover", |ui, _| {
         color_popover(ui, &mut [204, 208, 214]);
     }),
     element!("report_list", |ui, _| {
-        report_list(ui, "sample", 120.0, &[Column::new("Report", 1.0).flex(), Column::new("Actions", 0.0).icon_only()], "", |ui, table| {
-            report_header(ui, table, "sample", "2026-10-18 21:04:12 · Internal error ×3", |ui| {
-                bin_button(ui, "Delete");
-            });
-            text(ui, "solid.fillet · replayable", Text::MonoNote("sample"));
-        });
+        report_list(
+            ui,
+            "sample",
+            120.0,
+            &[
+                Column::new("Report", 1.0).flex(),
+                Column::new("Actions", 0.0).icon_only(),
+            ],
+            "",
+            |ui, table| {
+                report_header(ui, table, "sample", "2026-10-18 21:04:12 · Internal error ×3", |ui| {
+                    bin_button(ui, "Delete");
+                });
+                text(ui, "solid.fillet · replayable", Text::MonoNote("sample"));
+            },
+        );
     }),
     element!("path_chip", |ui, _| {
         path_chip(ui, "/reports", |ui| {
@@ -1403,11 +1922,21 @@ pub const ELEMENTS: &[Element] = &[
         );
     }),
     element!("report_header", |ui, _| {
-        report_list(ui, "sample", 120.0, &[Column::new("Report", 1.0).flex(), Column::new("Actions", 0.0).icon_only()], "", |ui, table| {
-            report_header(ui, table, "sample", "2026-10-18 21:04:12 · Internal error ×3", |ui| {
-                bin_button(ui, "Delete");
-            });
-        });
+        report_list(
+            ui,
+            "sample",
+            120.0,
+            &[
+                Column::new("Report", 1.0).flex(),
+                Column::new("Actions", 0.0).icon_only(),
+            ],
+            "",
+            |ui, table| {
+                report_header(ui, table, "sample", "2026-10-18 21:04:12 · Internal error ×3", |ui| {
+                    bin_button(ui, "Delete");
+                });
+            },
+        );
     }),
     element!("parameter_import", |ui, _| {
         icon_label_button(ui, "Import…", "import_tray", true, false);
@@ -1437,16 +1966,33 @@ pub const ELEMENTS: &[Element] = &[
         active_pill(ui);
     }),
     element!("library_cell", |ui, s| {
-        library_cell(ui, ui.scope_id().with("library"), &mut s.value, "Default material", |ui| {
-            button(ui, "Steel", Button::Normal);
-        });
+        library_cell(
+            ui,
+            ui.scope_id().with("library"),
+            &mut s.value,
+            "Default material",
+            |ui| {
+                button(ui, "Steel", Button::Normal);
+            },
+        );
     }),
-    element!("add_prompt", "dialog:table:add_prompt:add", Some("dialog:table:add_prompt:add"), |ui, _| {
-        table_custom(ui, "add_prompt", &[Column::new("Name", 1.0).flex()], "Empty", |ui, table| {
-            table.headers(ui, |_, _| false);
-            table.add_prompt(ui, "Add configuration", "Add configuration");
-        });
-    }),
+    element!(
+        "add_prompt",
+        "dialog:table:add_prompt:add",
+        Some("dialog:table:add_prompt:add"),
+        |ui, _| {
+            table_custom(
+                ui,
+                "add_prompt",
+                &[Column::new("Name", 1.0).flex()],
+                "Empty",
+                |ui, table| {
+                    table.headers(ui, |_, _| false);
+                    table.add_prompt(ui, "Add configuration", "Add configuration");
+                },
+            );
+        }
+    ),
     element!("removable_header", |ui, _| {
         ui.allocate_ui(vec2(140.0, row_height()), |ui| {
             removable_header(ui, "Width");
@@ -1471,7 +2017,10 @@ pub const ELEMENTS: &[Element] = &[
         Grid::new("gallery_grid").empty("Empty").show(ui, &mut GallerySheet);
     }),
     element!("grid_compact", |ui, _| {
-        Grid::new("gallery_grid_compact").compact().empty("Empty").show(ui, &mut GallerySheet);
+        Grid::new("gallery_grid_compact")
+            .compact()
+            .empty("Empty")
+            .show(ui, &mut GallerySheet);
     }),
     element!("table_custom", |ui, _| {
         table_custom(ui, "custom", &[Column::new("Name", 1.0)], "Empty", |ui, table| {
@@ -1480,17 +2029,23 @@ pub const ELEMENTS: &[Element] = &[
         });
     }),
     element!("table_compact", |ui, s| {
-        table_custom(ui, "compact_gallery", &[Column::new("Name", 1.0).flex(), Column::new("Value", 1.0).flex()], "Empty", |ui, table| {
-            table.compact();
-            table.headers(ui, |_, _| false);
-            table.row(ui, "width", true, |row| {
-                row.cell(|ui| text(ui, "Width", Text::Cell));
-                row.cell(|ui| {
-                    cell_editor(ui, ui.scope_id().with("compact_val"), &mut s.value, "Value", false);
+        table_custom(
+            ui,
+            "compact_gallery",
+            &[Column::new("Name", 1.0).flex(), Column::new("Value", 1.0).flex()],
+            "Empty",
+            |ui, table| {
+                table.compact();
+                table.headers(ui, |_, _| false);
+                table.row(ui, "width", true, |row| {
+                    row.cell(|ui| text(ui, "Width", Text::Cell));
+                    row.cell(|ui| {
+                        cell_editor(ui, ui.scope_id().with("compact_val"), &mut s.value, "Value", false);
+                    });
                 });
-            });
-            table.add_prompt(ui, "Add parameter", "Add parameter");
-        });
+                table.add_prompt(ui, "Add parameter", "Add parameter");
+            },
+        );
     }),
     element!("table_row_height", |ui, _| {
         ui.allocate_space(vec2(table_row_height(), table_row_height()));
@@ -1510,7 +2065,11 @@ pub const ELEMENTS: &[Element] = &[
         table_custom(
             ui,
             "flex",
-            &[Column::new("Name", 1.0).flex(), Column::new("Expression", 1.5).flex(), Column::new("Actions", 0.0).icon_only()],
+            &[
+                Column::new("Name", 1.0).flex(),
+                Column::new("Expression", 1.5).flex(),
+                Column::new("Actions", 0.0).icon_only(),
+            ],
             "Empty",
             |ui, table| {
                 table.headers(ui, |_, _| false);
@@ -1530,42 +2089,73 @@ pub const ELEMENTS: &[Element] = &[
         );
     }),
     element!("table_groups", |ui, s| {
-        table_custom(ui, "groups", &[Column::new("Name", 1.0).flex(), Column::new("Value", 1.0).flex()], "Empty", |ui, table| {
-            table.headers(ui, |_, _| false);
-            if table.group(ui, "parameters", solidcraft_ui_text::tr_by_id("ui.table.gallery.parameters"), 2, &mut s.checked).clicked() {
-                ui.ctx().request_repaint();
-            }
-            if s.checked {
-                for (name, value) in [("Width", "12 mm"), ("Height", "25 mm")] {
-                    table.row(ui, name, false, |row| {
+        table_custom(
+            ui,
+            "groups",
+            &[Column::new("Name", 1.0).flex(), Column::new("Value", 1.0).flex()],
+            "Empty",
+            |ui, table| {
+                table.headers(ui, |_, _| false);
+                if table
+                    .group(
+                        ui,
+                        "parameters",
+                        solidcraft_ui_text::tr_by_id("ui.table.gallery.parameters"),
+                        2,
+                        &mut s.checked,
+                    )
+                    .clicked()
+                {
+                    ui.ctx().request_repaint();
+                }
+                if s.checked {
+                    for (name, value) in [("Width", "12 mm"), ("Height", "25 mm")] {
+                        table.row(ui, name, false, |row| {
+                            row.cell(|ui| text(ui, name, Text::Cell));
+                            row.cell(|ui| text(ui, value, Text::MonoCell));
+                        });
+                    }
+                }
+                let key = ui.scope_id().with("gallery_collapsed_group");
+                let mut open = ui.data_mut(|data| *data.get_temp_mut_or(key, false));
+                table.group(
+                    ui,
+                    "configurations",
+                    solidcraft_ui_text::tr_by_id("ui.table.gallery.configurations"),
+                    1,
+                    &mut open,
+                );
+                ui.data_mut(|data| data.insert_temp(key, open));
+                if open {
+                    table.row(ui, "Default", false, |row| {
+                        row.cell(|ui| text(ui, "Default", Text::Cell));
+                        row.cell(|ui| text(ui, "Active", Text::Cell));
+                    });
+                }
+                table.add_prompt(ui, "Add parameter", "Add parameter");
+            },
+        );
+    }),
+    element!("table_selection", "dialog:table:selection:Width", None, |ui, _| {
+        table_custom(
+            ui,
+            "selection",
+            &[Column::new("Name", 1.0).flex(), Column::new("Value", 1.0).flex()],
+            "Empty",
+            |ui, table| {
+                table.headers(ui, |_, _| false);
+                for (name, value, selected) in [
+                    ("Width", "12 mm", true),
+                    ("Height", "25 mm", true),
+                    ("Depth", "10 mm", false),
+                ] {
+                    table.row(ui, name, selected, |row| {
                         row.cell(|ui| text(ui, name, Text::Cell));
                         row.cell(|ui| text(ui, value, Text::MonoCell));
                     });
                 }
-            }
-            let key = ui.scope_id().with("gallery_collapsed_group");
-            let mut open = ui.data_mut(|data| *data.get_temp_mut_or(key, false));
-            table.group(ui, "configurations", solidcraft_ui_text::tr_by_id("ui.table.gallery.configurations"), 1, &mut open);
-            ui.data_mut(|data| data.insert_temp(key, open));
-            if open {
-                table.row(ui, "Default", false, |row| {
-                    row.cell(|ui| text(ui, "Default", Text::Cell));
-                    row.cell(|ui| text(ui, "Active", Text::Cell));
-                });
-            }
-            table.add_prompt(ui, "Add parameter", "Add parameter");
-        });
-    }),
-    element!("table_selection", "dialog:table:selection:Width", None, |ui, _| {
-        table_custom(ui, "selection", &[Column::new("Name", 1.0).flex(), Column::new("Value", 1.0).flex()], "Empty", |ui, table| {
-            table.headers(ui, |_, _| false);
-            for (name, value, selected) in [("Width", "12 mm", true), ("Height", "25 mm", true), ("Depth", "10 mm", false)] {
-                table.row(ui, name, selected, |row| {
-                    row.cell(|ui| text(ui, name, Text::Cell));
-                    row.cell(|ui| text(ui, value, Text::MonoCell));
-                });
-            }
-        });
+            },
+        );
     }),
     element!("cell_name", |ui, _| {
         text(ui, "Width", Text::NameCell(false));
@@ -1597,7 +2187,16 @@ pub const ELEMENTS: &[Element] = &[
         ui.allocate_space(vec2(header_height(), header_height()));
     }),
     element!("slider_integer_without_editor", |ui, _| {
-        slider(ui, &mut 12.0, 0.0..=100.0, Slider { show_value: false, integer: true, ..Default::default() });
+        slider(
+            ui,
+            &mut 12.0,
+            0.0..=100.0,
+            Slider {
+                show_value: false,
+                integer: true,
+                ..Default::default()
+            },
+        );
     }),
     element!("canvas_value_field", |ui, s| {
         canvas_value_field(ui, ui.scope_id().with("canvas_value"), &mut s.value, false, "");
@@ -1623,7 +2222,16 @@ pub const ELEMENTS: &[Element] = &[
         });
     }),
     element!("slider_percent", |ui, _| {
-        slider(ui, &mut 1.0, 0.5..=2.5, Slider { step: Some(0.05), format: |v| format!("{:.0} %", v * 100.0), ..Default::default() });
+        slider(
+            ui,
+            &mut 1.0,
+            0.5..=2.5,
+            Slider {
+                step: Some(0.05),
+                format: |v| format!("{:.0} %", v * 100.0),
+                ..Default::default()
+            },
+        );
     }),
     element!("dropdown_menu", |ui, _| {
         dropdown_menu(ui, "gallery_menu", "Preset", |ui| {
@@ -1650,12 +2258,18 @@ pub const ELEMENTS: &[Element] = &[
         response.backing_on_hover_text(choices[selected]);
     }),
     element!("dropdown_menu_with_close_behavior", |ui, s| {
-        dropdown_menu_with_close_behavior(ui, "gallery_editable_menu", "Preset", egui::PopupCloseBehavior::CloseOnClickOutside, |ui| {
-            text_field(ui, &mut s.value, "Filter…");
-            if list_picker(ui, "preset", "Preset", true).clicked() {
-                ui.close();
-            }
-        });
+        dropdown_menu_with_close_behavior(
+            ui,
+            "gallery_editable_menu",
+            "Preset",
+            egui::PopupCloseBehavior::CloseOnClickOutside,
+            |ui| {
+                text_field(ui, &mut s.value, "Filter…");
+                if list_picker(ui, "preset", "Preset", true).clicked() {
+                    ui.close();
+                }
+            },
+        );
     }),
     element!("message_field", |ui, s| {
         message_field(ui, ui.scope_id().with("message"), &mut s.value, "Message");
@@ -1664,44 +2278,77 @@ pub const ELEMENTS: &[Element] = &[
         text_lines(ui, "gallery", "Licence\nSecond line");
     }),
     element!("report_divider", "dialog:divider:gallery_report", None, |ui, _| {
-        report_list(ui, "gallery_report", row_height() * 3.0, &[Column::new("Report", 1.0).flex()], "", |ui, table| {
-            table.row(ui, "message", false, |row| {
-                row.cell(|ui| text(ui, "Report message", Text::Cell));
-            });
-            report_divider(ui, "gallery_report");
-        });
+        report_list(
+            ui,
+            "gallery_report",
+            row_height() * 3.0,
+            &[Column::new("Report", 1.0).flex()],
+            "",
+            |ui, table| {
+                table.row(ui, "message", false, |row| {
+                    row.cell(|ui| text(ui, "Report message", Text::Cell));
+                });
+                report_divider(ui, "gallery_report");
+            },
+        );
     }),
     element!("table", "dialog:table:gallery:row", None, |ui, s| {
-        table_custom(ui, "gallery", &[Column::new("Name", 1.0), Column::new("Expression", 1.5)], "No rows", |ui, table| {
-            table.headers(ui, |_, _| false);
-            table.row(ui, "row", false, |row| {
-                row.cell(|ui| {
-                    text(ui, "Width", Text::Cell);
+        table_custom(
+            ui,
+            "gallery",
+            &[Column::new("Name", 1.0), Column::new("Expression", 1.5)],
+            "No rows",
+            |ui, table| {
+                table.headers(ui, |_, _| false);
+                table.row(ui, "row", false, |row| {
+                    row.cell(|ui| {
+                        text(ui, "Width", Text::Cell);
+                    });
+                    row.cell(|ui| {
+                        cell_editor(ui, ui.scope_id().with("value"), &mut s.value, "", false);
+                    });
                 });
-                row.cell(|ui| {
-                    cell_editor(ui, ui.scope_id().with("value"), &mut s.value, "", false);
+            },
+        );
+    }),
+    element!(
+        "name_list",
+        "dialog:table:gallery_names:Bracket.solidcraft",
+        None,
+        |ui, _| {
+            name_list(ui, "gallery_names", &["Name", "Size", "Actions"], "No files", |list| {
+                list.row("Bracket.solidcraft", |row| {
+                    row.name("Bracket.solidcraft");
+                    row.cell(|ui| text(ui, "12.3 KB", Text::Inline));
+                    row.cell(|ui| button(ui, "Open", Button::Small));
                 });
             });
-        });
-    }),
-    element!("name_list", "dialog:table:gallery_names:Bracket.solidcraft", None, |ui, _| {
-        name_list(ui, "gallery_names", &["Name", "Size", "Actions"], "No files", |list| {
-            list.row("Bracket.solidcraft", |row| {
-                row.name("Bracket.solidcraft");
-                row.cell(|ui| text(ui, "12.3 KB", Text::Inline));
-                row.cell(|ui| button(ui, "Open", Button::Small));
-            });
-        });
-    }),
-    element!("list_picker", "dialog:list:gallery", Some("dialog:list:gallery"), |ui, _| {
-        list_picker(ui, "gallery", "Preset", true);
-    }),
-    element!("choice_chip", "dialog:list:gallery", Some("dialog:list:gallery"), |ui, _| {
-        choice_chip(ui, "gallery", "Shot 1", true);
-    }),
-    element!("inline_text", "dialog:inline:Active", Some("dialog:inline:Active"), |ui, _| {
-        text(ui, "Active", Text::Inline);
-    }),
+        }
+    ),
+    element!(
+        "list_picker",
+        "dialog:list:gallery",
+        Some("dialog:list:gallery"),
+        |ui, _| {
+            list_picker(ui, "gallery", "Preset", true);
+        }
+    ),
+    element!(
+        "choice_chip",
+        "dialog:list:gallery",
+        Some("dialog:list:gallery"),
+        |ui, _| {
+            choice_chip(ui, "gallery", "Shot 1", true);
+        }
+    ),
+    element!(
+        "inline_text",
+        "dialog:inline:Active",
+        Some("dialog:inline:Active"),
+        |ui, _| {
+            text(ui, "Active", Text::Inline);
+        }
+    ),
     element!("cell_text", "dialog:cell:Width", Some("dialog:cell:Width"), |ui, _| {
         text(ui, "Width", Text::Cell);
     }),
@@ -1710,18 +2357,37 @@ pub const ELEMENTS: &[Element] = &[
             button(ui, "Apply", Button::Normal);
         });
     }),
-    element!("text", "dialog:report:gallery", Some("dialog:report:gallery"), |ui, _| {
-        text(ui, "Validation report with retained units: 10 mm", Text::Report("gallery", false));
-    }),
+    element!(
+        "text",
+        "dialog:report:gallery",
+        Some("dialog:report:gallery"),
+        |ui, _| {
+            text(
+                ui,
+                "Validation report with retained units: 10 mm",
+                Text::Report("gallery", false),
+            );
+        }
+    ),
     element!("shell_search_field", |ui, s| {
         shell_search_field(ui, ui.scope_id().with("shell_search"), &mut s.value, "Search");
     }),
-    element!("name_cell_with_hint", "dialog:cell:Width", Some("dialog:cell:Width"), |ui, _| {
-        name_cell_with_hint(ui, "Width", false, "Double-click to rename");
-    }),
-    element!("value_cell_with_tooltip", "dialog:report:value_tip", Some("dialog:report:value_tip"), |ui, _| {
-        value_cell_with_tooltip(ui, "80.0000", "value_tip", false, "80.0000 mm");
-    }),
+    element!(
+        "name_cell_with_hint",
+        "dialog:cell:Width",
+        Some("dialog:cell:Width"),
+        |ui, _| {
+            name_cell_with_hint(ui, "Width", false, "Double-click to rename");
+        }
+    ),
+    element!(
+        "value_cell_with_tooltip",
+        "dialog:report:value_tip",
+        Some("dialog:report:value_tip"),
+        |ui, _| {
+            value_cell_with_tooltip(ui, "80.0000", "value_tip", false, "80.0000 mm");
+        }
+    ),
     element!("copy_cell", |ui, _| {
         copy_cell(ui, "12.500 g", "Mass: 12.500 g", false, "Click to copy");
     }),
@@ -1734,12 +2400,33 @@ pub const ELEMENTS: &[Element] = &[
     element!("cell_editor", |ui, s| {
         cell_editor(ui, ui.scope_id().with("cell"), &mut s.value, "Expression", true);
     }),
-    element!("expandable_cell_preview", "gallery:comment-preview", Some("gallery:comment-preview:expand"), |ui, s| {
-        expandable_cell_preview(ui, ui.scope_id().with("comment-preview"), &s.value, "gallery:comment-preview");
-    }),
-    element!("expandable_cell_editor", "gallery:comment", Some("gallery:comment:expand"), |ui, s| {
-        expandable_cell_editor(ui, ui.scope_id().with("comment"), &mut s.value, "Comment", "gallery:comment");
-    }),
+    element!(
+        "expandable_cell_preview",
+        "gallery:comment-preview",
+        Some("gallery:comment-preview:expand"),
+        |ui, s| {
+            expandable_cell_preview(
+                ui,
+                ui.scope_id().with("comment-preview"),
+                &s.value,
+                "gallery:comment-preview",
+            );
+        }
+    ),
+    element!(
+        "expandable_cell_editor",
+        "gallery:comment",
+        Some("gallery:comment:expand"),
+        |ui, s| {
+            expandable_cell_editor(
+                ui,
+                ui.scope_id().with("comment"),
+                &mut s.value,
+                "Comment",
+                "gallery:comment",
+            );
+        }
+    ),
     element!("color_field", |ui, _| {
         color_field(ui, &mut [120, 150, 180]);
     }),
@@ -1764,7 +2451,11 @@ pub const ELEMENTS: &[Element] = &[
         crate::tree::tree_row_with_badges(
             ui,
             ui.scope_id().with("tree_badges"),
-            &Row { label: "Body:1", fold: Some(true), ..Default::default() },
+            &Row {
+                label: "Body:1",
+                fold: Some(true),
+                ..Default::default()
+            },
             |_| None,
             |_, _| 0.0,
         );
@@ -1794,7 +2485,14 @@ pub const ELEMENTS: &[Element] = &[
         text_area(ui, "Gallery", ui.scope_id().with("area"), &mut s.value, 5, 1024);
     }),
     element!("color_swatch", |ui, _| {
-        color_swatch(ui, ui.scope_id().with("swatch"), Tokens::get().accent, true, "Sample", 1);
+        color_swatch(
+            ui,
+            ui.scope_id().with("swatch"),
+            Tokens::get().accent,
+            true,
+            "Sample",
+            1,
+        );
     }),
     element!("swatch_grid", |ui, _| {
         swatch_grid(ui, &[1, 2, 3], |ui, n| {
@@ -1821,30 +2519,62 @@ pub const ELEMENTS: &[Element] = &[
         let t = Tokens::get();
         for open in [true, false] {
             let (rect, _) = ui.allocate_exact_size(vec2(t.form_close_size, t.form_close_size), egui::Sense::hover());
-            ui.push_id(open, |ui| disclosure_button_at(ui, rect, open, solidcraft_ui_text::tr_label(if open { "Collapse" } else { "Expand" })));
+            ui.push_id(open, |ui| {
+                disclosure_button_at(
+                    ui,
+                    rect,
+                    open,
+                    solidcraft_ui_text::tr_label(if open { "Collapse" } else { "Expand" }),
+                )
+            });
         }
     }),
     element!("panel_disclosure_button_at", |ui, _| {
         let t = Tokens::get();
         for open in [true, false] {
             let (rect, _) = ui.allocate_exact_size(vec2(t.form_close_size, t.form_close_size), egui::Sense::hover());
-            ui.push_id(open, |ui| panel_disclosure_button_at(ui, rect, open, solidcraft_ui_text::tr_label(if open { "Collapse" } else { "Expand" })));
+            ui.push_id(open, |ui| {
+                panel_disclosure_button_at(
+                    ui,
+                    rect,
+                    open,
+                    solidcraft_ui_text::tr_label(if open { "Collapse" } else { "Expand" }),
+                )
+            });
         }
     }),
     element!("dropdown_indicator", |ui, _| {
         let t = Tokens::get();
-        let (rect, _) = ui.allocate_exact_size(vec2(t.form_section_icon_size, t.form_section_icon_size), egui::Sense::hover());
+        let (rect, _) = ui.allocate_exact_size(
+            vec2(t.form_section_icon_size, t.form_section_icon_size),
+            egui::Sense::hover(),
+        );
         dropdown_indicator(ui.painter(), rect, t.form_dim);
     }),
-    element!("collapsible_header_closed", "dialog:header", Some("dialog:collapse"), |ui, _| {
-        collapsible_header(ui, "fillet", "Fillet", &mut true, || {});
-    }),
-    element!("section_open", "dialog:section:Advanced", Some("dialog:section:Advanced"), |ui, _| {
-        section(ui, "gallery_open", "Advanced", true, |_| {});
-    }),
-    element!("collapsible_header", "dialog:header", Some("dialog:collapse"), |ui, _| {
-        collapsible_header(ui, "fillet", "Fillet", &mut false, || {});
-    }),
+    element!(
+        "collapsible_header_closed",
+        "dialog:header",
+        Some("dialog:collapse"),
+        |ui, _| {
+            collapsible_header(ui, "fillet", "Fillet", &mut true, || {});
+        }
+    ),
+    element!(
+        "section_open",
+        "dialog:section:Advanced",
+        Some("dialog:section:Advanced"),
+        |ui, _| {
+            section(ui, "gallery_open", "Advanced", true, |_| {});
+        }
+    ),
+    element!(
+        "collapsible_header",
+        "dialog:header",
+        Some("dialog:collapse"),
+        |ui, _| {
+            collapsible_header(ui, "fillet", "Fillet", &mut false, || {});
+        }
+    ),
     element!("row", "dialog:row:Gallery", Some("dialog:Gallery"), |ui, s| {
         row(ui, "Gallery", |ui| {
             field(ui, &mut s.value);
@@ -1858,27 +2588,59 @@ pub const ELEMENTS: &[Element] = &[
     element!("expr_row", "dialog:row:Gallery", Some("dialog:Gallery"), |ui, s| {
         expr_row(ui, "Gallery", &mut s.value);
     }),
-    element!("action_row", "dialog:action:gallery", Some("dialog:action:gallery"), |ui, _| {
-        action_row(ui, "gallery", "Option");
-    }),
+    element!(
+        "action_row",
+        "dialog:action:gallery",
+        Some("dialog:action:gallery"),
+        |ui, _| {
+            action_row(ui, "gallery", "Option");
+        }
+    ),
     element!("value_row", "dialog:row:Gallery", None, |ui, _| {
         value_row(ui, "Gallery", "XY plane");
     }),
     element!("count_row", "dialog:row:Gallery", Some("dialog:Gallery up"), |ui, _| {
         let mut count = "6".to_owned();
-        count_row(ui, "Gallery", &mut count, &Count { min: 1, max: 10, eval: &|text: &str| text.trim().parse().ok() });
+        count_row(
+            ui,
+            "Gallery",
+            &mut count,
+            &Count {
+                min: 1,
+                max: 10,
+                eval: &|text: &str| text.trim().parse().ok(),
+            },
+        );
     }),
-    element!("count_field", "dialog:row:Gallery", Some("dialog:Gallery down"), |ui, _| {
-        row(ui, "Gallery", |ui| {
-            let mut count = "1".to_owned();
-            count_field(ui, &mut count, &Count { min: 1, max: 10, eval: &|text: &str| text.trim().parse().ok() });
-        });
-    }),
-    element!("whole_number_field", "dialog:row:Gallery", Some("dialog:Gallery up"), |ui, _| {
-        row(ui, "Gallery", |ui| {
-            whole_number_field(ui, &mut 2_u32, 0..=6, "");
-        });
-    }),
+    element!(
+        "count_field",
+        "dialog:row:Gallery",
+        Some("dialog:Gallery down"),
+        |ui, _| {
+            row(ui, "Gallery", |ui| {
+                let mut count = "1".to_owned();
+                count_field(
+                    ui,
+                    &mut count,
+                    &Count {
+                        min: 1,
+                        max: 10,
+                        eval: &|text: &str| text.trim().parse().ok(),
+                    },
+                );
+            });
+        }
+    ),
+    element!(
+        "whole_number_field",
+        "dialog:row:Gallery",
+        Some("dialog:Gallery up"),
+        |ui, _| {
+            row(ui, "Gallery", |ui| {
+                whole_number_field(ui, &mut 2_u32, 0..=6, "");
+            });
+        }
+    ),
     element!("hint_row", "dialog:row:Gallery", Some("dialog:Gallery"), |ui, s| {
         hint_row(ui, "Gallery", &mut s.value, "Value");
     }),
@@ -1888,46 +2650,101 @@ pub const ELEMENTS: &[Element] = &[
     element!("choice_row", "dialog:row:Gallery", Some("dialog:Gallery"), |ui, s| {
         choice_row(ui, "Gallery", "gallery", &mut s.selected, &["One", "Two"]);
     }),
-    element!("continuity_row_ui", "dialog:row:Gallery", Some("dialog:Gallery"), |ui, _| {
-        let mut level = 2;
-        crate::continuity::row_ui(ui, "Gallery", "gallery_continuity", &mut level, crate::continuity::Levels::new(1, 3));
-    }),
-    element!("multiline_text_field", "dialog:widget:Gallery", Some("dialog:Gallery"), |ui, s| {
-        multiline_text_field(ui, "Gallery", ui.scope_id().with("text"), &mut s.value);
-    }),
-    element!("searchable_dropdown", "dialog:row:Gallery", Some("dialog:Gallery"), |ui, _| {
-        row(ui, "Gallery", |ui| {
-            searchable_dropdown(ui, "gallery", "One", &mut String::new(), &[SearchOption { value: "one", label: "One", handle: None }], None, None);
-        });
-    }),
-    element!("search_picker", "dialog:row:Gallery", Some("dialog:Gallery"), |ui, _| {
-        row(ui, "Gallery", |ui| {
-            search_picker(
+    element!(
+        "continuity_row_ui",
+        "dialog:row:Gallery",
+        Some("dialog:Gallery"),
+        |ui, _| {
+            let mut level = 2;
+            crate::continuity::row_ui(
                 ui,
-                SearchPicker {
-                    id: "gallery_search_picker",
-                    handles: "gallery:search_picker",
-                    current: "One",
-                    current_value: "one",
-                    hint: "Search",
-                    choices: &[SearchChoice { value: "one", label: "One", tip: "", group: None, ..Default::default() }],
-                    custom: true,
-                    note: None,
-                    open_group: None,
-                    enabled: true,
-                    ..Default::default()
-                },
+                "Gallery",
+                "gallery_continuity",
+                &mut level,
+                crate::continuity::Levels::new(1, 3),
             );
-        });
-    }),
+        }
+    ),
+    element!(
+        "multiline_text_field",
+        "dialog:widget:Gallery",
+        Some("dialog:Gallery"),
+        |ui, s| {
+            multiline_text_field(ui, "Gallery", ui.scope_id().with("text"), &mut s.value);
+        }
+    ),
+    element!(
+        "searchable_dropdown",
+        "dialog:row:Gallery",
+        Some("dialog:Gallery"),
+        |ui, _| {
+            row(ui, "Gallery", |ui| {
+                searchable_dropdown(
+                    ui,
+                    "gallery",
+                    "One",
+                    &mut String::new(),
+                    &[SearchOption {
+                        value: "one",
+                        label: "One",
+                        handle: None,
+                    }],
+                    None,
+                    None,
+                );
+            });
+        }
+    ),
+    element!(
+        "search_picker",
+        "dialog:row:Gallery",
+        Some("dialog:Gallery"),
+        |ui, _| {
+            row(ui, "Gallery", |ui| {
+                search_picker(
+                    ui,
+                    SearchPicker {
+                        id: "gallery_search_picker",
+                        handles: "gallery:search_picker",
+                        current: "One",
+                        current_value: "one",
+                        hint: "Search",
+                        choices: &[SearchChoice {
+                            value: "one",
+                            label: "One",
+                            tip: "",
+                            group: None,
+                            ..Default::default()
+                        }],
+                        custom: true,
+                        note: None,
+                        open_group: None,
+                        enabled: true,
+                        ..Default::default()
+                    },
+                );
+            });
+        }
+    ),
     element!("text_emphasis", "dialog:row:Gallery", Some("dialog:Bold"), |ui, s| {
         row(ui, "Gallery", |ui| {
             text_emphasis(ui, &mut s.checked, &mut false, true, &SAMPLE_EMPHASIS);
         });
     }),
-    element!("value_pair_named", "dialog:row:Position", Some("dialog:Distance X"), |ui, s| {
-        value_pair(ui, "Position", [&mut s.value, &mut s.second], ["X", "Y"], Some(["Distance X", "Distance Y"]));
-    }),
+    element!(
+        "value_pair_named",
+        "dialog:row:Position",
+        Some("dialog:Distance X"),
+        |ui, s| {
+            value_pair(
+                ui,
+                "Position",
+                [&mut s.value, &mut s.second],
+                ["X", "Y"],
+                Some(["Distance X", "Distance Y"]),
+            );
+        }
+    ),
     element!("inline_name", |ui, s| {
         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), row_height()), egui::Sense::hover());
         inline_name(ui, rect, ui.scope_id().with("inline_name"), &mut s.value);
@@ -1937,119 +2754,236 @@ pub const ELEMENTS: &[Element] = &[
             field(ui, &mut s.value);
         });
     }),
-    element!("focused_field", "dialog:row:Gallery", Some("dialog:Gallery"), |ui, s| {
-        row(ui, "Gallery", |ui| {
-            focused_field(ui, &mut s.value);
-        });
-    }),
+    element!(
+        "focused_field",
+        "dialog:row:Gallery",
+        Some("dialog:Gallery"),
+        |ui, s| {
+            row(ui, "Gallery", |ui| {
+                focused_field(ui, &mut s.value);
+            });
+        }
+    ),
     element!("hint_field", "dialog:row:Gallery", Some("dialog:Gallery"), |ui, s| {
         row(ui, "Gallery", |ui| {
             hint_field(ui, &mut s.value, "Length");
         });
     }),
-    element!("checked_field", "dialog:row:Gallery", Some("dialog:Gallery"), |ui, s| {
-        row(ui, "Gallery", |ui| {
-            checked_field(ui, &mut s.value, "Length", s.checked);
-        });
-    }),
+    element!(
+        "checked_field",
+        "dialog:row:Gallery",
+        Some("dialog:Gallery"),
+        |ui, s| {
+            row(ui, "Gallery", |ui| {
+                checked_field(ui, &mut s.value, "Length", s.checked);
+            });
+        }
+    ),
     element!("checked_row", "dialog:row:Gallery", Some("dialog:Gallery"), |ui, s| {
         checked_row(ui, "Gallery", &mut s.value, "Length", Some("Too small"));
     }),
     element!("warning_caption", "dialog:caption:Gallery", None, |ui, _| {
         warning_caption(ui, "Gallery", "Too small");
     }),
-    element!("text_field_tip", "dialog:row:Gallery", Some("dialog:Gallery"), |ui, s| {
-        row(ui, "Gallery", |ui| {
-            text_field_tip(ui, &mut s.value, "Name", "What it is called");
-        });
-    }),
+    element!(
+        "text_field_tip",
+        "dialog:row:Gallery",
+        Some("dialog:Gallery"),
+        |ui, s| {
+            row(ui, "Gallery", |ui| {
+                text_field_tip(ui, &mut s.value, "Name", "What it is called");
+            });
+        }
+    ),
     element!("text_field", "dialog:row:Gallery", Some("dialog:Gallery"), |ui, s| {
         row(ui, "Gallery", |ui| {
             text_field(ui, &mut s.value, "Name");
         });
     }),
-    element!("text_field_reserving", "dialog:row:Gallery", Some("dialog:Gallery"), |ui, s| {
-        row(ui, "Gallery", |ui| {
-            let t = Tokens::get();
-            let reserve = t.space_24 * 2.0;
-            let (_, response) = text_field_reserving(ui, &mut s.value, "Name", reserve);
-            let counter = egui::Rect::from_min_max(egui::pos2(response.rect.right() - reserve, response.rect.top()), response.rect.max);
-            ui.painter().text(
-                counter.center(),
-                egui::Align2::CENTER_CENTER,
-                format!("{}/64", s.value.chars().count()),
-                egui::FontId::proportional(t.font_small),
-                t.form_dim,
-            );
-        });
-    }),
-    element!("focused_text_field", "dialog:row:Gallery", Some("dialog:Gallery"), |ui, s| {
-        row(ui, "Gallery", |ui| {
-            focused_text_field(ui, &mut s.value, "Name");
-        });
-    }),
-    element!("fraction_field", "dialog:row:Gallery", Some("dialog:fraction:Gallery"), |ui, _| {
-        row(ui, "Gallery", |ui| {
-            fraction_field(ui, &mut 0.5);
-        });
-    }),
+    element!(
+        "text_field_reserving",
+        "dialog:row:Gallery",
+        Some("dialog:Gallery"),
+        |ui, s| {
+            row(ui, "Gallery", |ui| {
+                let t = Tokens::get();
+                let reserve = t.space_24 * 2.0;
+                let (_, response) = text_field_reserving(ui, &mut s.value, "Name", reserve);
+                let counter = egui::Rect::from_min_max(
+                    egui::pos2(response.rect.right() - reserve, response.rect.top()),
+                    response.rect.max,
+                );
+                ui.painter().text(
+                    counter.center(),
+                    egui::Align2::CENTER_CENTER,
+                    format!("{}/64", s.value.chars().count()),
+                    egui::FontId::proportional(t.font_small),
+                    t.form_dim,
+                );
+            });
+        }
+    ),
+    element!(
+        "focused_text_field",
+        "dialog:row:Gallery",
+        Some("dialog:Gallery"),
+        |ui, s| {
+            row(ui, "Gallery", |ui| {
+                focused_text_field(ui, &mut s.value, "Name");
+            });
+        }
+    ),
+    element!(
+        "fraction_field",
+        "dialog:row:Gallery",
+        Some("dialog:fraction:Gallery"),
+        |ui, _| {
+            row(ui, "Gallery", |ui| {
+                fraction_field(ui, &mut 0.5);
+            });
+        }
+    ),
     element!("dropdown", "dialog:row:Gallery", Some("dialog:Gallery"), |ui, s| {
         row(ui, "Gallery", |ui| {
             dropdown(ui, "gallery", &mut s.selected, &["One", "Two"]);
         });
     }),
-    element!("dropdown_icons", "dialog:row:Gallery", Some("dialog:Gallery"), |ui, s| {
-        row(ui, "Gallery", |ui| {
-            dropdown_icons(ui, "gallery_icons", &mut s.selected, &[("One", "one"), ("Two", "two")]);
-        });
-    }),
-    element!("dropdown_previews", "dialog:row:Gallery", Some("dialog:Gallery"), |ui, s| {
-        row(ui, "Gallery", |ui| {
-            dropdown_previews(ui, "gallery_previews", &mut s.selected, &["One", "Two"], |ui, index| {
-                ui.label(if index == 0 { "One" } else { "Two" });
+    element!(
+        "dropdown_icons",
+        "dialog:row:Gallery",
+        Some("dialog:Gallery"),
+        |ui, s| {
+            row(ui, "Gallery", |ui| {
+                dropdown_icons(ui, "gallery_icons", &mut s.selected, &[("One", "one"), ("Two", "two")]);
             });
-        });
-    }),
-    element!("dropdown_picked", "dialog:row:Gallery", Some("dialog:Gallery"), |ui, s| {
-        row(ui, "Gallery", |ui| {
-            dropdown_picked(ui, "gallery_picked", &mut s.selected, &["One", "Two"]);
-        });
-    }),
-    element!("dropdown_grouped", "dialog:row:Gallery", Some("dialog:Gallery"), |ui, s| {
-        row(ui, "Gallery", |ui| {
-            dropdown_grouped(ui, "gallery_grouped", &mut s.selected, &["One", "Two"], &[(0, "Group")]);
-        });
-    }),
-    element!("selection_field", "dialog:row:Gallery", Some("dialog:Gallery"), |ui, _| {
-        row(ui, "Gallery", |ui| {
-            selection_field(ui, "Point 1", Selection { active: true, filled: true });
-        });
-    }),
-    element!("selection_field_empty", "dialog:row:Gallery", Some("dialog:Gallery"), |ui, _| {
-        row(ui, "Gallery", |ui| {
-            selection_field(ui, "Select", Selection { active: false, filled: false });
-        });
-    }),
+        }
+    ),
+    element!(
+        "dropdown_previews",
+        "dialog:row:Gallery",
+        Some("dialog:Gallery"),
+        |ui, s| {
+            row(ui, "Gallery", |ui| {
+                dropdown_previews(ui, "gallery_previews", &mut s.selected, &["One", "Two"], |ui, index| {
+                    ui.label(if index == 0 { "One" } else { "Two" });
+                });
+            });
+        }
+    ),
+    element!(
+        "dropdown_picked",
+        "dialog:row:Gallery",
+        Some("dialog:Gallery"),
+        |ui, s| {
+            row(ui, "Gallery", |ui| {
+                dropdown_picked(ui, "gallery_picked", &mut s.selected, &["One", "Two"]);
+            });
+        }
+    ),
+    element!(
+        "dropdown_grouped",
+        "dialog:row:Gallery",
+        Some("dialog:Gallery"),
+        |ui, s| {
+            row(ui, "Gallery", |ui| {
+                dropdown_grouped(ui, "gallery_grouped", &mut s.selected, &["One", "Two"], &[(0, "Group")]);
+            });
+        }
+    ),
+    element!(
+        "selection_field",
+        "dialog:row:Gallery",
+        Some("dialog:Gallery"),
+        |ui, _| {
+            row(ui, "Gallery", |ui| {
+                selection_field(
+                    ui,
+                    "Point 1",
+                    Selection {
+                        active: true,
+                        filled: true,
+                    },
+                );
+            });
+        }
+    ),
+    element!(
+        "selection_field_empty",
+        "dialog:row:Gallery",
+        Some("dialog:Gallery"),
+        |ui, _| {
+            row(ui, "Gallery", |ui| {
+                selection_field(
+                    ui,
+                    "Select",
+                    Selection {
+                        active: false,
+                        filled: false,
+                    },
+                );
+            });
+        }
+    ),
     element!("segmented", "dialog:row:Gallery", Some("dialog:Gallery"), |ui, s| {
         row(ui, "Gallery", |ui| {
             segmented(ui, &mut s.selected, &["One", "Two"], Segments::default());
         });
     }),
-    element!("segmented_compact", "dialog:row:Gallery", Some("dialog:Gallery"), |ui, s| {
-        row(ui, "Gallery", |ui| {
-            segmented(ui, &mut s.selected, &["Left", "Center", "Right"], Segments { compact: true, ..Default::default() });
-        });
-    }),
-    element!("segmented_states", "dialog:row:Gallery", Some("dialog:Gallery"), |ui, s| {
-        row(ui, "Gallery", |ui| {
-            segmented(ui, &mut s.selected, &["One", "Two"], Segments { states: &[true, true], ..Default::default() });
-        });
-    }),
-    element!("segmented_icons", "dialog:row:Gallery", Some("dialog:Gallery"), |ui, s| {
-        row(ui, "Gallery", |ui| {
-            segmented_icons(ui, &mut s.selected, &[IconSegment { key: "normal", icon: "normal", tip: "Normal".into() }], &[]);
-        });
-    }),
+    element!(
+        "segmented_compact",
+        "dialog:row:Gallery",
+        Some("dialog:Gallery"),
+        |ui, s| {
+            row(ui, "Gallery", |ui| {
+                segmented(
+                    ui,
+                    &mut s.selected,
+                    &["Left", "Center", "Right"],
+                    Segments {
+                        compact: true,
+                        ..Default::default()
+                    },
+                );
+            });
+        }
+    ),
+    element!(
+        "segmented_states",
+        "dialog:row:Gallery",
+        Some("dialog:Gallery"),
+        |ui, s| {
+            row(ui, "Gallery", |ui| {
+                segmented(
+                    ui,
+                    &mut s.selected,
+                    &["One", "Two"],
+                    Segments {
+                        states: &[true, true],
+                        ..Default::default()
+                    },
+                );
+            });
+        }
+    ),
+    element!(
+        "segmented_icons",
+        "dialog:row:Gallery",
+        Some("dialog:Gallery"),
+        |ui, s| {
+            row(ui, "Gallery", |ui| {
+                segmented_icons(
+                    ui,
+                    &mut s.selected,
+                    &[IconSegment {
+                        key: "normal",
+                        icon: "normal",
+                        tip: "Normal".into(),
+                    }],
+                    &[],
+                );
+            });
+        }
+    ),
     element!("checkbox", "dialog:row:Gallery", Some("dialog:Gallery"), |ui, s| {
         row(ui, "Gallery", |ui| {
             checkbox(ui, "Option", &mut s.checked);
@@ -2062,7 +2996,11 @@ pub const ELEMENTS: &[Element] = &[
         ui.scope(|ui| {
             ui.set_width(Tokens::get().space_24 * 8.0);
             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
-            checkbox(ui, "A long translated checkbox label stays readable on several lines", &mut s.checked);
+            checkbox(
+                ui,
+                "A long translated checkbox label stays readable on several lines",
+                &mut s.checked,
+            );
         });
     }),
     element!("checkbox_disabled_on", |ui, _| {
@@ -2107,58 +3045,115 @@ pub const ELEMENTS: &[Element] = &[
     element!("command_menu_button", |ui, _| {
         command_menu_button(ui, "save", "Save", "save", "Ctrl+S", true);
     }),
-    element!("primary_button", "dialog:row:Gallery", Some("dialog:button:Create"), |ui, _| {
-        row(ui, "Gallery", |ui| {
-            primary_button(ui, "Create");
-        });
-    }),
+    element!(
+        "primary_button",
+        "dialog:row:Gallery",
+        Some("dialog:button:Create"),
+        |ui, _| {
+            row(ui, "Gallery", |ui| {
+                primary_button(ui, "Create");
+            });
+        }
+    ),
     element!("wide_primary_button", |ui, _| {
         wide_primary_button(ui, "Finish Sketch");
     }),
-    element!("persistent_button_shape", "gallery:persistent_button", Some("gallery:persistent_button"), |ui, _| {
-        let t = Tokens::get();
-        let (rect, response) = ui.allocate_exact_size(vec2(t.form_button_height * 3.0, t.form_button_height * 2.0), egui::Sense::click());
-        ui.painter().add(persistent_button_shape(ui, &response, rect));
-        ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "Selected", crate::type_face::semibold(t.font_label), t.selected_ink);
-        solidcraft_ui_registry::publish_target("gallery:persistent_button", rect);
-    }),
-    element!("native_button_focus", "gallery:native_button_focus", Some("gallery:native_button_focus"), |ui, _| {
-        let t = Tokens::get();
-        let (rect, response) = ui.allocate_exact_size(vec2(t.form_button_height * 3.0, t.form_button_height), egui::Sense::click());
-        response.request_focus();
-        ui.painter().rect_filled(rect, t.radius_sm, t.control_fill);
-        ui.painter().add(native_button_focus(ui, &response, rect));
-        solidcraft_ui_registry::publish_target("gallery:native_button_focus", rect);
-    }),
-    element!("button", "dialog:row:Gallery", Some("dialog:button:Gallery:Add"), |ui, _| {
-        row(ui, "Gallery", |ui| {
-            button(ui, "Add", Button::Normal);
-        });
-    }),
-    element!("button_danger_outlined", "dialog:row:Gallery", Some("dialog:button:Gallery:Replace"), |ui, _| {
-        row(ui, "Gallery", |ui| {
-            button(ui, "Replace", Button::DangerOutlined);
-        });
-    }),
+    element!(
+        "persistent_button_shape",
+        "gallery:persistent_button",
+        Some("gallery:persistent_button"),
+        |ui, _| {
+            let t = Tokens::get();
+            let (rect, response) = ui.allocate_exact_size(
+                vec2(t.form_button_height * 3.0, t.form_button_height * 2.0),
+                egui::Sense::click(),
+            );
+            ui.painter().add(persistent_button_shape(ui, &response, rect));
+            ui.painter().text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                "Selected",
+                crate::type_face::semibold(t.font_label),
+                t.selected_ink,
+            );
+            solidcraft_ui_registry::publish_target("gallery:persistent_button", rect);
+        }
+    ),
+    element!(
+        "native_button_focus",
+        "gallery:native_button_focus",
+        Some("gallery:native_button_focus"),
+        |ui, _| {
+            let t = Tokens::get();
+            let (rect, response) = ui.allocate_exact_size(
+                vec2(t.form_button_height * 3.0, t.form_button_height),
+                egui::Sense::click(),
+            );
+            response.request_focus();
+            ui.painter().rect_filled(rect, t.radius_sm, t.control_fill);
+            ui.painter().add(native_button_focus(ui, &response, rect));
+            solidcraft_ui_registry::publish_target("gallery:native_button_focus", rect);
+        }
+    ),
+    element!(
+        "button",
+        "dialog:row:Gallery",
+        Some("dialog:button:Gallery:Add"),
+        |ui, _| {
+            row(ui, "Gallery", |ui| {
+                button(ui, "Add", Button::Normal);
+            });
+        }
+    ),
+    element!(
+        "button_danger_outlined",
+        "dialog:row:Gallery",
+        Some("dialog:button:Gallery:Replace"),
+        |ui, _| {
+            row(ui, "Gallery", |ui| {
+                button(ui, "Replace", Button::DangerOutlined);
+            });
+        }
+    ),
     element!("button_at", |ui, _| {
         let t = Tokens::get();
         let (rect, _) = ui.allocate_exact_size(vec2(t.space_24 * 5.0, t.file_action_height), egui::Sense::hover());
         button_at(ui, "gallery:button_at", rect, "Recover", Button::Primary);
     }),
-    element!("small_button", "dialog:row:Gallery", Some("dialog:button:Gallery:×"), |ui, _| {
-        row(ui, "Gallery", |ui| {
-            button(ui, "×", Button::Small);
-        });
-    }),
-    element!("checkbox_row", "sketch_palette:toggle:gallery", Some("sketch_palette:toggle:gallery"), |ui, _| {
-        checkbox_row(ui, "gallery", "Option", true);
-    }),
-    element!("checkbox_row_with_help", "sketch_palette:toggle:gallery_help", Some("sketch_palette:toggle:gallery_help"), |ui, _| {
-        checkbox_row_with_help(ui, "gallery_help", "Option", false, "What the option does");
-    }),
-    element!("checkbox_grid", "dialog:checkbox:First", Some("dialog:First"), |ui, s| {
-        checkbox_grid(ui, &mut [("First", &mut s.checked), ("Second", &mut false)], 2);
-    }),
+    element!(
+        "small_button",
+        "dialog:row:Gallery",
+        Some("dialog:button:Gallery:×"),
+        |ui, _| {
+            row(ui, "Gallery", |ui| {
+                button(ui, "×", Button::Small);
+            });
+        }
+    ),
+    element!(
+        "checkbox_row",
+        "sketch_palette:toggle:gallery",
+        Some("sketch_palette:toggle:gallery"),
+        |ui, _| {
+            checkbox_row(ui, "gallery", "Option", true);
+        }
+    ),
+    element!(
+        "checkbox_row_with_help",
+        "sketch_palette:toggle:gallery_help",
+        Some("sketch_palette:toggle:gallery_help"),
+        |ui, _| {
+            checkbox_row_with_help(ui, "gallery_help", "Option", false, "What the option does");
+        }
+    ),
+    element!(
+        "checkbox_grid",
+        "dialog:checkbox:First",
+        Some("dialog:First"),
+        |ui, s| {
+            checkbox_grid(ui, &mut [("First", &mut s.checked), ("Second", &mut false)], 2);
+        }
+    ),
     element!("options", "dialog:checkbox:First", Some("dialog:First"), |ui, s| {
         options(ui, "gallery", &mut [("First", &mut s.checked), ("Second", &mut false)]);
     }),
@@ -2166,33 +3161,90 @@ pub const ELEMENTS: &[Element] = &[
         footer(ui, "OK", "Cancel", true, Footer::default());
     }),
     element!("footer_apply", "dialog:footer", Some("dialog:apply"), |ui, _| {
-        footer(ui, "OK", "Cancel", true, Footer { apply: Some("Apply"), ..Default::default() });
+        footer(
+            ui,
+            "OK",
+            "Cancel",
+            true,
+            Footer {
+                apply: Some("Apply"),
+                ..Default::default()
+            },
+        );
     }),
     element!("footer_status", "dialog:footer", Some("dialog:ok"), |ui, _| {
-        footer(ui, "OK", "Cancel", true, Footer { status: Some("Computing…"), ..Default::default() });
-    }),
-    element!("button_pair", "sketch_palette:look_at", Some("sketch_palette:look_at"), |ui, _| {
-        button_pair(
+        footer(
             ui,
-            "sketch_palette",
-            [false, true],
-            [PairButton { key: "look_at", label: "ui.look_at", icon: Some("lookat") }, PairButton { key: "slice", label: "Slice", icon: None }],
+            "OK",
+            "Cancel",
+            true,
+            Footer {
+                status: Some("Computing…"),
+                ..Default::default()
+            },
         );
     }),
-    element!("button_row_in_card", "library:insert_mesh", Some("library:insert_mesh"), |ui, _| {
-        button_row_in_card(
-            ui,
-            "library",
-            [
-                PairButton { key: "insert_step", label: "STEP", icon: Some("insert_step") },
-                PairButton { key: "insert_iges", label: "IGES", icon: Some("insert_step") },
-                PairButton { key: "insert_mesh", label: "Mesh", icon: Some("insert_mesh") },
-            ],
-        );
-    }),
+    element!(
+        "button_pair",
+        "sketch_palette:look_at",
+        Some("sketch_palette:look_at"),
+        |ui, _| {
+            button_pair(
+                ui,
+                "sketch_palette",
+                [false, true],
+                [
+                    PairButton {
+                        key: "look_at",
+                        label: "ui.look_at",
+                        icon: Some("lookat"),
+                    },
+                    PairButton {
+                        key: "slice",
+                        label: "Slice",
+                        icon: None,
+                    },
+                ],
+            );
+        }
+    ),
+    element!(
+        "button_row_in_card",
+        "library:insert_mesh",
+        Some("library:insert_mesh"),
+        |ui, _| {
+            button_row_in_card(
+                ui,
+                "library",
+                [
+                    PairButton {
+                        key: "insert_step",
+                        label: "STEP",
+                        icon: Some("insert_step"),
+                    },
+                    PairButton {
+                        key: "insert_iges",
+                        label: "IGES",
+                        icon: Some("insert_step"),
+                    },
+                    PairButton {
+                        key: "insert_mesh",
+                        label: "Mesh",
+                        icon: Some("insert_mesh"),
+                    },
+                ],
+            );
+        }
+    ),
     element!("icon_button_colored", |ui, _| {
         let (rect, _) = ui.allocate_exact_size(vec2(row_height(), row_height()), egui::Sense::hover());
-        icon_button_colored(ui, rect, "refresh", "Refresh", Some(solidcraft_theme::Tokens::get().text));
+        icon_button_colored(
+            ui,
+            rect,
+            "refresh",
+            "Refresh",
+            Some(solidcraft_theme::Tokens::get().text),
+        );
     }),
     element!("icon_button_at", |ui, _| {
         let (rect, _) = ui.allocate_exact_size(vec2(row_height(), row_height()), egui::Sense::hover());
@@ -2218,25 +3270,55 @@ pub const ELEMENTS: &[Element] = &[
         assert_eq!(keyboard(ui.ctx(), true), Action::None);
         ui.allocate_space(vec2(row_height(), row_height()));
     }),
-    element!("list_row", "dialog:list:picked", Some("dialog:list:picked:remove"), |ui, _| {
-        list_row(ui, "picked", "Point 1");
-    }),
+    element!(
+        "list_row",
+        "dialog:list:picked",
+        Some("dialog:list:picked:remove"),
+        |ui, _| {
+            list_row(ui, "picked", "Point 1");
+        }
+    ),
     element!("value_pair", "dialog:row:Position", Some("dialog:Y"), |ui, s| {
         value_pair(ui, "Position", [&mut s.value, &mut s.second], ["X", "Y"], None);
     }),
-    element!("toggle_icon", "dialog:Alignment:Center", Some("dialog:Alignment:Center"), |ui, s| {
-        toggle_icon(ui, "Alignment", "Center", &mut s.checked, "pattern_center");
-    }),
-    element!("tool_choices", "sketch_palette:feature:line", Some("sketch_palette:feature:line"), |ui, _| {
-        tool_choices(ui, "Line", "line", &[ToolChoice { key: "line", icon: "normal", label: "Line", enabled: true }]);
-    }),
+    element!(
+        "toggle_icon",
+        "dialog:Alignment:Center",
+        Some("dialog:Alignment:Center"),
+        |ui, s| {
+            toggle_icon(ui, "Alignment", "Center", &mut s.checked, "pattern_center");
+        }
+    ),
+    element!(
+        "tool_choices",
+        "sketch_palette:feature:line",
+        Some("sketch_palette:feature:line"),
+        |ui, _| {
+            tool_choices(
+                ui,
+                "Line",
+                "line",
+                &[ToolChoice {
+                    key: "line",
+                    icon: "normal",
+                    label: "Line",
+                    enabled: true,
+                }],
+            );
+        }
+    ),
     element!("status_header", "sketch_palette:meter", None, |ui, _| {
         ui.spacing_mut().item_spacing.y = 0.0;
         status_header(
             ui,
             "sketch_palette",
             "Sketch 1",
-            StatusHeader { icon: "sketch", text: "2 degrees of freedom", complete: false, fraction: 0.5 },
+            StatusHeader {
+                icon: "sketch",
+                text: "2 degrees of freedom",
+                complete: false,
+                fraction: 0.5,
+            },
         );
     }),
     element!("progress", "dialog:progress:gallery", None, |ui, _| {
@@ -2249,38 +3331,83 @@ pub const ELEMENTS: &[Element] = &[
         text(ui, "Pick a point", Text::Hint("gallery"));
     }),
     element!("note", "dialog:note:gallery", None, |ui, _| {
-        text(ui, "Counts include the original. Center balances copies; Flip chooses the extra side for even totals.", Text::Note("gallery"));
+        text(
+            ui,
+            "Counts include the original. Center balances copies; Flip chooses the extra side for even totals.",
+            Text::Note("gallery"),
+        );
     }),
     element!("caption", "dialog:caption:Gallery", None, |ui, _| {
         caption(ui, "Gallery", "Construction");
     }),
-    element!("status_line", "dialog:status:needs a joint that turns and one that slides", None, |ui, _| {
-        status_line(ui, "needs a joint that turns and one that slides", StatusTone::Dim);
-    }),
+    element!(
+        "status_line",
+        "dialog:status:needs a joint that turns and one that slides",
+        None,
+        |ui, _| {
+            status_line(ui, "needs a joint that turns and one that slides", StatusTone::Dim);
+        }
+    ),
     element!("status_line_warning", |ui, _| {
-        status_line(ui, "Pick two different components before creating a joint.", StatusTone::Warning);
+        status_line(
+            ui,
+            "Pick two different components before creating a joint.",
+            StatusTone::Warning,
+        );
     }),
     element!("status_line_error", |ui, _| {
-        status_line(ui, "The interference check could not finish. Check the selected bodies.", StatusTone::Error);
+        status_line(
+            ui,
+            "The interference check could not finish. Check the selected bodies.",
+            StatusTone::Error,
+        );
     }),
-    element!("figure_rows", "dialog:figure:gallery", Some("dialog:Gallery"), |ui, s| {
-        let Sample { value, second, .. } = s;
-        figure_rows(ui, "gallery", &mut [("Gallery", value), ("Second", second)], |painter, rect, slots| {
-            let t = Tokens::get();
-            painter.rect_stroke(rect.shrink(t.space_4), t.control_radius, egui::Stroke::new(1.0, t.form_dim), egui::StrokeKind::Inside);
-            for slot in slots {
-                let ink = if slot.hot { t.form_primary } else { t.form_dim };
-                let y = slot.rect.center().y;
-                painter.line_segment([egui::pos2(rect.center().x, y), egui::pos2(slot.rect.left(), y)], egui::Stroke::new(1.0, ink));
-            }
-        });
-    }),
-    element!("section", "dialog:section:Advanced", Some("dialog:section:Advanced"), |ui, _| {
-        section(ui, "gallery", "Advanced", false, |_| {});
-    }),
-    element!("search_fold", "prefs:search:shortcuts", Some("prefs:search:shortcuts"), |ui, _| {
-        search_fold(ui, "Shortcuts", 3, |_| {});
-    }),
+    element!(
+        "figure_rows",
+        "dialog:figure:gallery",
+        Some("dialog:Gallery"),
+        |ui, s| {
+            let Sample { value, second, .. } = s;
+            figure_rows(
+                ui,
+                "gallery",
+                &mut [("Gallery", value), ("Second", second)],
+                |painter, rect, slots| {
+                    let t = Tokens::get();
+                    painter.rect_stroke(
+                        rect.shrink(t.space_4),
+                        t.control_radius,
+                        egui::Stroke::new(1.0, t.form_dim),
+                        egui::StrokeKind::Inside,
+                    );
+                    for slot in slots {
+                        let ink = if slot.hot { t.form_primary } else { t.form_dim };
+                        let y = slot.rect.center().y;
+                        painter.line_segment(
+                            [egui::pos2(rect.center().x, y), egui::pos2(slot.rect.left(), y)],
+                            egui::Stroke::new(1.0, ink),
+                        );
+                    }
+                },
+            );
+        }
+    ),
+    element!(
+        "section",
+        "dialog:section:Advanced",
+        Some("dialog:section:Advanced"),
+        |ui, _| {
+            section(ui, "gallery", "Advanced", false, |_| {});
+        }
+    ),
+    element!(
+        "search_fold",
+        "prefs:search:shortcuts",
+        Some("prefs:search:shortcuts"),
+        |ui, _| {
+            search_fold(ui, "Shortcuts", 3, |_| {});
+        }
+    ),
     element!("divider", "dialog:divider:gallery", None, |ui, _| {
         divider(ui, "gallery");
     }),
@@ -2291,7 +3418,12 @@ pub const ELEMENTS: &[Element] = &[
             ui.scope_id().with("popup"),
             anchor,
             Some(0),
-            &[PopupOption { kind: "parameter", text: "Width", detail: "10 mm", color: Tokens::get().text }],
+            &[PopupOption {
+                kind: "parameter",
+                text: "Width",
+                detail: "10 mm",
+                color: Tokens::get().text,
+            }],
             "Choose",
         );
         // The popup is on a separate layer; reserve its painted allocation for the same checks.
@@ -2304,7 +3436,10 @@ fn selection_sample(ui: &mut Ui, id: &str, mode: SelectionMode) {
     let state = ui.make_persistent_id((id, "selection"));
     let mut selection = ui
         .data_mut(|data| data.get_temp::<CellSelection>(state))
-        .unwrap_or_else(|| CellSelection { anchor: Some((1, 1)), focus: Some(if mode == SelectionMode::Cell { (1, 1) } else { (3, 3) }) });
+        .unwrap_or_else(|| CellSelection {
+            anchor: Some((1, 1)),
+            focus: Some(if mode == SelectionMode::Cell { (1, 1) } else { (3, 3) }),
+        });
     let columns = ["Name", "Expression", "Value", "Status", "Unit"].map(|label| Column::new(label, 1.0).flex());
     table_custom(ui, id, &columns, "Empty", |ui, table| {
         table.cell_selection(&mut selection, mode);
@@ -2314,7 +3449,9 @@ fn selection_sample(ui: &mut Ui, id: &str, mode: SelectionMode) {
                 cells.cell(|ui| text(ui, "Width", Text::Cell));
                 cells.cell(|ui| text(ui, "20 mm", Text::Cell));
                 cells.cell(|ui| {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| text(ui, "20.00", Text::MonoCell));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        text(ui, "20.00", Text::MonoCell)
+                    });
                 });
                 cells.cell(active_pill);
                 cells.cell(|ui| text(ui, "mm", Text::Cell));
@@ -2326,11 +3463,23 @@ fn selection_sample(ui: &mut Ui, id: &str, mode: SelectionMode) {
 
 #[cfg(any(test, feature = "test-support"))]
 pub fn example(ui: &mut Ui, element: &Element) -> (&'static str, Option<&'static str>) {
-    let mut sample = Sample { value: "12 mm".into(), second: "25 mm".into(), selected: 0, checked: true };
+    let mut sample = Sample {
+        value: "12 mm".into(),
+        second: "25 mm".into(),
+        selected: 0,
+        checked: true,
+    };
     let rect = ui.scope(|ui| (element.draw)(ui, &mut sample)).response.rect;
     if matches!(
         element.name,
-        "menu" | "menu_submenu" | "rename_menu" | "workspace_menu" | "command_search" | "history_icons" | "history_names" | "navigation_popup"
+        "menu"
+            | "menu_submenu"
+            | "rename_menu"
+            | "workspace_menu"
+            | "command_search"
+            | "history_icons"
+            | "history_names"
+            | "navigation_popup"
     ) {
         // A popup's elevation is painted outside its layout rectangle. Reserve those
         // actual shadow bounds as part of the gallery sample, keeping the paint guard strict.
@@ -2356,12 +3505,24 @@ pub fn check_elements(elements: &[Element], context: fn() -> egui::Context) {
         for element in elements {
             let name = element.name;
             let ctx = context();
-            ctx.set_visuals(if dark { egui::Visuals::dark() } else { egui::Visuals::light() });
+            ctx.set_visuals(if dark {
+                egui::Visuals::dark()
+            } else {
+                egui::Visuals::light()
+            });
             for pass in 0..3 {
                 let events = if element.name.starts_with("checkbox_hovered") && pass > 0 {
-                    vec![egui::Event::PointerMoved(solidcraft_ui_registry::rect_of("gallery:allocation").expect("hover allocation").center())]
+                    vec![egui::Event::PointerMoved(
+                        solidcraft_ui_registry::rect_of("gallery:allocation")
+                            .expect("hover allocation")
+                            .center(),
+                    )]
                 } else if element.name == "table_selection" && pass > 0 {
-                    vec![egui::Event::PointerMoved(solidcraft_ui_registry::rect_of("dialog:table:selection:Depth").expect("hover row").center())]
+                    vec![egui::Event::PointerMoved(
+                        solidcraft_ui_registry::rect_of("dialog:table:selection:Depth")
+                            .expect("hover row")
+                            .center(),
+                    )]
                 } else {
                     vec![]
                 };
@@ -2387,17 +3548,28 @@ pub fn check_elements(elements: &[Element], context: fn() -> egui::Context) {
                     },
                 );
                 output.textures_delta.clear();
-                let rect = solidcraft_ui_registry::rect_of(published.0).unwrap_or_else(|| panic!("{name}: missing {}", published.0));
+                let rect = solidcraft_ui_registry::rect_of(published.0)
+                    .unwrap_or_else(|| panic!("{name}: missing {}", published.0));
                 assert!(rect.is_finite() && rect.is_positive(), "{name}: {rect:?}");
-                assert!(allocation.expand(1.0).contains_rect(rect), "{name}: {rect:?} outside {allocation:?}");
+                assert!(
+                    allocation.expand(1.0).contains_rect(rect),
+                    "{name}: {rect:?} outside {allocation:?}"
+                );
                 if let Some(handle) = published.1 {
                     assert!(
-                        rect.contains(solidcraft_ui_registry::handle_at(handle).unwrap_or_else(|| panic!("{name}: missing {handle}"))),
+                        rect.contains(
+                            solidcraft_ui_registry::handle_at(handle)
+                                .unwrap_or_else(|| panic!("{name}: missing {handle}"))
+                        ),
                         "{name}: handle outside {rect:?}"
                     );
                 }
                 if published.0.starts_with("dialog:row:") {
-                    let expected_height = if name == "sized_row" { row_height() * 2.0 } else { Tokens::get().control_height };
+                    let expected_height = if name == "sized_row" {
+                        row_height() * 2.0
+                    } else {
+                        Tokens::get().control_height
+                    };
                     assert_eq!(rect.height(), expected_height, "{name}");
                 }
                 for shape in output.shapes {
@@ -2408,7 +3580,11 @@ pub fn check_elements(elements: &[Element], context: fn() -> egui::Context) {
                     }
                     let painted = shape.shape.visual_bounding_rect().intersect(shape.clip_rect);
                     if painted.is_positive() {
-                        assert!(allocation.expand(1.0).contains_rect(painted), "{name}: paint {painted:?} outside {allocation:?}: {:?}", shape.shape);
+                        assert!(
+                            allocation.expand(1.0).contains_rect(painted),
+                            "{name}: paint {painted:?} outside {allocation:?}: {:?}",
+                            shape.shape
+                        );
                     }
                 }
             }
@@ -2423,7 +3599,16 @@ fn apply_does_not_submit_and_obeys_validation() {
         let ctx = super::test_support::context();
         let mut action = Action::None;
         let mut draw = |ui: &mut Ui| {
-            action = footer(ui, "OK", "Cancel", enabled, Footer { apply: Some("Apply"), ..Default::default() });
+            action = footer(
+                ui,
+                "OK",
+                "Cancel",
+                enabled,
+                Footer {
+                    apply: Some("Apply"),
+                    ..Default::default()
+                },
+            );
         };
         super::test_support::frame(&ctx, vec![], &mut draw);
         let at = solidcraft_ui_registry::handle_at("dialog:apply").unwrap();
@@ -2474,7 +3659,14 @@ fn gallery_rows_share_a_label_column_after_measurement_in_both_themes() {
         for _ in 0..3 {
             super::test_support::frame(&ctx, vec![], |ui| {
                 row(ui, "Edges", |ui| {
-                    selection_field(ui, "Edge 1", Selection { active: true, filled: true });
+                    selection_field(
+                        ui,
+                        "Edge 1",
+                        Selection {
+                            active: true,
+                            filled: true,
+                        },
+                    );
                 });
                 row(ui, "Counterbore depth", |ui| {
                     field(ui, &mut value);
@@ -2514,30 +3706,50 @@ fn compound_row_actions_preserve_the_original_field_handle() {
     });
     assert_eq!(solidcraft_ui_registry::handle_at("dialog:Mid Radius"), expected);
     assert!(expected.is_some());
-    assert_ne!(solidcraft_ui_registry::handle_at("dialog:button:Mid Radius:×"), expected);
+    assert_ne!(
+        solidcraft_ui_registry::handle_at("dialog:button:Mid Radius:×"),
+        expected
+    );
 }
 
 #[test]
 fn emphasis_and_compact_modes_keep_independent_actions_in_both_themes() {
     for dark in [false, true] {
         let ctx = super::test_support::context();
-        ctx.set_visuals(if dark { egui::Visuals::dark() } else { egui::Visuals::light() });
+        ctx.set_visuals(if dark {
+            egui::Visuals::dark()
+        } else {
+            egui::Visuals::light()
+        });
         let mut bold = false;
         let mut italic = false;
         let mut selected = 0;
         let mut draw = |ui: &mut Ui| {
-            row(ui, "Style", |ui| text_emphasis(ui, &mut bold, &mut italic, true, &SAMPLE_EMPHASIS));
+            row(ui, "Style", |ui| {
+                text_emphasis(ui, &mut bold, &mut italic, true, &SAMPLE_EMPHASIS)
+            });
             row(ui, "Alignment", |ui| {
                 segmented(
                     ui,
                     &mut selected,
-                    &["Long translated left", "Long translated centre", "Long translated right"],
-                    Segments { compact: true, ..Default::default() },
+                    &[
+                        "Long translated left",
+                        "Long translated centre",
+                        "Long translated right",
+                    ],
+                    Segments {
+                        compact: true,
+                        ..Default::default()
+                    },
                 );
             });
         };
         super::test_support::frame(&ctx, vec![], &mut draw);
-        for handle in ["dialog:Bold", "dialog:Italic", "dialog:Alignment:Long translated centre"] {
+        for handle in [
+            "dialog:Bold",
+            "dialog:Italic",
+            "dialog:Alignment:Long translated centre",
+        ] {
             let at = solidcraft_ui_registry::handle_at(handle).unwrap();
             super::test_support::frame(&ctx, super::test_support::pointer(at, true), &mut draw);
             super::test_support::frame(&ctx, super::test_support::pointer(at, false), &mut draw);
@@ -2551,7 +3763,11 @@ fn emphasis_and_compact_modes_keep_independent_actions_in_both_themes() {
 fn table_cells_keep_alignment_fixed_rows_editing_and_action_targets() {
     for dark in [false, true] {
         let ctx = super::test_support::context();
-        ctx.set_visuals(if dark { egui::Visuals::dark() } else { egui::Visuals::light() });
+        ctx.set_visuals(if dark {
+            egui::Visuals::dark()
+        } else {
+            egui::Visuals::light()
+        });
         let mut first = "10 mm".to_owned();
         let mut second = "20 mm".to_owned();
         let mut removed = false;
@@ -2560,7 +3776,11 @@ fn table_cells_keep_alignment_fixed_rows_editing_and_action_targets() {
                 table_custom(
                     ui,
                     "cells",
-                    &[Column::new("Name", 1.0), Column::new("Expression", 1.5), Column::new("Actions", 0.7)],
+                    &[
+                        Column::new("Name", 1.0),
+                        Column::new("Expression", 1.5),
+                        Column::new("Actions", 0.7),
+                    ],
                     "Empty",
                     |ui, table| {
                         table.headers(ui, |_, _| false);
@@ -2570,9 +3790,16 @@ fn table_cells_keep_alignment_fixed_rows_editing_and_action_targets() {
                                     text(ui, name, Text::Cell);
                                 });
                                 row.cell(|ui| {
-                                    let response = cell_editor(ui, ui.scope_id().with("expression"), value, "Expression", false);
-                                    solidcraft_ui_registry::publish_handle(&format!("gallery:cell:{name}"), response.rect.center());
-                                    solidcraft_ui_registry::publish_rect(&format!("gallery:cell:{name}"), response.rect);
+                                    let response =
+                                        cell_editor(ui, ui.scope_id().with("expression"), value, "Expression", false);
+                                    solidcraft_ui_registry::publish_handle(
+                                        &format!("gallery:cell:{name}"),
+                                        response.rect.center(),
+                                    );
+                                    solidcraft_ui_registry::publish_rect(
+                                        &format!("gallery:cell:{name}"),
+                                        response.rect,
+                                    );
                                 });
                                 row.cell(|ui| {
                                     if button(ui, "Delete", Button::Small).clicked() {
@@ -2612,7 +3839,11 @@ fn table_cells_keep_alignment_fixed_rows_editing_and_action_targets() {
 fn popup_suggestions_and_selectable_lists_keep_click_selection() {
     for dark in [false, true] {
         let ctx = super::test_support::context();
-        ctx.set_visuals(if dark { egui::Visuals::dark() } else { egui::Visuals::light() });
+        ctx.set_visuals(if dark {
+            egui::Visuals::dark()
+        } else {
+            egui::Visuals::light()
+        });
         let mut selected = None;
         let mut draw = |ui: &mut Ui| {
             selected = popup_list(
@@ -2621,8 +3852,18 @@ fn popup_suggestions_and_selectable_lists_keep_click_selection() {
                 egui::Rect::from_min_size(egui::pos2(10.0, 10.0), vec2(220.0, 24.0)),
                 Some(0),
                 &[
-                    PopupOption { kind: "parameter", text: "width", detail: "Parameter · 10 mm", color: Tokens::get().text },
-                    PopupOption { kind: "parameter", text: "height", detail: "Parameter · 20 mm", color: Tokens::get().text },
+                    PopupOption {
+                        kind: "parameter",
+                        text: "width",
+                        detail: "Parameter · 10 mm",
+                        color: Tokens::get().text,
+                    },
+                    PopupOption {
+                        kind: "parameter",
+                        text: "height",
+                        detail: "Parameter · 20 mm",
+                        color: Tokens::get().text,
+                    },
                 ],
                 "Choose",
             );
@@ -2660,14 +3901,27 @@ fn many_draggable_samples_wrap_inside_the_available_width() {
         scope(ui, |ui| {
             bounds = ui.available_rect_before_wrap();
             swatch_grid(ui, &(0..20).collect::<Vec<_>>(), |ui, index| {
-                let response = color_swatch(ui, ui.scope_id().with(index), Tokens::get().accent, false, "Sample", *index);
+                let response = color_swatch(
+                    ui,
+                    ui.scope_id().with(index),
+                    Tokens::get().accent,
+                    false,
+                    "Sample",
+                    *index,
+                );
                 rects.push(response.rect);
             });
         });
     });
     assert_eq!(rects.len(), 20);
-    assert!(rects.iter().all(|rect| rect.right() <= bounds.right() && rect.width() == Tokens::get().control_height + Tokens::get().space_6));
-    assert!(rects.last().unwrap().top() > rects.first().unwrap().top(), "samples must wrap to additional rows");
+    assert!(
+        rects.iter().all(|rect| rect.right() <= bounds.right()
+            && rect.width() == Tokens::get().control_height + Tokens::get().space_6)
+    );
+    assert!(
+        rects.last().unwrap().top() > rects.first().unwrap().top(),
+        "samples must wrap to additional rows"
+    );
 }
 
 #[test]
@@ -2744,14 +3998,51 @@ fn compact_star_toggle_uses_ink_hover_and_focus_without_a_selected_square() {
             });
         };
         let idle = crate::test_support::raw_frame(&ctx, egui::RawInput::default(), &mut draw);
-        assert!(!idle.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.fill.a() > 0)));
-        assert!(crate::test_support::text_shapes(&idle).any(|text| text.galley.job.text == "★"
-            && text.galley.job.sections[0].format.color == if enabled { t.form_primary } else { t.form_dim.gamma_multiply(0.35) }));
+        assert!(
+            !idle
+                .shapes
+                .iter()
+                .any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.fill.a() > 0))
+        );
+        assert!(
+            crate::test_support::text_shapes(&idle).any(|text| text.galley.job.text == "★"
+                && text.galley.job.sections[0].format.color
+                    == if enabled {
+                        t.form_primary
+                    } else {
+                        t.form_dim.gamma_multiply(0.35)
+                    })
+        );
         let events = vec![egui::Event::PointerMoved(rect.get().center())];
-        crate::test_support::raw_frame(&ctx, egui::RawInput { events: events.clone(), ..Default::default() }, &mut draw);
-        let hovered = crate::test_support::raw_frame(&ctx, egui::RawInput { events, ..Default::default() }, &mut draw);
-        assert_eq!(hovered.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.fill == t.text.gamma_multiply(0.06))), enabled);
-        assert!(!hovered.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.fill == t.selected_bg)));
+        crate::test_support::raw_frame(
+            &ctx,
+            egui::RawInput {
+                events: events.clone(),
+                ..Default::default()
+            },
+            &mut draw,
+        );
+        let hovered = crate::test_support::raw_frame(
+            &ctx,
+            egui::RawInput {
+                events,
+                ..Default::default()
+            },
+            &mut draw,
+        );
+        assert_eq!(
+            hovered
+                .shapes
+                .iter()
+                .any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.fill == t.text.gamma_multiply(0.06))),
+            enabled
+        );
+        assert!(
+            !hovered
+                .shapes
+                .iter()
+                .any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.fill == t.selected_bg))
+        );
         if enabled {
             ctx.memory_mut(|m| m.request_focus(id.get()));
             let focused = crate::test_support::raw_frame(&ctx, egui::RawInput::default(), &mut draw);
@@ -2774,7 +4065,10 @@ fn compact_star_toggle_uses_ink_hover_and_focus_without_a_selected_square() {
         });
     });
     assert!(
-        output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.fill == t.selected_bg)),
+        output
+            .shapes
+            .iter()
+            .any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.fill == t.selected_bg)),
         "ordinary selected compact actions retain their fill"
     );
 }
@@ -2794,7 +4088,9 @@ fn compact_buttons_centre_glyph_ink_not_the_metrics_box() {
             rect.set(compact_toggle(ui, "…", "Favourite", true, false).rect);
         });
     });
-    let text = crate::test_support::text_shapes(&output).find(|s| s.galley.job.text == "…").expect("the glyph is painted");
+    let text = crate::test_support::text_shapes(&output)
+        .find(|s| s.galley.job.text == "…")
+        .expect("the glyph is painted");
     // The drift the old metrics-centred paint produced; without it this test would prove nothing.
     let drift = text.galley.mesh_bounds.center().y - text.galley.rect.height() / 2.0;
     assert!(drift.abs() > 1.0, "the test glyph needs ink drift, got {drift:.2} px");
@@ -2819,16 +4115,22 @@ fn material_widgets_board_in_both_themes() {
         let mut textures = HashMap::new();
         let mut image = None;
         for _ in 0..3 {
-            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(bounds), ..Default::default() }, |ui| {
-                ui.set_width(320.0);
-                ui.painter().rect_filled(bounds, 0.0, Tokens::get().panel);
-                scope(ui, |ui| {
-                    for name in ["sphere_thumbnail", "look_chain", "look_chain_empty"] {
-                        example(ui, ELEMENTS.iter().find(|e| e.name == name).unwrap());
-                        ui.add_space(Tokens::get().space_12);
-                    }
-                });
-            });
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(bounds),
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.set_width(320.0);
+                    ui.painter().rect_filled(bounds, 0.0, Tokens::get().panel);
+                    scope(ui, |ui| {
+                        for name in ["sphere_thumbnail", "look_chain", "look_chain_empty"] {
+                            example(ui, ELEMENTS.iter().find(|e| e.name == name).unwrap());
+                            ui.add_space(Tokens::get().space_12);
+                        }
+                    });
+                },
+            );
             textures_update(&mut textures, &output.textures_delta);
             output.textures_delta.clear();
             image = Some(raster(&ctx, output.shapes, output.pixels_per_point, bounds, &textures));
@@ -2837,7 +4139,13 @@ fn material_widgets_board_in_both_themes() {
         assert!(image.pixels().any(|p| p.0[3] != 0));
         if let Some(dir) = std::env::var_os("SOLIDCRAFT_MATERIAL_WIDGET_EVIDENCE") {
             std::fs::create_dir_all(&dir).unwrap();
-            image.save(std::path::Path::new(&dir).join(if dark { "material-widgets-dark.png" } else { "material-widgets-light.png" })).unwrap();
+            image
+                .save(std::path::Path::new(&dir).join(if dark {
+                    "material-widgets-dark.png"
+                } else {
+                    "material-widgets-light.png"
+                }))
+                .unwrap();
         }
     }
     solidcraft_theme::set_dark(previous);
@@ -2850,10 +4158,28 @@ fn tree_icon_actions_keep_repeated_light_rows_independent() {
     super::test_support::frame(&ctx, vec![], |ui| {
         for index in 0..3 {
             let target = format!("light:{index}:visibility");
-            let actions = [TreeAction { icon: "eye", hover_only: false, label: "Hide", reason: Some("Not available yet"), target: &target }];
-            let row = tree_row(ui, ui.scope_id().with(index), &Row { compact: true, label: "Directional", actions: &actions, ..Default::default() });
+            let actions = [TreeAction {
+                icon: "eye",
+                hover_only: false,
+                label: "Hide",
+                reason: Some("Not available yet"),
+                target: &target,
+            }];
+            let row = tree_row(
+                ui,
+                ui.scope_id().with(index),
+                &Row {
+                    compact: true,
+                    label: "Directional",
+                    actions: &actions,
+                    ..Default::default()
+                },
+            );
             for action in row.actions {
-                assert!(ids.insert(action.id), "each light action must have its own widget identity");
+                assert!(
+                    ids.insert(action.id),
+                    "each light action must have its own widget identity"
+                );
             }
         }
     });
@@ -2864,23 +4190,37 @@ fn tree_icon_actions_keep_repeated_light_rows_independent() {
 fn card_looks_follow_selected_hover_disabled_and_focus() {
     use super::preferences_cards::{CardFill, CardInk, card_look};
     let rest = card_look(false, true, false, false);
-    assert_eq!((rest.border, rest.fill, rest.ink, rest.bold, rest.alpha, rest.focus_ring), (1.0, CardFill::Face, CardInk::Text, false, 1.0, false));
+    assert_eq!(
+        (rest.border, rest.fill, rest.ink, rest.bold, rest.alpha, rest.focus_ring),
+        (1.0, CardFill::Face, CardInk::Text, false, 1.0, false)
+    );
     let hover = card_look(false, true, true, false);
     assert_eq!(hover.fill, CardFill::Hover);
     let selected = card_look(true, true, true, false);
-    assert_eq!((selected.border, selected.fill, selected.ink, selected.bold), (2.0, CardFill::Selected, CardInk::Accent, true));
+    assert_eq!(
+        (selected.border, selected.fill, selected.ink, selected.bold),
+        (2.0, CardFill::Selected, CardInk::Accent, true)
+    );
     let disabled = card_look(false, false, true, true);
-    assert_eq!((disabled.fill, disabled.alpha, disabled.focus_ring), (CardFill::Face, 0.5, false), "a disabled card neither hovers nor shows focus");
+    assert_eq!(
+        (disabled.fill, disabled.alpha, disabled.focus_ring),
+        (CardFill::Face, 0.5, false),
+        "a disabled card neither hovers nor shows focus"
+    );
     assert!(card_look(false, true, false, true).focus_ring);
-    assert!(card_look(true, false, false, false).alpha < 1.0, "a selected card can be disabled too");
+    assert!(
+        card_look(true, false, false, false).alpha < 1.0,
+        "a selected card can be disabled too"
+    );
 }
 
 #[test]
 fn card_disclosure_keeps_its_body_inside_narrow_ltr_and_rtl_headers() {
     let ctx = super::test_support::context();
-    for (title, layout) in
-        [("Corner 1", egui::Layout::left_to_right(egui::Align::Center)), ("زاوية 1", egui::Layout::right_to_left(egui::Align::Center))]
-    {
+    for (title, layout) in [
+        ("Corner 1", egui::Layout::left_to_right(egui::Align::Center)),
+        ("زاوية 1", egui::Layout::right_to_left(egui::Align::Center)),
+    ] {
         super::test_support::frame(&ctx, vec![], |ui| {
             for width in [0.0, 1.0, 20.0, 240.0] {
                 ui.allocate_ui_with_layout(egui::vec2(width, 0.0), layout, |ui| {
@@ -2939,7 +4279,11 @@ fn picture_cards_and_tiles_click_only_when_enabled_and_never_panic() {
                 };
                 super::test_support::frame(&ctx, events, |ui| {
                     let card = sample_card("Normal", false, enabled);
-                    let response = if tile { toggle_tile(ui, &card, 120.0) } else { picture_card(ui, &card, 120.0) };
+                    let response = if tile {
+                        toggle_tile(ui, &card, 120.0)
+                    } else {
+                        picture_card(ui, &card, 120.0)
+                    };
                     at = Some(response.rect.center());
                     assert!(response.rect.width() == 120.0 && response.rect.height() > 40.0);
                     clicked |= response.clicked();
@@ -3033,7 +4377,17 @@ fn preference_widgets_and_figures_board_in_both_themes() {
     for dark in [false, true] {
         solidcraft_theme::set_dark(dark);
         for (board, names) in [
-            ("widgets", &["picture_card", "toggle_tile", "preset_card", "help_icon", "theme_browser", "preference_theme_thumbnails"][..]),
+            (
+                "widgets",
+                &[
+                    "picture_card",
+                    "toggle_tile",
+                    "preset_card",
+                    "help_icon",
+                    "theme_browser",
+                    "preference_theme_thumbnails",
+                ][..],
+            ),
             ("figures", &["preference_figures"][..]),
         ] {
             for scale in [1.0_f32, 2.0] {
@@ -3041,22 +4395,31 @@ fn preference_widgets_and_figures_board_in_both_themes() {
                 ctx.set_pixels_per_point(scale);
                 let bounds = egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
-                    vec2(if board == "figures" { 700.0 } else { 360.0 }, if board == "figures" { 920.0 } else { 800.0 }),
+                    vec2(
+                        if board == "figures" { 700.0 } else { 360.0 },
+                        if board == "figures" { 920.0 } else { 800.0 },
+                    ),
                 );
                 let mut textures = HashMap::new();
                 let mut image = None;
                 for _ in 0..3 {
-                    let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(bounds), ..Default::default() }, |ui| {
-                        ui.set_width(bounds.width() - 40.0);
-                        ui.painter().rect_filled(bounds, 0.0, Tokens::get().dialog_body);
-                        ui.add_space(12.0);
-                        scope(ui, |ui| {
-                            for name in names {
-                                example(ui, ELEMENTS.iter().find(|e| e.name == *name).unwrap());
-                                ui.add_space(Tokens::get().space_12);
-                            }
-                        });
-                    });
+                    let mut output = ctx.run_ui(
+                        egui::RawInput {
+                            screen_rect: Some(bounds),
+                            ..Default::default()
+                        },
+                        |ui| {
+                            ui.set_width(bounds.width() - 40.0);
+                            ui.painter().rect_filled(bounds, 0.0, Tokens::get().dialog_body);
+                            ui.add_space(12.0);
+                            scope(ui, |ui| {
+                                for name in names {
+                                    example(ui, ELEMENTS.iter().find(|e| e.name == *name).unwrap());
+                                    ui.add_space(Tokens::get().space_12);
+                                }
+                            });
+                        },
+                    );
                     textures_update(&mut textures, &output.textures_delta);
                     output.textures_delta.clear();
                     image = Some(raster(&ctx, output.shapes, output.pixels_per_point, bounds, &textures));
@@ -3067,7 +4430,10 @@ fn preference_widgets_and_figures_board_in_both_themes() {
                     std::fs::create_dir_all(&dir).unwrap();
                     let suffix = if scale > 1.0 { "@2x" } else { "" };
                     image
-                        .save(std::path::Path::new(&dir).join(format!("preferences-{board}-{}{suffix}.png", if dark { "dark" } else { "light" })))
+                        .save(std::path::Path::new(&dir).join(format!(
+                            "preferences-{board}-{}{suffix}.png",
+                            if dark { "dark" } else { "light" }
+                        )))
                         .unwrap();
                 }
             }
@@ -3124,13 +4490,34 @@ fn page_switch_honours_the_hosts_zero_animation_duration() {
             .show(ui, &mut value);
         selected.set(value);
     };
-    super::test_support::raw_frame(&ctx, egui::RawInput { time: Some(1.0), ..Default::default() }, &mut draw);
+    super::test_support::raw_frame(
+        &ctx,
+        egui::RawInput {
+            time: Some(1.0),
+            ..Default::default()
+        },
+        &mut draw,
+    );
     let original = solidcraft_ui_registry::rect_of("page_switch:highlight").unwrap();
     selected.set(1);
-    super::test_support::raw_frame(&ctx, egui::RawInput { time: Some(1.01), ..Default::default() }, &mut draw);
+    super::test_support::raw_frame(
+        &ctx,
+        egui::RawInput {
+            time: Some(1.01),
+            ..Default::default()
+        },
+        &mut draw,
+    );
     assert_eq!(solidcraft_ui_registry::rect_of("page_switch:highlight"), Some(original));
     ctx.global_style_mut(|style| style.animation_time = 0.0);
-    super::test_support::raw_frame(&ctx, egui::RawInput { time: Some(1.02), ..Default::default() }, &mut draw);
+    super::test_support::raw_frame(
+        &ctx,
+        egui::RawInput {
+            time: Some(1.02),
+            ..Default::default()
+        },
+        &mut draw,
+    );
     let pill = solidcraft_ui_registry::rect_of("page_switch:highlight").unwrap();
     let target = solidcraft_ui_registry::rect_of("test:page:second").unwrap();
     assert_eq!(pill.x_range(), target.x_range());
@@ -3156,26 +4543,43 @@ fn shortcuts_hover_and_focus_outline_stays_inside_the_clipped_cell() {
                 }],
             };
             let mut clicked = false;
-            let mut output = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
-                scope(ui, |ui| {
-                    let width = shortcut_binding_width(ui, chord, "Add Shortcut");
-                    let cell = egui::Rect::from_min_size(ui.next_widget_position(), vec2(width, t.control_height));
-                    ui.set_clip_rect(cell);
-                    let response = shortcut_binding(ui, chord, "Add Shortcut", true);
-                    target = response.rect;
-                    clicked = response.clicked();
-                });
-            });
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    scope(ui, |ui| {
+                        let width = shortcut_binding_width(ui, chord, "Add Shortcut");
+                        let cell = egui::Rect::from_min_size(ui.next_widget_position(), vec2(width, t.control_height));
+                        ui.set_clip_rect(cell);
+                        let response = shortcut_binding(ui, chord, "Add Shortcut", true);
+                        target = response.rect;
+                        clicked = response.clicked();
+                    });
+                },
+            );
             output.textures_delta.clear();
             if pass > 0 {
-                let rings: Vec<_> =
-                    output.shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.stroke.color == t.form_primary)).collect();
+                let rings: Vec<_> = output
+                    .shapes
+                    .iter()
+                    .filter(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.stroke.color == t.form_primary))
+                    .collect();
                 assert_eq!(rings.len(), 1, "{chord:?}, pass {pass}: hover/focus ring");
                 for ring in rings {
-                    let egui::Shape::Rect(shape) = &ring.shape else { unreachable!() };
+                    let egui::Shape::Rect(shape) = &ring.shape else {
+                        unreachable!()
+                    };
                     assert_eq!(shape.stroke_kind, egui::StrokeKind::Inside);
-                    assert!(target.contains_rect(ring.shape.visual_bounding_rect()), "the full stroke stays inside its own target");
-                    assert!(ring.clip_rect.contains_rect(ring.shape.visual_bounding_rect()), "no side is cut by the cell");
+                    assert!(
+                        target.contains_rect(ring.shape.visual_bounding_rect()),
+                        "the full stroke stays inside its own target"
+                    );
+                    assert!(
+                        ring.clip_rect.contains_rect(ring.shape.visual_bounding_rect()),
+                        "no side is cut by the cell"
+                    );
                 }
             }
             assert_eq!(clicked, pass == 3, "both a chord and Add Shortcut record on click");
@@ -3189,14 +4593,25 @@ fn shortcuts_bare_actions_never_paint_a_background_or_border() {
     let t = Tokens::get();
     let mut target = egui::Rect::NOTHING;
     for hovered in [false, true] {
-        let events = if hovered { vec![egui::Event::PointerMoved(target.center())] } else { vec![] };
-        let mut output = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
-            scope(ui, |ui| {
-                (target, _) = ui.allocate_exact_size(vec2(t.control_height, t.control_height), egui::Sense::hover());
-                let response = bare_icon_button_at(ui, target, "undo", "Reset");
-                assert_eq!(response.hovered(), hovered);
-            });
-        });
+        let events = if hovered {
+            vec![egui::Event::PointerMoved(target.center())]
+        } else {
+            vec![]
+        };
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                scope(ui, |ui| {
+                    (target, _) =
+                        ui.allocate_exact_size(vec2(t.control_height, t.control_height), egui::Sense::hover());
+                    let response = bare_icon_button_at(ui, target, "undo", "Reset");
+                    assert_eq!(response.hovered(), hovered);
+                });
+            },
+        );
         output.textures_delta.clear();
         assert!(!output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r)
             if r.rect == target && (r.fill != egui::Color32::TRANSPARENT || r.stroke.width > 0.0))));
@@ -3216,7 +4631,13 @@ fn compact_table_comparison_board_in_both_themes() {
             vec![
                 GridColumn::new("pin", "Pin", 0.4, CellKind::ReadOnly),
                 GridColumn::new("name", "Name", 1.1, CellKind::Text).flex(),
-                GridColumn::new("dir", "Type", 1.1, CellKind::Choice(vec!["Input".into(), "Output".into(), "Power".into()])).min_content_width(88.0),
+                GridColumn::new(
+                    "dir",
+                    "Type",
+                    1.1,
+                    CellKind::Choice(vec!["Input".into(), "Output".into(), "Power".into()]),
+                )
+                .min_content_width(88.0),
                 GridColumn::new("inv", "Inv", 0.35, CellKind::Check),
             ]
         }
@@ -3249,28 +4670,37 @@ fn compact_table_comparison_board_in_both_themes() {
             let mut textures = HashMap::new();
             let mut image = None;
             for _ in 0..3 {
-                let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(bounds), ..Default::default() }, |ui| {
-                    ui.painter().rect_filled(bounds, 0.0, Tokens::get().dialog_body);
-                    scope(ui, |ui| {
-                        ui.add_space(12.0);
-                        ui.horizontal_top(|ui| {
+                let mut output = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(bounds),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        ui.painter().rect_filled(bounds, 0.0, Tokens::get().dialog_body);
+                        scope(ui, |ui| {
                             ui.add_space(12.0);
-                            for (label, id, density) in [
-                                ("Regular (36 pt rows)", "reg_board", TableDensity::Regular),
-                                ("Compact (28 pt rows)", "cmp_board", TableDensity::Compact),
-                            ] {
-                                ui.vertical(|ui| {
-                                    ui.set_width(456.0);
-                                    text(ui, label, Text::Heading(id));
-                                    egui::ScrollArea::vertical().id_salt(("board_scroll", id)).max_height(370.0).show(ui, |ui| {
-                                        Grid::new(id).density(density).show(ui, &mut PinDemo);
+                            ui.horizontal_top(|ui| {
+                                ui.add_space(12.0);
+                                for (label, id, density) in [
+                                    ("Regular (36 pt rows)", "reg_board", TableDensity::Regular),
+                                    ("Compact (28 pt rows)", "cmp_board", TableDensity::Compact),
+                                ] {
+                                    ui.vertical(|ui| {
+                                        ui.set_width(456.0);
+                                        text(ui, label, Text::Heading(id));
+                                        egui::ScrollArea::vertical()
+                                            .id_salt(("board_scroll", id))
+                                            .max_height(370.0)
+                                            .show(ui, |ui| {
+                                                Grid::new(id).density(density).show(ui, &mut PinDemo);
+                                            });
                                     });
-                                });
-                                ui.add_space(16.0);
-                            }
+                                    ui.add_space(16.0);
+                                }
+                            });
                         });
-                    });
-                });
+                    },
+                );
                 textures_update(&mut textures, &output.textures_delta);
                 output.textures_delta.clear();
                 image = Some(raster(&ctx, output.shapes, output.pixels_per_point, bounds, &textures));
@@ -3280,7 +4710,12 @@ fn compact_table_comparison_board_in_both_themes() {
             if let Some(dir) = std::env::var_os("SOLIDCRAFT_COMPACT_TABLE_EVIDENCE") {
                 std::fs::create_dir_all(&dir).unwrap();
                 let suffix = if scale > 1.0 { "@2x" } else { "" };
-                image.save(std::path::Path::new(&dir).join(format!("compact-table-{}{suffix}.png", if dark { "dark" } else { "light" }))).unwrap();
+                image
+                    .save(std::path::Path::new(&dir).join(format!(
+                        "compact-table-{}{suffix}.png",
+                        if dark { "dark" } else { "light" }
+                    )))
+                    .unwrap();
             }
         }
     }
@@ -3300,16 +4735,36 @@ fn steps_cut_label_shows_in_full_on_hover() {
         let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(200.0, 120.0));
         let mut labels = Vec::new();
         for frame in 0..4 {
-            let events = if frame == 0 { vec![] } else { vec![egui::Event::PointerMoved(egui::pos2(60.0, 10.0))] };
-            let output = super::test_support::raw_frame(&ctx, egui::RawInput { screen_rect: Some(bounds), events, ..Default::default() }, |ui| {
-                ui.set_width(width);
-                steps(ui, "cut", &[label], 0, None);
-            });
+            let events = if frame == 0 {
+                vec![]
+            } else {
+                vec![egui::Event::PointerMoved(egui::pos2(60.0, 10.0))]
+            };
+            let output = super::test_support::raw_frame(
+                &ctx,
+                egui::RawInput {
+                    screen_rect: Some(bounds),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.set_width(width);
+                    steps(ui, "cut", &[label], 0, None);
+                },
+            );
             if let Some(update) = output.platform_output.accesskit_update {
-                labels.extend(update.nodes.iter().filter_map(|(_, n)| n.value().or_else(|| n.label()).map(str::to_owned)));
+                labels.extend(
+                    update
+                        .nodes
+                        .iter()
+                        .filter_map(|(_, n)| n.value().or_else(|| n.label()).map(str::to_owned)),
+                );
             }
         }
-        assert!(labels.iter().any(|l| l == label), "the row's accessibility label is the full text: {labels:?}");
+        assert!(
+            labels.iter().any(|l| l == label),
+            "the row's accessibility label is the full text: {labels:?}"
+        );
         assert_eq!(tooltip_open(&ctx), cut, "tooltip for {label:?}");
     }
 }

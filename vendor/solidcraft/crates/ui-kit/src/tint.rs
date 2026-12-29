@@ -37,8 +37,18 @@ impl Ask {
     /// `ScRegion` as the tint shader reads it: rect, base (linear), position, kind, enabled.
     pub fn bytes(&self) -> [u8; 48] {
         let base = Rgba::from(self.base);
-        let f =
-            [self.rect.left(), self.rect.top(), self.rect.right(), self.rect.bottom(), base.r(), base.g(), base.b(), base.a(), self.at.x, self.at.y];
+        let f = [
+            self.rect.left(),
+            self.rect.top(),
+            self.rect.right(),
+            self.rect.bottom(),
+            base.r(),
+            base.g(),
+            base.b(),
+            base.a(),
+            self.at.x,
+            self.at.y,
+        ];
         let mut out = [0u8; 48];
         for (i, v) in f.iter().enumerate() {
             out[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
@@ -50,7 +60,17 @@ impl Ask {
 
     fn key(&self) -> Key {
         let q = |v: f32| (v * 4.0).round() as i32;
-        (self.region, [q(self.rect.left()), q(self.rect.top()), q(self.rect.right()), q(self.rect.bottom()), q(self.at.x), q(self.at.y)])
+        (
+            self.region,
+            [
+                q(self.rect.left()),
+                q(self.rect.top()),
+                q(self.rect.right()),
+                q(self.rect.bottom()),
+                q(self.at.x),
+                q(self.at.y),
+            ],
+        )
     }
 }
 
@@ -126,7 +146,11 @@ pub fn answer(ctx: &Context, asked: &[Ask], tints: &[[f32; 4]]) {
         }
         let clean = |t: &[f32; 4]| t.map(|v| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 });
         frame.answers = asked.iter().zip(tints).map(|(a, t)| (a.key(), clean(t))).collect();
-        frame.near = asked.iter().zip(tints).map(|(a, t)| (a.region, a.at, clean(t))).collect();
+        frame.near = asked
+            .iter()
+            .zip(tints)
+            .map(|(a, t)| (a.region, a.at, clean(t)))
+            .collect();
     });
 }
 
@@ -138,7 +162,13 @@ pub fn colour(tint: [f32; 4]) -> Color32 {
 /// A ribbon icon in the plugin's tint, or as it always is.
 pub fn icon(p: &egui::Painter, r: Rect, name: &str, opacity: f32) {
     let base = solidcraft_theme::Tokens::get().accent;
-    let asked = Ask { region: Region::Icon, rect: r, at: r.center(), base, enabled: opacity.clamp(0.0, 1.0) };
+    let asked = Ask {
+        region: Region::Icon,
+        rect: r,
+        at: r.center(),
+        base,
+        enabled: opacity.clamp(0.0, 1.0),
+    };
     match ask(p.ctx(), asked) {
         Some(t) if t[3] > 0.0 => {
             let opaque = Color32::from(Rgba::from_rgb(t[0], t[1], t[2]));
@@ -150,7 +180,13 @@ pub fn icon(p: &egui::Painter, r: Rect, name: &str, opacity: f32) {
 
 /// A ribbon button's block in the plugin's tint, over `base`, its own colour; nothing without one.
 pub fn button(p: &egui::Painter, r: Rect, radius: u8, base: Color32, enabled: bool) {
-    let asked = Ask { region: Region::Button, rect: r, at: r.center(), base, enabled: if enabled { 1.0 } else { 0.35 } };
+    let asked = Ask {
+        region: Region::Button,
+        rect: r,
+        at: r.center(),
+        base,
+        enabled: if enabled { 1.0 } else { 0.35 },
+    };
     if let Some(t) = ask(p.ctx(), asked)
         && t[3] > 0.0
     {

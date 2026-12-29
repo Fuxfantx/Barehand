@@ -133,7 +133,11 @@ pub struct NavigationBar {
 impl Default for NavigationBar {
     fn default() -> Self {
         Self {
-            slots: installed().map_or(&[][..], |catalogue| catalogue.default_bar).iter().map(|id| (*id).to_owned()).collect(),
+            slots: installed()
+                .map_or(&[][..], |catalogue| catalogue.default_bar)
+                .iter()
+                .map(|id| (*id).to_owned())
+                .collect(),
             slot_options: Default::default(),
             position: Position::default(),
             edge: NavigationEdge::default(),
@@ -172,7 +176,11 @@ impl<'de> Deserialize<'de> for NavigationBar {
         if let Some(options) = value.get("slot_options").and_then(Value::as_object) {
             for (id, option) in options.iter().take(MAX_SLOTS) {
                 if id.len() <= 128 && find(id).is_some_and(|slot| slot.kind == NavigationKind::Menu) {
-                    let shows = option.get("shows").cloned().and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();
+                    let shows = option
+                        .get("shows")
+                        .cloned()
+                        .and_then(|v| serde_json::from_value(v).ok())
+                        .unwrap_or_default();
                     bar.slot_options.insert(id.clone(), SlotOptions { shows });
                 }
             }
@@ -207,7 +215,9 @@ pub fn validate(value: &Value) -> Result<(), String> {
                     && options.iter().all(|(id, option)| {
                         id.len() <= 128
                             && option.as_object().is_some_and(|fields| {
-                                fields.iter().all(|(key, v)| key == "shows" && serde_json::from_value::<MenuDisplay>(v.clone()).is_ok())
+                                fields.iter().all(|(key, v)| {
+                                    key == "shows" && serde_json::from_value::<MenuDisplay>(v.clone()).is_ok()
+                                })
                             })
                     })
             }),
@@ -228,19 +238,32 @@ pub fn validate(value: &Value) -> Result<(), String> {
 impl NavigationBar {
     /// What the menu slot `id` shows: the stored choice, else the host's default for it.
     pub fn menu_display(&self, id: &str) -> MenuDisplay {
-        let listed = |menus: fn(&Catalogue) -> &'static [&'static str]| installed().is_some_and(|catalogue| menus(catalogue).contains(&id));
+        let listed = |menus: fn(&Catalogue) -> &'static [&'static str]| {
+            installed().is_some_and(|catalogue| menus(catalogue).contains(&id))
+        };
         if listed(|catalogue| catalogue.icon_menus) {
             return MenuDisplay::IconOnly;
         }
-        self.slot_options
-            .get(id)
-            .map(|option| option.shows)
-            .unwrap_or_else(|| if listed(|catalogue| catalogue.value_menus) { MenuDisplay::IconAndValue } else { MenuDisplay::IconOnly })
+        self.slot_options.get(id).map(|option| option.shows).unwrap_or_else(|| {
+            if listed(|catalogue| catalogue.value_menus) {
+                MenuDisplay::IconAndValue
+            } else {
+                MenuDisplay::IconOnly
+            }
+        })
     }
 
     /// Apply a drag only to the list it began on, including repeated separator occurrences.
-    pub fn drop_slot(&mut self, original: &[String], from: Option<usize>, id: &str, gap: Option<usize>) -> Result<Option<usize>, &'static str> {
-        if original != self.slots.as_slice() || from.is_some_and(|index| self.slots.get(index).is_none_or(|slot| slot != id)) {
+    pub fn drop_slot(
+        &mut self,
+        original: &[String],
+        from: Option<usize>,
+        id: &str,
+        gap: Option<usize>,
+    ) -> Result<Option<usize>, &'static str> {
+        if original != self.slots.as_slice()
+            || from.is_some_and(|index| self.slots.get(index).is_none_or(|slot| slot != id))
+        {
             return Err("navbar.custom.stale");
         }
         match (from, gap) {

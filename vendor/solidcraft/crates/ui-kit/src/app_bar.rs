@@ -21,7 +21,11 @@ pub fn animated_step(from: f32, to: f32, dt: f32, duration: f32) -> f32 {
     }
     let progress = (f64::from(dt) / f64::from(duration)).clamp(0.0, 1.0);
     let value = (f64::from(from) + (f64::from(to) - f64::from(from)) * (1.0 - (1.0 - progress).powi(3))) as f32;
-    if (f64::from(to) - f64::from(value)).abs() <= 0.5 { to } else { value }
+    if (f64::from(to) - f64::from(value)).abs() <= 0.5 {
+        to
+    } else {
+        value
+    }
 }
 
 #[derive(Clone)]
@@ -85,7 +89,11 @@ fn motion_offset(ctx: &egui::Context, id: &str, rect: Rect) -> egui::Vec2 {
         let appeared = previous.as_ref().is_none_or(|item| item.seen.saturating_add(1) < frame);
         // Only separators change width as part of customization; other controls retain
         // the existing position-only motion and appearance/resize rules.
-        let width = if id.starts_with("separator:") { rect.width() } else { 0.0 };
+        let width = if id.starts_with("separator:") {
+            rect.width()
+        } else {
+            0.0
+        };
         let mut item = previous.unwrap_or(ItemMotion {
             from: rect.min,
             target: rect.min,
@@ -137,7 +145,10 @@ fn motion_offset(ctx: &egui::Context, id: &str, rect: Rect) -> egui::Vec2 {
             ctx.animate_value_with_time(animation, 0.0, 0.0);
         }
         let progress = ctx.animate_value_with_time(animation, 1.0, 0.15);
-        item.drawn = pos2(animated_step(item.from.x, item.target.x, progress, 1.0), animated_step(item.from.y, item.target.y, progress, 1.0));
+        item.drawn = pos2(
+            animated_step(item.from.x, item.target.x, progress, 1.0),
+            animated_step(item.from.y, item.target.y, progress, 1.0),
+        );
         item.drawn_width = animated_step(item.from_width, item.target_width, progress, 1.0);
         if item.drawn.distance(item.target) <= 0.5 && (item.drawn_width - item.target_width).abs() <= 0.5 {
             item.drawn = item.target;
@@ -148,7 +159,9 @@ fn motion_offset(ctx: &egui::Context, id: &str, rect: Rect) -> egui::Vec2 {
     }
     let offset = item.drawn - item.target;
     ctx.data_mut(|data| {
-        data.get_temp_mut_or_default::<BarMotion>(key).items.insert(id.to_owned(), item);
+        data.get_temp_mut_or_default::<BarMotion>(key)
+            .items
+            .insert(id.to_owned(), item);
     });
     offset
 }
@@ -161,7 +174,14 @@ pub fn drawn_rect(ctx: &egui::Context, id: &str, rect: Rect) -> Rect {
             state.items.get(id).filter(|item| item.seen == frame).map(|item| {
                 Rect::from_min_size(
                     rect.min + (item.drawn - item.target),
-                    vec2(if id.starts_with("separator:") { item.drawn_width } else { rect.width() }, rect.height()),
+                    vec2(
+                        if id.starts_with("separator:") {
+                            item.drawn_width
+                        } else {
+                            rect.width()
+                        },
+                        rect.height(),
+                    ),
                 )
             })
         })
@@ -180,7 +200,9 @@ fn translate_paint(ctx: &egui::Context, layer: egui::LayerId, start: egui::layer
         if start.0 < end.0 {
             list.transform_after_rounding_range(start, end, egui::emath::TSTransform::from_translation(offset));
             for index in start.0..end.0 {
-                list.mutate_shape(egui::layers::ShapeIdx(index), |shape| shape.clip_rect = shape.clip_rect.intersect(screen));
+                list.mutate_shape(egui::layers::ShapeIdx(index), |shape| {
+                    shape.clip_rect = shape.clip_rect.intersect(screen)
+                });
             }
         }
     });
@@ -197,8 +219,18 @@ pub fn paint_motion<R>(ui: &mut egui::Ui, id: &str, rect: Rect, paint: impl FnOn
 }
 
 /// The same paint-only displacement for an app-owned control with its own area layer.
-pub fn paint_layers_motion<R>(ctx: &egui::Context, id: &str, rect: Rect, layers: &[egui::LayerId], paint: impl FnOnce() -> R) -> R {
-    let starts: Vec<_> = layers.iter().take(16).map(|&layer| (layer, ctx.graphics_mut(|graphics| graphics.entry(layer).next_idx()))).collect();
+pub fn paint_layers_motion<R>(
+    ctx: &egui::Context,
+    id: &str,
+    rect: Rect,
+    layers: &[egui::LayerId],
+    paint: impl FnOnce() -> R,
+) -> R {
+    let starts: Vec<_> = layers
+        .iter()
+        .take(16)
+        .map(|&layer| (layer, ctx.graphics_mut(|graphics| graphics.entry(layer).next_idx())))
+        .collect();
     let offset = motion_offset(ctx, id, rect);
     let result = paint();
     for (layer, start) in starts {
@@ -227,12 +259,21 @@ pub fn paint_decoration(ui: &egui::Ui, id: &str, paint: impl FnOnce(&Painter)) {
     let (ctx, layer) = (ui.ctx(), ui.layer_id());
     let start = ctx.graphics_mut(|graphics| graphics.entry(layer).next_idx());
     paint(ui.painter());
-    let offset = drawn_rect(ctx, id, Rect::from_min_size(Pos2::ZERO, vec2(1.0, 1.0))).min.to_vec2();
+    let offset = drawn_rect(ctx, id, Rect::from_min_size(Pos2::ZERO, vec2(1.0, 1.0)))
+        .min
+        .to_vec2();
     translate_paint(ctx, layer, start, offset);
 }
 
 /// Shared real control painter, with displacement applied only to its paint commands.
-pub fn paint_item(ui: &mut egui::Ui, rect: Rect, control: Control<'_>, response: &egui::Response, opacity: f32, id: &str) {
+pub fn paint_item(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    control: Control<'_>,
+    response: &egui::Response,
+    opacity: f32,
+    id: &str,
+) {
     if opacity <= 0.0 {
         paint_control(ui, rect, control, response, opacity);
     } else {
@@ -244,16 +285,23 @@ pub fn paint_item(ui: &mut egui::Ui, rect: Rect, control: Control<'_>, response:
             } else {
                 rect
             };
-            paint_hover(ui, id, item_rect(rect, control), control_radius(control), hovered, |ui| {
-                if movable {
-                    ui.painter().rect_filled(
-                        item_rect(rect, control),
-                        control_radius(control),
-                        edit_item_background(Tokens::get(), control, hovered),
-                    );
-                }
-                paint_control(ui, rect, control, response, opacity);
-            });
+            paint_hover(
+                ui,
+                id,
+                item_rect(rect, control),
+                control_radius(control),
+                hovered,
+                |ui| {
+                    if movable {
+                        ui.painter().rect_filled(
+                            item_rect(rect, control),
+                            control_radius(control),
+                            edit_item_background(Tokens::get(), control, hovered),
+                        );
+                    }
+                    paint_control(ui, rect, control, response, opacity);
+                },
+            );
         });
     }
 }
@@ -267,16 +315,27 @@ pub const ITEM_PILL_RADIUS: u8 = (PILL_HEIGHT / 2.0) as u8;
 const HOVER_TIME: f32 = 0.12;
 
 pub fn control_height(control: Control<'_>) -> f32 {
-    if matches!(control, Control::Pill { .. } | Control::Report { .. }) { PILL_HEIGHT } else { ITEM_HEIGHT }
+    if matches!(control, Control::Pill { .. } | Control::Report { .. }) {
+        PILL_HEIGHT
+    } else {
+        ITEM_HEIGHT
+    }
 }
 
 pub fn item_rect(rect: Rect, control: Control<'_>) -> Rect {
-    let width = if icon_control(control) { ITEM_HEIGHT } else { rect.width() };
+    let width = if icon_control(control) {
+        ITEM_HEIGHT
+    } else {
+        rect.width()
+    };
     Rect::from_center_size(rect.center(), vec2(width, control_height(control)))
 }
 
 pub fn icon_control(control: Control<'_>) -> bool {
-    matches!(control, Control::Icon { .. } | Control::Command { .. } | Control::Documents | Control::Assistant { .. })
+    matches!(
+        control,
+        Control::Icon { .. } | Control::Command { .. } | Control::Documents | Control::Assistant { .. }
+    )
 }
 
 /// One mapping for movable bar controls, tray tiles and draggable document/view tabs.
@@ -309,18 +368,30 @@ pub fn edit_palette(t: Tokens) -> EditPalette {
         }
         amount *= 0.9;
     }
-    EditPalette { card, item: card.lerp_to_gamma(foreground, amount / 2.0), hover: card.lerp_to_gamma(foreground, amount) }
+    EditPalette {
+        card,
+        item: card.lerp_to_gamma(foreground, amount / 2.0),
+        hover: card.lerp_to_gamma(foreground, amount),
+    }
 }
 
 pub fn control_radius(control: Control<'_>) -> u8 {
-    if matches!(control, Control::Pill { .. } | Control::Report { .. }) { ITEM_PILL_RADIUS } else { ITEM_RADIUS }
+    if matches!(control, Control::Pill { .. } | Control::Report { .. }) {
+        ITEM_PILL_RADIUS
+    } else {
+        ITEM_RADIUS
+    }
 }
 
 /// Layout objects stay grab-able without competing with command buttons.
 pub fn edit_item_background(t: Tokens, control: Control<'_>, hovered: bool) -> egui::Color32 {
     let palette = edit_palette(t);
     let fill = if hovered { palette.hover } else { palette.item };
-    fill.gamma_multiply(if matches!(control, Control::Separator | Control::Space) { 0.4 } else { 1.0 })
+    fill.gamma_multiply(if matches!(control, Control::Separator | Control::Space) {
+        0.4
+    } else {
+        1.0
+    })
 }
 
 /// Focus hugs the actual background. No widget-rect expansion or alternate corners.
@@ -331,7 +402,12 @@ pub fn focus_ring_geometry(rect: Rect, radius: u8) -> (Rect, u8) {
 pub fn paint_outline(painter: &Painter, rect: Rect, radius: u8, width: f32) {
     let (rect, radius) = focus_ring_geometry(rect, radius);
     if rect.is_finite() && rect.is_positive() {
-        painter.rect_stroke(rect, radius, Stroke::new(width, Tokens::get().accent), egui::StrokeKind::Middle);
+        painter.rect_stroke(
+            rect,
+            radius,
+            Stroke::new(width, Tokens::get().accent),
+            egui::StrokeKind::Middle,
+        );
     }
 }
 
@@ -343,8 +419,16 @@ pub fn paint_focus(painter: &Painter, rect: Rect, radius: u8) {
 pub fn paint_item_outline(ui: &egui::Ui, id: &str, rect: Rect, radius: u8, width: f32) {
     // The id outside `data`: a context lock taken inside another can freeze the window (#21091).
     let lift_id = egui::Id::unique(("appbar_hover_lift", ui.ctx().viewport_id(), id));
-    let lift = ui.ctx().data(|d| d.get_temp::<HoverLift>(lift_id)).map_or(0.0, |s| s.drawn);
-    paint_outline(ui.painter(), drawn_rect(ui.ctx(), id, rect).translate(vec2(0.0, lift)), radius, width);
+    let lift = ui
+        .ctx()
+        .data(|d| d.get_temp::<HoverLift>(lift_id))
+        .map_or(0.0, |s| s.drawn);
+    paint_outline(
+        ui.painter(),
+        drawn_rect(ui.ctx(), id, rect).translate(vec2(0.0, lift)),
+        radius,
+        width,
+    );
 }
 
 pub fn paint_item_focus(ui: &egui::Ui, id: &str, rect: Rect, radius: u8) {
@@ -356,7 +440,8 @@ pub fn dragging(ctx: &egui::Context, active: bool) {
 }
 
 pub fn is_dragging(ctx: &egui::Context) -> bool {
-    ctx.data(|d| d.get_temp::<bool>(egui::Id::unique("appbar_drag_active"))).unwrap_or(false)
+    ctx.data(|d| d.get_temp::<bool>(egui::Id::unique("appbar_drag_active")))
+        .unwrap_or(false)
 }
 
 #[derive(Clone, Default)]
@@ -373,7 +458,14 @@ pub fn hover_step(from: f32, to: f32, elapsed: f32) -> f32 {
 }
 
 /// Only paint moves; callers retain their resting hit rectangle, preventing hover flicker.
-pub fn paint_hover<R>(ui: &mut egui::Ui, id: &str, rect: Rect, radius: u8, hovered: bool, paint: impl FnOnce(&mut egui::Ui) -> R) -> R {
+pub fn paint_hover<R>(
+    ui: &mut egui::Ui,
+    id: &str,
+    rect: Rect,
+    radius: u8,
+    hovered: bool,
+    paint: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
     let ctx = ui.ctx().clone();
     let blocked = !editing_active(&ctx) || is_dragging(&ctx);
     let now = ctx.input(|i| i.time);
@@ -399,9 +491,14 @@ pub fn paint_hover<R>(ui: &mut egui::Ui, id: &str, rect: Rect, radius: u8, hover
     let layer = ui.layer_id();
     let start = ctx.graphics_mut(|g| g.entry(layer).next_idx());
     if lift != 0.0 {
-        let shadow =
-            egui::Shadow { offset: [0, 2], blur: 4, spread: 0, color: Tokens::get().figure_shadow.gamma_multiply(0.15 * (lift.abs() / 2.0)) };
-        ui.painter().add(shadow.as_shape(rect, egui::CornerRadius::same(radius)));
+        let shadow = egui::Shadow {
+            offset: [0, 2],
+            blur: 4,
+            spread: 0,
+            color: Tokens::get().figure_shadow.gamma_multiply(0.15 * (lift.abs() / 2.0)),
+        };
+        ui.painter()
+            .add(shadow.as_shape(rect, egui::CornerRadius::same(radius)));
     }
     let result = paint(ui);
     translate_paint(&ctx, layer, start, vec2(0.0, lift));
@@ -451,7 +548,8 @@ const VIEW_LABEL_MAX: f32 = 180.0;
 /// The least width a view's label takes while its name is typed.
 const RENAME_MIN: f32 = 90.0;
 /// Where the Report a bug text starts, from the button's left edge.
-pub const REPORT_TEXT_X: f32 = crate::app_bar_layout::application::CONTENT_PADDING + PILL_ICON_SIZE + crate::app_bar_layout::application::GAP;
+pub const REPORT_TEXT_X: f32 =
+    crate::app_bar_layout::application::CONTENT_PADDING + PILL_ICON_SIZE + crate::app_bar_layout::application::GAP;
 /// The fills of the bar's pills. They are the services' own colours (Ko-fi coral, Discord
 /// blurple), the same in every theme; both take white ink.
 pub mod brand {
@@ -540,13 +638,35 @@ pub enum Control<'a> {
     Separator,
     Space,
     Documents,
-    Icon { icon: &'a str, size: f32, enabled: bool },
-    Command { icon: &'a str, enabled: bool },
-    File { label: &'a str, enabled: bool, open: bool },
-    Pill { data: Pill<'a>, lift: f32, veil: f32, focused: bool },
-    Report { label: &'a str, labelled: bool },
+    Icon {
+        icon: &'a str,
+        size: f32,
+        enabled: bool,
+    },
+    Command {
+        icon: &'a str,
+        enabled: bool,
+    },
+    File {
+        label: &'a str,
+        enabled: bool,
+        open: bool,
+    },
+    Pill {
+        data: Pill<'a>,
+        lift: f32,
+        veil: f32,
+        focused: bool,
+    },
+    Report {
+        label: &'a str,
+        labelled: bool,
+    },
     Version(&'a str),
-    Assistant { state: crate::AssistantEntryState, open: bool },
+    Assistant {
+        state: crate::AssistantEntryState,
+        open: bool,
+    },
 }
 
 pub fn editing(ctx: &egui::Context, active: bool, lifted: Option<String>) {
@@ -554,14 +674,18 @@ pub fn editing(ctx: &egui::Context, active: bool, lifted: Option<String>) {
 }
 
 fn editing_active(ctx: &egui::Context) -> bool {
-    ctx.data(|d| d.get_temp::<(bool, Option<String>)>(egui::Id::unique("appbar_edit_paint"))).is_some_and(|s| s.0)
+    ctx.data(|d| d.get_temp::<(bool, Option<String>)>(egui::Id::unique("appbar_edit_paint")))
+        .is_some_and(|s| s.0)
 }
 
 /// Tray badges use the same check path as checkboxes and menus.
 pub fn tray_badge(ui: &egui::Ui, cell: Rect) -> Rect {
     let t = Tokens::get();
     let radius = t.space_8;
-    let badge = Rect::from_center_size(cell.right_top() + vec2(-t.space_2, t.space_2), vec2(radius * 2.0, radius * 2.0));
+    let badge = Rect::from_center_size(
+        cell.right_top() + vec2(-t.space_2, t.space_2),
+        vec2(radius * 2.0, radius * 2.0),
+    );
     ui.painter().circle_filled(badge.center(), radius, tray_accent().0);
     crate::checks::paint_check_glyph(ui.painter(), badge.shrink(t.space_2), false, tray_accent().1);
     badge
@@ -572,15 +696,24 @@ pub fn tray_link(ui: &mut egui::Ui, rect: Rect, label: &str) -> egui::Response {
     let t = Tokens::get();
     let response = ui.interact(rect, ui.scope_id().with("tray_link"), Sense::click());
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label));
-    let text = ui.painter().layout_no_wrap(label.to_owned(), FontId::proportional(t.font_small), t.accent);
+    let text = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), FontId::proportional(t.font_small), t.accent);
     let at = pos2(rect.left(), rect.center().y - text.size().y / 2.0);
-    ui.painter().with_clip_rect(rect.intersect(ui.clip_rect())).galley(at, text.clone(), t.accent);
+    ui.painter()
+        .with_clip_rect(rect.intersect(ui.clip_rect()))
+        .galley(at, text.clone(), t.accent);
     if response.hovered() || response.has_focus() {
-        ui.painter().hline(rect.left()..=rect.left() + text.size().x.min(rect.width()), at.y + text.size().y, Stroke::new(1.0, t.accent));
+        ui.painter().hline(
+            rect.left()..=rect.left() + text.size().x.min(rect.width()),
+            at.y + text.size().y,
+            Stroke::new(1.0, t.accent),
+        );
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     if response.has_focus() {
-        ui.painter().rect_stroke(rect, t.radius_sm, Stroke::new(1.0, t.accent), egui::StrokeKind::Inside);
+        ui.painter()
+            .rect_stroke(rect, t.radius_sm, Stroke::new(1.0, t.accent), egui::StrokeKind::Inside);
     }
     response
 }
@@ -614,14 +747,26 @@ pub fn paint_control(ui: &mut egui::Ui, rect: Rect, control: Control<'_>, respon
                 p.vline(
                     rect.center().x,
                     rect.center().y - 8.0..=rect.center().y + 8.0,
-                    Stroke::new(1.0, if editing { t.app_bar_text } else { t.app_bar.lerp_to_gamma(t.app_bar_separator, 0.4) }),
+                    Stroke::new(
+                        1.0,
+                        if editing {
+                            t.app_bar_text
+                        } else {
+                            t.app_bar.lerp_to_gamma(t.app_bar_separator, 0.4)
+                        },
+                    ),
                 );
             }
             Control::Documents => {
                 if hot {
                     p.rect_filled(rect, ITEM_RADIUS, t.app_bar_hover);
                 }
-                crate::icons::paint_app_bar(p, Rect::from_center_size(rect.center(), vec2(ITEM_ICON_SIZE, ITEM_ICON_SIZE)), "document_browser", 1.0);
+                crate::icons::paint_app_bar(
+                    p,
+                    Rect::from_center_size(rect.center(), vec2(ITEM_ICON_SIZE, ITEM_ICON_SIZE)),
+                    "document_browser",
+                    1.0,
+                );
             }
             Control::Icon { icon, size: _, enabled } => {
                 let enabled = enabled || editing;
@@ -655,15 +800,28 @@ pub fn paint_control(ui: &mut egui::Ui, rect: Rect, control: Control<'_>, respon
                 p.galley(
                     pos2(rect.left() + 8.0, rect.center().y - galley.size().y / 2.0),
                     galley,
-                    if enabled { t.app_bar_text } else { t.app_bar_text.gamma_multiply(0.35) },
+                    if enabled {
+                        t.app_bar_text
+                    } else {
+                        t.app_bar_text.gamma_multiply(0.35)
+                    },
                 );
             }
-            Control::Pill { data, lift, veil, .. } => {
-                paint_link_pill(ui, Rect::from_center_size(rect.center(), vec2(rect.width(), PILL_HEIGHT)), &data, lift, veil)
-            }
+            Control::Pill { data, lift, veil, .. } => paint_link_pill(
+                ui,
+                Rect::from_center_size(rect.center(), vec2(rect.width(), PILL_HEIGHT)),
+                &data,
+                lift,
+                veil,
+            ),
             Control::Report { label, labelled } => {
-                let capsule_rect =
-                    Rect::from_center_size(rect.center(), vec2(rect.width().min(if labelled { f32::MAX } else { PILL_HEIGHT }), PILL_HEIGHT));
+                let capsule_rect = Rect::from_center_size(
+                    rect.center(),
+                    vec2(
+                        rect.width().min(if labelled { f32::MAX } else { PILL_HEIGHT }),
+                        PILL_HEIGHT,
+                    ),
+                );
                 let ink = t.app_bar_text;
                 capsule(ui, capsule_rect, t.app_bar.lerp_to_gamma(ink, 0.12), hot);
                 if labelled {
@@ -671,7 +829,9 @@ pub fn paint_control(ui: &mut egui::Ui, rect: Rect, control: Control<'_>, respon
                         p,
                         Rect::from_center_size(
                             pos2(
-                                capsule_rect.left() + crate::app_bar_layout::application::CONTENT_PADDING + PILL_ICON_SIZE / 2.0,
+                                capsule_rect.left()
+                                    + crate::app_bar_layout::application::CONTENT_PADDING
+                                    + PILL_ICON_SIZE / 2.0,
                                 capsule_rect.center().y,
                             ),
                             vec2(PILL_ICON_SIZE, PILL_ICON_SIZE),
@@ -681,7 +841,10 @@ pub fn paint_control(ui: &mut egui::Ui, rect: Rect, control: Control<'_>, respon
                     );
                     let text = Rect::from_min_max(
                         pos2(capsule_rect.left() + REPORT_TEXT_X, capsule_rect.top()),
-                        pos2(capsule_rect.right() - crate::app_bar_layout::application::CONTENT_PADDING, capsule_rect.bottom()),
+                        pos2(
+                            capsule_rect.right() - crate::app_bar_layout::application::CONTENT_PADDING,
+                            capsule_rect.bottom(),
+                        ),
                     );
                     crate::paint_text(ui, text, label, FontId::proportional(t.font_button), ink, false);
                 } else {
@@ -698,11 +861,26 @@ pub fn paint_control(ui: &mut egui::Ui, rect: Rect, control: Control<'_>, respon
                     p.rect_filled(rect, ITEM_RADIUS, t.app_bar_hover);
                 }
                 let text_rect = rect.shrink2(vec2(crate::app_bar_layout::application::VERSION_PADDING, 0.0));
-                crate::paint_text(ui, text_rect, text, FontId::proportional(t.font_small), t.app_bar_text, false);
+                crate::paint_text(
+                    ui,
+                    text_rect,
+                    text,
+                    FontId::proportional(t.font_small),
+                    t.app_bar_text,
+                    false,
+                );
             }
             Control::Assistant { state, open } => {
                 if hot || open {
-                    p.rect_filled(rect, ITEM_RADIUS, if open { t.app_bar_hover_strong } else { t.app_bar_hover_button });
+                    p.rect_filled(
+                        rect,
+                        ITEM_RADIUS,
+                        if open {
+                            t.app_bar_hover_strong
+                        } else {
+                            t.app_bar_hover_button
+                        },
+                    );
                 }
                 // Retain the shared icon and live status mark while the bar owns its uniform
                 // background. A passive response suppresses the entry's smaller hover frame.
@@ -712,9 +890,18 @@ pub fn paint_control(ui: &mut egui::Ui, rect: Rect, control: Control<'_>, respon
                 passive.set_opacity(ui.opacity());
                 // assistant_entry's icon has a seven-point inset; this passive paint target
                 // produces the shared icon without changing the square item slot.
-                let entry = Rect::from_center_size(rect.center(), egui::Vec2::splat(ITEM_ICON_SIZE + 2.0 * (t.space_6 + 1.0)));
+                let entry = Rect::from_center_size(
+                    rect.center(),
+                    egui::Vec2::splat(ITEM_ICON_SIZE + 2.0 * (t.space_6 + 1.0)),
+                );
                 let quiet = passive.interact(entry, passive.scope_id().with("assistant_mark"), Sense::hover());
-                crate::assistant_entry(&passive, &quiet, state, false, ui.ctx().global_style().animation_time > 0.0);
+                crate::assistant_entry(
+                    &passive,
+                    &quiet,
+                    state,
+                    false,
+                    ui.ctx().global_style().animation_time > 0.0,
+                );
             }
         }
         if response.has_focus() || matches!(control, Control::Pill { focused: true, .. }) {
@@ -725,15 +912,23 @@ pub fn paint_control(ui: &mut egui::Ui, rect: Rect, control: Control<'_>, respon
 
 pub fn control_size(ctx: &egui::Context, control: Control<'_>) -> egui::Vec2 {
     let t = Tokens::get();
-    let text = |s: &str, size| ctx.fonts_mut(|f| f.layout_no_wrap(s.into(), FontId::proportional(size), t.app_bar_text)).size().x;
+    let text = |s: &str, size| {
+        ctx.fonts_mut(|f| f.layout_no_wrap(s.into(), FontId::proportional(size), t.app_bar_text))
+            .size()
+            .x
+    };
     let width = match control {
         Control::Separator => crate::app_bar_layout::application::SEPARATOR_WIDTH,
         Control::Space => crate::app_bar_layout::application::SPACE_WIDTH,
         Control::Documents => ITEM_HEIGHT,
         Control::File { label, .. } => text(label, t.font_button) + 16.0,
         Control::Pill { data, .. } => pill_width(ctx, &data),
-        Control::Report { label, labelled: true } => REPORT_TEXT_X + text(label, t.font_button) + crate::app_bar_layout::application::CONTENT_PADDING,
-        Control::Version(label) => text(label, t.font_small) + crate::app_bar_layout::application::VERSION_PADDING * 2.0,
+        Control::Report { label, labelled: true } => {
+            REPORT_TEXT_X + text(label, t.font_button) + crate::app_bar_layout::application::CONTENT_PADDING
+        }
+        Control::Version(label) => {
+            text(label, t.font_small) + crate::app_bar_layout::application::VERSION_PADDING * 2.0
+        }
         _ => ITEM_HEIGHT,
     };
     vec2(width.max(1.0), control_height(control))
@@ -747,23 +942,42 @@ pub fn preview_control(ui: &mut egui::Ui, cell: Rect, control: Control<'_>, opac
     let size = control_size(ui.ctx(), control);
     // Adapt the same widget to the tile width; elide its label rather than shrinking the
     // 26/20-point body or its 18/14-point icon. A lifted chip keeps its natural width.
-    let size = if lifted { size } else { vec2(size.x.min(cell.width()).max(1.0), size.y) };
+    let size = if lifted {
+        size
+    } else {
+        vec2(size.x.min(cell.width()).max(1.0), size.y)
+    };
     let native = Rect::from_min_size(ui.ctx().content_rect().right_bottom() + vec2(100.0, 100.0), size);
     let layer = egui::LayerId::new(egui::Order::Tooltip, ui.scope_id().with("control_preview_paint"));
-    let mut child = ui.new_child(egui::UiBuilder::new().layer_id(layer).max_rect(native).layout(egui::Layout::top_down(egui::Align::Min)).disabled());
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .layer_id(layer)
+            .max_rect(native)
+            .layout(egui::Layout::top_down(egui::Align::Min))
+            .disabled(),
+    );
     child.set_opacity(1.0);
     child.set_clip_rect(Rect::EVERYTHING);
     if lifted {
         let t = Tokens::get();
         let host = crate::Container::new(ui.ctx(), crate::Surface::Window);
-        let mut frame = host.frame(ui.ctx(), t.app_bar, crate::frame::Side::Left).corner_radius(control_radius(control));
+        let mut frame = host
+            .frame(ui.ctx(), t.app_bar, crate::frame::Side::Left)
+            .corner_radius(control_radius(control));
         frame.stroke = Stroke::new(1.0, if warning { t.warning } else { t.form_primary });
         host.paint_background(child.painter(), frame, native.expand(t.space_3));
     }
     let response = child.interact(native, child.scope_id().with("preview"), Sense::hover());
     paint_control(&mut child, native, control, &response, opacity);
-    let shapes = ui.ctx().graphics_mut(|g| std::mem::take(g.entry(layer))).all_entries().cloned().collect();
-    let scale = (cell.width() / native.width()).min(cell.height() / native.height()).min(1.0);
+    let shapes = ui
+        .ctx()
+        .graphics_mut(|g| std::mem::take(g.entry(layer)))
+        .all_entries()
+        .cloned()
+        .collect();
+    let scale = (cell.width() / native.width())
+        .min(cell.height() / native.height())
+        .min(1.0);
     let rotation = egui::emath::Rot2::from_angle(if lifted { -3.0_f32.to_radians() } else { 0.0 });
     for clipped in ui.ctx().tessellate(shapes, ui.ctx().pixels_per_point()) {
         if let egui::epaint::Primitive::Mesh(mut mesh) = clipped.primitive {
@@ -785,7 +999,10 @@ pub fn chip_font() -> FontId {
 pub fn chip_width(ctx: &egui::Context, label: Option<&str>) -> f32 {
     use crate::app_bar_layout::application::{CONTENT_PADDING, GAP};
     label.map_or(PILL_HEIGHT, |label| {
-        let text = ctx.fonts_mut(|f| f.layout_no_wrap(label.to_owned(), chip_font(), Tokens::get().app_bar_text)).size().x;
+        let text = ctx
+            .fonts_mut(|f| f.layout_no_wrap(label.to_owned(), chip_font(), Tokens::get().app_bar_text))
+            .size()
+            .x;
         CONTENT_PADDING * 2.0 + PILL_ICON_SIZE + GAP + text
     })
 }
@@ -794,7 +1011,15 @@ pub fn chip_width(ctx: &egui::Context, label: Option<&str>) -> f32 {
 /// capsule `PILL_HEIGHT` tall in `fill`, lightened by `lift` (0 to 1, its hover), with `icon` in
 /// the bar's ink at the left and `label` in the semibold label font beside it, ending `trailing`
 /// points before the right edge (room for a pill's ×). With no label the icon is centred.
-pub fn paint_chip(ui: &egui::Ui, rect: Rect, fill: egui::Color32, icon: &str, label: Option<&str>, lift: f32, trailing: f32) {
+pub fn paint_chip(
+    ui: &egui::Ui,
+    rect: Rect,
+    fill: egui::Color32,
+    icon: &str,
+    label: Option<&str>,
+    lift: f32,
+    trailing: f32,
+) {
     paint_chip_with_ink(ui, rect, fill, Tokens::get().app_bar_text, icon, label, lift, trailing);
 }
 
@@ -812,12 +1037,20 @@ pub fn paint_chip_with_ink(
 ) {
     use crate::app_bar_layout::application::{CONTENT_PADDING, GAP};
     let t = Tokens::get();
-    ui.painter().rect_filled(rect, ITEM_PILL_RADIUS, fill.lerp_to_gamma(t.app_bar_text, 0.08 * lift));
-    let icon_x = if label.is_some() || trailing > 0.0 { rect.left() + CONTENT_PADDING + PILL_ICON_SIZE / 2.0 } else { rect.center().x };
+    ui.painter()
+        .rect_filled(rect, ITEM_PILL_RADIUS, fill.lerp_to_gamma(t.app_bar_text, 0.08 * lift));
+    let icon_x = if label.is_some() || trailing > 0.0 {
+        rect.left() + CONTENT_PADDING + PILL_ICON_SIZE / 2.0
+    } else {
+        rect.center().x
+    };
     let glyph = Rect::from_center_size(pos2(icon_x, rect.center().y), vec2(PILL_ICON_SIZE, PILL_ICON_SIZE));
     crate::icons::paint_ink(ui.painter(), glyph, icon, ink);
     if let Some(label) = label {
-        let text = Rect::from_min_max(pos2(glyph.right() + GAP, rect.top()), pos2(rect.right() - trailing.max(CONTENT_PADDING), rect.bottom()));
+        let text = Rect::from_min_max(
+            pos2(glyph.right() + GAP, rect.top()),
+            pos2(rect.right() - trailing.max(CONTENT_PADDING), rect.bottom()),
+        );
         crate::paint_text(ui, text, label, chip_font(), ink, false);
     }
 }
@@ -827,9 +1060,21 @@ fn paint_link_pill(ui: &egui::Ui, rect: Rect, p: &Pill<'_>, lift: f32, veil: f32
     let ink = t.app_bar_text;
     let x_rect = pill_close(rect);
     let label = (p.labelled && !p.label.is_empty()).then_some(p.label);
-    paint_chip(ui, rect, p.fill, p.icon, label, lift, rect.right() - x_rect.left() + crate::app_bar_layout::application::GAP);
+    paint_chip(
+        ui,
+        rect,
+        p.fill,
+        p.icon,
+        label,
+        lift,
+        rect.right() - x_rect.left() + crate::app_bar_layout::application::GAP,
+    );
     if veil > 0.0 {
-        ui.painter().circle_filled(x_rect.center(), PILL_X / 2.0, t.figure_shadow.to_opaque().gamma_multiply(0.38 * veil));
+        ui.painter().circle_filled(
+            x_rect.center(),
+            PILL_X / 2.0,
+            t.figure_shadow.to_opaque().gamma_multiply(0.38 * veil),
+        );
     }
     crate::icons::paint_ink(ui.painter(), x_rect, "close", ink);
 }
@@ -871,10 +1116,32 @@ pub struct AppBar<'a> {
 /// A menu's text button (File), in its laid-out rect: its rect, and whether it
 /// was clicked while `idle`. Drawn held while its menu is `open`.
 /// It shows `label`; `name` is its accessible name.
-fn text_button(ui: &mut egui::Ui, rect: Rect, (label, name): (&str, &str), open: bool, idle: bool, salt: &str) -> (Rect, bool) {
-    let resp = ui.interact(rect, ui.scope_id().with(("ab", salt)), if idle { Sense::click() } else { Sense::hover() });
+fn text_button(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    (label, name): (&str, &str),
+    open: bool,
+    idle: bool,
+    salt: &str,
+) -> (Rect, bool) {
+    let resp = ui.interact(
+        rect,
+        ui.scope_id().with(("ab", salt)),
+        if idle { Sense::click() } else { Sense::hover() },
+    );
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, idle, name));
-    paint_item(ui, rect, Control::File { label, enabled: idle, open }, &resp, item_opacity(ui.ctx(), "file"), "file");
+    paint_item(
+        ui,
+        rect,
+        Control::File {
+            label,
+            enabled: idle,
+            open,
+        },
+        &resp,
+        item_opacity(ui.ctx(), "file"),
+        "file",
+    );
     (rect, idle && resp.clicked())
 }
 
@@ -955,7 +1222,10 @@ fn handle(prefix: &str, key: &str) -> String {
 fn pill_width(ctx: &egui::Context, p: &Pill) -> f32 {
     let label = if p.labelled && !p.label.is_empty() {
         crate::app_bar_layout::application::GAP
-            + ctx.fonts_mut(|f| f.layout_no_wrap(p.label.to_owned(), chip_font(), Tokens::get().app_bar_text)).size().x
+            + ctx
+                .fonts_mut(|f| f.layout_no_wrap(p.label.to_owned(), chip_font(), Tokens::get().app_bar_text))
+                .size()
+                .x
     } else {
         0.0
     };
@@ -964,14 +1234,22 @@ fn pill_width(ctx: &egui::Context, p: &Pill) -> f32 {
 
 fn pill_close(rect: Rect) -> Rect {
     Rect::from_center_size(
-        pos2(rect.right() - crate::app_bar_layout::application::CONTENT_PADDING - PILL_X / 2.0, rect.center().y),
+        pos2(
+            rect.right() - crate::app_bar_layout::application::CONTENT_PADDING - PILL_X / 2.0,
+            rect.center().y,
+        ),
         vec2(PILL_X, PILL_X),
     )
 }
 /// A flat capsule `PILL_HEIGHT` tall in `fill`, a touch lighter while `hot`.
 fn capsule(ui: &egui::Ui, rect: Rect, fill: egui::Color32, hot: bool) {
-    let fill = if hot { fill.lerp_to_gamma(egui::Color32::WHITE, 0.12) } else { fill };
-    ui.painter().rect_filled(rect, egui::CornerRadius::same((rect.height() / 2.0) as u8), fill);
+    let fill = if hot {
+        fill.lerp_to_gamma(egui::Color32::WHITE, 0.12)
+    } else {
+        fill
+    };
+    ui.painter()
+        .rect_filled(rect, egui::CornerRadius::same((rect.height() / 2.0) as u8), fill);
 }
 
 /// One pill in its laid-out rect. A flat capsule with full-height
@@ -981,24 +1259,54 @@ fn capsule(ui: &egui::Ui, rect: Rect, fill: egui::Color32, hot: bool) {
 fn pill(ui: &mut egui::Ui, bar: Rect, rect: Rect, p: &Pill, h: &Handles, actions: &mut Vec<BarAction>) {
     let ppp = ui.ctx().pixels_per_point();
     let snap = |v: f32| (v * ppp).round() / ppp;
-    let rect = Rect::from_min_size(pos2(rect.left(), snap(bar.center().y - PILL_HEIGHT / 2.0)), vec2(rect.width(), PILL_HEIGHT));
+    let rect = Rect::from_min_size(
+        pos2(rect.left(), snap(bar.center().y - PILL_HEIGHT / 2.0)),
+        vec2(rect.width(), PILL_HEIGHT),
+    );
     let x_rect = pill_close(rect);
     let main = Rect::from_min_max(rect.min, pos2(x_rect.left(), rect.bottom()));
     let main_resp = ui.interact(main, ui.scope_id().with(("sc_pill", p.id)), Sense::click_and_drag());
     let x_resp = ui.interact(x_rect, ui.scope_id().with(("sc_pill_hide", p.id)), Sense::click());
     main_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, p.name));
     x_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, p.hide_name));
-    let (hot, hot_x) = (main_resp.hovered() || main_resp.has_focus() || x_resp.hovered(), x_resp.hovered() || x_resp.has_focus());
-    let lift = ui.ctx().animate_bool_with_time(ui.scope_id().with(("sc_pill_lift", p.id)), hot, 0.1);
-    let veil = ui.ctx().animate_bool_with_time(ui.scope_id().with(("sc_pill_veil", p.id)), hot_x, 0.1);
+    let (hot, hot_x) = (
+        main_resp.hovered() || main_resp.has_focus() || x_resp.hovered(),
+        x_resp.hovered() || x_resp.has_focus(),
+    );
+    let lift = ui
+        .ctx()
+        .animate_bool_with_time(ui.scope_id().with(("sc_pill_lift", p.id)), hot, 0.1);
+    let veil = ui
+        .ctx()
+        .animate_bool_with_time(ui.scope_id().with(("sc_pill_veil", p.id)), hot_x, 0.1);
     let id = if p.id == "kofi" { "donate" } else { p.id };
-    paint_item(ui, rect, Control::Pill { data: *p, lift, veil, focused: x_resp.has_focus() }, &main_resp, item_opacity(ui.ctx(), id), id);
+    paint_item(
+        ui,
+        rect,
+        Control::Pill {
+            data: *p,
+            lift,
+            veil,
+            focused: x_resp.has_focus(),
+        },
+        &main_resp,
+        item_opacity(ui.ctx(), id),
+        id,
+    );
     solidcraft_ui_registry::publish_target(&handle(h.pill, p.id), main);
     solidcraft_ui_registry::publish_target(&format!("{}{}:hide", h.pill, p.id), x_rect);
-    if main_resp.on_hover_cursor(egui::CursorIcon::PointingHand).backing_on_hover_text(p.tip).clicked() {
+    if main_resp
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .backing_on_hover_text(p.tip)
+        .clicked()
+    {
         actions.push(BarAction::Pill { id: p.id.to_string() });
     }
-    if x_resp.on_hover_cursor(egui::CursorIcon::PointingHand).backing_on_hover_text(p.hide_tip).clicked() {
+    if x_resp
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .backing_on_hover_text(p.hide_tip)
+        .clicked()
+    {
         actions.push(BarAction::HidePill { id: p.id.to_string() });
     }
 }
@@ -1008,7 +1316,15 @@ fn pill(ui: &mut egui::Ui, bar: Rect, rect: Rect, p: &Pill, h: &Handles, actions
 fn icon_button(ui: &mut egui::Ui, bar: Rect, at: f32, b: &BarButton, _compact: bool, handles: &Handles) -> bool {
     let width = ITEM_HEIGHT;
     let br = Rect::from_center_size(pos2(at, bar.center().y), vec2(width, ITEM_HEIGHT));
-    let resp = ui.interact(br, ui.scope_id().with(("ab", b.id)), if b.id == "overflow" { Sense::click() } else { Sense::click_and_drag() });
+    let resp = ui.interact(
+        br,
+        ui.scope_id().with(("ab", b.id)),
+        if b.id == "overflow" {
+            Sense::click()
+        } else {
+            Sense::click_and_drag()
+        },
+    );
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, b.enabled, b.tip));
     for prefix in handles.button {
         solidcraft_ui_registry::publish_target(&handle(prefix, b.id), br);
@@ -1016,7 +1332,11 @@ fn icon_button(ui: &mut egui::Ui, bar: Rect, at: f32, b: &BarButton, _compact: b
     paint_item(
         ui,
         br,
-        Control::Icon { icon: b.icon, size: 18.0, enabled: b.enabled },
+        Control::Icon {
+            icon: b.icon,
+            size: 18.0,
+            enabled: b.enabled,
+        },
         &resp,
         item_opacity(ui.ctx(), b.id),
         if b.id == "overflow" { "more" } else { b.id },
@@ -1031,12 +1351,22 @@ pub fn paint_brand(painter: &Painter, content: Rect, mark: &dyn Fn(&Painter, Pos
     let left = content.left();
     let y = content.center().y;
     mark(painter, pos2(left + 20.0, y));
-    name.map_or(left + 32.0, |name| paint_brand_name(painter, pos2(left + 36.0, y), name))
+    name.map_or(left + 32.0, |name| {
+        paint_brand_name(painter, pos2(left + 36.0, y), name)
+    })
 }
 
 fn paint_brand_name(painter: &Painter, at: Pos2, name: &str) -> f32 {
     let t = Tokens::get();
-    painter.text(at, Align2::LEFT_CENTER, name, crate::type_face::semibold(t.font_heading), t.app_bar_text).right()
+    painter
+        .text(
+            at,
+            Align2::LEFT_CENTER,
+            name,
+            crate::type_face::semibold(t.font_heading),
+            t.app_bar_text,
+        )
+        .right()
 }
 
 /// Draws the bar in `bar`, its controls within `content` (the title bar's room between the
@@ -1060,19 +1390,51 @@ pub fn show_with_offers(ui: &mut egui::Ui, data: &AppBar, bar: Rect, content: Re
     let h = &data.handles;
     let r = bar;
     let report_font = FontId::proportional(t.font_button);
-    let label_width = ui.painter().layout_no_wrap(data.report.label.to_string(), report_font.clone(), t.app_bar_text).size().x;
-    let version = data.version.map(|v| (v, ui.painter().layout_no_wrap(v.text.to_string(), FontId::proportional(t.font_small), t.app_bar_text)));
+    let label_width = ui
+        .painter()
+        .layout_no_wrap(data.report.label.to_string(), report_font.clone(), t.app_bar_text)
+        .size()
+        .x;
+    let version = data.version.map(|v| {
+        (
+            v,
+            ui.painter()
+                .layout_no_wrap(v.text.to_string(), FontId::proportional(t.font_small), t.app_bar_text),
+        )
+    });
     let measured = application::Measurements {
         origin: r.left(),
-        name: ui.painter().layout_no_wrap(data.name.to_string(), crate::type_face::semibold(t.font_heading), t.app_bar_text).size().x,
-        file: ui.painter().layout_no_wrap(data.file.to_string(), FontId::proportional(t.font_button), t.app_bar_text).size().x + 16.0,
+        name: ui
+            .painter()
+            .layout_no_wrap(
+                data.name.to_string(),
+                crate::type_face::semibold(t.font_heading),
+                t.app_bar_text,
+            )
+            .size()
+            .x,
+        file: ui
+            .painter()
+            .layout_no_wrap(
+                data.file.to_string(),
+                FontId::proportional(t.font_button),
+                t.app_bar_text,
+            )
+            .size()
+            .x
+            + 16.0,
         leading: data.leading.map(|size| size.x),
         actions: data.actions.iter().map(|b| b.wide_only).collect(),
         quick: data.quick,
         report: label_width,
         report_icon_only: data.report.icon_only,
         pills: data.pills.iter().map(|p| pill_width(ui.ctx(), p)).collect(),
-        search: data.search.then(|| (crate::CommandSearch::closed_width(ui.ctx(), data.search_shortcut), ITEM_HEIGHT)),
+        search: data.search.then(|| {
+            (
+                crate::CommandSearch::closed_width(ui.ctx(), data.search_shortcut),
+                ITEM_HEIGHT,
+            )
+        }),
         assistant: data.assistant,
         version: version.as_ref().map(|(_, galley)| galley.size().x),
         offered: offers.update,
@@ -1088,7 +1450,11 @@ pub fn show_with_offers(ui: &mut egui::Ui, data: &AppBar, bar: Rect, content: Re
             &data.actions.iter().map(|b| b.id).collect::<Vec<_>>(),
             data.quick_ids,
             // The existing Ko-fi action/registry id stays intact; its saved placement is donate.
-            &data.pills.iter().map(|p| if p.id == "kofi" { "donate" } else { p.id }).collect::<Vec<_>>(),
+            &data
+                .pills
+                .iter()
+                .map(|p| if p.id == "kofi" { "donate" } else { p.id })
+                .collect::<Vec<_>>(),
         )
     } else {
         application::spec(dimensions.0, dimensions.1, dimensions.2, measured)
@@ -1100,7 +1466,10 @@ pub fn show_with_offers(ui: &mut egui::Ui, data: &AppBar, bar: Rect, content: Re
     let visible = |id: &str| geometry.visible.iter().any(|s| s == id);
     let compact = geometry.compact;
     let rect = |span: application::Span, height| {
-        Rect::from_min_max(pos2(r.left() + span.left, r.center().y - height / 2.0), pos2(r.left() + span.right, r.center().y + height / 2.0))
+        Rect::from_min_max(
+            pos2(r.left() + span.left, r.center().y - height / 2.0),
+            pos2(r.left() + span.right, r.center().y + height / 2.0),
+        )
     };
     let mut actions = Vec::new();
     if visible("logo") {
@@ -1130,7 +1499,11 @@ pub fn show_with_offers(ui: &mut egui::Ui, data: &AppBar, bar: Rect, content: Re
         paint_item(
             ui,
             home,
-            Control::Icon { icon: data.home.icon, size: 18.0, enabled: idle },
+            Control::Icon {
+                icon: data.home.icon,
+                size: 18.0,
+                enabled: idle,
+            },
             &home_response,
             item_opacity(ui.ctx(), "home"),
             "home",
@@ -1185,7 +1558,10 @@ pub fn show_with_offers(ui: &mut egui::Ui, data: &AppBar, bar: Rect, content: Re
         paint_item(
             ui,
             report,
-            Control::Report { label: data.report.label, labelled: report_label },
+            Control::Report {
+                label: data.report.label,
+                labelled: report_label,
+            },
             &response,
             item_opacity(ui.ctx(), "report"),
             "report",
@@ -1204,7 +1580,10 @@ pub fn show_with_offers(ui: &mut egui::Ui, data: &AppBar, bar: Rect, content: Re
     // The link pills, left of the assistant.
     for (p, span) in data.pills.iter().zip(&geometry.pills).rev() {
         if span.right > span.left {
-            let p = Pill { labelled: p.labelled && span.right - span.left >= pill_width(ui.ctx(), p) - 0.01, ..*p };
+            let p = Pill {
+                labelled: p.labelled && span.right - span.left >= pill_width(ui.ctx(), p) - 0.01,
+                ..*p
+            };
             pill(ui, r, rect(*span, PILL_HEIGHT), &p, h, &mut actions);
         }
     }
@@ -1215,7 +1594,11 @@ pub fn show_with_offers(ui: &mut egui::Ui, data: &AppBar, bar: Rect, content: Re
         paint_item(
             ui,
             gear,
-            Control::Icon { icon: data.settings.icon, size: 18.0, enabled: true },
+            Control::Icon {
+                icon: data.settings.icon,
+                size: 18.0,
+                enabled: true,
+            },
             &gresp,
             item_opacity(ui.ctx(), "settings"),
             "settings",
@@ -1223,7 +1606,9 @@ pub fn show_with_offers(ui: &mut egui::Ui, data: &AppBar, bar: Rect, content: Re
         solidcraft_ui_registry::publish_rect(h.settings, gear);
         solidcraft_ui_registry::publish_handle(h.settings, gear.center());
         if gresp.backing_on_hover_text(data.settings.tip).clicked() {
-            actions.push(BarAction::Button { id: data.settings.id.to_string() });
+            actions.push(BarAction::Button {
+                id: data.settings.id.to_string(),
+            });
         }
     }
     let assistant = geometry.assistant.map(|span| rect(span, ITEM_HEIGHT));
@@ -1232,19 +1617,36 @@ pub fn show_with_offers(ui: &mut egui::Ui, data: &AppBar, bar: Rect, content: Re
     {
         let vrect = rect(span, ITEM_HEIGHT);
         let vresp = ui.interact(vrect, ui.scope_id().with("sc_version_link"), Sense::click_and_drag());
-        let vresp = vresp.on_hover_cursor(egui::CursorIcon::PointingHand).backing_on_hover_text(v.url);
-        paint_item(ui, vrect, Control::Version(v.text), &vresp, item_opacity(ui.ctx(), "version"), "version");
+        let vresp = vresp
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .backing_on_hover_text(v.url);
+        paint_item(
+            ui,
+            vrect,
+            Control::Version(v.text),
+            &vresp,
+            item_opacity(ui.ctx(), "version"),
+            "version",
+        );
         solidcraft_ui_registry::publish_handle(h.version, vrect.center());
         solidcraft_ui_registry::publish_rect(h.version, vrect);
         if vresp.clicked() {
             actions.push(BarAction::Version);
         }
     }
-    let overflow_button =
-        placed.overflow_button.map(|(x, w)| Rect::from_center_size(pos2(r.left() + x + w / 2.0, r.center().y), vec2(w, ITEM_HEIGHT)));
+    let overflow_button = placed
+        .overflow_button
+        .map(|(x, w)| Rect::from_center_size(pos2(r.left() + x + w / 2.0, r.center().y), vec2(w, ITEM_HEIGHT)));
     if let Some(button) = overflow_button {
         let more = solidcraft_ui_text::tr_by_id("ui.app_bar_more");
-        let b = BarButton { id: "overflow", icon: "chevron", tip: more, enabled: true, narrow: false, wide_only: false };
+        let b = BarButton {
+            id: "overflow",
+            icon: "chevron",
+            tip: more,
+            enabled: true,
+            narrow: false,
+            wide_only: false,
+        };
         // Stable names independent of a host's handle prefixes.
         for handle in ["titlebar:overflow", "appbar:overflow"] {
             solidcraft_ui_registry::publish_target(handle, button);
@@ -1265,13 +1667,29 @@ pub fn show_with_offers(ui: &mut egui::Ui, data: &AppBar, bar: Rect, content: Re
         if (item.id.starts_with("separator:") || item.id.starts_with("space:"))
             && let Some(p) = p
         {
-            separators
-                .push((item.id.clone(), Rect::from_center_size(pos2(r.left() + p.x + p.width / 2.0, r.center().y), vec2(p.width, ITEM_HEIGHT))));
+            separators.push((
+                item.id.clone(),
+                Rect::from_center_size(
+                    pos2(r.left() + p.x + p.width / 2.0, r.center().y),
+                    vec2(p.width, ITEM_HEIGHT),
+                ),
+            ));
         }
     }
     for (id, br) in &separators {
         let response = ui.interact(*br, ui.scope_id().with(id), Sense::hover());
-        paint_item(ui, *br, if id.starts_with("space:") { Control::Space } else { Control::Separator }, &response, item_opacity(ui.ctx(), id), id);
+        paint_item(
+            ui,
+            *br,
+            if id.starts_with("space:") {
+                Control::Space
+            } else {
+                Control::Separator
+            },
+            &response,
+            item_opacity(ui.ctx(), id),
+            id,
+        );
         let group = match id.as_str() {
             "separator:1" => Some("brand"),
             "separator:2" => Some("documents"),
@@ -1279,21 +1697,36 @@ pub fn show_with_offers(ui: &mut egui::Ui, data: &AppBar, bar: Rect, content: Re
             _ => None,
         };
         if let Some(group) = group {
-            solidcraft_ui_registry::publish_rect(&handle(h.separator, group), Rect::from_center_size(br.center(), vec2(1.0, 16.0)));
+            solidcraft_ui_registry::publish_rect(
+                &handle(h.separator, group),
+                Rect::from_center_size(br.center(), vec2(1.0, 16.0)),
+            );
         }
     }
     let mut edit_items = Vec::new();
     let mut edit_item = |id: String, br: Rect, locked: bool| {
         if br.is_positive() {
-            let zone = data.items.and_then(|l| l.items.iter().find(|p| p.id == id)).map_or(crate::app_bar_items::Zone::Start, |p| p.zone);
-            edit_items.push(crate::app_bar_items::DropItem { id, zone, left: br.left(), right: br.right(), locked });
+            let zone = data
+                .items
+                .and_then(|l| l.items.iter().find(|p| p.id == id))
+                .map_or(crate::app_bar_items::Zone::Start, |p| p.zone);
+            edit_items.push(crate::app_bar_items::DropItem {
+                id,
+                zone,
+                left: br.left(),
+                right: br.right(),
+                locked,
+            });
         }
     };
     for (id, br) in [
         ("home", home),
         ("settings", gear),
         ("report", report),
-        ("help", Rect::from_center_size(pos2(help, r.center().y), vec2(ITEM_HEIGHT, ITEM_HEIGHT))),
+        (
+            "help",
+            Rect::from_center_size(pos2(help, r.center().y), vec2(ITEM_HEIGHT, ITEM_HEIGHT)),
+        ),
     ] {
         if visible(id) {
             edit_item(id.into(), br, false);
@@ -1302,24 +1735,47 @@ pub fn show_with_offers(ui: &mut egui::Ui, data: &AppBar, bar: Rect, content: Re
     for (b, at) in data.actions.iter().zip(&geometry.actions) {
         if let Some(at) = at {
             let width = ITEM_HEIGHT;
-            edit_item(b.id.into(), Rect::from_center_size(pos2(r.left() + at, r.center().y), vec2(width, ITEM_HEIGHT)), false);
+            edit_item(
+                b.id.into(),
+                Rect::from_center_size(pos2(r.left() + at, r.center().y), vec2(width, ITEM_HEIGHT)),
+                false,
+            );
         }
     }
     for &(i, at) in &geometry.quick_slots {
         if let Some(id) = data.quick_ids.get(i) {
-            edit_item(format!("quick:{id}"), Rect::from_center_size(pos2(r.left() + at, r.center().y), vec2(ITEM_HEIGHT, ITEM_HEIGHT)), false);
+            edit_item(
+                format!("quick:{id}"),
+                Rect::from_center_size(pos2(r.left() + at, r.center().y), vec2(ITEM_HEIGHT, ITEM_HEIGHT)),
+                false,
+            );
         }
     }
     for (p, span) in data.pills.iter().zip(&geometry.pills) {
-        edit_item(if p.id == "kofi" { "donate" } else { p.id }.into(), rect(*span, PILL_HEIGHT), false);
+        edit_item(
+            if p.id == "kofi" { "donate" } else { p.id }.into(),
+            rect(*span, PILL_HEIGHT),
+            false,
+        );
     }
-    for (id, br) in [("search", search), ("assistant", assistant), ("version", geometry.version.map(|s| rect(s, ITEM_HEIGHT)))] {
+    for (id, br) in [
+        ("search", search),
+        ("assistant", assistant),
+        ("version", geometry.version.map(|s| rect(s, ITEM_HEIGHT))),
+    ] {
         if let Some(br) = br {
             edit_item(id.into(), br, false);
         }
     }
     edit_item("file".into(), file, false);
-    edit_item("tabs".into(), Rect::from_min_max(pos2(tabs_start, r.top()), pos2(r.left() + geometry.tabs_end, r.bottom())), true);
+    edit_item(
+        "tabs".into(),
+        Rect::from_min_max(
+            pos2(tabs_start, r.top()),
+            pos2(r.left() + geometry.tabs_end, r.bottom()),
+        ),
+        true,
+    );
     if let Some(br) = leading {
         edit_item("documents".into(), br, false);
     }
@@ -1333,24 +1789,38 @@ pub fn show_with_offers(ui: &mut egui::Ui, data: &AppBar, bar: Rect, content: Re
         if matches!(item.id.as_str(), "logo" | "managed" | "offered")
             && let Some(p) = p
         {
-            edit_item(item.id.clone(), Rect::from_min_max(pos2(r.left() + p.x, r.top()), pos2(r.left() + p.right(), r.bottom())), true);
+            edit_item(
+                item.id.clone(),
+                Rect::from_min_max(pos2(r.left() + p.x, r.top()), pos2(r.left() + p.right(), r.bottom())),
+                true,
+            );
         }
     }
     BarOut {
-        cards: [(geometry.cards[0], crate::app_bar_layout::Zone::Start), (geometry.cards[1], crate::app_bar_layout::Zone::End)].map(
-            |(span, zone)| {
-                span.map(|span| {
-                    let body = spec
-                        .items
-                        .iter()
-                        .zip(&placed.placements)
-                        .filter(|(i, p)| i.zone == zone && !i.locked && p.is_some() && !matches!(i.id.as_str(), "managed" | "offered"))
-                        .map(|(i, _)| if i.id == "report" || i.id.starts_with("pill:") { PILL_HEIGHT } else { ITEM_HEIGHT })
-                        .fold(0.0_f32, f32::max);
-                    rect(span, (body + 2.0 * application::CARD_PADDING).min(r.height()))
-                })
-            },
-        ),
+        cards: [
+            (geometry.cards[0], crate::app_bar_layout::Zone::Start),
+            (geometry.cards[1], crate::app_bar_layout::Zone::End),
+        ]
+        .map(|(span, zone)| {
+            span.map(|span| {
+                let body = spec
+                    .items
+                    .iter()
+                    .zip(&placed.placements)
+                    .filter(|(i, p)| {
+                        i.zone == zone && !i.locked && p.is_some() && !matches!(i.id.as_str(), "managed" | "offered")
+                    })
+                    .map(|(i, _)| {
+                        if i.id == "report" || i.id.starts_with("pill:") {
+                            PILL_HEIGHT
+                        } else {
+                            ITEM_HEIGHT
+                        }
+                    })
+                    .fold(0.0_f32, f32::max);
+                rect(span, (body + 2.0 * application::CARD_PADDING).min(r.height()))
+            })
+        }),
         edit_items,
         quick_slots: geometry.quick_slots.iter().map(|&(i, x)| (i, r.left() + x)).collect(),
         leading,
@@ -1479,7 +1949,11 @@ fn paint_agent_dot(ui: &egui::Ui, c: Pos2, status: TabAgentStatus) {
 /// The dot as a menu row's icon.
 fn agent_icon(status: TabAgentStatus) -> crate::ItemIcon {
     crate::ItemIcon::paint_named("agent_status", move |painter, rect, opacity| {
-        painter.circle_filled(rect.center(), AGENT_DOT_RADIUS, agent_ink(&Tokens::get(), status).gamma_multiply(opacity));
+        painter.circle_filled(
+            rect.center(),
+            AGENT_DOT_RADIUS,
+            agent_ink(&Tokens::get(), status).gamma_multiply(opacity),
+        );
     })
 }
 
@@ -1638,7 +2112,11 @@ pub fn tab_list_open(ctx: &egui::Context, id: egui::Id) -> bool {
 
 /// Whether a drop-down from this tab strip is holding its bar open.
 pub fn tab_popup_open(ctx: &egui::Context, id: egui::Id) -> bool {
-    tab_list_open(ctx, id) || ctx.data(|d| d.get_temp::<PopupState>(id.with("view_popup"))).flatten().is_some()
+    tab_list_open(ctx, id)
+        || ctx
+            .data(|d| d.get_temp::<PopupState>(id.with("view_popup")))
+            .flatten()
+            .is_some()
 }
 
 /// What the user chose on the tab strip this frame.
@@ -1762,7 +2240,11 @@ pub fn selected_layout(views: usize, as_tabs: bool, switcher_always: bool, pill_
 /// shown view never goes under the "N more" button, which takes `more` points).
 pub fn view_window(widths: &[f32], active: usize, room: f32, more: f32) -> (usize, usize) {
     let n = widths.len();
-    let used = |from: usize, to: usize| widths.get(from..to).map_or(0.0, |run| run.iter().sum::<f32>() + VIEW_GAP * run.len() as f32);
+    let used = |from: usize, to: usize| {
+        widths
+            .get(from..to)
+            .map_or(0.0, |run| run.iter().sum::<f32>() + VIEW_GAP * run.len() as f32)
+    };
     if n == 0 || used(0, n) <= room + 0.5 {
         return (0, n);
     }
@@ -1789,7 +2271,12 @@ pub fn is_tear_off(pointer_y: f32, bar_bottom: f32, below: f32) -> bool {
 /// [`drop_slot`]'s numbering): the run of the others' `widths` (`first` is the place of the first),
 /// from `x0`, up to the slot.
 pub fn slot_left(x0: f32, widths: &[f32], first: usize, from: usize, slot: usize) -> f32 {
-    let before = widths.iter().enumerate().filter(|(k, _)| first + k != from).take(slot.saturating_sub(first)).map(|(_, w)| *w);
+    let before = widths
+        .iter()
+        .enumerate()
+        .filter(|(k, _)| first + k != from)
+        .take(slot.saturating_sub(first))
+        .map(|(_, w)| *w);
     x0 + before.sum::<f32>()
 }
 
@@ -1813,7 +2300,11 @@ pub fn tab_layout(n: usize, selected: usize, room: f32) -> (usize, usize, f32) {
 pub fn drop_slot(left: f32, x0: f32, widths: &[f32], first: usize, from: usize) -> usize {
     let mut best = (0, f32::INFINITY);
     let mut at = x0;
-    let others = widths.iter().enumerate().filter(|(k, _)| first + k != from).map(|(_, w)| *w);
+    let others = widths
+        .iter()
+        .enumerate()
+        .filter(|(k, _)| first + k != from)
+        .map(|(_, w)| *w);
     for (k, w) in others.map(Some).chain([None]).enumerate() {
         if (left - at).abs() < best.1 {
             best = (k, (left - at).abs());
@@ -1826,7 +2317,11 @@ pub fn drop_slot(left: f32, x0: f32, widths: &[f32], first: usize, from: usize) 
 /// A tab's hover text: where its design is (`place`), under its full name when the tab `cut` it
 /// short.
 pub fn tab_tip(name: &str, place: &str, cut: bool) -> String {
-    if cut { format!("{name}\n{place}") } else { place.to_string() }
+    if cut {
+        format!("{name}\n{place}")
+    } else {
+        place.to_string()
+    }
 }
 
 /// Native design/view menus own their context click, including repeated layout passes.
@@ -1869,7 +2364,10 @@ fn rename_field(ui: &mut egui::Ui, rect: Rect, rename: &mut TabRename, handles: 
         // The whole name selected, so typing replaces it.
         if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), id) {
             let end = rename.text.chars().count();
-            state.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(end))));
+            state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+                egui::text::CCursor::new(0),
+                egui::text::CCursor::new(end),
+            )));
             state.store(ui.ctx(), id);
         }
         response.request_focus();
@@ -1938,20 +2436,42 @@ struct Geom {
 }
 
 /// `name` on one line at most `width` wide, ending in "…" when it is cut.
-fn elided_name(ui: &egui::Ui, name: &str, font: FontId, ink: egui::Color32, width: f32) -> std::sync::Arc<egui::Galley> {
+fn elided_name(
+    ui: &egui::Ui,
+    name: &str,
+    font: FontId,
+    ink: egui::Color32,
+    width: f32,
+) -> std::sync::Arc<egui::Galley> {
     let mut job = egui::text::LayoutJob::single_section(name.to_owned(), egui::TextFormat::simple(font.clone(), ink));
-    job.wrap = egui::text::TextWrapping { max_width: width, max_rows: 1, break_anywhere: true, overflow_character: Some('\u{2026}') };
+    job.wrap = egui::text::TextWrapping {
+        max_width: width,
+        max_rows: 1,
+        break_anywhere: true,
+        overflow_character: Some('\u{2026}'),
+    };
     let galley = ui.painter().layout_job(job);
     // Too narrow for even "…": nothing, rather than an ellipsis cut short.
-    if galley.size().x > width + 0.5 { ui.painter().layout_no_wrap(String::new(), font, ink) } else { galley }
+    if galley.size().x > width + 0.5 {
+        ui.painter().layout_no_wrap(String::new(), font, ink)
+    } else {
+        galley
+    }
 }
 
 fn text_width(ui: &egui::Ui, text: &str, font: FontId) -> f32 {
-    ui.painter().layout_no_wrap(text.to_string(), font, Tokens::get().app_bar_text).size().x
+    ui.painter()
+        .layout_no_wrap(text.to_string(), font, Tokens::get().app_bar_text)
+        .size()
+        .x
 }
 
 fn view_font(active: bool) -> FontId {
-    if active { crate::type_face::semibold(VIEW_FONT) } else { FontId::proportional(VIEW_FONT) }
+    if active {
+        crate::type_face::semibold(VIEW_FONT)
+    } else {
+        FontId::proportional(VIEW_FONT)
+    }
 }
 
 /// The width of a count badge showing `n`.
@@ -1962,9 +2482,26 @@ fn badge_width(ui: &egui::Ui, n: usize) -> f32 {
 /// The width of a view's sub-tab with a label `label` wide: its icon, label, the dot of a changed
 /// source and, for the shown view, its close button.
 fn view_width(label: f32, view: &ViewTab) -> f32 {
-    let dot = if view.state == ViewState::SourceChanged { 14.0 } else { 0.0 };
-    let mark = if view.to_window.is_some() { WINDOW_MARK_WIDTH } else { 0.0 };
-    9.0 + 15.0 + 6.0 + label + dot + mark + if view.active || view.to_window.is_some() { 6.0 + 20.0 } else { 10.0 }
+    let dot = if view.state == ViewState::SourceChanged {
+        14.0
+    } else {
+        0.0
+    };
+    let mark = if view.to_window.is_some() {
+        WINDOW_MARK_WIDTH
+    } else {
+        0.0
+    };
+    9.0 + 15.0
+        + 6.0
+        + label
+        + dot
+        + mark
+        + if view.active || view.to_window.is_some() {
+            6.0 + 20.0
+        } else {
+            10.0
+        }
 }
 
 const WINDOW_MARK_WIDTH: f32 = 17.0;
@@ -1976,17 +2513,34 @@ const LAYOUT_BUTTON: f32 = 28.0;
 
 /// What a pill takes after its views: the + (and the Layout button), the separator and the close.
 fn pill_after(strip: &TabStrip) -> f32 {
-    let layout = if strip.layout_menu.is_empty() { 0.0 } else { LAYOUT_BUTTON };
+    let layout = if strip.layout_menu.is_empty() {
+        0.0
+    } else {
+        LAYOUT_BUTTON
+    };
     let chevron = if has_chevron(strip) { CHEVRON } else { 0.0 };
-    PILL_AFTER - if strip.pop_out || strip.clear_view_tabs { DESIGN_CLOSE_WIDTH } else { 0.0 } + layout + chevron
+    PILL_AFTER
+        - if strip.pop_out || strip.clear_view_tabs {
+            DESIGN_CLOSE_WIDTH
+        } else {
+            0.0
+        }
+        + layout
+        + chevron
 }
 
 fn clear_layout_data<'a>(strip: &'a TabStrip<'_>) -> Option<&'a crate::view_layout_menu::LayoutMenu> {
-    strip.view_layout.filter(|_| strip.clear_view_tabs && !strip.layout_menu.is_empty())
+    strip
+        .view_layout
+        .filter(|_| strip.clear_view_tabs && !strip.layout_menu.is_empty())
 }
 
 pub(crate) fn layout_name<'a>(strip: &'a TabStrip<'_>) -> &'a str {
-    strip.layout_menu.iter().find(|row| row.id == strip.layout_current).map_or("", |row| solidcraft_ui_text::tr_label(&row.label))
+    strip
+        .layout_menu
+        .iter()
+        .find(|row| row.id == strip.layout_current)
+        .map_or("", |row| solidcraft_ui_text::tr_label(&row.label))
 }
 
 /// What a pill takes before its views: border, padding, the unsaved dot, the name and its separator.
@@ -2001,7 +2555,8 @@ fn more_label(strip: &TabStrip, hidden: usize) -> String {
 /// Whether tab `i` is the shown, selected design with a single view: its plain tab carries a
 /// small + after its name, regardless of the preference for sub-tabs or a view switcher.
 fn small_plus(strip: &TabStrip, i: usize) -> bool {
-    i == strip.selected && strip.shown_selected == Some(i) && strip.tabs.get(i).is_some_and(|tab| tab.views.len() == 1) || folded(strip, i)
+    i == strip.selected && strip.shown_selected == Some(i) && strip.tabs.get(i).is_some_and(|tab| tab.views.len() == 1)
+        || folded(strip, i)
 }
 
 /// What the chevron that folds the sub-tabs takes, after the +.
@@ -2016,7 +2571,10 @@ fn has_chevron(strip: &TabStrip) -> bool {
 /// Whether tab `i` is the shown, selected design whose sub-tabs are folded into it: a plain tab
 /// with a count badge, its +, and a chevron between the + and ×.
 fn folded(strip: &TabStrip, i: usize) -> bool {
-    has_chevron(strip) && i == strip.selected && strip.shown_selected == Some(i) && strip.tabs.get(i).is_some_and(|tab| tab.collapsed)
+    has_chevron(strip)
+        && i == strip.selected
+        && strip.shown_selected == Some(i)
+        && strip.tabs.get(i).is_some_and(|tab| tab.collapsed)
 }
 
 /// The chevron in `rect`: the kit's disclosure, open (pointing down) while the sub-tabs show,
@@ -2026,10 +2584,15 @@ fn collapse_button(ui: &mut egui::Ui, strip: &TabStrip, rect: Rect, collapsed: b
         return;
     }
     let t = Tokens::get();
-    let label = if collapsed { strip.view_text.expand_views } else { strip.view_text.collapse_views };
+    let label = if collapsed {
+        strip.view_text.expand_views
+    } else {
+        strip.view_text.collapse_views
+    };
     let resp = ui.interact(rect, ui.scope_id().with("view_collapse"), Sense::click());
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
-    ui.ctx().accesskit_node_builder(resp.id, |node| node.set_expanded(!collapsed));
+    ui.ctx()
+        .accesskit_node_builder(resp.id, |node| node.set_expanded(!collapsed));
     solidcraft_ui_registry::publish_target(strip.handles.view_collapse, rect);
     let hot = resp.hovered() || resp.has_focus();
     if hot {
@@ -2038,7 +2601,12 @@ fn collapse_button(ui: &mut egui::Ui, strip: &TabStrip, rect: Rect, collapsed: b
     if resp.has_focus() {
         paint_focus(ui.painter(), rect, VIEW_RADIUS);
     }
-    crate::disclosure::disclosure(ui.painter(), rect.center(), !collapsed, t.app_bar_text.gamma_multiply(if hot { 1.0 } else { 0.7 }));
+    crate::disclosure::disclosure(
+        ui.painter(),
+        rect.center(),
+        !collapsed,
+        t.app_bar_text.gamma_multiply(if hot { 1.0 } else { 0.7 }),
+    );
     if resp.backing_on_hover_text(label).clicked() {
         pen.actions.push(TabAction::CollapseViews(!collapsed));
     }
@@ -2049,7 +2617,13 @@ fn line_colour(t: &Tokens) -> egui::Color32 {
 }
 
 fn outline(r: Rect) -> [Pos2; 5] {
-    [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom(), r.left_top()]
+    [
+        r.left_top(),
+        r.right_top(),
+        r.right_bottom(),
+        r.left_bottom(),
+        r.left_top(),
+    ]
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -2062,14 +2636,22 @@ enum CollapseStage {
 }
 
 fn collapse_stage(widths: [f32; 4], available: f32) -> CollapseStage {
-    [CollapseStage::Full, CollapseStage::WindowNumber, CollapseStage::Icons, CollapseStage::Overflow]
-        .into_iter()
-        .find(|stage| widths[*stage as usize] <= available)
-        .unwrap_or(CollapseStage::Overflow)
+    [
+        CollapseStage::Full,
+        CollapseStage::WindowNumber,
+        CollapseStage::Icons,
+        CollapseStage::Overflow,
+    ]
+    .into_iter()
+    .find(|stage| widths[*stage as usize] <= available)
+    .unwrap_or(CollapseStage::Overflow)
 }
 
 fn window_badge(view: &ViewTab<'_>) -> String {
-    view.window_number.map_or_else(|| solidcraft_ui_text::tr_by_id("multi_window.window_mark").to_owned(), |number| number.to_string())
+    view.window_number.map_or_else(
+        || solidcraft_ui_text::tr_by_id("multi_window.window_mark").to_owned(),
+        |number| number.to_string(),
+    )
 }
 
 fn remote_name_hidden(view: &ViewTab<'_>, stage: CollapseStage) -> bool {
@@ -2080,28 +2662,58 @@ fn clear_view_width(ui: &egui::Ui, view: &ViewTab, label: f32, stage: CollapseSt
     if stage >= CollapseStage::Icons && !view.active && view.to_window.is_none() && !editing {
         return 28.0;
     }
-    let badge =
-        if view.to_window.is_some() { 21.0 + text_width(ui, &window_badge(view), crate::type_face::semibold(Tokens::get().font_small)) } else { 0.0 };
+    let badge = if view.to_window.is_some() {
+        21.0 + text_width(
+            ui,
+            &window_badge(view),
+            crate::type_face::semibold(Tokens::get().font_small),
+        )
+    } else {
+        0.0
+    };
     let hide_name = remote_name_hidden(view, stage);
-    let dot = if view.state == ViewState::SourceChanged && !hide_name { 12.0 } else { 0.0 };
+    let dot = if view.state == ViewState::SourceChanged && !hide_name {
+        12.0
+    } else {
+        0.0
+    };
     let label = if hide_name { 0.0 } else { label.min(VIEW_LABEL_MAX) };
-    if view.to_window.is_some() { 23.0 + label + dot + badge } else { (28.0 + label + dot + 20.0).max(72.0) }
+    if view.to_window.is_some() {
+        23.0 + label + dot + badge
+    } else {
+        (28.0 + label + dot + 20.0).max(72.0)
+    }
 }
 
 /// Lays out the selected design's tab for its views, `room` points of the bar being free for it.
-fn measure(ui: &egui::Ui, strip: &TabStrip, tab: &DocTab, name: &str, view_typed: Option<(usize, &str)>, room: f32) -> Geom {
+fn measure(
+    ui: &egui::Ui,
+    strip: &TabStrip,
+    tab: &DocTab,
+    name: &str,
+    view_typed: Option<(usize, &str)>,
+    room: f32,
+) -> Geom {
     let t = Tokens::get();
     let n = tab.views.len();
     let dot = lead_width(tab);
     let shield = if tab.security.is_some() { 18.0 } else { 0.0 };
     let mut name_w = text_width(ui, name, crate::type_face::semibold(t.font_button)) + shield;
-    let (full_name, least_name) = (name_w, least_name_width(ui, name, crate::type_face::semibold(t.font_button)) + shield);
+    let (full_name, least_name) = (
+        name_w,
+        least_name_width(ui, name, crate::type_face::semibold(t.font_button)) + shield,
+    );
     let least;
     let label_w = |k: usize, v: &ViewTab| match view_typed {
         Some((i, text)) if i == k => text_width(ui, text, view_font(true)).max(RENAME_MIN),
         _ => text_width(ui, v.name, view_font(v.active)),
     };
-    let mut view_ws: Vec<f32> = tab.views.iter().enumerate().map(|(k, v)| view_width(label_w(k, v).min(VIEW_LABEL_MAX), v)).collect();
+    let mut view_ws: Vec<f32> = tab
+        .views
+        .iter()
+        .enumerate()
+        .map(|(k, v)| view_width(label_w(k, v).min(VIEW_LABEL_MAX), v))
+        .collect();
     let mut more_w = 8.0 + text_width(ui, &more_label(strip, n), FontId::proportional(VIEW_FONT)) + 3.0 + 13.0 + 6.0;
     let active = tab.views.iter().position(|v| v.active).unwrap_or(0);
     let active_w = view_ws.get(active).copied().unwrap_or(0.0);
@@ -2109,44 +2721,97 @@ fn measure(ui: &egui::Ui, strip: &TabStrip, tab: &DocTab, name: &str, view_typed
     let after = pill_after(strip);
     let pill = before + view_ws.iter().map(|w| w + VIEW_GAP).sum::<f32>() + after + TAB_MARGIN;
     let pill_min = before + active_w + VIEW_GAP + more_w + VIEW_GAP + after + TAB_MARGIN;
-    let kind = if strip.pop_out { SelectedLayout::Pill } else { selected_layout(n, strip.views_as_tabs, strip.switcher_always, pill_min, room) };
-    let kind = if view_typed.is_some() && kind == SelectedLayout::Plain { SelectedLayout::Switcher } else { kind };
+    let kind = if strip.pop_out {
+        SelectedLayout::Pill
+    } else {
+        selected_layout(n, strip.views_as_tabs, strip.switcher_always, pill_min, room)
+    };
+    let kind = if view_typed.is_some() && kind == SelectedLayout::Plain {
+        SelectedLayout::Switcher
+    } else {
+        kind
+    };
     let shown = tab.views.get(active).map_or("", |v| v.name);
-    let switch_w = 8.0 + 15.0 + 6.0 + text_width(ui, shown, view_font(true)).min(VIEW_LABEL_MAX) + 6.0 + badge_width(ui, n) + 6.0 + 13.0 + 4.0;
+    let switch_w = 8.0
+        + 15.0
+        + 6.0
+        + text_width(ui, shown, view_font(true)).min(VIEW_LABEL_MAX)
+        + 6.0
+        + badge_width(ui, n)
+        + 6.0
+        + 13.0
+        + 4.0;
     // The 2 points the tab's painted frame is narrower than its allocation (see below).
     let switcher = 2.0 + 13.0 + dot + name_w + 8.0 + SLASH + 8.0 + switch_w + 8.0 + 22.0 + 4.0;
     let incoming = ui.ctx().data(|data| {
-        let lifted_here = data.get_temp::<ViewDrag>(strip.id.with("view_drag")).is_some_and(|drag| !drag.cancelled);
-        if lifted_here { 0.0 } else { data.get_temp::<(usize, f32)>(strip.id.with("view_drag_slot")).map_or(0.0, |(_, width)| width + VIEW_GAP) }
+        let lifted_here = data
+            .get_temp::<ViewDrag>(strip.id.with("view_drag"))
+            .is_some_and(|drag| !drag.cancelled);
+        if lifted_here {
+            0.0
+        } else {
+            data.get_temp::<(usize, f32)>(strip.id.with("view_drag_slot"))
+                .map_or(0.0, |(_, width)| width + VIEW_GAP)
+        }
     });
     let mut stage = None;
     let (kind, width) = if strip.clear_view_tabs && (strip.views_as_tabs || strip.pop_out) {
-        more_w = 28.0 + text_width(ui, &n.saturating_sub(1).to_string(), crate::type_face::semibold(t.font_caption));
+        more_w = 28.0
+            + text_width(
+                ui,
+                &n.saturating_sub(1).to_string(),
+                crate::type_face::semibold(t.font_caption),
+            );
         let width_at = |k: usize, density: CollapseStage| {
-            tab.views
-                .get(k)
-                .map_or(0.0, |view| clear_view_width(ui, view, label_w(k, view), density, view_typed.is_some_and(|(editing, _)| editing == k)))
+            tab.views.get(k).map_or(0.0, |view| {
+                clear_view_width(
+                    ui,
+                    view,
+                    label_w(k, view),
+                    density,
+                    view_typed.is_some_and(|(editing, _)| editing == k),
+                )
+            })
         };
         let all = |density| (0..n).map(|k| width_at(k, density) + VIEW_GAP).sum::<f32>();
-        let overflow = width_at(active, CollapseStage::Overflow) + VIEW_GAP + if n > 1 { more_w + VIEW_GAP } else { 0.0 };
+        let overflow =
+            width_at(active, CollapseStage::Overflow) + VIEW_GAP + if n > 1 { more_w + VIEW_GAP } else { 0.0 };
         let chip_action = if strip.pop_out { 0.0 } else { 19.0 };
         let fixed = pill_before(dot, 0.0) + chip_action + after + TAB_MARGIN;
         least = fixed + least_name + overflow;
         name_w = name_w.min((room - fixed - overflow).max(0.0));
         let common = fixed + name_w;
-        let stages =
-            [common + all(CollapseStage::Full), common + all(CollapseStage::WindowNumber), common + all(CollapseStage::Icons), common + overflow];
+        let stages = [
+            common + all(CollapseStage::Full),
+            common + all(CollapseStage::WindowNumber),
+            common + all(CollapseStage::Icons),
+            common + overflow,
+        ];
         let chosen = collapse_stage(stages, room);
         stage = Some(chosen);
         view_ws = (0..n).map(|k| width_at(k, chosen)).collect();
-        (SelectedLayout::Pill, (stages[chosen as usize] + incoming).min(room).max(stages[CollapseStage::Overflow as usize].min(room)))
+        (
+            SelectedLayout::Pill,
+            (stages[chosen as usize] + incoming)
+                .min(room)
+                .max(stages[CollapseStage::Overflow as usize].min(room)),
+        )
     } else {
         least = match kind {
             SelectedLayout::Pill => pill_min - full_name + least_name,
-            SelectedLayout::Switcher => 2.0 + 13.0 + dot + 8.0 + SLASH + 8.0 + 8.0 + 22.0 + 4.0 + switch_w.min(72.0) + least_name,
+            SelectedLayout::Switcher => {
+                2.0 + 13.0 + dot + 8.0 + SLASH + 8.0 + 8.0 + 22.0 + 4.0 + switch_w.min(72.0) + least_name
+            }
             SelectedLayout::Plain => MIN_TAB,
         };
-        (kind, if kind == SelectedLayout::Pill { (pill + incoming).min(room) } else { switcher.min(room.max(MIN_TAB)) })
+        (
+            kind,
+            if kind == SelectedLayout::Pill {
+                (pill + incoming).min(room)
+            } else {
+                switcher.min(room.max(MIN_TAB))
+            },
+        )
     };
     let (name_w, switch_w) = if kind == SelectedLayout::Switcher {
         // The tab's painted frame is two points narrower than its allocation. Keep the
@@ -2157,7 +2822,18 @@ fn measure(ui: &egui::Ui, strip: &TabStrip, tab: &DocTab, name: &str, view_typed
     } else {
         (name_w, switch_w)
     };
-    Geom { kind, index: strip.selected, width, dot, name_w, view_ws, more_w, switch_w, stage, least }
+    Geom {
+        kind,
+        index: strip.selected,
+        width,
+        dot,
+        name_w,
+        view_ws,
+        more_w,
+        switch_w,
+        stage,
+        least,
+    }
 }
 
 /// The least room a design's name is given before other tabs make way: its first letter and
@@ -2175,21 +2851,42 @@ pub fn preferred_pill_width(ui: &egui::Ui, strip: &TabStrip) -> f32 {
         return 0.0;
     };
     let name = strip.rename.as_ref().map_or(tab.name, |rename| rename.text.as_str());
-    let view_typed = strip.view_rename.as_ref().map(|(index, rename)| (*index, rename.text.as_str()));
+    let view_typed = strip
+        .view_rename
+        .as_ref()
+        .map(|(index, rename)| (*index, rename.text.as_str()));
     measure(ui, strip, tab, name, view_typed, f32::MAX).width
 }
 
 /// Opens the menu `which` at `at`, or closes it when it is the one open.
 fn toggle(ctx: &egui::Context, popup: &mut PopupState, which: Popup, at: Pos2, opener: Rect) {
-    *popup = if popup.is_some_and(|(open, ..)| open == which) { None } else { Some((which, at, opener, ctx.cumulative_frame_nr())) };
+    *popup = if popup.is_some_and(|(open, ..)| open == which) {
+        None
+    } else {
+        Some((which, at, opener, ctx.cumulative_frame_nr()))
+    };
 }
 
 /// A count badge starting at `at.x`, centred on `at.y`; `strong` on a lit ground. Its rect.
 fn count_badge(ui: &egui::Ui, at: Pos2, n: usize, strong: bool) -> Rect {
     let t = Tokens::get();
     let rect = Rect::from_min_size(pos2(at.x, at.y - 8.0), vec2(badge_width(ui, n), 16.0));
-    ui.painter().rect_filled(rect, 8u8, if strong { t.app_bar_hover_strong } else { t.app_bar_hover });
-    ui.painter().text(rect.center(), Align2::CENTER_CENTER, n.to_string(), crate::type_face::semibold(BADGE_FONT), t.app_bar_text);
+    ui.painter().rect_filled(
+        rect,
+        8u8,
+        if strong {
+            t.app_bar_hover_strong
+        } else {
+            t.app_bar_hover
+        },
+    );
+    ui.painter().text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        n.to_string(),
+        crate::type_face::semibold(BADGE_FONT),
+        t.app_bar_text,
+    );
     rect
 }
 
@@ -2201,24 +2898,67 @@ fn chevron_down(p: &Painter, c: Pos2, size: f32, ink: egui::Color32) {
 fn glyph_lines(icon: &str) -> &'static [&'static [(f32, f32)]] {
     match icon {
         "model" => &[
-            &[(12.0, 3.0), (20.0, 7.0), (20.0, 17.0), (12.0, 21.0), (4.0, 17.0), (4.0, 7.0), (12.0, 3.0)],
+            &[
+                (12.0, 3.0),
+                (20.0, 7.0),
+                (20.0, 17.0),
+                (12.0, 21.0),
+                (4.0, 17.0),
+                (4.0, 7.0),
+                (12.0, 3.0),
+            ],
             &[(4.0, 7.0), (12.0, 11.0), (20.0, 7.0)],
             &[(12.0, 11.0), (12.0, 21.0)],
         ],
         "sheet" => &[
-            &[(6.0, 3.0), (15.0, 3.0), (19.0, 7.0), (19.0, 21.0), (6.0, 21.0), (6.0, 3.0)],
+            &[
+                (6.0, 3.0),
+                (15.0, 3.0),
+                (19.0, 7.0),
+                (19.0, 21.0),
+                (6.0, 21.0),
+                (6.0, 3.0),
+            ],
             &[(15.0, 3.0), (15.0, 7.0), (19.0, 7.0)],
             &[(9.0, 12.0), (16.0, 12.0)],
             &[(9.0, 16.0), (16.0, 16.0)],
         ],
         "render" => &[&[(8.0, 9.0), (8.9, 7.9), (9.9, 7.2), (11.0, 7.0)]],
-        "animation" => &[&[(5.0, 5.0), (19.0, 5.0), (19.0, 19.0), (5.0, 19.0), (5.0, 5.0)], &[(10.0, 9.0), (15.0, 12.0), (10.0, 15.0), (10.0, 9.0)]],
-        "rename" => &[&[(4.0, 20.0), (5.0, 16.0), (16.0, 5.0), (19.0, 8.0), (8.0, 19.0), (4.0, 20.0)]],
+        "animation" => &[
+            &[(5.0, 5.0), (19.0, 5.0), (19.0, 19.0), (5.0, 19.0), (5.0, 5.0)],
+            &[(10.0, 9.0), (15.0, 12.0), (10.0, 15.0), (10.0, 9.0)],
+        ],
+        "rename" => &[&[
+            (4.0, 20.0),
+            (5.0, 16.0),
+            (16.0, 5.0),
+            (19.0, 8.0),
+            (8.0, 19.0),
+            (4.0, 20.0),
+        ]],
         "close" => &[&[(6.0, 6.0), (18.0, 18.0)], &[(18.0, 6.0), (6.0, 18.0)]],
-        "duplicate" => &[&[(8.0, 8.0), (19.0, 8.0), (19.0, 19.0), (8.0, 19.0), (8.0, 8.0)], &[(5.0, 15.0), (5.0, 5.0), (15.0, 5.0)]],
-        "tiles" => &[&[(4.0, 4.0), (20.0, 4.0), (20.0, 20.0), (4.0, 20.0), (4.0, 4.0)], &[(12.0, 4.0), (12.0, 20.0)], &[(4.0, 12.0), (20.0, 12.0)]],
+        "duplicate" => &[
+            &[(8.0, 8.0), (19.0, 8.0), (19.0, 19.0), (8.0, 19.0), (8.0, 8.0)],
+            &[(5.0, 15.0), (5.0, 5.0), (15.0, 5.0)],
+        ],
+        "tiles" => &[
+            &[(4.0, 4.0), (20.0, 4.0), (20.0, 20.0), (4.0, 20.0), (4.0, 4.0)],
+            &[(12.0, 4.0), (12.0, 20.0)],
+            &[(4.0, 12.0), (20.0, 12.0)],
+        ],
         "reopen" => &[
-            &[(3.0, 12.0), (4.2, 16.5), (7.5, 19.8), (12.0, 21.0), (16.5, 19.8), (19.8, 16.5), (21.0, 12.0), (19.8, 7.5), (16.5, 4.2), (12.0, 3.0)],
+            &[
+                (3.0, 12.0),
+                (4.2, 16.5),
+                (7.5, 19.8),
+                (12.0, 21.0),
+                (16.5, 19.8),
+                (19.8, 16.5),
+                (21.0, 12.0),
+                (19.8, 7.5),
+                (16.5, 4.2),
+                (12.0, 3.0),
+            ],
             &[(3.0, 4.0), (3.0, 9.0), (8.0, 9.0)],
         ],
         _ => &[],
@@ -2258,18 +2998,32 @@ pub fn paint_view_chips(painter: &Painter, rect: Rect, labels: &[&str]) -> f32 {
         }
         let chip = Rect::from_center_size(pos2(right - width * 0.5, rect.center().y), vec2(width, 18.0));
         painter.rect_filled(chip, t.radius_sm, t.chip);
-        painter.with_clip_rect(chip).galley(crate::text::centred_in(painter, &galley, chip.center()), galley, t.text);
+        painter
+            .with_clip_rect(chip)
+            .galley(crate::text::centred_in(painter, &galley, chip.center()), galley, t.text);
         right -= width + t.space_6;
     }
     rect.right() - right
 }
 
 /// Tab-strip conditions are materialised as ordinary shared Item data.
-fn tab_menu_items(rows: &[crate::Item], keys: bool, others: bool, off: &str, prefix: &str, local: bool) -> Vec<crate::Item> {
+fn tab_menu_items(
+    rows: &[crate::Item],
+    keys: bool,
+    others: bool,
+    off: &str,
+    prefix: &str,
+    local: bool,
+) -> Vec<crate::Item> {
     rows.iter()
         .filter_map(|row| {
             let flags = row.params.as_ref().and_then(|params| params.get("_tab_menu"));
-            let flag = |name| flags.and_then(|flags| flags.get(name)).and_then(serde_json::Value::as_bool).unwrap_or(false);
+            let flag = |name| {
+                flags
+                    .and_then(|flags| flags.get(name))
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false)
+            };
             if flag("needs_local_view") && !local {
                 return None;
             }
@@ -2277,7 +3031,8 @@ fn tab_menu_items(rows: &[crate::Item], keys: bool, others: bool, off: &str, pre
             if !keys {
                 item.shortcut.clear();
             }
-            item.enabled &= (!flag("needs_others") || others) && (!flag("needs_remote_view") || !local) && item.id != off;
+            item.enabled &=
+                (!flag("needs_others") || others) && (!flag("needs_remote_view") || !local) && item.id != off;
             item.aliases.push(format!("{prefix}{}", item.id));
             item.children = tab_menu_items(&item.children, keys, others, off, prefix, local);
             Some(item)
@@ -2290,9 +3045,19 @@ fn view_menu_items(strip: &TabStrip, views: &[ViewTab], index: usize) -> Vec<cra
         return Vec::new();
     };
     let local = view.to_window.is_none();
-    let off = if local && views.iter().skip(index + 1).any(|view| view.to_window.is_none()) { "" } else { strip.view_right_row };
-    let mut items =
-        tab_menu_items(strip.view_menu, true, views.iter().filter(|view| view.to_window.is_none()).count() > 1, off, strip.handles.menu_row, local);
+    let off = if local && views.iter().skip(index + 1).any(|view| view.to_window.is_none()) {
+        ""
+    } else {
+        strip.view_right_row
+    };
+    let mut items = tab_menu_items(
+        strip.view_menu,
+        true,
+        views.iter().filter(|view| view.to_window.is_none()).count() > 1,
+        off,
+        strip.handles.menu_row,
+        local,
+    );
     if let Some(compass) = view.compass {
         for item in &mut items {
             if item.id == "view.compass" {
@@ -2326,7 +3091,11 @@ fn view_items(strip: &TabStrip, views: &[ViewTab], prefix: &str, modern: bool) -
             item.context = view_menu_items(strip, views, index);
             fn tag_view(items: &mut [crate::Item], index: usize) {
                 for action in items {
-                    let mut params = action.params.clone().filter(serde_json::Value::is_object).unwrap_or_else(|| serde_json::json!({}));
+                    let mut params = action
+                        .params
+                        .clone()
+                        .filter(serde_json::Value::is_object)
+                        .unwrap_or_else(|| serde_json::json!({}));
                     params["_view_index"] = serde_json::json!(index);
                     action.params = Some(params);
                     tag_view(&mut action.children, index);
@@ -2352,7 +3121,12 @@ fn plus_button(ui: &mut egui::Ui, strip: &TabStrip, rect: Rect, icon: f32, pen: 
     if hot {
         ui.painter().rect_filled(rect, VIEW_RADIUS, t.app_bar_hover_button);
     }
-    crate::icons::paint_app_bar(ui.painter(), Rect::from_center_size(rect.center(), vec2(icon, icon)), "plus", if hot { 1.0 } else { 0.7 });
+    crate::icons::paint_app_bar(
+        ui.painter(),
+        Rect::from_center_size(rect.center(), vec2(icon, icon)),
+        "plus",
+        if hot { 1.0 } else { 0.7 },
+    );
     let resp = resp.backing_on_hover_text(strip.view_text.new_view);
     let at = pos2(rect.left(), pen.below);
     if resp.secondary_clicked() {
@@ -2368,7 +3142,15 @@ fn plus_button(ui: &mut egui::Ui, strip: &TabStrip, rect: Rect, icon: f32, pen: 
 }
 
 /// The close button of the selected design's expanded tab, in `rect` with a glyph `icon` points wide.
-fn close_design_button(ui: &mut egui::Ui, strip: &TabStrip, tab: &DocTab, g: &Geom, rect: Rect, icon: f32, pen: &mut Pen) {
+fn close_design_button(
+    ui: &mut egui::Ui,
+    strip: &TabStrip,
+    tab: &DocTab,
+    g: &Geom,
+    rect: Rect,
+    icon: f32,
+    pen: &mut Pen,
+) {
     let t = Tokens::get();
     let name = format!("{} {}", strip.view_text.close_design, tab.name);
     let resp = ui.interact(rect, ui.scope_id().with("view_close_design"), Sense::click());
@@ -2378,7 +3160,12 @@ fn close_design_button(ui: &mut egui::Ui, strip: &TabStrip, tab: &DocTab, g: &Ge
     if hot {
         ui.painter().rect_filled(rect, 4u8, t.app_bar_hover_strong);
     }
-    crate::icons::paint_app_bar(ui.painter(), Rect::from_center_size(rect.center(), vec2(icon, icon)), "close", if hot { 1.0 } else { 0.7 });
+    crate::icons::paint_app_bar(
+        ui.painter(),
+        Rect::from_center_size(rect.center(), vec2(icon, icon)),
+        "close",
+        if hot { 1.0 } else { 0.7 },
+    );
     pen.close_design |= resp.backing_on_hover_text(name).clicked();
 }
 
@@ -2394,9 +3181,17 @@ fn more_button(ui: &mut egui::Ui, strip: &TabStrip, rect: Rect, hidden: usize, p
         ui.painter().rect_filled(rect, VIEW_RADIUS, t.app_bar_hover);
     }
     let ink = t.app_bar_text.gamma_multiply(0.85);
-    let shown = if strip.clear_view_tabs { hidden.to_string() } else { label };
+    let shown = if strip.clear_view_tabs {
+        hidden.to_string()
+    } else {
+        label
+    };
     let galley = ui.painter().layout_no_wrap(shown, FontId::proportional(VIEW_FONT), ink);
-    ui.painter().galley(pos2(rect.left() + 8.0, rect.center().y - galley.size().y / 2.0), galley, ink);
+    ui.painter().galley(
+        pos2(rect.left() + 8.0, rect.center().y - galley.size().y / 2.0),
+        galley,
+        ink,
+    );
     let indicator = pos2(rect.right() - 12.5, rect.center().y);
     if strip.clear_view_tabs {
         crate::disclosure::dropdown_indicator(ui.painter(), Rect::from_center_size(indicator, vec2(12.0, 12.0)), ink);
@@ -2404,7 +3199,13 @@ fn more_button(ui: &mut egui::Ui, strip: &TabStrip, rect: Rect, hidden: usize, p
         chevron_down(ui.painter(), indicator, 13.0, ink);
     }
     if resp.clicked() {
-        toggle(ui.ctx(), &mut pen.popup, Popup::More, pos2(rect.left(), pen.below), rect);
+        toggle(
+            ui.ctx(),
+            &mut pen.popup,
+            Popup::More,
+            pos2(rect.left(), pen.below),
+            rect,
+        );
     }
 }
 
@@ -2424,16 +3225,31 @@ fn start_view_drag(ui: &egui::Ui, response: &egui::Response, tab: Rect, from: us
             return (None, None);
         };
         if input.any_touches() {
-            let elapsed = input.pointer.press_start_time().map_or(0.0, |started| input.time - started);
-            return if elapsed >= TOUCH_HOLD { (Some(origin), None) } else { (None, Some(TOUCH_HOLD - elapsed)) };
+            let elapsed = input
+                .pointer
+                .press_start_time()
+                .map_or(0.0, |started| input.time - started);
+            return if elapsed >= TOUCH_HOLD {
+                (Some(origin), None)
+            } else {
+                (None, Some(TOUCH_HOLD - elapsed))
+            };
         }
-        let moved = input.pointer.interact_pos().is_some_and(|point| origin.distance_sq(point) >= MOUSE_TRAVEL * MOUSE_TRAVEL);
+        let moved = input
+            .pointer
+            .interact_pos()
+            .is_some_and(|point| origin.distance_sq(point) >= MOUSE_TRAVEL * MOUSE_TRAVEL);
         (moved.then_some(origin), None)
     });
     if let Some(delay) = dwell.and_then(|dwell| std::time::Duration::try_from_secs_f64(dwell).ok()) {
         ui.ctx().request_repaint_after(delay);
     }
-    origin.map(|point| ViewDrag { from, grab: point.x - tab.left(), origin: tab, cancelled: false })
+    origin.map(|point| ViewDrag {
+        from,
+        grab: point.x - tab.left(),
+        origin: tab,
+        cancelled: false,
+    })
 }
 
 /// One view's sub-tab in `vr`: icon, label, the shown view's underline and close button; a click
@@ -2447,11 +3263,24 @@ fn draw_view(ui: &mut egui::Ui, strip: &TabStrip, k: usize, view: &ViewTab, vr: 
     let close = view.active || detached;
     let hovered = ui.rect_contains_pointer(vr);
     if hovered {
-        ui.ctx().data_mut(|data| data.insert_temp(strip.id.with("view_hover"), k));
+        ui.ctx()
+            .data_mut(|data| data.insert_temp(strip.id.with("view_hover"), k));
     }
-    let linked = !detached && ui.ctx().data(|data| data.get_temp::<usize>(strip.id.with("linked_view_hover"))) == Some(k);
-    let opacity = if detached && !hovered { DETACHED_VIEW_OPACITY } else { 1.0 };
-    let main = if close { Rect::from_min_max(vr.min, pos2(vr.right() - 20.0, vr.bottom())) } else { vr };
+    let linked = !detached
+        && ui
+            .ctx()
+            .data(|data| data.get_temp::<usize>(strip.id.with("linked_view_hover")))
+            == Some(k);
+    let opacity = if detached && !hovered {
+        DETACHED_VIEW_OPACITY
+    } else {
+        1.0
+    };
+    let main = if close {
+        Rect::from_min_max(vr.min, pos2(vr.right() - 20.0, vr.bottom()))
+    } else {
+        vr
+    };
     let resp = ui.interact(main, ui.scope_id().with(("doc_view", k)), Sense::click_and_drag());
     if !detached && pen.rename.as_ref().is_none_or(|(i, _)| *i != k) && resp.hovered() {
         ui.ctx().set_cursor_icon(drag_cursor(resp.is_pointer_button_down_on()));
@@ -2459,11 +3288,20 @@ fn draw_view(ui: &mut egui::Ui, strip: &TabStrip, k: usize, view: &ViewTab, vr: 
     solidcraft_ui_registry::publish_target(&format!("{}{k}", h.view), vr);
     resp.widget_info(|| {
         let name = if detached {
-            format!("{} — {}", view.name, solidcraft_ui_text::tr_by_id("multi_window.window_mark")).into()
+            format!(
+                "{} — {}",
+                view.name,
+                solidcraft_ui_text::tr_by_id("multi_window.window_mark")
+            )
+            .into()
         } else {
             std::borrow::Cow::Borrowed(view.name)
         };
-        let name = if view.sketch_mode { solidcraft_ui_text::format("sketch_mode.announcement", &[("view", &name)]).into() } else { name };
+        let name = if view.sketch_mode {
+            solidcraft_ui_text::format("sketch_mode.announcement", &[("view", &name)]).into()
+        } else {
+            name
+        };
         egui::WidgetInfo::selected(egui::Role::Tab, true, view.active, name)
     });
     if !detached && pen.drag.is_none() && !pen.rename.as_ref().is_some_and(|(index, _)| *index == k) {
@@ -2472,7 +3310,13 @@ fn draw_view(ui: &mut egui::Ui, strip: &TabStrip, k: usize, view: &ViewTab, vr: 
     let dragged = pen.drag.is_some_and(|drag| drag.from == k);
     if dragged && pen.drag.is_some_and(|drag| !drag.cancelled) {
         let dash = Stroke::new(1.0, t.accent);
-        painter.extend(crate::dashed_line(&outline(vr.shrink(0.5)), vr.expand(2.0), dash, 3.0, 2.0));
+        painter.extend(crate::dashed_line(
+            &outline(vr.shrink(0.5)),
+            vr.expand(2.0),
+            dash,
+            3.0,
+            2.0,
+        ));
         return;
     }
     let resp = resp.backing_on_hover_text(view.tip);
@@ -2483,7 +3327,12 @@ fn draw_view(ui: &mut egui::Ui, strip: &TabStrip, k: usize, view: &ViewTab, vr: 
         painter.rect_filled(vr, VIEW_RADIUS, t.app_bar_hover);
     }
     if deleted {
-        painter.rect_stroke(vr.shrink(0.5), VIEW_RADIUS, Stroke::new(1.0, t.app_bar_separator.gamma_multiply(0.7)), egui::StrokeKind::Inside);
+        painter.rect_stroke(
+            vr.shrink(0.5),
+            VIEW_RADIUS,
+            Stroke::new(1.0, t.app_bar_separator.gamma_multiply(0.7)),
+            egui::StrokeKind::Inside,
+        );
     }
     if resp.has_focus() {
         painter.rect_stroke(vr, VIEW_RADIUS, Stroke::new(2.0, t.accent), egui::StrokeKind::Inside);
@@ -2505,9 +3354,17 @@ fn draw_view(ui: &mut egui::Ui, strip: &TabStrip, k: usize, view: &ViewTab, vr: 
     );
     // A view being renamed shows its name field in place of the label, and nothing else of it acts.
     if let Some(rename) = pen.rename.as_mut().filter(|(i, _)| *i == k).map(|(_, r)| r) {
-        let field = Rect::from_min_max(pos2(vr.left() + 26.0, vr.top() + 2.0), pos2(vr.right() - if close { 26.0 } else { 4.0 }, vr.bottom() - 2.0));
-        let done = rename_field(ui, field, rename, &h)
-            .map(|a| if a == TabAction::RenameDone { TabAction::ViewRenameDone { view: k } } else { TabAction::ViewRenameCancelled });
+        let field = Rect::from_min_max(
+            pos2(vr.left() + 26.0, vr.top() + 2.0),
+            pos2(vr.right() - if close { 26.0 } else { 4.0 }, vr.bottom() - 2.0),
+        );
+        let done = rename_field(ui, field, rename, &h).map(|a| {
+            if a == TabAction::RenameDone {
+                TabAction::ViewRenameDone { view: k }
+            } else {
+                TabAction::ViewRenameCancelled
+            }
+        });
         pen.actions.extend(done);
         return;
     }
@@ -2515,21 +3372,41 @@ fn draw_view(ui: &mut egui::Ui, strip: &TabStrip, k: usize, view: &ViewTab, vr: 
     let label_x = vr.left() + 30.0;
     let label_w = galley.size().x.min(VIEW_LABEL_MAX);
     let label_y = vr.center().y - galley.size().y / 2.0;
-    painter.with_clip_rect(Rect::from_min_size(pos2(label_x, vr.top()), vec2(label_w, VIEW_HEIGHT))).galley(pos2(label_x, label_y), galley, ink);
+    painter
+        .with_clip_rect(Rect::from_min_size(pos2(label_x, vr.top()), vec2(label_w, VIEW_HEIGHT)))
+        .galley(pos2(label_x, label_y), galley, ink);
     if deleted {
-        painter.hline(egui::Rangef::new(label_x, label_x + label_w), vr.center().y, Stroke::new(1.0, ink));
+        painter.hline(
+            egui::Rangef::new(label_x, label_x + label_w),
+            vr.center().y,
+            Stroke::new(1.0, ink),
+        );
     }
     if view.state == ViewState::SourceChanged {
-        painter.circle_stroke(pos2(label_x + label_w + 10.0, vr.center().y), 3.25, Stroke::new(1.5, t.warning.gamma_multiply(opacity)));
+        painter.circle_stroke(
+            pos2(label_x + label_w + 10.0, vr.center().y),
+            3.25,
+            Stroke::new(1.5, t.warning.gamma_multiply(opacity)),
+        );
     }
     if detached {
-        let dot_width = if view.state == ViewState::SourceChanged { 14.0 } else { 0.0 };
-        let rect = Rect::from_center_size(pos2(label_x + label_w + dot_width + 10.0, vr.center().y), vec2(13.0, 13.0));
+        let dot_width = if view.state == ViewState::SourceChanged {
+            14.0
+        } else {
+            0.0
+        };
+        let rect = Rect::from_center_size(
+            pos2(label_x + label_w + dot_width + 10.0, vr.center().y),
+            vec2(13.0, 13.0),
+        );
         paint_view_glyph(&painter, rect, crate::icons::window_icon(false), ink);
         solidcraft_ui_registry::publish_target(&format!("{}{k}:window", h.view), rect);
     }
     if view.active || view.sketch_mode {
-        let underline = Rect::from_min_max(pos2(vr.left() + 7.0, vr.bottom() - 2.0), pos2(vr.right() - 7.0, vr.bottom()));
+        let underline = Rect::from_min_max(
+            pos2(vr.left() + 7.0, vr.bottom() - 2.0),
+            pos2(vr.right() - 7.0, vr.bottom()),
+        );
         painter.rect_filled(underline, 2u8, view.underline);
     }
     if close {
@@ -2542,7 +3419,12 @@ fn draw_view(ui: &mut egui::Ui, strip: &TabStrip, k: usize, view: &ViewTab, vr: 
         if hot {
             painter.rect_filled(xr, 4u8, t.app_bar_hover_button);
         }
-        crate::icons::paint_app_bar(&painter, Rect::from_center_size(xr.center(), vec2(11.0, 11.0)), "close", if hot { 1.0 } else { 0.7 * opacity });
+        crate::icons::paint_app_bar(
+            &painter,
+            Rect::from_center_size(xr.center(), vec2(11.0, 11.0)),
+            "close",
+            if hot { 1.0 } else { 0.7 * opacity },
+        );
         if xresp.backing_on_hover_text(name).clicked() {
             pen.actions.push(TabAction::CloseView(k));
             return;
@@ -2551,18 +3433,30 @@ fn draw_view(ui: &mut egui::Ui, strip: &TabStrip, k: usize, view: &ViewTab, vr: 
     if !detached
         && !dragged
         && resp.has_focus()
-        && ui.input_mut(|i| i.modifiers == egui::Modifiers::NONE && i.consume_key(egui::Modifiers::NONE, egui::Key::Space))
+        && ui.input_mut(|i| {
+            i.modifiers == egui::Modifiers::NONE && i.consume_key(egui::Modifiers::NONE, egui::Key::Space)
+        })
     {
         pen.actions.push(TabAction::LiftView { view: k, origin: vr });
     } else if resp.middle_clicked() {
         pen.actions.push(TabAction::CloseView(k));
-    } else if resp.secondary_clicked() || (resp.has_focus() && ui.input_mut(|input| input.consume_key(egui::Modifiers::SHIFT, egui::Key::F10))) {
+    } else if resp.secondary_clicked()
+        || (resp.has_focus() && ui.input_mut(|input| input.consume_key(egui::Modifiers::SHIFT, egui::Key::F10)))
+    {
         claim_tab_context_click(ui.ctx());
-        pen.popup = Some((Popup::View(k), pos2(vr.left(), pen.below), vr, ui.ctx().cumulative_frame_nr()));
+        pen.popup = Some((
+            Popup::View(k),
+            pos2(vr.left(), pen.below),
+            vr,
+            ui.ctx().cumulative_frame_nr(),
+        ));
     } else if resp.double_clicked() && !dragged && strip.double_click_renames {
         // The first click of the two showed the view; the second names it, as on a design's tab,
         // through the view menu's Rename row, as F2 and the clear sub-tabs do.
-        pen.actions.push(TabAction::ViewMenu { view: k, id: strip.view_rename_row.into() });
+        pen.actions.push(TabAction::ViewMenu {
+            view: k,
+            id: strip.view_rename_row.into(),
+        });
     } else if resp.clicked() && !dragged {
         resp.request_focus();
         pen.actions.push(TabAction::SelectView(k));
@@ -2596,7 +3490,9 @@ fn view_status<'a>(view: &ViewTab<'a>) -> &'a str {
         ViewLook::Ground => solidcraft_ui_text::tr_by_id("view_tab.showing"),
         ViewLook::Card => solidcraft_ui_text::tr_by_id("view_tab.on_screen"),
         ViewLook::Hidden => solidcraft_ui_text::tr_by_id("view_tab.hidden"),
-        ViewLook::Elsewhere => view.window_name.unwrap_or(solidcraft_ui_text::tr_by_id("multi_window.window_mark")),
+        ViewLook::Elsewhere => view
+            .window_name
+            .unwrap_or(solidcraft_ui_text::tr_by_id("multi_window.window_mark")),
     }
 }
 
@@ -2624,22 +3520,41 @@ fn rounded_view_outline(rect: Rect) -> Vec<Pos2> {
 fn paint_clear_view(painter: &Painter, rect: Rect, look: ViewLook, hovered: bool, focused: bool) {
     let t = Tokens::get();
     if look == ViewLook::Ground || hovered {
-        let fill = if look == ViewLook::Ground { t.app_bar_hover_strong } else { t.app_bar_hover };
+        let fill = if look == ViewLook::Ground {
+            t.app_bar_hover_strong
+        } else {
+            t.app_bar_hover
+        };
         painter.rect_filled(rect, CLEAR_VIEW_RADIUS, fill);
     }
-    let intensity = if look == ViewLook::Elsewhere && !hovered && !focused { 0.25 } else { 0.45 };
+    let intensity = if look == ViewLook::Elsewhere && !hovered && !focused {
+        0.25
+    } else {
+        0.45
+    };
     let stroke = Stroke::new(1.0, t.app_bar_text.gamma_multiply(intensity));
     match look {
         ViewLook::Card => {
             painter.rect_stroke(rect, CLEAR_VIEW_RADIUS, stroke, egui::StrokeKind::Inside);
         }
         ViewLook::Elsewhere => {
-            painter.extend(crate::dashed_line(&rounded_view_outline(rect.shrink(0.5)), rect, stroke, 3.0, 2.0));
+            painter.extend(crate::dashed_line(
+                &rounded_view_outline(rect.shrink(0.5)),
+                rect,
+                stroke,
+                3.0,
+                2.0,
+            ));
         }
         _ => {}
     }
     if focused {
-        painter.rect_stroke(rect, CLEAR_VIEW_RADIUS, Stroke::new(2.0, t.accent), egui::StrokeKind::Inside);
+        painter.rect_stroke(
+            rect,
+            CLEAR_VIEW_RADIUS,
+            Stroke::new(2.0, t.accent),
+            egui::StrokeKind::Inside,
+        );
     }
 }
 
@@ -2683,21 +3598,33 @@ fn draw_clear_view(
     let focused = ui.memory(|memory| memory.has_focus(view_id) || memory.has_focus(button_id));
     let show_action = look == ViewLook::Ground || focused || inside;
     if inside {
-        ui.ctx().data_mut(|data| data.insert_temp(strip.id.with("view_hover"), k));
+        ui.ctx()
+            .data_mut(|data| data.insert_temp(strip.id.with("view_hover"), k));
     }
     let action = if compact {
         Rect::from_center_size(pos2(rect.right() - 6.0, rect.top() + 6.0), vec2(12.0, 12.0))
     } else {
         Rect::from_center_size(pos2(rect.right() - 12.0, rect.center().y), vec2(16.0, 16.0))
     };
-    let main = if show_action && !compact { Rect::from_min_max(rect.min, pos2(action.left(), rect.bottom())) } else { rect };
+    let main = if show_action && !compact {
+        Rect::from_min_max(rect.min, pos2(action.left(), rect.bottom()))
+    } else {
+        rect
+    };
     let response = ui.interact(main, view_id, Sense::click_and_drag());
     let title = if remote {
-        solidcraft_ui_text::format("view_tab.elsewhere", &[("view", view.name), ("window", view_status(view))])
+        solidcraft_ui_text::format(
+            "view_tab.elsewhere",
+            &[("view", view.name), ("window", view_status(view))],
+        )
     } else {
         format!("{}, {}", view.name, view_status(view))
     };
-    let title = if view.sketch_mode { solidcraft_ui_text::format("sketch_mode.announcement", &[("view", &title)]) } else { title };
+    let title = if view.sketch_mode {
+        solidcraft_ui_text::format("sketch_mode.announcement", &[("view", &title)])
+    } else {
+        title
+    };
     response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, view.active, title.as_str()));
     solidcraft_ui_registry::publish_target(&format!("{}{k}", strip.handles.view), rect);
     if let Some(window) = view.to_window {
@@ -2709,18 +3636,42 @@ fn draw_clear_view(
     if !remote && !editing && pen.drag.is_none() {
         pen.drag = start_view_drag(ui, &response, rect, k);
     }
-    let unanchored = ui.ctx().data(|data| data.get_temp::<usize>(strip.id.with("unanchored_view"))) == Some(k);
+    let unanchored = ui
+        .ctx()
+        .data(|data| data.get_temp::<usize>(strip.id.with("unanchored_view")))
+        == Some(k);
     if unanchored || pen.drag.is_some_and(|drag| drag.from == k && !drag.cancelled) {
         let dash = Stroke::new(1.0, t.accent);
-        ui.painter().extend(crate::dashed_line(&rounded_view_outline(rect.shrink(0.5)), rect, dash, 3.0, 2.0));
+        ui.painter().extend(crate::dashed_line(
+            &rounded_view_outline(rect.shrink(0.5)),
+            rect,
+            dash,
+            3.0,
+            2.0,
+        ));
         return;
     }
     let response = response.backing_on_hover_text(if remote { view.tip.to_owned() } else { title });
     let painter = ui.painter().clone();
-    let linked = !remote && ui.ctx().data(|data| data.get_temp::<usize>(strip.id.with("linked_view_hover"))) == Some(k);
-    paint_clear_view(&painter, rect, look, inside || response.hovered() || linked, response.has_focus());
+    let linked = !remote
+        && ui
+            .ctx()
+            .data(|data| data.get_temp::<usize>(strip.id.with("linked_view_hover")))
+            == Some(k);
+    paint_clear_view(
+        &painter,
+        rect,
+        look,
+        inside || response.hovered() || linked,
+        response.has_focus(),
+    );
     if linked {
-        painter.rect_stroke(rect, CLEAR_VIEW_RADIUS, Stroke::new(1.0, t.accent), egui::StrokeKind::Inside);
+        painter.rect_stroke(
+            rect,
+            CLEAR_VIEW_RADIUS,
+            Stroke::new(1.0, t.accent),
+            egui::StrokeKind::Inside,
+        );
     }
     let opacity = if remote && !inside && !focused { 0.58 } else { 1.0 };
     let ink = t.app_bar_text.gamma_multiply(opacity);
@@ -2737,25 +3688,48 @@ fn draw_clear_view(
         view.icon,
         view.accent.gamma_multiply(opacity),
     );
-    if let Some(rename) = pen.rename.as_mut().filter(|(index, _)| *index == k).map(|(_, rename)| rename) {
-        let field = Rect::from_min_max(pos2(rect.left() + 28.0, rect.top() + 2.0), pos2(action.left(), rect.bottom() - 2.0));
-        pen.actions.extend(
-            rename_field(ui, field, rename, &strip.handles)
-                .map(|action| if action == TabAction::RenameDone { TabAction::ViewRenameDone { view: k } } else { TabAction::ViewRenameCancelled }),
+    if let Some(rename) = pen
+        .rename
+        .as_mut()
+        .filter(|(index, _)| *index == k)
+        .map(|(_, rename)| rename)
+    {
+        let field = Rect::from_min_max(
+            pos2(rect.left() + 28.0, rect.top() + 2.0),
+            pos2(action.left(), rect.bottom() - 2.0),
         );
+        pen.actions
+            .extend(rename_field(ui, field, rename, &strip.handles).map(|action| {
+                if action == TabAction::RenameDone {
+                    TabAction::ViewRenameDone { view: k }
+                } else {
+                    TabAction::ViewRenameCancelled
+                }
+            }));
         return;
     }
     if !compact {
         let label = painter.layout_no_wrap(view.name.to_owned(), view_font(view.active), ink);
-        let at = pos2(rect.left() + if remote { 21.0 } else { 28.0 }, rect.center().y - label.size().y * 0.5);
+        let at = pos2(
+            rect.left() + if remote { 21.0 } else { 28.0 },
+            rect.center().y - label.size().y * 0.5,
+        );
         let hide_name = remote_name_hidden(view, stage);
-        let label_width = if hide_name { 0.0 } else { label.size().x.min(VIEW_LABEL_MAX) };
+        let label_width = if hide_name {
+            0.0
+        } else {
+            label.size().x.min(VIEW_LABEL_MAX)
+        };
         let label_rect = Rect::from_min_size(pos2(at.x, rect.top()), vec2(label_width, rect.height())).intersect(rect);
         if !hide_name {
             painter.with_clip_rect(label_rect).galley(at, label, ink);
         }
         if !hide_name && view.state == ViewState::Deleted {
-            painter.hline(egui::Rangef::new(at.x, label_rect.right()), rect.center().y, Stroke::new(1.0, t.text_dim));
+            painter.hline(
+                egui::Rangef::new(at.x, label_rect.right()),
+                rect.center().y,
+                Stroke::new(1.0, t.text_dim),
+            );
         }
         let mut after = at.x + label_width + 4.0;
         if !hide_name && view.state == ViewState::SourceChanged {
@@ -2768,11 +3742,20 @@ fn draw_clear_view(
             let badge_ink = t.app_bar_text.gamma_multiply(opacity);
             paint_view_glyph(&painter, mark, crate::icons::window_icon(false), badge_ink);
             solidcraft_ui_registry::publish_target(&format!("{}{k}:window", strip.handles.view), mark);
-            painter.text(pos2(mark.right() + 4.0, rect.center().y), Align2::LEFT_CENTER, badge, crate::type_face::semibold(t.font_small), badge_ink);
+            painter.text(
+                pos2(mark.right() + 4.0, rect.center().y),
+                Align2::LEFT_CENTER,
+                badge,
+                crate::type_face::semibold(t.font_small),
+                badge_ink,
+            );
         }
     }
     if look == ViewLook::Ground || view.sketch_mode {
-        let underline = Rect::from_min_max(pos2(rect.left() + 8.0, rect.bottom() - 2.0), pos2(rect.right() - 8.0, rect.bottom()));
+        let underline = Rect::from_min_max(
+            pos2(rect.left() + 8.0, rect.bottom() - 2.0),
+            pos2(rect.right() - 8.0, rect.bottom()),
+        );
         painter.rect_filled(underline, 1, view.underline);
     }
     if show_action {
@@ -2783,7 +3766,11 @@ fn draw_clear_view(
             format!("{} {}", strip.view_text.close_view, view.name)
         };
         action_response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label.as_str()));
-        let action_handle = if remote { format!("{}{k}:return", strip.handles.view) } else { format!("{}{k}", strip.handles.view_close) };
+        let action_handle = if remote {
+            format!("{}{k}:return", strip.handles.view)
+        } else {
+            format!("{}{k}", strip.handles.view_close)
+        };
         solidcraft_ui_registry::publish_target(&action_handle, action);
         if action_response.hovered() || action_response.has_focus() {
             painter.rect_filled(action, 4, t.app_bar_hover_button);
@@ -2791,7 +3778,11 @@ fn draw_clear_view(
         let glyph = Rect::from_center_size(action.center(), vec2(11.0, 11.0));
         crate::icons::paint_app_bar(&painter, glyph, if remote { "undo" } else { "close" }, 1.0);
         if action_response.backing_on_hover_text(label).clicked() {
-            pen.actions.push(if remote { TabAction::ReturnView(k) } else { TabAction::CloseView(k) });
+            pen.actions.push(if remote {
+                TabAction::ReturnView(k)
+            } else {
+                TabAction::CloseView(k)
+            });
             return;
         }
     }
@@ -2801,7 +3792,10 @@ fn draw_clear_view(
     let key = |key| response.has_focus() && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, key));
     // A double-click renames with `double_click_renames`; F2 always does.
     if !remote && ((response.double_clicked() && strip.double_click_renames) || key(egui::Key::F2)) {
-        pen.actions.push(TabAction::ViewMenu { view: k, id: strip.view_rename_row.into() });
+        pen.actions.push(TabAction::ViewMenu {
+            view: k,
+            id: strip.view_rename_row.into(),
+        });
     } else if !remote && key(egui::Key::Space) {
         pen.actions.push(TabAction::LiftView { view: k, origin: rect });
     } else if !remote && (response.middle_clicked() || key(egui::Key::Delete)) {
@@ -2810,7 +3804,12 @@ fn draw_clear_view(
         || (response.has_focus() && ui.input_mut(|input| input.consume_key(egui::Modifiers::SHIFT, egui::Key::F10)))
     {
         claim_tab_context_click(ui.ctx());
-        pen.popup = Some((Popup::View(k), pos2(rect.left(), pen.below), rect, ui.ctx().cumulative_frame_nr()));
+        pen.popup = Some((
+            Popup::View(k),
+            pos2(rect.left(), pen.below),
+            rect,
+            ui.ctx().cumulative_frame_nr(),
+        ));
     } else if response.clicked() || key(egui::Key::Enter) {
         response.request_focus();
         if look != ViewLook::Ground {
@@ -2831,11 +3830,26 @@ fn draw_pill(ui: &mut egui::Ui, strip: &TabStrip, tab: &DocTab, pr: Rect, g: &Ge
     let t = Tokens::get();
     let painter = ui.painter().clone();
     let modern = g.stage.is_some();
-    let line = Stroke::new(1.0, if modern { t.app_bar_hover_subtle } else { line_colour(&t) });
+    let line = Stroke::new(
+        1.0,
+        if modern {
+            t.app_bar_hover_subtle
+        } else {
+            line_colour(&t)
+        },
+    );
     let height = VIEW_HEIGHT;
     let cy = pr.center().y;
     let backing = group_backing(pr);
-    painter.rect_filled(backing, PILL_RADIUS, if modern { t.app_bar_hover_subtle } else { t.app_bar_tab_active });
+    painter.rect_filled(
+        backing,
+        PILL_RADIUS,
+        if modern {
+            t.app_bar_hover_subtle
+        } else {
+            t.app_bar_tab_active
+        },
+    );
     if !modern {
         painter.rect_stroke(backing, PILL_RADIUS, line, egui::StrokeKind::Inside);
     }
@@ -2849,11 +3863,17 @@ fn draw_pill(ui: &mut egui::Ui, strip: &TabStrip, tab: &DocTab, pr: Rect, g: &Ge
         separator(close.left() - 4.0);
     }
     let has_layout = !strip.layout_menu.is_empty();
-    let layout_x = close.left() - 20.0 + if strip.pop_out || modern { DESIGN_CLOSE_WIDTH } else { 0.0 };
+    let layout_x = close.left() - 20.0
+        + if strip.pop_out || modern {
+            DESIGN_CLOSE_WIDTH
+        } else {
+            0.0
+        };
     let layout = Rect::from_center_size(pos2(layout_x, cy), vec2(24.0, if modern { 26.0 } else { 24.0 }));
     let plus_x = if has_layout { layout.left() - 16.0 } else { layout_x };
     // The chevron that folds the sub-tabs sits right after the +.
-    let chevron = has_chevron(strip).then(|| Rect::from_center_size(pos2(plus_x, cy), vec2(20.0, if modern { 26.0 } else { 24.0 })));
+    let chevron = has_chevron(strip)
+        .then(|| Rect::from_center_size(pos2(plus_x, cy), vec2(20.0, if modern { 26.0 } else { 24.0 })));
     let plus_x = plus_x - if chevron.is_some() { CHEVRON } else { 0.0 };
     let plus = Rect::from_center_size(pos2(plus_x, cy), vec2(24.0, if modern { 26.0 } else { 24.0 }));
     if modern && has_layout {
@@ -2869,12 +3889,19 @@ fn draw_pill(ui: &mut egui::Ui, strip: &TabStrip, tab: &DocTab, pr: Rect, g: &Ge
     };
     let more = (count < tab.views.len()).then_some((right - g.more_w).max(start));
     let right = more.map_or(right, |left| (left - VIEW_GAP).max(start));
-    let slot = ui.ctx().data(|data| data.get_temp::<(usize, f32)>(strip.id.with("view_drag_slot")));
+    let slot = ui
+        .ctx()
+        .data(|data| data.get_temp::<(usize, f32)>(strip.id.with("view_drag_slot")));
     let source = pen.drag.filter(|drag| !drag.cancelled);
     let gap = slot.map(|(index, width)| {
         let width = width.min((right - start).max(0.0));
         let mut x = start;
-        let mut local = tab.views.iter().take(first).filter(|view| view.to_window.is_none()).count();
+        let mut local = tab
+            .views
+            .iter()
+            .take(first)
+            .filter(|view| view.to_window.is_none())
+            .count();
         for (k, view) in tab.views.iter().enumerate().skip(first).take(count) {
             if local >= index {
                 break;
@@ -2886,7 +3913,10 @@ fn draw_pill(ui: &mut egui::Ui, strip: &TabStrip, tab: &DocTab, pr: Rect, g: &Ge
                 local += 1;
             }
         }
-        (index, Rect::from_min_size(pos2(x.min(right - width), cy - height * 0.5), vec2(width, height)))
+        (
+            index,
+            Rect::from_min_size(pos2(x.min(right - width), cy - height * 0.5), vec2(width, height)),
+        )
     });
     ui.ctx().data_mut(|data| {
         let id = strip.id.with("view_drag_gap");
@@ -2896,19 +3926,38 @@ fn draw_pill(ui: &mut egui::Ui, strip: &TabStrip, tab: &DocTab, pr: Rect, g: &Ge
             data.remove::<(usize, Rect)>(id);
         }
     });
-    let slide_time = if slot.is_some() && ui.ctx().global_style().animation_time > 0.0 { 0.14 } else { 0.0 };
+    let slide_time = if slot.is_some() && ui.ctx().global_style().animation_time > 0.0 {
+        0.14
+    } else {
+        0.0
+    };
     let clip = ui.clip_rect();
     ui.set_clip_rect(clip.intersect(Rect::from_min_max(pos2(start, pr.top()), pos2(right, pr.bottom()))));
     let mut x = start;
-    let mut local = tab.views.iter().take(first).filter(|view| view.to_window.is_none()).count();
+    let mut local = tab
+        .views
+        .iter()
+        .take(first)
+        .filter(|view| view.to_window.is_none())
+        .count();
     for (k, view) in tab.views.iter().enumerate().skip(first).take(count) {
         let w = g.view_ws.get(k).copied().unwrap_or(0.0);
-        let tab_height = if modern && view.to_window.is_some() { height - 2.0 } else { height };
+        let tab_height = if modern && view.to_window.is_some() {
+            height - 2.0
+        } else {
+            height
+        };
         let rect = Rect::from_min_size(pos2(x, cy - tab_height / 2.0), vec2(w, tab_height));
         let opening_after = gap.is_some_and(|(index, _)| local >= index);
-        let open = gap.filter(|_| opening_after).map_or(0.0, |(_, rect)| rect.width() + VIEW_GAP);
-        let close = source.filter(|drag| slot.is_some() && k > drag.from).map_or(0.0, |drag| drag.origin.width() + VIEW_GAP);
-        let offset = ui.ctx().animate_value_with_time(strip.id.with(("view_slide", k)), open - close, slide_time);
+        let open = gap
+            .filter(|_| opening_after)
+            .map_or(0.0, |(_, rect)| rect.width() + VIEW_GAP);
+        let close = source
+            .filter(|drag| slot.is_some() && k > drag.from)
+            .map_or(0.0, |drag| drag.origin.width() + VIEW_GAP);
+        let offset = ui
+            .ctx()
+            .animate_value_with_time(strip.id.with(("view_slide", k)), open - close, slide_time);
         if view.to_window.is_none() {
             // A moving neighbour cannot move the zone that chose the move.
             pen.view_centres.push((local, rect.center().x));
@@ -2939,18 +3988,38 @@ fn draw_pill(ui: &mut egui::Ui, strip: &TabStrip, tab: &DocTab, pr: Rect, g: &Ge
     }
     ui.set_clip_rect(clip);
     if let Some(x) = more {
-        more_button(ui, strip, Rect::from_min_size(pos2(x, cy - height / 2.0), vec2(g.more_w, height)), tab.views.len() - count, pen);
+        more_button(
+            ui,
+            strip,
+            Rect::from_min_size(pos2(x, cy - height / 2.0), vec2(g.more_w, height)),
+            tab.views.len() - count,
+            pen,
+        );
     }
     let pointer = ui.ctx().pointer_interact_pos();
     let released = ui.input(|i| i.pointer.primary_released());
     let viewport = ui.ctx().viewport_rect();
     if let Some((drag, pointer)) = pen.drag.filter(|drag| !drag.cancelled).zip(pointer) {
-        pen.actions.push(TabAction::DockView { view: drag.from, origin: drag.origin, pointer, released });
-        if released && (first..first + count).contains(&drag.from) && pointer.y <= pen.below + 6.0 && viewport.contains(pointer) {
-            let widths: Vec<f32> = (first..first + count).map(|k| g.view_ws.get(k).copied().unwrap_or(0.0) + VIEW_GAP).collect();
+        pen.actions.push(TabAction::DockView {
+            view: drag.from,
+            origin: drag.origin,
+            pointer,
+            released,
+        });
+        if released
+            && (first..first + count).contains(&drag.from)
+            && pointer.y <= pen.below + 6.0
+            && viewport.contains(pointer)
+        {
+            let widths: Vec<f32> = (first..first + count)
+                .map(|k| g.view_ws.get(k).copied().unwrap_or(0.0) + VIEW_GAP)
+                .collect();
             let slot = drop_slot(pointer.x - drag.grab, start, &widths, first, drag.from);
             if slot != drag.from {
-                pen.actions.push(TabAction::ReorderView { from: drag.from, to: slot });
+                pen.actions.push(TabAction::ReorderView {
+                    from: drag.from,
+                    to: slot,
+                });
             }
         }
     }
@@ -2995,10 +4064,21 @@ fn layout_button(ui: &mut egui::Ui, strip: &TabStrip, rect: Rect, pen: &mut Pen)
         ui.painter().rect_filled(rect, VIEW_RADIUS, t.app_bar_hover_button);
     }
     let glyph = Rect::from_center_size(rect.center(), vec2(15.0, 15.0));
-    paint_view_glyph(ui.painter(), glyph, "tiles", t.app_bar_text.gamma_multiply(if hot { 1.0 } else { 0.75 }));
+    paint_view_glyph(
+        ui.painter(),
+        glyph,
+        "tiles",
+        t.app_bar_text.gamma_multiply(if hot { 1.0 } else { 0.75 }),
+    );
     let resp = resp.backing_on_hover_text(strip.layout_tip);
     if resp.clicked() {
-        toggle(ui.ctx(), &mut pen.popup, Popup::Layout, pos2(rect.left(), pen.below), rect);
+        toggle(
+            ui.ctx(),
+            &mut pen.popup,
+            Popup::Layout,
+            pos2(rect.left(), pen.below),
+            rect,
+        );
     }
 }
 
@@ -3015,16 +4095,34 @@ fn clear_layout_button(ui: &mut egui::Ui, strip: &TabStrip, rect: Rect, pen: &mu
     let args = [("layout", name)];
     let label = solidcraft_ui_text::format("view_layout.button_a11y", &args);
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &label));
-    ui.ctx().accesskit_node_builder(response.id, |node| node.set_expanded(open));
+    ui.ctx()
+        .accesskit_node_builder(response.id, |node| node.set_expanded(open));
     solidcraft_ui_registry::publish_target("view:layout", rect);
     let painter = ui.painter();
     if response.has_focus() || response.hovered() || open {
-        painter.rect_filled(rect, CLEAR_VIEW_RADIUS, if open { t.app_bar_hover_strong } else { t.app_bar_hover_button });
+        painter.rect_filled(
+            rect,
+            CLEAR_VIEW_RADIUS,
+            if open {
+                t.app_bar_hover_strong
+            } else {
+                t.app_bar_hover_button
+            },
+        );
     }
     let glyph = Rect::from_center_size(rect.center(), vec2(16.0, 16.0));
     paint_layout_glyph(painter, glyph, "layout.grid", t.app_bar_text);
-    if response.backing_on_hover_text(solidcraft_ui_text::format("view_layout.button", &args)).clicked() {
-        toggle(ui.ctx(), &mut pen.popup, Popup::Layout, pos2(rect.right(), pen.below), rect);
+    if response
+        .backing_on_hover_text(solidcraft_ui_text::format("view_layout.button", &args))
+        .clicked()
+    {
+        toggle(
+            ui.ctx(),
+            &mut pen.popup,
+            Popup::Layout,
+            pos2(rect.right(), pen.below),
+            rect,
+        );
     }
 }
 
@@ -3037,7 +4135,11 @@ fn layout_cells(inner: Rect, gap: f32, key: &str) -> Vec<Rect> {
         "stacked" => vec![cell(0.0, 0.0, w, half(h)), cell(0.0, half(h) + gap, w, half(h))],
         "large_and_two" => {
             let big = w * 0.6;
-            vec![cell(0.0, 0.0, big, h), cell(big + gap, 0.0, w - big - gap, half(h)), cell(big + gap, half(h) + gap, w - big - gap, half(h))]
+            vec![
+                cell(0.0, 0.0, big, h),
+                cell(big + gap, 0.0, w - big - gap, half(h)),
+                cell(big + gap, half(h) + gap, w - big - gap, half(h)),
+            ]
         }
         "grid" => vec![
             cell(0.0, 0.0, half(w), half(h)),
@@ -3058,7 +4160,13 @@ pub(crate) fn paint_layout_glyph(p: &Painter, rect: Rect, layout: &str, ink: egu
         if index == 0 {
             p.rect_filled(cell, 2, ink);
         } else {
-            p.rect(cell, 2, ink.gamma_multiply(0.22), Stroke::new(unit, ink.gamma_multiply(0.7)), egui::StrokeKind::Inside);
+            p.rect(
+                cell,
+                2,
+                ink.gamma_multiply(0.22),
+                Stroke::new(unit, ink.gamma_multiply(0.7)),
+                egui::StrokeKind::Inside,
+            );
         }
     }
 }
@@ -3103,51 +4211,113 @@ fn draw_switcher(ui: &mut egui::Ui, strip: &TabStrip, tab: &DocTab, pr: Rect, g:
     let cy = pr.center().y;
     painter.rect_filled(group_backing(pr), t.radius_md, t.app_bar_tab_active);
     let slash_x = pr.left() + 13.0 + g.dot + g.name_w + 8.0;
-    painter.text(pos2(slash_x, cy), Align2::LEFT_CENTER, "/", FontId::proportional(t.font_button), t.app_bar_text.gamma_multiply(0.5));
-    let shown =
-        pen.rename.as_ref().and_then(|(index, _)| tab.views.get(*index)).or_else(|| tab.views.iter().find(|v| v.active)).or(tab.views.first());
+    painter.text(
+        pos2(slash_x, cy),
+        Align2::LEFT_CENTER,
+        "/",
+        FontId::proportional(t.font_button),
+        t.app_bar_text.gamma_multiply(0.5),
+    );
+    let shown = pen
+        .rename
+        .as_ref()
+        .and_then(|(index, _)| tab.views.get(*index))
+        .or_else(|| tab.views.iter().find(|v| v.active))
+        .or(tab.views.first());
     if let Some(view) = shown {
-        let btn = Rect::from_min_size(pos2(slash_x + SLASH + 8.0, cy - VIEW_HEIGHT / 2.0), vec2(g.switch_w, VIEW_HEIGHT));
+        let btn = Rect::from_min_size(
+            pos2(slash_x + SLASH + 8.0, cy - VIEW_HEIGHT / 2.0),
+            vec2(g.switch_w, VIEW_HEIGHT),
+        );
         let resp = ui.interact(btn, ui.scope_id().with("view_switcher"), Sense::click());
         let name = format!("{}: {}. {}", tab.name, view.name, strip.view_text.switch_view);
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name.as_str()));
         solidcraft_ui_registry::publish_target(strip.handles.switcher, btn);
         let open = pen.popup.is_some_and(|(which, ..)| which == Popup::Switcher);
-        painter.rect_filled(btn, VIEW_RADIUS, if resp.hovered() || open { t.app_bar_hover_strong } else { t.app_bar_hover });
+        painter.rect_filled(
+            btn,
+            VIEW_RADIUS,
+            if resp.hovered() || open {
+                t.app_bar_hover_strong
+            } else {
+                t.app_bar_hover
+            },
+        );
         if resp.has_focus() {
-            painter.rect_stroke(btn.expand(1.0), VIEW_RADIUS + 1, Stroke::new(2.0, t.accent), egui::StrokeKind::Outside);
+            painter.rect_stroke(
+                btn.expand(1.0),
+                VIEW_RADIUS + 1,
+                Stroke::new(2.0, t.accent),
+                egui::StrokeKind::Outside,
+            );
         }
         if let Some((index, rename)) = pen.rename.as_mut() {
             let field = btn.shrink(2.0);
             let done = rename_field(ui, field, rename, &strip.handles).map(|action| {
-                if action == TabAction::RenameDone { TabAction::ViewRenameDone { view: *index } } else { TabAction::ViewRenameCancelled }
+                if action == TabAction::RenameDone {
+                    TabAction::ViewRenameDone { view: *index }
+                } else {
+                    TabAction::ViewRenameCancelled
+                }
             });
             pen.actions.extend(done);
         } else {
             let clip = ui.clip_rect();
             ui.set_clip_rect(clip.intersect(btn));
             let painter = painter.with_clip_rect(ui.clip_rect());
-            paint_view_glyph(&painter, Rect::from_center_size(pos2(btn.left() + 15.5, cy), vec2(15.0, 15.0)), view.icon, view.accent);
+            paint_view_glyph(
+                &painter,
+                Rect::from_center_size(pos2(btn.left() + 15.5, cy), vec2(15.0, 15.0)),
+                view.icon,
+                view.accent,
+            );
             let galley = painter.layout_no_wrap(view.name.to_string(), view_font(true), t.app_bar_text);
             let label_x = btn.left() + 29.0;
-            let label_w = galley.size().x.min(VIEW_LABEL_MAX).min((btn.width() - 29.0 - badge_width(ui, tab.views.len()) - 29.0).max(0.0));
+            let label_w = galley
+                .size()
+                .x
+                .min(VIEW_LABEL_MAX)
+                .min((btn.width() - 29.0 - badge_width(ui, tab.views.len()) - 29.0).max(0.0));
             // A name too long for its room ends in "…"; the badge and ▾ keep their place after the room.
-            let galley = if galley.size().x > label_w + 0.5 { elided_name(ui, view.name, view_font(true), t.app_bar_text, label_w) } else { galley };
+            let galley = if galley.size().x > label_w + 0.5 {
+                elided_name(ui, view.name, view_font(true), t.app_bar_text, label_w)
+            } else {
+                galley
+            };
             let label_y = cy - galley.size().y / 2.0;
-            painter.with_clip_rect(Rect::from_min_size(pos2(label_x, btn.top()), vec2(label_w, VIEW_HEIGHT)).intersect(btn)).galley(
-                pos2(label_x, label_y),
-                galley,
-                t.app_bar_text,
-            );
+            painter
+                .with_clip_rect(
+                    Rect::from_min_size(pos2(label_x, btn.top()), vec2(label_w, VIEW_HEIGHT)).intersect(btn),
+                )
+                .galley(pos2(label_x, label_y), galley, t.app_bar_text);
             let badge = count_badge(ui, pos2(label_x + label_w + 6.0, cy), tab.views.len(), true);
-            chevron_down(&painter, pos2(badge.right() + 12.5, cy), 13.0, t.app_bar_text.gamma_multiply(0.85));
+            chevron_down(
+                &painter,
+                pos2(badge.right() + 12.5, cy),
+                13.0,
+                t.app_bar_text.gamma_multiply(0.85),
+            );
             if resp.backing_on_hover_text(strip.view_text.switch_view).clicked() {
-                toggle(ui.ctx(), &mut pen.popup, Popup::Switcher, pos2(btn.left(), pen.below), btn);
+                toggle(
+                    ui.ctx(),
+                    &mut pen.popup,
+                    Popup::Switcher,
+                    pos2(btn.left(), pen.below),
+                    btn,
+                );
             }
             ui.set_clip_rect(clip);
         }
     }
-    close_design_button(ui, strip, tab, g, Rect::from_center_size(pos2(pr.right() - 15.0, cy), vec2(22.0, 22.0)), 12.0, pen);
+    close_design_button(
+        ui,
+        strip,
+        tab,
+        g,
+        Rect::from_center_size(pos2(pr.right() - 15.0, cy), vec2(22.0, 22.0)),
+        12.0,
+        pen,
+    );
 }
 
 /// Opens the shared view menu at a card's header control.
@@ -3189,9 +4359,16 @@ fn view_popups(ui: &mut egui::Ui, strip: &TabStrip, pen: &mut Pen) {
             if strip.clear_view_tabs
                 && let Some(tab) = strip.tabs.get(strip.selected)
             {
-                items.push(crate::Item::heading(&solidcraft_ui_text::tr_by_id("view_tab.views_in").replace("{design}", tab.name)));
+                items.push(crate::Item::heading(
+                    &solidcraft_ui_text::tr_by_id("view_tab.views_in").replace("{design}", tab.name),
+                ));
             }
-            items.extend(view_items(strip, views, &format!("{}:row:", h.view_more), strip.clear_view_tabs));
+            items.extend(view_items(
+                strip,
+                views,
+                &format!("{}:row:", h.view_more),
+                strip.clear_view_tabs,
+            ));
             items
         }
         Popup::Switcher => {
@@ -3207,23 +4384,45 @@ fn view_popups(ui: &mut egui::Ui, strip: &TabStrip, pen: &mut Pen) {
         && matches!(which, Popup::View(_))
         && let Some(focus) = ui.memory(|memory| memory.focused())
     {
-        ui.ctx().data_mut(|data| data.insert_temp(focus_key, (opened, which, focus)));
+        ui.ctx()
+            .data_mut(|data| data.insert_temp(focus_key, (opened, which, focus)));
     }
-    let output = crate::Menu::popup(ui.ctx(), strip.id.with("view_popup_area"), crate::MenuAnchor::Rect(opener), &items, fresh);
+    let output = crate::Menu::popup(
+        ui.ctx(),
+        strip.id.with("view_popup_area"),
+        crate::MenuAnchor::Rect(opener),
+        &items,
+        fresh,
+    );
     if output.close {
         pen.popup = None;
-        if let Some((generation, owner, focus)) = ui.ctx().data(|data| data.get_temp::<(u64, Popup, egui::Id)>(focus_key)) {
-            ui.ctx().data_mut(|data| data.remove::<(u64, Popup, egui::Id)>(focus_key));
+        if let Some((generation, owner, focus)) =
+            ui.ctx().data(|data| data.get_temp::<(u64, Popup, egui::Id)>(focus_key))
+        {
+            ui.ctx()
+                .data_mut(|data| data.remove::<(u64, Popup, egui::Id)>(focus_key));
             if generation == opened && owner == which {
                 ui.memory_mut(|memory| memory.request_focus(focus));
             }
         }
     }
     if let Some(item) = output.picked {
-        let action = if let Some(index) = item.id.strip_prefix("view-select:").and_then(|index| index.parse::<usize>().ok()) {
+        let action = if let Some(index) = item
+            .id
+            .strip_prefix("view-select:")
+            .and_then(|index| index.parse::<usize>().ok())
+        {
             TabAction::SelectView(index)
-        } else if let Some(index) = item.params.as_ref().and_then(|params| params.get("_view_index")).and_then(serde_json::Value::as_u64) {
-            TabAction::ViewMenu { view: index as usize, id: item.id }
+        } else if let Some(index) = item
+            .params
+            .as_ref()
+            .and_then(|params| params.get("_view_index"))
+            .and_then(serde_json::Value::as_u64)
+        {
+            TabAction::ViewMenu {
+                view: index as usize,
+                id: item.id,
+            }
         } else {
             match which {
                 Popup::View(view) => TabAction::ViewMenu { view, id: item.id },
@@ -3249,7 +4448,14 @@ pub fn clear_view_popup(ctx: &egui::Context, strip: egui::Id) {
     });
 }
 
-fn clear_layout_popup(ui: &egui::Ui, strip: &TabStrip, data: &crate::view_layout_menu::LayoutMenu, opener: Rect, opened: u64, pen: &mut Pen) {
+fn clear_layout_popup(
+    ui: &egui::Ui,
+    strip: &TabStrip,
+    data: &crate::view_layout_menu::LayoutMenu,
+    opener: Rect,
+    opened: u64,
+    pen: &mut Pen,
+) {
     let items = crate::view_layout_menu::definition(strip, data);
     let output = crate::Menu::popup(
         ui.ctx(),
@@ -3262,7 +4468,8 @@ fn clear_layout_popup(ui: &egui::Ui, strip: &TabStrip, data: &crate::view_layout
         pen.popup = None;
         ui.memory_mut(|memory| memory.request_focus(ui.scope_id().with("view_layout")));
     }
-    pen.actions.extend(output.picked.map(|item| TabAction::LayoutMenu { id: item.id }));
+    pen.actions
+        .extend(output.picked.map(|item| TabAction::LayoutMenu { id: item.id }));
 }
 
 /// The selected design strip can receive a view from another window.
@@ -3284,7 +4491,9 @@ pub fn view_drag_gap(ctx: &egui::Context, strip: egui::Id, index: usize) -> Opti
 /// Leave room for an insertion before the given local index. Clear it when the pointer leaves.
 pub fn set_view_drag_slot(ctx: &egui::Context, strip: egui::Id, index: Option<usize>, width: f32) {
     let id = strip.with("view_drag_slot");
-    let target = index.filter(|_| width.is_finite() && width > 0.0).map(|index| (index, width));
+    let target = index
+        .filter(|_| width.is_finite() && width > 0.0)
+        .map(|index| (index, width));
     let changed = ctx.data_mut(|data| {
         if data.get_temp::<(usize, f32)>(id) == target {
             return false;
@@ -3303,8 +4512,10 @@ pub fn set_view_drag_slot(ctx: &egui::Context, strip: egui::Id, index: Option<us
 
 /// The strip owns this drag until the user releases the pointer or cancels it.
 pub fn view_drag_active(ctx: &egui::Context, strip: egui::Id) -> bool {
-    ctx.data(|d| d.get_temp::<ViewDrag>(strip.with("view_drag")).is_some_and(|drag| !drag.cancelled))
-        && ctx.input(|i| i.pointer.primary_down() || i.pointer.primary_released())
+    ctx.data(|d| {
+        d.get_temp::<ViewDrag>(strip.with("view_drag"))
+            .is_some_and(|drag| !drag.cancelled)
+    }) && ctx.input(|i| i.pointer.primary_down() || i.pointer.primary_released())
 }
 
 /// Draws the document tabs in `r` from `x0` to `x1`: click to select, × to close, drag to
@@ -3327,7 +4538,10 @@ impl FileDropZone {
         if !self.rect.contains(p) {
             return None;
         }
-        self.gaps.iter().min_by(|a, b| (a.0 - p.x).abs().total_cmp(&(b.0 - p.x).abs())).map(|(_, at)| *at)
+        self.gaps
+            .iter()
+            .min_by(|a, b| (a.0 - p.x).abs().total_cmp(&(b.0 - p.x).abs()))
+            .map(|(_, at)| *at)
     }
 }
 
@@ -3349,8 +4563,15 @@ pub fn tabs(ui: &mut egui::Ui, strip: &mut TabStrip, r: Rect, x0: f32, x1: f32) 
 }
 
 /// Draw the strip and report the current drop geometry in window coordinates.
-pub fn tabs_with_view_drop_zones(ui: &mut egui::Ui, strip: &mut TabStrip, r: Rect, x0: f32, x1: f32) -> (Vec<TabAction>, Vec<ViewDropZone>) {
-    ui.ctx().data_mut(|data| data.remove::<usize>(strip.id.with("view_hover")));
+pub fn tabs_with_view_drop_zones(
+    ui: &mut egui::Ui,
+    strip: &mut TabStrip,
+    r: Rect,
+    x0: f32,
+    x1: f32,
+) -> (Vec<TabAction>, Vec<ViewDropZone>) {
+    ui.ctx()
+        .data_mut(|data| data.remove::<usize>(strip.id.with("view_hover")));
     let t = Tokens::get();
     let h = strip.handles;
     let n = strip.tabs.len();
@@ -3362,7 +4583,11 @@ pub fn tabs_with_view_drop_zones(ui: &mut egui::Ui, strip: &mut TabStrip, r: Rec
     let typed = strip.rename.as_ref().map(|r| r.text.clone());
     let view_typed = strip.view_rename.as_ref().map(|(k, r)| (*k, r.text.clone()));
     let new_tab_width = if strip.pop_out { 0.0 } else { 34.0 };
-    let min_views = if strip.switcher_always && !strip.views_as_tabs { 1 } else { 2 };
+    let min_views = if strip.switcher_always && !strip.views_as_tabs {
+        1
+    } else {
+        2
+    };
     let geom = strip
         .tabs
         .get(strip.selected)
@@ -3390,7 +4615,11 @@ pub fn tabs_with_view_drop_zones(ui: &mut egui::Ui, strip: &mut TabStrip, r: Rec
             }
         });
     let selected = strip.selected;
-    let kind_of = |i: usize| geom.as_ref().filter(|_| i == selected).map_or(SelectedLayout::Plain, |g| g.kind);
+    let kind_of = |i: usize| {
+        geom.as_ref()
+            .filter(|_| i == selected)
+            .map_or(SelectedLayout::Plain, |g| g.kind)
+    };
     // Each tab's natural width, the part of it that is its name's, and the least of that part:
     // the name's first letter and "…", with its unsaved mark.
     let sized: Vec<(f32, f32, f32)> = strip
@@ -3409,38 +4638,67 @@ pub fn tabs_with_view_drop_zones(ui: &mut egui::Ui, strip: &mut TabStrip, r: Rec
             let text = text_width(ui, &label, crate::type_face::semibold(t.font_button));
             let badge = if tab.security.is_some() { 18.0 } else { 0.0 };
             let plus = if small_plus(strip, i) { SMALL_PLUS } else { 0.0 };
-            let count = if tab.views.len() > 1 { 7.0 + badge_width(ui, tab.views.len()) } else { 0.0 };
+            let count = if tab.views.len() > 1 {
+                7.0 + badge_width(ui, tab.views.len())
+            } else {
+                0.0
+            };
             let chevron = if folded(strip, i) { CHEVRON } else { 0.0 };
             let name = text.min(TAB_NAME_MAX);
             let font = crate::type_face::semibold(t.font_button);
-            let mark = if tab.dirty { text_width(ui, " •", font.clone()) } else { 0.0 };
+            let mark = if tab.dirty {
+                text_width(ui, " •", font.clone())
+            } else {
+                0.0
+            };
             let least = (least_name_width(ui, &shown_name, font) + mark).min(name);
             let agent = if tab.agent.is_some() { AGENT_SLOT } else { 0.0 };
-            ((name + 40.0 + badge + plus + chevron + count + agent).max(72.0), name, least)
+            (
+                (name + 40.0 + badge + plus + chevron + count + agent).max(72.0),
+                name,
+                least,
+            )
         })
         .collect();
     let natural: Vec<f32> = sized.iter().map(|(width, _, _)| *width).collect();
     // A folded selected design keeps the room its name, count, + and chevron need, as an expanded
     // one keeps its pill's, as far as the strip has it: its name gives way first, never its buttons.
-    let folded_w = folded(strip, selected).then(|| sized.get(selected).copied()).flatten().map(|(width, name, least)| {
-        let room = x1 - x0 - new_tab_width - MIN_TAB * n.saturating_sub(1) as f32;
-        width.min(room).max(width - name + least)
-    });
-    let reserved = geom.as_ref().map(|g| g.width).or(folded_w).map_or(0.0, |width| (width - MIN_TAB).max(0.0));
+    let folded_w = folded(strip, selected)
+        .then(|| sized.get(selected).copied())
+        .flatten()
+        .map(|(width, name, least)| {
+            let room = x1 - x0 - new_tab_width - MIN_TAB * n.saturating_sub(1) as f32;
+            width.min(room).max(width - name + least)
+        });
+    let reserved = geom
+        .as_ref()
+        .map(|g| g.width)
+        .or(folded_w)
+        .map_or(0.0, |width| (width - MIN_TAB).max(0.0));
     let (first, shown, w) = tab_layout(n, strip.selected, x1 - x0 - reserved);
     let fit_all = shown == n && natural.iter().sum::<f32>() <= x1 - x0 - new_tab_width;
     let menu_id = strip.id.with("menu");
     let mut menu: Option<(usize, Pos2)> = ui.ctx().data(|d| d.get_temp(menu_id));
     let (popup_id, vdrag_id) = (strip.id.with("view_popup"), strip.id.with("view_drag"));
-    let (held_down, released, escape) = ui.input(|i| (i.pointer.primary_down(), i.pointer.primary_released(), i.key_pressed(egui::Key::Escape)));
+    let (held_down, released, escape) = ui.input(|i| {
+        (
+            i.pointer.primary_down(),
+            i.pointer.primary_released(),
+            i.key_pressed(egui::Key::Escape),
+        )
+    });
     let mut pen = Pen {
         rename: strip.view_rename.take(),
         actions: Vec::new(),
         popup: ui.ctx().data(|d| d.get_temp::<PopupState>(popup_id)).flatten(),
-        drag: ui.ctx().data(|d| d.get_temp::<ViewDrag>(vdrag_id)).filter(|_| held_down || released).map(|mut drag| {
-            drag.cancelled |= escape;
-            drag
-        }),
+        drag: ui
+            .ctx()
+            .data(|d| d.get_temp::<ViewDrag>(vdrag_id))
+            .filter(|_| held_down || released)
+            .map(|mut drag| {
+                drag.cancelled |= escape;
+                drag
+            }),
         close_design: false,
         below: r.bottom(),
         view_centres: Vec::new(),
@@ -3460,13 +4718,19 @@ pub fn tabs_with_view_drop_zones(ui: &mut egui::Ui, strip: &mut TabStrip, r: Rec
     // A tab being dragged to a new place follows the pointer and the others make room for it;
     // Escape puts it back.
     let drag_id = strip.id.with("drag");
-    let mut drag =
-        ui.ctx().data(|d| d.get_temp::<TabDrag>(drag_id)).filter(|d| (held_down || released) && !escape && (first..first + shown).contains(&d.from));
+    let mut drag = ui
+        .ctx()
+        .data(|d| d.get_temp::<TabDrag>(drag_id))
+        .filter(|d| (held_down || released) && !escape && (first..first + shown).contains(&d.from));
     let pointer = ui.ctx().pointer_latest_pos();
-    let held = drag.zip(pointer).map(|(d, p)| (d.from, (p.x - d.grab).clamp(x0, (strip_end - width(d.from)).max(x0))));
+    let held = drag
+        .zip(pointer)
+        .map(|(d, p)| (d.from, (p.x - d.grab).clamp(x0, (strip_end - width(d.from)).max(x0))));
     let to = held.map(|(from, left)| (from, drop_slot(left, x0, &widths, first, from)));
     // Where each shown tab sits: in strip order, or with the dragged tab moved to its slot.
-    let mut slots: Vec<usize> = (first..first + shown).filter(|&i| to.is_none_or(|(from, _)| from != i)).collect();
+    let mut slots: Vec<usize> = (first..first + shown)
+        .filter(|&i| to.is_none_or(|(from, _)| from != i))
+        .collect();
     if let Some((from, to)) = to {
         slots.insert(to.saturating_sub(first).min(slots.len()), from);
     }
@@ -3479,7 +4743,9 @@ pub fn tabs_with_view_drop_zones(ui: &mut egui::Ui, strip: &mut TabStrip, r: Rec
         at += width(i);
     }
     // The dragged tab is drawn last, over the others.
-    let mut order: Vec<usize> = (first..first + shown).filter(|&i| held.is_none_or(|(from, _)| from != i)).collect();
+    let mut order: Vec<usize> = (first..first + shown)
+        .filter(|&i| held.is_none_or(|(from, _)| from != i))
+        .collect();
     order.extend(held.map(|(from, _)| from));
     let mut dropped: Option<(usize, usize)> = None;
     let (mut pick, mut shut, mut torn) = (None, None, None);
@@ -3501,8 +4767,15 @@ pub fn tabs_with_view_drop_zones(ui: &mut egui::Ui, strip: &mut TabStrip, r: Rec
         };
         let tr = Rect::from_center_size(pos2(left + (w - 2.0) / 2.0, r.center().y), vec2(w - 2.0, height));
         // An expanded tab's name block is what selects and drags the design: its views are theirs.
-        let (dot, name_w) = geom.as_ref().filter(|_| !plain && i == selected).map_or((0.0, 0.0), |g| (g.dot, g.name_w));
-        let hit = if plain { tr } else { Rect::from_min_size(tr.min, vec2((13.0 + dot + name_w + 10.0).min(tr.width()), tr.height())) };
+        let (dot, name_w) = geom
+            .as_ref()
+            .filter(|_| !plain && i == selected)
+            .map_or((0.0, 0.0), |g| (g.dot, g.name_w));
+        let hit = if plain {
+            tr
+        } else {
+            Rect::from_min_size(tr.min, vec2((13.0 + dot + name_w + 10.0).min(tr.width()), tr.height()))
+        };
         let active = strip.shown_selected == Some(i);
         let resp = ui.interact(hit, ui.scope_id().with(("doc_tab", i)), Sense::click_and_drag());
         // A plain tab's × sits inside its drag area; over the × the pointer is the button's arrow.
@@ -3520,7 +4793,10 @@ pub fn tabs_with_view_drop_zones(ui: &mut egui::Ui, strip: &mut TabStrip, r: Rec
             // A drag that starts on a tab never moves the window (only empty bar space does,
             // `window_chrome::drag_area`), whatever its direction and however many tabs there are.
             if n > 1 && (!strip.title_bar || moved.x.abs() >= moved.y.abs()) {
-                drag = Some(TabDrag { from: i, grab: origin.x - tr.left() });
+                drag = Some(TabDrag {
+                    from: i,
+                    grab: origin.x - tr.left(),
+                });
             }
         } else if resp.double_clicked() {
             if strip.double_click_renames {
@@ -3559,30 +4835,54 @@ pub fn tabs_with_view_drop_zones(ui: &mut egui::Ui, strip: &mut TabStrip, r: Rec
         if plain {
             tab_shape(ui.painter(), &t, tr, active, lit || resp.has_focus());
         }
-        let ink = if active || lit { t.app_bar_text } else { t.app_bar_text.gamma_multiply(0.7) };
+        let ink = if active || lit {
+            t.app_bar_text
+        } else {
+            t.app_bar_text.gamma_multiply(0.7)
+        };
         let mark = if tab.dirty && plain { " •" } else { "" };
-        let font = if active { crate::type_face::semibold(t.font_button) } else { FontId::proportional(t.font_button) };
-        let g = ui.painter().layout_no_wrap(format!("{}{mark}", tab.name), font.clone(), ink);
+        let font = if active {
+            crate::type_face::semibold(t.font_button)
+        } else {
+            FontId::proportional(t.font_button)
+        };
+        let g = ui
+            .painter()
+            .layout_no_wrap(format!("{}{mark}", tab.name), font.clone(), ink);
         let text_size = g.size();
         let badge = if tab.security.is_some() { 18.0 } else { 0.0 };
         let plus = if small_plus(strip, i) { SMALL_PLUS } else { 0.0 };
-        let count = if tab.views.len() > 1 && plain { 7.0 + badge_width(ui, tab.views.len()) } else { 0.0 };
+        let count = if tab.views.len() > 1 && plain {
+            7.0 + badge_width(ui, tab.views.len())
+        } else {
+            0.0
+        };
         let chevron = if folded(strip, i) { CHEVRON } else { 0.0 };
         // The Assistant's dot comes first in a plain tab; an expanded tab's `dot` already holds its slot.
         let agent = if plain && tab.agent.is_some() { AGENT_SLOT } else { 0.0 };
         let (text_x, text_w) = if plain {
-            (tr.left() + 10.0 + agent, (tr.width() - 30.0 - badge - plus - chevron - count - agent).max(10.0))
+            (
+                tr.left() + 10.0 + agent,
+                (tr.width() - 30.0 - badge - plus - chevron - count - agent).max(10.0),
+            )
         } else {
             (tr.left() + 13.0 + dot, name_w - badge)
         };
         let cut = text_size.x > text_w;
         let tip = tab_tip(tab.name, tab.place, cut);
-        let tip = if tab.agent_tip.is_empty() { tip } else { format!("{tip}\n{}", tab.agent_tip) };
+        let tip = if tab.agent_tip.is_empty() {
+            tip
+        } else {
+            format!("{tip}\n{}", tab.agent_tip)
+        };
         let renaming = active && strip.rename.is_some();
         // A name too long for its room ends in "…", and the unsaved mark after it stays.
         let (g, marked) = if cut {
             let marked = ui.painter().layout_no_wrap(mark.to_string(), font.clone(), ink);
-            (elided_name(ui, tab.name, font, ink, (text_w - marked.size().x).max(0.0)), Some(marked))
+            (
+                elided_name(ui, tab.name, font, ink, (text_w - marked.size().x).max(0.0)),
+                Some(marked),
+            )
         } else {
             (g, None)
         };
@@ -3590,7 +4890,10 @@ pub fn tabs_with_view_drop_zones(ui: &mut egui::Ui, strip: &mut TabStrip, r: Rec
         let clip = Rect::from_min_size(tr.min, vec2(text_x - tr.left() + text_w, tr.height()));
         match strip.rename.as_mut().filter(|_| active) {
             Some(rename) => {
-                let field = Rect::from_min_max(pos2(tr.left() + 6.0, tr.top() + 3.0), pos2(text_x + text_w, tr.bottom() - 3.0));
+                let field = Rect::from_min_max(
+                    pos2(tr.left() + 6.0, tr.top() + 3.0),
+                    pos2(text_x + text_w, tr.bottom() - 3.0),
+                );
                 actions.extend(rename_field(ui, field, rename, &h));
             }
             None => {
@@ -3599,7 +4902,9 @@ pub fn tabs_with_view_drop_zones(ui: &mut egui::Ui, strip: &mut TabStrip, r: Rec
                 let y = tr.center().y - text_size.y / 2.0 - rise;
                 ui.painter().with_clip_rect(clip).galley(pos2(text_x, y), g, ink);
                 if let Some(marked) = marked.filter(|m| !m.is_empty()) {
-                    ui.painter().with_clip_rect(clip).galley(pos2(text_x + name_w, y), marked, ink);
+                    ui.painter()
+                        .with_clip_rect(clip)
+                        .galley(pos2(text_x + name_w, y), marked, ink);
                 }
             }
         }
@@ -3609,9 +4914,17 @@ pub fn tabs_with_view_drop_zones(ui: &mut egui::Ui, strip: &mut TabStrip, r: Rec
         }
         if dot > 0.0 && tab.dirty {
             let after_agent = if plain || tab.agent.is_none() { 0.0 } else { AGENT_SLOT };
-            ui.painter().circle_filled(pos2(tr.left() + 13.0 + after_agent + 3.5, tr.center().y), 3.5, t.warning);
+            ui.painter().circle_filled(
+                pos2(tr.left() + 13.0 + after_agent + 3.5, tr.center().y),
+                3.5,
+                t.warning,
+            );
         }
-        let shield_x = if plain { tr.right() - 31.0 - plus - chevron } else { text_x + text_w + 11.0 };
+        let shield_x = if plain {
+            tr.right() - 31.0 - plus - chevron
+        } else {
+            text_x + text_w + 11.0
+        };
         if let Some(badge) = tab.security {
             let br = Rect::from_center_size(pos2(shield_x, tr.center().y), vec2(14.0, 14.0));
             crate::icons::paint_ink(ui.painter(), br, "shield", badge.ink(&t));
@@ -3638,14 +4951,28 @@ pub fn tabs_with_view_drop_zones(ui: &mut egui::Ui, strip: &mut TabStrip, r: Rec
             }
             // ×
             let show_close = active || resp.hovered() || ui.rect_contains_pointer(tr);
-            let xresp = ui.interact(xr, ui.scope_id().with(("doc_close", i)), if show_close { Sense::click() } else { Sense::hover() });
+            let xresp = ui.interact(
+                xr,
+                ui.scope_id().with(("doc_close", i)),
+                if show_close { Sense::click() } else { Sense::hover() },
+            );
             solidcraft_ui_registry::publish_target(&format!("{}{i}", h.close), xr);
             if show_close && (xresp.hovered() || xresp.has_focus()) {
-                ui.painter().rect_filled(xr, t.radius_sm.saturating_sub(1), t.app_bar_hover_strong);
+                ui.painter()
+                    .rect_filled(xr, t.radius_sm.saturating_sub(1), t.app_bar_hover_strong);
             }
             if show_close {
-                let opacity = if xresp.hovered() || xresp.has_focus() { 1.0 } else { 0.55 };
-                crate::icons::paint_app_bar(ui.painter(), Rect::from_center_size(xr.center(), vec2(14.0, 14.0)), "close", opacity);
+                let opacity = if xresp.hovered() || xresp.has_focus() {
+                    1.0
+                } else {
+                    0.55
+                };
+                crate::icons::paint_app_bar(
+                    ui.painter(),
+                    Rect::from_center_size(xr.center(), vec2(14.0, 14.0)),
+                    "close",
+                    opacity,
+                );
             }
             // Named apart from a dialog's Close: egui names an unnamed widget after its tooltip.
             xresp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, show_close, strip.close_name));
@@ -3653,7 +4980,13 @@ pub fn tabs_with_view_drop_zones(ui: &mut egui::Ui, strip: &mut TabStrip, r: Rec
         }
         if closing {
             shut = Some(i);
-        } else if (if held.is_some() { resp } else { resp.backing_on_hover_text(tip) }).clicked() {
+        } else if (if held.is_some() {
+            resp
+        } else {
+            resp.backing_on_hover_text(tip)
+        })
+        .clicked()
+        {
             pick = Some(i);
         }
     }
@@ -3681,15 +5014,25 @@ pub fn tabs_with_view_drop_zones(ui: &mut egui::Ui, strip: &mut TabStrip, r: Rec
         gap += w;
         gaps.push((gap, first + k + 1));
     }
-    let zone = FileDropZone { rect: Rect::from_x_y_ranges(x0..=x1.max(x0), r.y_range()), gaps, pass: ui.ctx().cumulative_pass_nr() };
+    let zone = FileDropZone {
+        rect: Rect::from_x_y_ranges(x0..=x1.max(x0), r.y_range()),
+        gaps,
+        pass: ui.ctx().cumulative_pass_nr(),
+    };
     let hovering = ui.input(|i| !i.raw.hovered_files.is_empty());
-    if let Some(gx) =
-        pointer.filter(|_| hovering).and_then(|p| zone.place(p)).and_then(|at| zone.gaps.iter().find(|(_, i)| *i == at)).map(|(x, _)| *x)
+    if let Some(gx) = pointer
+        .filter(|_| hovering)
+        .and_then(|p| zone.place(p))
+        .and_then(|at| zone.gaps.iter().find(|(_, i)| *i == at))
+        .map(|(x, _)| *x)
     {
         // In the 2-point gap a tab leaves at its right.
         let x = (gx - 1.0).clamp(x0 + 1.0, x1.max(x0 + 1.0));
         let mark = Rect::from_center_size(pos2(x, r.center().y), vec2(3.0, (r.height() - 6.0).max(3.0)));
-        let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Foreground, strip.id.with("file_drop_mark")));
+        let painter = ui.ctx().layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            strip.id.with("file_drop_mark"),
+        ));
         painter.rect_filled(mark, 1.5, t.accent);
         for y in [mark.top(), mark.bottom()] {
             painter.circle_filled(pos2(x, y), 3.5, t.accent);
@@ -3710,10 +5053,17 @@ pub fn tabs_with_view_drop_zones(ui: &mut egui::Ui, strip: &mut TabStrip, r: Rec
         if mresp.hovered() {
             ui.painter().rect_filled(mr, t.radius_sm, t.app_bar_hover_button);
         }
-        ui.painter().text(mr.center(), Align2::CENTER_CENTER, format!("»{}", n - shown), FontId::proportional(t.font_body), t.app_bar_text);
+        ui.painter().text(
+            mr.center(),
+            Align2::CENTER_CENTER,
+            format!("»{}", n - shown),
+            FontId::proportional(t.font_body),
+            t.app_bar_text,
+        );
         let id = strip.id.with("more");
         if mresp.clone().backing_on_hover_text(strip.more_tip).clicked() {
-            ui.ctx().data_mut(|d| d.insert_temp(id, !d.get_temp::<bool>(id).unwrap_or(false)));
+            ui.ctx()
+                .data_mut(|d| d.insert_temp(id, !d.get_temp::<bool>(id).unwrap_or(false)));
         }
         if tab_list_open(ui.ctx(), strip.id) {
             let items: Vec<_> = strip
@@ -3721,29 +5071,53 @@ pub fn tabs_with_view_drop_zones(ui: &mut egui::Ui, strip: &mut TabStrip, r: Rec
                 .iter()
                 .enumerate()
                 .map(|(index, tab)| {
-                    let mut item = crate::Item::action(&index.to_string(), &format!("{}{}", tab.list_name, if tab.dirty { " •" } else { "" }), "")
-                        .checked(index == strip.selected)
-                        .alias(&format!("{}{index}", h.more_row));
+                    let mut item = crate::Item::action(
+                        &index.to_string(),
+                        &format!("{}{}", tab.list_name, if tab.dirty { " •" } else { "" }),
+                        "",
+                    )
+                    .checked(index == strip.selected)
+                    .alias(&format!("{}{index}", h.more_row));
                     if let Some(status) = tab.agent {
                         item.icon = agent_icon(status);
                     }
                     item
                 })
                 .collect();
-            let output = crate::Menu::popup(ui.ctx(), id.with("area"), crate::MenuAnchor::Rect(mr), &items, mresp.clicked());
+            let output = crate::Menu::popup(
+                ui.ctx(),
+                id.with("area"),
+                crate::MenuAnchor::Rect(mr),
+                &items,
+                mresp.clicked(),
+            );
             if output.close {
                 ui.ctx().data_mut(|data| data.insert_temp(id, false));
             }
-            actions.extend(output.picked.and_then(|item| item.id.parse::<usize>().ok()).map(TabAction::Select));
+            actions.extend(
+                output
+                    .picked
+                    .and_then(|item| item.id.parse::<usize>().ok())
+                    .map(TabAction::Select),
+            );
         }
         x += 26.0;
     }
     // The tab's menu is the same shared menu as its view and overflow menus.
     if let Some((index, at)) = menu.filter(|(index, _)| *index < n) {
         let items = tab_menu_items(strip.menu, index == strip.selected, n > 1, "", h.menu_row, true);
-        let output = crate::Menu::popup(ui.ctx(), menu_id.with("area"), crate::MenuAnchor::Point(at), &items, false);
+        let output = crate::Menu::popup(
+            ui.ctx(),
+            menu_id.with("area"),
+            crate::MenuAnchor::Point(at),
+            &items,
+            false,
+        );
         if let Some(item) = output.picked {
-            actions.push(TabAction::Menu { tab: index, id: item.id });
+            actions.push(TabAction::Menu {
+                tab: index,
+                id: item.id,
+            });
         }
         if output.close {
             menu = None;
@@ -3803,7 +5177,13 @@ fn overflow_items(data: &AppBar, ids: &[String], anchor: f32) -> Vec<OverflowIte
     ids.iter()
         .map(|id| {
             let action = || BarAction::App { id: id.clone() };
-            let mut row = OverflowItem { id: id.clone(), label: String::new(), icon: String::new(), enabled: true, action: action() };
+            let mut row = OverflowItem {
+                id: id.clone(),
+                label: String::new(),
+                icon: String::new(),
+                enabled: true,
+                action: action(),
+            };
             let mut button = None;
             match id.as_str() {
                 "home" => {
@@ -3814,7 +5194,9 @@ fn overflow_items(data: &AppBar, ids: &[String], anchor: f32) -> Vec<OverflowIte
                 "settings" => {
                     button = Some(data.settings);
                     row.label = solidcraft_ui_text::tr_by_id("ui.preferences").to_string();
-                    row.action = BarAction::Button { id: data.settings.id.to_string() };
+                    row.action = BarAction::Button {
+                        id: data.settings.id.to_string(),
+                    };
                 }
                 "help" => {
                     button = Some(data.help);
@@ -3832,7 +5214,11 @@ fn overflow_items(data: &AppBar, ids: &[String], anchor: f32) -> Vec<OverflowIte
                     row.action = BarAction::Version;
                 }
                 _ => {
-                    if let Some(i) = id.strip_prefix("action:").and_then(|i| i.parse::<usize>().ok()).and_then(|i| data.actions.get(i)) {
+                    if let Some(i) = id
+                        .strip_prefix("action:")
+                        .and_then(|i| i.parse::<usize>().ok())
+                        .and_then(|i| data.actions.get(i))
+                    {
                         button = Some(*i);
                         let key = match i.id {
                             "save" => "ui.save",
@@ -3840,10 +5226,18 @@ fn overflow_items(data: &AppBar, ids: &[String], anchor: f32) -> Vec<OverflowIte
                             "redo" => "ui.redo",
                             _ => "",
                         };
-                        row.label = if key.is_empty() { i.tip.to_string() } else { solidcraft_ui_text::tr_by_id(key).to_string() };
+                        row.label = if key.is_empty() {
+                            i.tip.to_string()
+                        } else {
+                            solidcraft_ui_text::tr_by_id(key).to_string()
+                        };
                         row.action = BarAction::Button { id: i.id.to_string() };
                     }
-                    if let Some(p) = id.strip_prefix("pill:").and_then(|i| i.parse::<usize>().ok()).and_then(|i| data.pills.get(i)) {
+                    if let Some(p) = id
+                        .strip_prefix("pill:")
+                        .and_then(|i| i.parse::<usize>().ok())
+                        .and_then(|i| data.pills.get(i))
+                    {
                         row.label = p.name.to_string();
                         row.icon = p.icon.to_string();
                         row.action = BarAction::Pill { id: p.id.to_string() };
@@ -3883,11 +5277,21 @@ pub fn overflow_menu(ctx: &egui::Context, rows: &[OverflowItem], button: Option<
         })
         .collect();
     let just_opened = ctx.data(|d| d.get_temp::<u64>(id.with("opened"))) == Some(ctx.cumulative_pass_nr());
-    let out = crate::Menu::popup(ctx, id.with("area"), crate::MenuAnchor::Rect(button), &menu_rows, just_opened);
+    let out = crate::Menu::popup(
+        ctx,
+        id.with("area"),
+        crate::MenuAnchor::Rect(button),
+        &menu_rows,
+        just_opened,
+    );
     if out.close {
         ctx.data_mut(|d| d.insert_temp(id, false));
     }
-    out.picked.and_then(|chosen| rows.iter().find(|r| format!("appbar:overflow:{}", r.id) == chosen.id && r.enabled).map(|r| r.action.clone()))
+    out.picked.and_then(|chosen| {
+        rows.iter()
+            .find(|r| format!("appbar:overflow:{}", r.id) == chosen.id && r.enabled)
+            .map(|r| r.action.clone())
+    })
 }
 
 /// The workspace switcher at the ribbon's left end: the workspace's icon and name over a caption
@@ -3934,8 +5338,10 @@ pub fn switcher(ui: &mut egui::Ui, data: &Switcher, ws: Rect) -> SwitcherClick {
     let options = if wresp.secondary_clicked() {
         Some(wresp.interact_pointer_pos().unwrap_or(ws.left_bottom()))
     } else if wresp.has_focus()
-        && ui
-            .input_mut(|input| input.consume_key(egui::Modifiers::SHIFT, egui::Key::F10) || input.consume_key(egui::Modifiers::NONE, egui::Key::Menu))
+        && ui.input_mut(|input| {
+            input.consume_key(egui::Modifiers::SHIFT, egui::Key::F10)
+                || input.consume_key(egui::Modifiers::NONE, egui::Key::Menu)
+        })
     {
         Some(ws.left_bottom())
     } else {
@@ -3954,8 +5360,16 @@ pub fn switcher(ui: &mut egui::Ui, data: &Switcher, ws: Rect) -> SwitcherClick {
     };
     let corner = if data.floating { t.radius_sm / 2 } else { 0 };
     painter.rect_filled(
-        Rect::from_min_size(ws.left_top() + vec2(accent_inset, 0.0), vec2((ws.width() - 2.0 * accent_inset).max(0.0), t.space_3)),
-        egui::CornerRadius { nw: 0, ne: 0, sw: corner, se: corner },
+        Rect::from_min_size(
+            ws.left_top() + vec2(accent_inset, 0.0),
+            vec2((ws.width() - 2.0 * accent_inset).max(0.0), t.space_3),
+        ),
+        egui::CornerRadius {
+            nw: 0,
+            ne: 0,
+            sw: corner,
+            se: corner,
+        },
         data.accent,
     );
     if !data.floating {
@@ -3966,30 +5380,54 @@ pub fn switcher(ui: &mut egui::Ui, data: &Switcher, ws: Rect) -> SwitcherClick {
         crate::StageBar::workspace(ui, ws, data.icon, data.name, data.caption);
     } else if data.folded {
         // Folded to the tab row: the workspace's name and its arrow, on one line.
-        let galley = egui::WidgetText::from(egui::RichText::new(data.name).size(t.font_button).color(t.text)).into_galley(
-            ui,
-            Some(egui::TextWrapMode::Truncate),
-            caption_room,
-            egui::TextStyle::Button,
-        );
+        let galley = egui::WidgetText::from(egui::RichText::new(data.name).size(t.font_button).color(t.text))
+            .into_galley(
+                ui,
+                Some(egui::TextWrapMode::Truncate),
+                caption_room,
+                egui::TextStyle::Button,
+            );
         let label_width = galley.size().x;
         crate::ribbon::galley_at(ui, pos2(ws.center().x - 6.0, ws.center().y + 1.0), galley, t.text);
-        crate::ribbon::dropdown_arrow(&painter, pos2(ws.center().x - 6.0 + label_width / 2.0 + 7.0, ws.center().y + 1.5), t.text_dim);
+        crate::ribbon::dropdown_arrow(
+            &painter,
+            pos2(ws.center().x - 6.0 + label_width / 2.0 + 7.0, ws.center().y + 1.5),
+            t.text_dim,
+        );
     } else {
         let labels = data.labels;
-        let icon = Rect::from_center_size(pos2(ws.center().x, ws.top() + if labels { 39.0 } else { 25.0 }), vec2(30.0, 30.0));
-        crate::icons::paint_icon(&painter, icon, data.icon, 1.0);
-        crate::ribbon::text(ui, pos2(ws.center().x, ws.top() + if labels { 69.0 } else { 50.0 }), data.name, t.font_button, t.text, true);
-        // Long translations share the switcher's width with the arrow and its gap.
-        let galley = egui::WidgetText::from(egui::RichText::new(data.caption).size(t.font_small).color(t.text_dim)).into_galley(
-            ui,
-            Some(egui::TextWrapMode::Truncate),
-            caption_room,
-            egui::TextStyle::Button,
+        let icon = Rect::from_center_size(
+            pos2(ws.center().x, ws.top() + if labels { 39.0 } else { 25.0 }),
+            vec2(30.0, 30.0),
         );
+        crate::icons::paint_icon(&painter, icon, data.icon, 1.0);
+        crate::ribbon::text(
+            ui,
+            pos2(ws.center().x, ws.top() + if labels { 69.0 } else { 50.0 }),
+            data.name,
+            t.font_button,
+            t.text,
+            true,
+        );
+        // Long translations share the switcher's width with the arrow and its gap.
+        let galley = egui::WidgetText::from(egui::RichText::new(data.caption).size(t.font_small).color(t.text_dim))
+            .into_galley(
+                ui,
+                Some(egui::TextWrapMode::Truncate),
+                caption_room,
+                egui::TextStyle::Button,
+            );
         let label_width = galley.size().x;
-        crate::ribbon::galley_at(ui, pos2(ws.center().x - 6.0, ws.top() + if labels { 89.0 } else { 70.0 }), galley, t.text_dim);
-        let arrow = pos2(ws.center().x - 6.0 + label_width / 2.0 + 7.0, ws.top() + if labels { 89.5 } else { 70.5 });
+        crate::ribbon::galley_at(
+            ui,
+            pos2(ws.center().x - 6.0, ws.top() + if labels { 89.0 } else { 70.0 }),
+            galley,
+            t.text_dim,
+        );
+        let arrow = pos2(
+            ws.center().x - 6.0 + label_width / 2.0 + 7.0,
+            ws.top() + if labels { 89.5 } else { 70.5 },
+        );
         crate::ribbon::dropdown_arrow(&painter, arrow, t.text_dim);
     }
     let picked = wresp.backing_on_hover_text(data.tip).clicked();

@@ -6,7 +6,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use solidcraft_panel_layout::{
-    HostCapabilities, HostEffect, HostId, InstanceId, MAX_INSTANCES, MAX_LOGICAL, MAX_SECTIONS, PanelResult, Rule, SectionId, Size, error, valid_id,
+    HostCapabilities, HostEffect, HostId, InstanceId, MAX_INSTANCES, MAX_LOGICAL, MAX_SECTIONS, PanelResult, Rule,
+    SectionId, Size, error, valid_id,
 };
 
 use super::host::NativeHostAdapter;
@@ -69,7 +70,9 @@ impl DesktopNativeAdapter {
         {
             let state = self.0.borrow();
             if (state.hosts.is_empty() && !state.landing_asked)
-                || state.monitors_updated.is_some_and(|last| now.duration_since(last) < Duration::from_secs(1))
+                || state
+                    .monitors_updated
+                    .is_some_and(|last| now.duration_since(last) < Duration::from_secs(1))
             {
                 return;
             }
@@ -86,11 +89,19 @@ impl DesktopNativeAdapter {
     }
 
     pub fn owns(&self, host: &HostId, section: &SectionId) -> bool {
-        self.0.borrow().hosts.get(host).is_some_and(|registration| &registration.section == section)
+        self.0
+            .borrow()
+            .hosts
+            .get(host)
+            .is_some_and(|registration| &registration.section == section)
     }
 
     pub fn viewport_id(&self, host: &HostId) -> Option<egui::ViewportId> {
-        self.0.borrow().hosts.get(host).map(|registration| registration.viewport)
+        self.0
+            .borrow()
+            .hosts
+            .get(host)
+            .map(|registration| registration.viewport)
     }
 
     /// The next visible presentation must negotiate a fresh OS window after
@@ -138,7 +149,9 @@ impl DesktopNativeAdapter {
             return Some(builder);
         }
         let saved = state.placement.get(instance);
-        let size = saved.map_or_else(|| egui::vec2(preferred.width, preferred.height), |saved| saved.size).clamp(min, max);
+        let size = saved
+            .map_or_else(|| egui::vec2(preferred.width, preferred.height), |saved| saved.size)
+            .clamp(min, max);
         let remembered = saved.and_then(|saved| saved.monitor.as_ref());
         let monitor = remembered.and_then(|saved| {
             state
@@ -148,7 +161,12 @@ impl DesktopNativeAdapter {
                     Some(name) => m.name.as_ref() == Some(name),
                     None => m.bounds.min == saved.origin,
                 })
-                .min_by(|a, b| a.bounds.min.distance_sq(saved.origin).total_cmp(&b.bounds.min.distance_sq(saved.origin)))
+                .min_by(|a, b| {
+                    a.bounds
+                        .min
+                        .distance_sq(saved.origin)
+                        .total_cmp(&b.bounds.min.distance_sq(saved.origin))
+                })
         });
         let offset = monitor.and(remembered).map(|saved| saved.offset);
         let parent = (remembered.is_none())
@@ -168,8 +186,16 @@ impl DesktopNativeAdapter {
             .or_else(|| state.monitors.iter().find(|m| m.primary))
             .or_else(|| state.monitors.first());
         let decoration = state.decoration(instance);
-        let Some((size, position)) = monitor.and_then(|monitor| fit(monitor, ctx.zoom_factor() * monitor.scale, size, min, decoration, offset))
-        else {
+        let Some((size, position)) = monitor.and_then(|monitor| {
+            fit(
+                monitor,
+                ctx.zoom_factor() * monitor.scale,
+                size,
+                min,
+                decoration,
+                offset,
+            )
+        }) else {
             return Some(builder.with_inner_size(size));
         };
         Some(builder.with_inner_size(size).with_position(position))
@@ -182,7 +208,10 @@ impl DesktopNativeAdapter {
             return Err(error(Rule::Capability, "native viewports unavailable"));
         }
         let mut state = self.0.borrow_mut();
-        let registration = state.hosts.get_mut(host).ok_or_else(|| error(Rule::MissingTarget, "native host absent"))?;
+        let registration = state
+            .hosts
+            .get_mut(host)
+            .ok_or_else(|| error(Rule::MissingTarget, "native host absent"))?;
         let viewport = registration.viewport;
         if has_os_window(ctx, viewport) {
             registration.ready = true;
@@ -203,7 +232,11 @@ impl DesktopNativeAdapter {
     /// screen position on Wayland, where only the inner size can be restored.
     pub fn observe(&self, ctx: &egui::Context, host: &HostId, instance: &InstanceId) {
         let mut state = self.0.borrow_mut();
-        if !state.hosts.get(host).is_some_and(|registration| registration.viewport == ctx.viewport_id()) {
+        if !state
+            .hosts
+            .get(host)
+            .is_some_and(|registration| registration.viewport == ctx.viewport_id())
+        {
             return;
         }
         let sample = ctx.input(|input| {
@@ -211,37 +244,83 @@ impl DesktopNativeAdapter {
             if info.visible() == Some(false) || info.maximized == Some(true) || info.fullscreen == Some(true) {
                 return None;
             }
-            let size = info.inner_rect.map_or_else(|| input.content_rect().size(), |rect| rect.size());
-            let valid_size = Size { width: size.x, height: size.y }.validate().is_ok();
+            let size = info
+                .inner_rect
+                .map_or_else(|| input.content_rect().size(), |rect| rect.size());
+            let valid_size = Size {
+                width: size.x,
+                height: size.y,
+            }
+            .validate()
+            .is_ok();
             valid_size.then_some((size, info.outer_rect, info.native_pixels_per_point))
         });
         let Some((size, outer, scale)) = sample else {
             return;
         };
-        let outer = outer.filter(|rect| rect.is_finite() && rect.is_positive() && rect.size().max_elem() <= MAX_LOGICAL);
+        let outer =
+            outer.filter(|rect| rect.is_finite() && rect.is_positive() && rect.size().max_elem() <= MAX_LOGICAL);
         let decoration = outer.map_or(egui::Vec2::ZERO, |rect| (rect.size() - size).max(egui::Vec2::ZERO));
-        let monitor = outer.zip(scale).and_then(|(outer, scale)| monitor_placement(&state.monitors, outer, |_| ctx.zoom_factor() * scale));
-        state.remember(instance, Placement { size, decoration, monitor });
+        let monitor = outer
+            .zip(scale)
+            .and_then(|(outer, scale)| monitor_placement(&state.monitors, outer, |_| ctx.zoom_factor() * scale));
+        state.remember(
+            instance,
+            Placement {
+                size,
+                decoration,
+                monitor,
+            },
+        );
     }
 
     /// The outer screen rectangle a panel's window opens at when a drag puts its
     /// corner at `corner`: at the caller-supplied `size` within
     /// `bounds`, kept on the monitor under it exactly as `builder` keeps it.
-    pub fn landing(&self, ctx: &egui::Context, instance: &InstanceId, corner: egui::Pos2, size: Size, bounds: (Size, Size)) -> Option<egui::Rect> {
+    pub fn landing(
+        &self,
+        ctx: &egui::Context,
+        instance: &InstanceId,
+        corner: egui::Pos2,
+        size: Size,
+        bounds: (Size, Size),
+    ) -> Option<egui::Rect> {
         let mut state = self.0.borrow_mut();
         state.landing_asked = true;
         let state = &*state;
-        let (min, max) = (egui::vec2(bounds.0.width, bounds.0.height), egui::vec2(bounds.1.width, bounds.1.height));
+        let (min, max) = (
+            egui::vec2(bounds.0.width, bounds.0.height),
+            egui::vec2(bounds.1.width, bounds.1.height),
+        );
         let size = egui::vec2(size.width, size.height).clamp(min, max);
         let decoration = state.decoration(instance);
         let wanted = egui::Rect::from_min_size(corner, size + decoration);
         let scale = |monitor: &NativeMonitor| ctx.zoom_factor() * monitor.scale;
         // The monitor under the window's centre, else the nearest one.
-        let area = |monitor: &NativeMonitor| egui::Rect::from_min_size(monitor.bounds.min / scale(monitor), monitor.bounds.size() / scale(monitor));
-        let nearest =
-            state.monitors.iter().min_by(|a, b| area(a).distance_sq_to_pos(wanted.center()).total_cmp(&area(b).distance_sq_to_pos(wanted.center())));
-        let placed = nearest.and_then(|monitor| fit(monitor, scale(monitor), size, min, decoration, Some(corner - area(monitor).min)));
-        let rect = placed.map_or(wanted, |(size, corner)| egui::Rect::from_min_size(corner, size + decoration));
+        let area = |monitor: &NativeMonitor| {
+            egui::Rect::from_min_size(
+                monitor.bounds.min / scale(monitor),
+                monitor.bounds.size() / scale(monitor),
+            )
+        };
+        let nearest = state.monitors.iter().min_by(|a, b| {
+            area(a)
+                .distance_sq_to_pos(wanted.center())
+                .total_cmp(&area(b).distance_sq_to_pos(wanted.center()))
+        });
+        let placed = nearest.and_then(|monitor| {
+            fit(
+                monitor,
+                scale(monitor),
+                size,
+                min,
+                decoration,
+                Some(corner - area(monitor).min),
+            )
+        });
+        let rect = placed.map_or(wanted, |(size, corner)| {
+            egui::Rect::from_min_size(corner, size + decoration)
+        });
         (rect.is_finite() && rect.is_positive() && rect.size().max_elem() <= MAX_LOGICAL).then_some(rect)
     }
 
@@ -254,7 +333,14 @@ impl DesktopNativeAdapter {
             return;
         }
         let monitor = monitor_placement(&state.monitors, outer, |monitor| ctx.zoom_factor() * monitor.scale);
-        state.remember(instance, Placement { size, decoration, monitor });
+        state.remember(
+            instance,
+            Placement {
+                size,
+                decoration,
+                monitor,
+            },
+        );
     }
 
     /// The window a drag shows at `outer` for `instance`: the same window it
@@ -280,7 +366,11 @@ impl DesktopNativeAdapter {
         // macOS: the drag's window has the panel window's owner from the start, so it stays the
         // panel's window on release (a window keeps the owner it was created with). Without it
         // the panel got a new window on release there, which opened behind the other windows.
-        let builder = if cfg!(target_os = "macos") { crate::window_chrome::popout_viewport(builder, ctx.viewport_id()) } else { builder };
+        let builder = if cfg!(target_os = "macos") {
+            crate::window_chrome::popout_viewport(builder, ctx.viewport_id())
+        } else {
+            builder
+        };
         let builder = builder
             .with_title(title)
             .with_position(outer.min)
@@ -302,7 +392,11 @@ impl DesktopNativeAdapter {
             return Err(error(Rule::Capability, "native viewports unavailable"));
         }
         let mut state = self.0.borrow_mut();
-        let viewport = state.drop.as_ref().ok_or_else(|| error(Rule::MissingTarget, "no window is being dragged"))?.1;
+        let viewport = state
+            .drop
+            .as_ref()
+            .ok_or_else(|| error(Rule::MissingTarget, "no window is being dragged"))?
+            .1;
         if has_os_window(ctx, viewport) {
             state.drop_startup = None;
             return Ok(true);
@@ -339,7 +433,9 @@ impl DesktopNativeAdapter {
 impl DesktopState {
     /// The OS frame around a panel's content: as last seen for it, else a typical one.
     fn decoration(&self, instance: &InstanceId) -> egui::Vec2 {
-        self.placement.get(instance).map_or(DEFAULT_DECORATION, |saved| saved.decoration)
+        self.placement
+            .get(instance)
+            .map_or(DEFAULT_DECORATION, |saved| saved.decoration)
     }
 
     fn remember(&mut self, instance: &InstanceId, placement: Placement) {
@@ -373,7 +469,11 @@ fn fit(
 
 /// The monitor under the centre of `outer` (logical points), and the window's
 /// offset on it. `scale` gives a monitor's points-to-pixels factor.
-fn monitor_placement(monitors: &[NativeMonitor], outer: egui::Rect, scale: impl Fn(&NativeMonitor) -> f32) -> Option<MonitorPlacement> {
+fn monitor_placement(
+    monitors: &[NativeMonitor],
+    outer: egui::Rect,
+    scale: impl Fn(&NativeMonitor) -> f32,
+) -> Option<MonitorPlacement> {
     monitors.iter().find_map(|monitor| {
         let scale = scale(monitor);
         if !scale.is_finite() || scale <= 0.0 {
@@ -390,14 +490,20 @@ fn monitor_placement(monitors: &[NativeMonitor], outer: egui::Rect, scale: impl 
 
 impl NativeHostAdapter for DesktopNativeAdapter {
     fn capabilities(&self) -> HostCapabilities {
-        HostCapabilities { native_windows: true, persistence: false, max_native_hosts: MAX_SECTIONS }
+        HostCapabilities {
+            native_windows: true,
+            persistence: false,
+            max_native_hosts: MAX_SECTIONS,
+        }
     }
 
     fn prepare(&self, effects: &[HostEffect]) -> PanelResult<()> {
-        if !effects
-            .iter()
-            .any(|effect| matches!(effect, HostEffect::CreateNative { .. } | HostEffect::RebindNative { .. } | HostEffect::ReleaseNative { .. }))
-        {
+        if !effects.iter().any(|effect| {
+            matches!(
+                effect,
+                HostEffect::CreateNative { .. } | HostEffect::RebindNative { .. } | HostEffect::ReleaseNative { .. }
+            )
+        }) {
             return Ok(());
         }
         let mut hosts: std::collections::BTreeSet<_> = self.0.borrow().hosts.keys().cloned().collect();
@@ -434,7 +540,15 @@ impl NativeHostAdapter for DesktopNativeAdapter {
             match effect {
                 HostEffect::CreateNative { host, section } => {
                     let viewport = next_viewport_id(host);
-                    state.hosts.insert(host.clone(), Registration { section: section.clone(), viewport, startup: None, ready: false });
+                    state.hosts.insert(
+                        host.clone(),
+                        Registration {
+                            section: section.clone(),
+                            viewport,
+                            startup: None,
+                            ready: false,
+                        },
+                    );
                 }
                 HostEffect::RebindNative { host, section } => {
                     if let Some(registration) = state.hosts.get_mut(host) {
@@ -456,7 +570,12 @@ impl NativeHostAdapter for DesktopNativeAdapter {
 /// Egui knows the viewport's OS window: an immediate viewport can draw in it.
 fn has_os_window(ctx: &egui::Context, viewport: egui::ViewportId) -> bool {
     ctx.input(|input| {
-        input.raw.viewports.get(&viewport).and_then(|info| info.native_pixels_per_point).is_some_and(|scale| scale.is_finite() && scale > 0.0)
+        input
+            .raw
+            .viewports
+            .get(&viewport)
+            .and_then(|info| info.native_pixels_per_point)
+            .is_some_and(|scale| scale.is_finite() && scale > 0.0)
     })
 }
 

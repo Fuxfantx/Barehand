@@ -60,12 +60,7 @@ impl ShellInstance {
         } else {
             format!("{} (emulated)", self.arch)
         };
-        let mut text = format!(
-            "{} · {} · {}",
-            self.category.label(),
-            self.product,
-            arch
-        );
+        let mut text = format!("{} · {} · {}", self.category.label(), self.product, arch);
         if !self.version.trim().is_empty() {
             text.push_str(" · ");
             text.push_str(self.version.trim());
@@ -215,10 +210,7 @@ mod tests {
             r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
             true,
         ));
-        assert_eq!(
-            registry.resolve_default().unwrap().version,
-            "5.1.28000.3779"
-        );
+        assert_eq!(registry.resolve_default().unwrap().version, "5.1.28000.3779");
     }
 
     #[test]
@@ -229,23 +221,12 @@ mod tests {
     #[test]
     fn an_upsert_replaces_the_same_path_and_sorts_native_first() {
         let mut registry = ShellRegistry::new();
-        let seven = inst(
-            "PowerShell",
-            "7.5.2",
-            r"C:\Program Files\PowerShell\7\pwsh.exe",
-            true,
-        );
+        let seven = inst("PowerShell", "7.5.2", r"C:\Program Files\PowerShell\7\pwsh.exe", true);
         registry.upsert(seven.clone());
         registry.upsert(seven.clone());
         assert_eq!(registry.all().len(), 1);
-        registry.upsert(inst(
-            "PowerShell",
-            "7.6.0",
-            r"C:\Other\pwsh.exe",
-            false,
-        ));
+        registry.upsert(inst("PowerShell", "7.6.0", r"C:\Other\pwsh.exe", false));
         assert_eq!(registry.resolve_default().unwrap().version, "7.5.2");
         assert_eq!(registry.all().len(), 2);
     }
-
 }

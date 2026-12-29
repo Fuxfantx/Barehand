@@ -114,7 +114,14 @@ pub struct Guard {
 
 impl Default for Guard {
     fn default() -> Self {
-        Self { cap: 5, streak: 0, notice: false, opted_out: false, original: None, announced: false }
+        Self {
+            cap: 5,
+            streak: 0,
+            notice: false,
+            opted_out: false,
+            original: None,
+            announced: false,
+        }
     }
 }
 
@@ -165,7 +172,14 @@ pub struct Session {
 }
 
 impl Session {
-    pub fn sample(&mut self, ctx: &egui::Context, revision: u64, radius: f32, available: bool, paint: Option<PaintedFrame>) {
+    pub fn sample(
+        &mut self,
+        ctx: &egui::Context,
+        revision: u64,
+        radius: f32,
+        available: bool,
+        paint: Option<PaintedFrame>,
+    ) {
         let frame = ctx.cumulative_frame_nr();
         if self.frame == Some(frame) {
             return;
@@ -182,9 +196,12 @@ impl Session {
             && radius > 0.0
             && ctx.requested_repaint_last_pass()
             && ctx.input(|i| i.viewport().visible() != Some(false))
-            && paint.is_some_and(|p| p.frame.checked_add(1) == Some(frame) && self.painted != Some(p.frame) && p.continuous);
+            && paint.is_some_and(|p| {
+                p.frame.checked_add(1) == Some(frame) && self.painted != Some(p.frame) && p.continuous
+            });
         self.painted = paint.map(|p| p.frame);
-        self.guard.observe(radius, paint.and_then(|p| p.interval_ms).unwrap_or(0.0), eligible);
+        self.guard
+            .observe(radius, paint.and_then(|p| p.interval_ms).unwrap_or(0.0), eligible);
     }
 
     pub fn dismissed(&self, key: u64) -> bool {
@@ -213,7 +230,10 @@ pub struct Backdrop {
 
 impl Backdrop {
     pub fn new(rect: Rect) -> Self {
-        Self { rect, corners: egui::CornerRadius::ZERO }
+        Self {
+            rect,
+            corners: egui::CornerRadius::ZERO,
+        }
     }
 
     pub fn corners(mut self, corners: impl Into<egui::CornerRadius>) -> Self {
@@ -225,7 +245,6 @@ impl Backdrop {
         implementation::mark(painter, self.rect, self.corners).unwrap_or(Shape::Noop)
     }
 }
-
 
 mod implementation {
     use super::*;

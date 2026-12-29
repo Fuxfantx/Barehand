@@ -119,23 +119,23 @@ pub(super) fn char_at_pointer(galley: &Galley, relative: egui::Vec2) -> Option<u
     None
 }
 
-fn pointer_is_over_glyphs(rect: Rect, galley: &Galley, pointer: Pos2) -> bool {
-    char_at_pointer(galley, pointer - rect.min).is_some()
-}
-
 /// Paint `galley` at `rect` and return its selectable response.
 pub fn galley(ui: &mut Ui, rect: Rect, galley: Arc<Galley>) -> Response {
-    let max_rect = Rect::from_min_size(rect.min, rect.size().max(galley.size()));
+    let cell = Rect::from_min_size(rect.min, rect.size().max(galley.size()));
+    galley_in_cell(ui, cell, rect.min, galley)
+}
+
+pub(super) fn galley_in_cell(ui: &mut Ui, cell: Rect, pos: Pos2, galley: Arc<Galley>) -> Response {
     ui.scope_builder(
         UiBuilder::new()
-            .max_rect(max_rect)
+            .max_rect(cell)
             .layout(egui::Layout::top_down(egui::Align::Min)),
         |ui| {
             let galley_for_pointer = galley.clone();
-            let response = ui.add(Label::new(galley).selectable(true).min_width(rect.width()));
+            let response = ui.add(Label::new(galley).selectable(true).galley_cell(cell, pos));
             if response.hovered()
                 && let Some(pointer) = ui.ctx().pointer_latest_pos()
-                && !pointer_is_over_glyphs(rect, galley_for_pointer.as_ref(), pointer)
+                && char_at_pointer(&galley_for_pointer, pointer - pos).is_none()
             {
                 ui.ctx().set_cursor_icon(CursorIcon::Default);
             }
@@ -408,13 +408,8 @@ mod tests {
                 char_at_pointer(&gap_text, row.pos.to_vec2() + egui::vec2(x, row.size.y * 0.5)),
                 None
             );
-            let rect = Rect::from_min_size(Pos2::new(100.0, 50.0), egui::vec2(300.0, text.size().y));
-            assert!(pointer_is_over_glyphs(rect, &text, rect.min + text.size() * 0.5));
-            assert!(!pointer_is_over_glyphs(
-                rect,
-                &text,
-                rect.min + egui::vec2(200.0, text.size().y * 0.5)
-            ));
+            assert!(char_at_pointer(&text, text.size() * 0.5).is_some());
+            assert_eq!(char_at_pointer(&text, egui::vec2(200.0, text.size().y * 0.5)), None);
         });
     }
 }

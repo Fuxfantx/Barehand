@@ -107,7 +107,9 @@ fn page_frame(ctx: &egui::Context, host: &mut NoAppHost, events: Vec<egui::Event
 
 /// Clicks the control published as `handle`.
 fn click(ctx: &egui::Context, host: &mut NoAppHost, handle: &str) {
-    let at = registry::rect_of(handle).map(|rect| rect.center()).or_else(|| registry::handle_at(handle));
+    let at = registry::rect_of(handle)
+        .map(|rect| rect.center())
+        .or_else(|| registry::handle_at(handle));
     let at = at.unwrap_or_else(|| panic!("{handle} is published"));
     page_frame(ctx, host, pointer(at, true));
     page_frame(ctx, host, pointer(at, false));
@@ -136,14 +138,21 @@ fn fields_are_the_keys_the_settings_are_stored_under() {
 #[test]
 fn the_defaults_are_the_settings_a_fresh_install_starts_from() {
     let d = AppearanceSettings::default();
-    assert_eq!((d.theme.as_str(), d.theme_day.as_str(), d.theme_night.as_str()), ("dark", "light", "dark"));
+    assert_eq!(
+        (d.theme.as_str(), d.theme_day.as_str(), d.theme_night.as_str()),
+        ("dark", "light", "dark")
+    );
     assert_eq!(d.ui_font.as_str(), "", "the built-in font");
     assert_eq!(d.color_vision, ColorVision::Off);
     assert_eq!(d.ui_scale, 1.0);
     assert!(UI_SCALE.contains(&d.ui_scale) && UI_SCALE_PRESETS.contains(&d.ui_scale));
     let saved = serde_json::json!({"theme": "light", "ui_scale": 1.25, "color_vision": "a mode from a newer release"});
     let read: AppearanceSettings = serde_json::from_value(saved).unwrap();
-    assert_eq!((read.theme.as_str(), read.ui_scale, read.color_vision), ("light", 1.25, ColorVision::Off), "missing keys keep their defaults");
+    assert_eq!(
+        (read.theme.as_str(), read.ui_scale, read.color_vision),
+        ("light", 1.25, ColorVision::Off),
+        "missing keys keep their defaults"
+    );
     assert_eq!(read.theme_night, "dark");
 }
 
@@ -151,10 +160,18 @@ fn the_defaults_are_the_settings_a_fresh_install_starts_from() {
 /// kit has it: the ids the page names, the colour vision modes and the policy note.
 #[test]
 fn the_pages_words_are_in_the_shared_catalogue() {
-    let english: serde_json::Map<String, serde_json::Value> = serde_json::from_str(solidcraft_ui_text::SHARED_ENGLISH).unwrap();
+    let english: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_str(solidcraft_ui_text::SHARED_ENGLISH).unwrap();
     let source = include_str!("prefs_appearance_page.rs");
-    let mut ids: Vec<&str> = source.split("tr_by_id(\"").skip(1).filter_map(|rest| rest.split('"').next()).collect();
-    assert!(ids.len() > 10 && ids.contains(&"ui.theme") && ids.contains(&"ui.colour_vision_mode"), "the page's ids are read: {ids:?}");
+    let mut ids: Vec<&str> = source
+        .split("tr_by_id(\"")
+        .skip(1)
+        .filter_map(|rest| rest.split('"').next())
+        .collect();
+    assert!(
+        ids.len() > 10 && ids.contains(&"ui.theme") && ids.contains(&"ui.colour_vision_mode"),
+        "the page's ids are read: {ids:?}"
+    );
     ids.extend(ColorVision::ALL.map(|mode| mode.label_id()));
     ids.push("policy.set_by_organization");
     let missing: Vec<&&str> = ids.iter().filter(|id| !english.contains_key(**id)).collect();
@@ -164,9 +181,17 @@ fn the_pages_words_are_in_the_shared_catalogue() {
 #[test]
 fn a_slot_never_follows_the_system_even_when_the_host_knows_it() {
     let known = |_: &str| true;
-    let s = AppearanceSettings { theme: SYSTEM_THEME.into(), theme_day: SYSTEM_THEME.into(), theme_night: SYSTEM_THEME.into(), ..Default::default() };
+    let s = AppearanceSettings {
+        theme: SYSTEM_THEME.into(),
+        theme_day: SYSTEM_THEME.into(),
+        theme_night: SYSTEM_THEME.into(),
+        ..Default::default()
+    };
     assert_eq!((s.slot(false, known), s.slot(true, known)), ("light", "dark"));
-    assert_eq!((s.active_theme(false, known), s.active_theme(true, known)), ("light", "dark"));
+    assert_eq!(
+        (s.active_theme(false, known), s.active_theme(true, known)),
+        ("light", "dark")
+    );
     assert_eq!(theme_slot(SYSTEM_THEME, "gruvbox-dark", false, known), "light");
     assert_eq!(theme_slot("akari", SYSTEM_THEME, true, known), "dark");
 }
@@ -174,11 +199,18 @@ fn a_slot_never_follows_the_system_even_when_the_host_knows_it() {
 #[test]
 fn the_day_and_night_themes_fall_back_to_their_base_and_never_to_system() {
     let known = |id: &str| id == "gruvbox-dark";
-    let mut s =
-        AppearanceSettings { theme: SYSTEM_THEME.into(), theme_day: "removed".into(), theme_night: "gruvbox-dark".into(), ..Default::default() };
+    let mut s = AppearanceSettings {
+        theme: SYSTEM_THEME.into(),
+        theme_day: "removed".into(),
+        theme_night: "gruvbox-dark".into(),
+        ..Default::default()
+    };
     assert!(s.follows_system());
     assert_eq!((s.slot(false, known), s.slot(true, known)), ("light", "gruvbox-dark"));
-    assert_eq!((s.active_theme(false, known), s.active_theme(true, known)), ("light", "gruvbox-dark"));
+    assert_eq!(
+        (s.active_theme(false, known), s.active_theme(true, known)),
+        ("light", "gruvbox-dark")
+    );
     s.theme_night = SYSTEM_THEME.into();
     assert_eq!(s.slot(true, known), "dark", "following the system cannot follow itself");
     s.theme = "gruvbox-dark".into();
@@ -189,10 +221,25 @@ fn the_day_and_night_themes_fall_back_to_their_base_and_never_to_system() {
 #[test]
 fn taking_changes_keeps_what_the_host_changed_meanwhile() {
     let before = AppearanceSettings::default();
-    let edited = AppearanceSettings { ui_scale: 1.5, ..before.clone() };
-    let mut host = AppearanceSettings { theme: "light".into(), ui_font: "Host Sans".into(), ..before.clone() };
+    let edited = AppearanceSettings {
+        ui_scale: 1.5,
+        ..before.clone()
+    };
+    let mut host = AppearanceSettings {
+        theme: "light".into(),
+        ui_font: "Host Sans".into(),
+        ..before.clone()
+    };
     host.take_changes(&before, &edited);
-    assert_eq!(host, AppearanceSettings { theme: "light".into(), ui_font: "Host Sans".into(), ui_scale: 1.5, ..before });
+    assert_eq!(
+        host,
+        AppearanceSettings {
+            theme: "light".into(),
+            ui_font: "Host Sans".into(),
+            ui_scale: 1.5,
+            ..before
+        }
+    );
 }
 
 #[test]
@@ -205,7 +252,11 @@ fn the_ui_scale_is_applied_within_its_range_and_zoom_shortcuts_step_it() {
         ctx.zoom_factor()
     };
     assert_eq!(applied(1.25), 1.25);
-    assert_eq!(applied(9.0), *UI_SCALE.end(), "a scale past the range is applied at its end");
+    assert_eq!(
+        applied(9.0),
+        *UI_SCALE.end(),
+        "a scale past the range is applied at its end"
+    );
     assert_eq!(applied(f32::NAN), *UI_SCALE.end(), "an unusable scale changes nothing");
     let mut scale = 2.45;
     let zoom_in = egui::Event::Key {
@@ -215,7 +266,14 @@ fn the_ui_scale_is_applied_within_its_range_and_zoom_shortcuts_step_it() {
         repeat: false,
         modifiers: egui::Modifiers::CTRL | egui::Modifiers::COMMAND,
     };
-    crate::test_support::raw_frame(&ctx, egui::RawInput { events: vec![zoom_in], ..Default::default() }, |ui| zoom_shortcuts(ui.ctx(), &mut scale));
+    crate::test_support::raw_frame(
+        &ctx,
+        egui::RawInput {
+            events: vec![zoom_in],
+            ..Default::default()
+        },
+        |ui| zoom_shortcuts(ui.ctx(), &mut scale),
+    );
     assert_eq!(scale, *UI_SCALE.end(), "Ctrl/Cmd + stops at the largest scale");
 }
 
@@ -224,17 +282,32 @@ fn the_page_draws_the_hosts_rows_in_their_places() {
     let (_ctx, host) = drawn();
     assert_eq!(
         host.hooks,
-        ["theme_picker", "theme_rows", "view_rows", "theme_file_rows", "scale_preview", "font_family_row", "font_file_row", "colour_vision_samples"]
+        [
+            "theme_picker",
+            "theme_rows",
+            "view_rows",
+            "theme_file_rows",
+            "scale_preview",
+            "font_family_row",
+            "font_file_row",
+            "colour_vision_samples"
+        ]
     );
     assert!(registry::rect_of("prefs:scale").is_some());
-    assert!(registry::rect_of("prefs:color_vision").is_some(), "the colour vision segments are published");
+    assert!(
+        registry::rect_of("prefs:color_vision").is_some(),
+        "the colour vision segments are published"
+    );
     assert_eq!(host.sets, 0, "drawing alone writes nothing back");
 }
 
 #[test]
 fn rows_the_host_does_not_offer_are_left_out() {
     let ctx = crate::test_support::context();
-    let mut host = NoAppHost { missing: vec!["theme", "ui_font", "color_vision"], ..Default::default() };
+    let mut host = NoAppHost {
+        missing: vec!["theme", "ui_font", "color_vision"],
+        ..Default::default()
+    };
     page_frame(&ctx, &mut host, Vec::new());
     assert_eq!(host.hooks, ["view_rows", "theme_file_rows", "scale_preview"]);
     assert!(registry::rect_of("prefs:color_vision").is_none());
@@ -250,7 +323,10 @@ fn a_click_writes_the_change_back_once_onto_the_hosts_settings() {
     // The host's own rows change the theme on the frame the page changes the scale: both stay.
     host.picks = Some("light");
     click(&ctx, &mut host, "prefs:scale_preset:150");
-    assert_eq!((host.appearance.theme.as_str(), host.appearance.ui_scale), ("light", 1.5));
+    assert_eq!(
+        (host.appearance.theme.as_str(), host.appearance.ui_scale),
+        ("light", 1.5)
+    );
 }
 
 const PAGES: &[Page<NoAppHost>] = &[Page::Host(HostPage {
@@ -304,8 +380,19 @@ fn the_window_search_finds_the_pages_rows_and_restore_defaults_resets_them() {
     let (_, _, hits) = settings_search::nav(&ctx);
     let labels: Vec<&str> = hits.iter().map(|hit| hit.label.as_str()).collect();
     // The kit's test catalogue has no Appearance words: the row's label reads as its id.
-    assert!(labels.iter().any(|label| label.contains("vision")), "search finds the colour vision row: {labels:?}");
-    host.appearance = AppearanceSettings { theme: "light".into(), ui_scale: 2.0, ..Default::default() };
+    assert!(
+        labels.iter().any(|label| label.contains("vision")),
+        "search finds the colour vision row: {labels:?}"
+    );
+    host.appearance = AppearanceSettings {
+        theme: "light".into(),
+        ui_scale: 2.0,
+        ..Default::default()
+    };
     appearance_defaults(&mut host);
-    assert_eq!(host.appearance, AppearanceSettings::default(), "Restore Defaults resets every shared setting");
+    assert_eq!(
+        host.appearance,
+        AppearanceSettings::default(),
+        "Restore Defaults resets every shared setting"
+    );
 }

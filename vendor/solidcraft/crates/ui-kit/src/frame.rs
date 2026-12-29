@@ -39,12 +39,16 @@ fn dock_offset_id(key: &str) -> egui::Id {
 /// dialog opens docked, clear of the part.
 pub fn dock_offset(ctx: &egui::Context, key: &str) -> egui::Vec2 {
     let frame = ctx.cumulative_frame_nr();
-    let open = ctx.data(|d| d.get_temp::<u64>(dock_offset_id(key).with("shown"))).is_some_and(|f| f.saturating_add(1) >= frame);
+    let open = ctx
+        .data(|d| d.get_temp::<u64>(dock_offset_id(key).with("shown")))
+        .is_some_and(|f| f.saturating_add(1) >= frame);
     if !open {
         set_dock_offset(ctx, key, egui::Vec2::ZERO);
         return egui::Vec2::ZERO;
     }
-    ctx.data(|d| d.get_temp::<egui::Vec2>(dock_offset_id(key))).filter(|v| v.is_finite()).unwrap_or(egui::Vec2::ZERO)
+    ctx.data(|d| d.get_temp::<egui::Vec2>(dock_offset_id(key)))
+        .filter(|v| v.is_finite())
+        .unwrap_or(egui::Vec2::ZERO)
 }
 
 /// [`dock_offset`] for a dialog that knows which opening of it this is (`opened`, new each time
@@ -57,14 +61,18 @@ pub fn dock_offset_of(ctx: &egui::Context, key: &str, opened: u64) -> egui::Vec2
         set_dock_offset(ctx, key, egui::Vec2::ZERO);
         return egui::Vec2::ZERO;
     }
-    ctx.data(|d| d.get_temp::<egui::Vec2>(dock_offset_id(key))).filter(|v| v.is_finite()).unwrap_or(egui::Vec2::ZERO)
+    ctx.data(|d| d.get_temp::<egui::Vec2>(dock_offset_id(key)))
+        .filter(|v| v.is_finite())
+        .unwrap_or(egui::Vec2::ZERO)
 }
 
 /// A title drag of the panel with this key that ended this frame: how far from where the panel
 /// is drawn this frame it was dropped.
 pub fn dock_dropped(ctx: &egui::Context, key: &str) -> Option<egui::Vec2> {
     let frame = ctx.cumulative_frame_nr();
-    ctx.data(|d| d.get_temp::<(u64, egui::Vec2)>(dock_offset_id(key).with("dropped"))).filter(|(at, v)| *at == frame && v.is_finite()).map(|(_, v)| v)
+    ctx.data(|d| d.get_temp::<(u64, egui::Vec2)>(dock_offset_id(key).with("dropped")))
+        .filter(|(at, v)| *at == frame && v.is_finite())
+        .map(|(_, v)| v)
 }
 
 pub fn set_dock_offset(ctx: &egui::Context, key: &str, offset: egui::Vec2) {
@@ -80,7 +88,8 @@ pub(crate) fn note_dock_shown(ctx: &egui::Context, key: &str) {
 pub fn dock_dragging(ctx: &egui::Context) -> bool {
     let frame = ctx.cumulative_frame_nr();
     // The viewport can draw before the dialog, so retain the preceding frame's marker.
-    ctx.data(|d| d.get_temp::<u64>(egui::Id::unique("sc_dock_drag_frame"))).is_some_and(|at| at >= frame.saturating_sub(1))
+    ctx.data(|d| d.get_temp::<u64>(egui::Id::unique("sc_dock_drag_frame")))
+        .is_some_and(|at| at >= frame.saturating_sub(1))
         && ctx.input(|i| i.pointer.any_down())
 }
 
@@ -93,7 +102,11 @@ pub fn offset_anchor(docked: Pos2, offset: egui::Vec2, vp: egui::Rect, side: Sid
         Side::Left => (vp.left(), vp.right() - DIALOG_MIN_W),
     };
     let x = if lo <= hi { p.x.clamp(lo, hi) } else { docked.x };
-    let y = if vp.top() <= vp.bottom() - 40.0 { p.y.clamp(vp.top(), vp.bottom() - 40.0) } else { docked.y };
+    let y = if vp.top() <= vp.bottom() - 40.0 {
+        p.y.clamp(vp.top(), vp.bottom() - 40.0)
+    } else {
+        docked.y
+    };
     egui::pos2(x, y)
 }
 
@@ -113,7 +126,8 @@ pub fn drag_dock_named(ui: &Ui, handle: &str, band: egui::Rect, key: &str, moved
     let response = ui.interact(band, ui.scope_id().with("sc_dock_drag"), egui::Sense::DRAG);
     if response.dragged() {
         let frame = ui.ctx().cumulative_frame_nr();
-        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("sc_dock_drag_frame"), frame));
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(egui::Id::unique("sc_dock_drag_frame"), frame));
     }
     // The drag runs from where the press started, so no movement is lost while egui decides
     // it is a drag, nor on the frame it ends.
@@ -133,7 +147,8 @@ pub fn drag_dock_named(ui: &Ui, handle: &str, band: egui::Rect, key: &str, moved
         set_dock_offset(ui.ctx(), key, to);
         if response.drag_stopped() {
             let frame = ui.ctx().cumulative_frame_nr();
-            ui.ctx().data_mut(|d| d.insert_temp(dock_offset_id(key).with("dropped"), (frame, to - applied)));
+            ui.ctx()
+                .data_mut(|d| d.insert_temp(dock_offset_id(key).with("dropped"), (frame, to - applied)));
         }
     } else if response.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);

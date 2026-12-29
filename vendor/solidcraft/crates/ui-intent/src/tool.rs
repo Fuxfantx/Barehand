@@ -31,7 +31,13 @@ pub struct ToolActions<'a> {
 
 impl ToolActions<'_> {
     pub fn confirm(valid: bool) -> Self {
-        Self { accept: Some("OK"), cancel: "Cancel", secondary: None, valid, applying: false }
+        Self {
+            accept: Some("OK"),
+            cancel: "Cancel",
+            secondary: None,
+            valid,
+            applying: false,
+        }
     }
 
     pub fn can_accept(self) -> bool {

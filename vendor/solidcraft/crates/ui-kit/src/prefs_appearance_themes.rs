@@ -56,16 +56,25 @@ pub struct Classification {
 /// every other shipped palette is at most 16.006:1. No theme ids are special-cased.
 pub fn theme_traits(t: &Tokens) -> Classification {
     let linear = solidcraft_color::srgb::decode8;
-    let luminance = 0.2126 * linear(t.dialog_footer.r()) + 0.7152 * linear(t.dialog_footer.g()) + 0.0722 * linear(t.dialog_footer.b());
-    Classification { dark: luminance < 0.5, high: solidcraft_theme::contrast_ratio(t.form_ink, t.dialog_footer) >= 20.0 }
+    let luminance = 0.2126 * linear(t.dialog_footer.r())
+        + 0.7152 * linear(t.dialog_footer.g())
+        + 0.0722 * linear(t.dialog_footer.b());
+    Classification {
+        dark: luminance < 0.5,
+        high: solidcraft_theme::contrast_ratio(t.form_ink, t.dialog_footer) >= 20.0,
+    }
 }
 
 /// Every theme the browser offers, as `(id, name)`: Light and Dark first, then the built-in,
 /// imported (`custom`) and plugin theme files together by name, ignoring case (#8637).
 pub fn theme_choices(custom: &[ThemeFile]) -> Vec<(String, String)> {
-    let modes = MODES.iter().map(|(id, label)| ((*id).to_string(), solidcraft_ui_text::tr_label(label).to_string()));
+    let modes = MODES
+        .iter()
+        .map(|(id, label)| ((*id).to_string(), solidcraft_ui_text::tr_label(label).to_string()));
     // Built-in names are UI labels; a custom theme keeps the name its author gave it.
-    let builtins = crate::theme_files::builtin().iter().map(|t| (t.id.clone(), solidcraft_ui_text::tr_label(&t.name).to_string()));
+    let builtins = crate::theme_files::builtin()
+        .iter()
+        .map(|t| (t.id.clone(), solidcraft_ui_text::tr_label(&t.name).to_string()));
     let custom = custom.iter().map(|t| (t.id.clone(), t.name.clone()));
     let plugins = crate::theme_files::plugin_theme_choices().into_iter();
     let mut choices: Vec<_> = modes.chain(builtins).chain(custom).chain(plugins).collect();
@@ -171,23 +180,41 @@ pub fn apply_appearance(
     values: impl FnOnce(&ThemeFile) -> BTreeMap<String, OptionValue>,
 ) -> AppliedAppearance {
     let file = theme_file_in_effect(settings, custom, followed, system_dark);
-    let dark = file.map_or_else(|| theme_dark(active_id(settings, custom, system_dark), custom), |f| f.base.is_dark());
+    let dark = file.map_or_else(
+        || theme_dark(active_id(settings, custom, system_dark), custom),
+        |f| f.base.is_dark(),
+    );
     let palette = file.map(|file| {
         let values = values(file);
         let id = egui::Id::unique(RESOLVED);
-        let cached = ctx.data(|d| d.get_temp::<Resolved>(id)).filter(|r| r.file == *file && r.values == values);
+        let cached = ctx
+            .data(|d| d.get_temp::<Resolved>(id))
+            .filter(|r| r.file == *file && r.values == values);
         let tokens = cached.map_or_else(
             || {
                 let tokens = crate::theme_files::resolve_with(file, &values);
-                ctx.data_mut(|d| d.insert_temp(id, Resolved { file: file.clone(), values, tokens }));
+                ctx.data_mut(|d| {
+                    d.insert_temp(
+                        id,
+                        Resolved {
+                            file: file.clone(),
+                            values,
+                            tokens,
+                        },
+                    )
+                });
                 tokens
             },
             |r| r.tokens,
         );
-        solidcraft_theme::Custom { dark: file.base.is_dark(), tokens }
+        solidcraft_theme::Custom {
+            dark: file.base.is_dark(),
+            tokens,
+        }
     });
     let changed = solidcraft_theme::set_custom(palette);
-    let restyled = changed || solidcraft_theme::is_dark() != dark || solidcraft_theme::vision() != settings.color_vision;
+    let restyled =
+        changed || solidcraft_theme::is_dark() != dark || solidcraft_theme::vision() != settings.color_vision;
     if restyled {
         solidcraft_theme::set_dark(dark);
         solidcraft_theme::set_vision(settings.color_vision);
@@ -213,7 +240,9 @@ fn palette<H: AppearanceHost + ?Sized>(host: &H, id: &str) -> Tokens {
     match id {
         "light" => Tokens::light(),
         "dark" => Tokens::dark(),
-        _ => crate::theme_files::find(id, host.custom_themes()).map(|f| host.theme_tokens(f)).unwrap_or_else(Tokens::dark),
+        _ => crate::theme_files::find(id, host.custom_themes())
+            .map(|f| host.theme_tokens(f))
+            .unwrap_or_else(Tokens::dark),
     }
 }
 
@@ -299,7 +328,14 @@ pub fn theme_entries<H: AppearanceHost + ?Sized>(host: &H) -> Vec<ThemeEntry> {
             let options = edits_options
                 && crate::theme_files::find(&id, custom)
                     .is_some_and(|f| !crate::theme_options::offered(f, crate::theme_options::PROVIDERS).is_empty());
-            ThemeEntry { id, name, palette, class, imported, options }
+            ThemeEntry {
+                id,
+                name,
+                palette,
+                class,
+                imported,
+                options,
+            }
         })
         .collect()
 }
@@ -362,7 +398,10 @@ pub fn theme_picker<H: AppearanceHost + ?Sized>(host: &mut H, ui: &mut Ui) {
     let mut child = ui.new_child(
         egui::UiBuilder::new()
             .id_salt("theme_picker_content")
-            .max_rect(egui::Rect::from_min_size(start, egui::vec2(width, ui.available_height())))
+            .max_rect(egui::Rect::from_min_size(
+                start,
+                egui::vec2(width, ui.available_height()),
+            ))
             .layout(egui::Layout::top_down(egui::Align::Min)),
     );
     child.set_width(width);
@@ -381,7 +420,11 @@ fn picker_contents<H: AppearanceHost + ?Sized>(host: &mut H, ui: &mut Ui) {
     let dark = host.system_dark(ui.ctx());
     let follows = host.appearance().follows_system();
     let label = tr_by_id("prefs.picker.import");
-    let import_width = if offered { crate::ContentWidth::name(ui, label) + t.space_14 + t.space_6 + t.space_10 * 2.0 } else { 0.0 };
+    let import_width = if offered {
+        crate::ContentWidth::name(ui, label) + t.space_14 + t.space_6 + t.space_10 * 2.0
+    } else {
+        0.0
+    };
     let (mode, import_rect) = crate::theme_toolbar(
         ui,
         "mode",
@@ -407,13 +450,23 @@ fn picker_contents<H: AppearanceHost + ?Sized>(host: &mut H, ui: &mut Ui) {
             if !offered {
                 return None;
             }
-            let button = crate::theme_import_button(ui, label).backing_on_hover_text(tr_by_id("prefs.theme_import_hint"));
+            let button =
+                crate::theme_import_button(ui, label).backing_on_hover_text(tr_by_id("prefs.theme_import_hint"));
             registry::publish_target("prefs:theme_import", button.rect);
             if button.clicked() {
                 action = Some(ThemeAction::Import);
             }
             #[cfg(not(target_arch = "wasm32"))]
-            if crate::Menu::context_items(&button, &[crate::Item::action("theme_paste", tr_by_id("prefs.theme_paste"), "paste")]).is_some() {
+            if crate::Menu::context_items(
+                &button,
+                &[crate::Item::action(
+                    "theme_paste",
+                    tr_by_id("prefs.theme_paste"),
+                    "paste",
+                )],
+            )
+            .is_some()
+            {
                 action = Some(ThemeAction::Paste);
             }
             Some(button.rect)
@@ -432,8 +485,16 @@ fn picker_contents<H: AppearanceHost + ?Sized>(host: &mut H, ui: &mut Ui) {
             ui.spacing_mut().item_spacing.x = t.space_10;
             for night in [false, true] {
                 let id = slot_id(&settings, seen.custom_themes(), night);
-                let name = theme_choices(seen.custom_themes()).into_iter().find(|(i, _)| i == id).map(|(_, n)| n).unwrap_or_default();
-                let title = if night { tr_by_id("prefs.picker.night") } else { tr_by_id("prefs.picker.day") };
+                let name = theme_choices(seen.custom_themes())
+                    .into_iter()
+                    .find(|(i, _)| i == id)
+                    .map(|(_, n)| n)
+                    .unwrap_or_default();
+                let title = if night {
+                    tr_by_id("prefs.picker.night")
+                } else {
+                    tr_by_id("prefs.picker.day")
+                };
                 let aimed = state.night == night;
                 let response = crate::theme_slot(
                     ui,
@@ -443,11 +504,22 @@ fn picker_contents<H: AppearanceHost + ?Sized>(host: &mut H, ui: &mut Ui) {
                         aimed,
                         night,
                         width,
-                        hint: if aimed { tr_by_id("prefs.picker.pick") } else { tr_by_id("prefs.picker.change") },
+                        hint: if aimed {
+                            tr_by_id("prefs.picker.pick")
+                        } else {
+                            tr_by_id("prefs.picker.change")
+                        },
                         sample: crate::ThemeSample::from_tokens(&palette(seen, id)),
                     },
                 );
-                registry::publish_target(if night { "prefs:theme_slot:night" } else { "prefs:theme_slot:day" }, response.rect);
+                registry::publish_target(
+                    if night {
+                        "prefs:theme_slot:night"
+                    } else {
+                        "prefs:theme_slot:day"
+                    },
+                    response.rect,
+                );
                 if response.clicked() {
                     state.aim(night);
                 }
@@ -468,8 +540,16 @@ fn picker_contents<H: AppearanceHost + ?Sized>(host: &mut H, ui: &mut Ui) {
                 ui,
                 "tone",
                 &[
-                    ThemeSegment::new(tr_by_id("ui.light"), Glyph::Sun, Some(state.count(&entries, "tone", false))),
-                    ThemeSegment::new(tr_by_id("ui.dark"), Glyph::Moon, Some(state.count(&entries, "tone", true))),
+                    ThemeSegment::new(
+                        tr_by_id("ui.light"),
+                        Glyph::Sun,
+                        Some(state.count(&entries, "tone", false)),
+                    ),
+                    ThemeSegment::new(
+                        tr_by_id("ui.dark"),
+                        Glyph::Moon,
+                        Some(state.count(&entries, "tone", true)),
+                    ),
                 ],
                 state.tone.map(usize::from),
                 false,
@@ -481,8 +561,16 @@ fn picker_contents<H: AppearanceHost + ?Sized>(host: &mut H, ui: &mut Ui) {
                 ui,
                 "contrast",
                 &[
-                    ThemeSegment::new(tr_by_id("prefs.picker.standard"), Glyph::None, Some(state.count(&entries, "contrast", false))),
-                    ThemeSegment::new(tr_by_id("prefs.picker.high"), Glyph::Contrast, Some(state.count(&entries, "contrast", true))),
+                    ThemeSegment::new(
+                        tr_by_id("prefs.picker.standard"),
+                        Glyph::None,
+                        Some(state.count(&entries, "contrast", false)),
+                    ),
+                    ThemeSegment::new(
+                        tr_by_id("prefs.picker.high"),
+                        Glyph::Contrast,
+                        Some(state.count(&entries, "contrast", true)),
+                    ),
                 ],
                 state.high.map(usize::from),
                 false,
@@ -493,7 +581,11 @@ fn picker_contents<H: AppearanceHost + ?Sized>(host: &mut H, ui: &mut Ui) {
             if crate::theme_segments(
                 ui,
                 "imported",
-                &[ThemeSegment::new(tr_by_id("prefs.picker.imported"), Glyph::None, Some(state.count(&entries, "imported", true)))],
+                &[ThemeSegment::new(
+                    tr_by_id("prefs.picker.imported"),
+                    Glyph::None,
+                    Some(state.count(&entries, "imported", true)),
+                )],
                 state.imported.then_some(0),
                 false,
             )
@@ -524,9 +616,16 @@ fn picker_contents<H: AppearanceHost + ?Sized>(host: &mut H, ui: &mut Ui) {
     let following = host.following_theme_file();
     let custom = host.custom_themes();
     let (day_id, night_id) = (slot_id(&settings, custom, false), slot_id(&settings, custom, true));
-    let reveal = if system { if state.night { night_id } else { day_id } } else { settings.theme.as_str() };
+    let reveal = if system {
+        if state.night { night_id } else { day_id }
+    } else {
+        settings.theme.as_str()
+    };
     let selected_index = visible.iter().position(|e| e.id == reveal);
-    let identity = format!("{reveal}:{:?}:{:?}:{}:{}", state.tone, state.high, state.imported, state.grid);
+    let identity = format!(
+        "{reveal}:{:?}:{:?}:{}:{}",
+        state.tone, state.high, state.imported, state.grid
+    );
     let reveal_key = ui.make_persistent_id("theme_picker_reveal");
     // The theme in use also comes into view each time the picker does (#11445): Preferences
     // opens, or its page or a cleared search shows it again. Only then: the arrows, the wheel and
@@ -534,7 +633,9 @@ fn picker_contents<H: AppearanceHost + ?Sized>(host: &mut H, ui: &mut Ui) {
     let shown_key = ui.make_persistent_id("theme_picker_shown");
     let pass = ui.ctx().cumulative_pass_nr();
     let returning = ui.data_mut(|d| {
-        let returning = d.get_temp::<u64>(shown_key).is_none_or(|last| last.saturating_add(1) < pass);
+        let returning = d
+            .get_temp::<u64>(shown_key)
+            .is_none_or(|last| last.saturating_add(1) < pass);
         d.insert_temp(shown_key, pass);
         returning
     });
@@ -542,8 +643,16 @@ fn picker_contents<H: AppearanceHost + ?Sized>(host: &mut H, ui: &mut Ui) {
     let mut chosen = None;
     let mut card = |ui: &mut Ui, index: usize, width: f32| {
         let Some(e) = visible.get(index) else { return };
-        let source = if e.imported { tr_by_id("prefs.imported_file") } else { tr_by_id("prefs.built_in") };
-        let note = if e.class.high { solidcraft_ui_text::format("prefs.picker.high_note", &[("source", source)]) } else { source.to_owned() };
+        let source = if e.imported {
+            tr_by_id("prefs.imported_file")
+        } else {
+            tr_by_id("prefs.built_in")
+        };
+        let note = if e.class.high {
+            solidcraft_ui_text::format("prefs.picker.high_note", &[("source", source)])
+        } else {
+            source.to_owned()
+        };
         let day = system && day_id == e.id;
         let night = system && night_id == e.id;
         let selected = !following && if system { day || night } else { settings.theme == e.id };
@@ -579,7 +688,11 @@ fn picker_contents<H: AppearanceHost + ?Sized>(host: &mut H, ui: &mut Ui) {
         if !offered {
             return;
         }
-        let mut menu = vec![crate::Item::action("theme_export", solidcraft_ui_text::tr_label("Export…"), "export")];
+        let mut menu = vec![crate::Item::action(
+            "theme_export",
+            solidcraft_ui_text::tr_label("Export…"),
+            "export",
+        )];
         if e.imported {
             let mut remove = crate::Item::action("theme_remove", solidcraft_ui_text::tr_label("Remove"), "delete");
             remove.danger = true;
@@ -599,13 +712,21 @@ fn picker_contents<H: AppearanceHost + ?Sized>(host: &mut H, ui: &mut Ui) {
             card(ui, index, t.space_24 * 5.0);
         }
     } else if visible.is_empty() {
-        crate::theme_empty(ui, tr_by_id("prefs.picker.empty"), tr_by_id("prefs.picker.clear"), || {
-            state.tone = None;
-            state.high = None;
-            state.imported = false;
-        });
+        crate::theme_empty(
+            ui,
+            tr_by_id("prefs.picker.empty"),
+            tr_by_id("prefs.picker.clear"),
+            || {
+                state.tone = None;
+                state.high = None;
+                state.imported = false;
+            },
+        );
     } else {
-        let arrows = crate::PageLabels { previous: tr_by_id("prefs.appearance.previous_themes"), next: tr_by_id("prefs.appearance.next_themes") };
+        let arrows = crate::PageLabels {
+            previous: tr_by_id("prefs.appearance.previous_themes"),
+            next: tr_by_id("prefs.appearance.next_themes"),
+        };
         crate::theme_browser(
             ui,
             "appearance_theme_picker",

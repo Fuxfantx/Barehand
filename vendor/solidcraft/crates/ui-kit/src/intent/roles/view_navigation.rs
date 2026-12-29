@@ -20,7 +20,9 @@ pub fn child<'a>(node: &'a Node, name: &str) -> Option<&'a Node> {
 }
 
 pub fn choice<'a>(menu: &'a Node, id: &str) -> Option<&'a Node> {
-    children(menu).iter().find_map(|row| if key(row) == id { Some(row) } else { choice(row, id) })
+    children(menu)
+        .iter()
+        .find_map(|row| if key(row) == id { Some(row) } else { choice(row, id) })
 }
 
 fn checked_label(menu: &Node) -> Option<String> {
@@ -59,7 +61,15 @@ pub fn slot<'a>(view: &mut SlotView<'a>, node: &'a Node) {
             {
                 view.text = value;
             }
-            if let Some(Node { kind: NodeKind::Value(ValueNode { value: ValueData::Number(percent), .. }), .. }) = child(node, "percent") {
+            if let Some(Node {
+                kind:
+                    NodeKind::Value(ValueNode {
+                        value: ValueData::Number(percent),
+                        ..
+                    }),
+                ..
+            }) = child(node, "percent")
+            {
                 view.text = format!("{percent} %");
                 view.name = format!("{} ({percent} %)", view.name);
             }
@@ -72,13 +82,20 @@ fn item(parent: &Node, node: &Node) -> Option<Item> {
     let id = key(node);
     let menu = key(parent);
     let mut row = match &node.kind {
-        NodeKind::Text { role: TextRole::Heading, text } => return Some(Item::heading(&resolve(text))),
+        NodeKind::Text {
+            role: TextRole::Heading,
+            text,
+        } => return Some(Item::heading(&resolve(text))),
         NodeKind::Separator => return Some(Item::sep()),
         NodeKind::Action(a) => {
             let mut item = Item::action(id, &resolve(&a.label), a.icon.as_ref().map_or("", |i| &i.0));
             item.selected = a.pressed && menu != "isolate";
             item.checked = a.checked;
-            item.radio = a.checked.is_some() && matches!(menu, "visual_style" | "selection_mode" | "preset" | "ground_shadow_style" | "isolate");
+            item.radio = a.checked.is_some()
+                && matches!(
+                    menu,
+                    "visual_style" | "selection_mode" | "preset" | "ground_shadow_style" | "isolate"
+                );
             item.tip = a.help.as_ref().map(resolve);
             item.enabled = a.availability == Availability::Enabled;
             if id == "translucent"
@@ -91,11 +108,22 @@ fn item(parent: &Node, node: &Node) -> Option<Item> {
         NodeKind::Menu { label, icon, .. } => {
             let mut item = Item::action(id, &resolve(label), icon.as_ref().map_or("", |i| &i.0));
             item.children = entries(node);
-            item.shortcut = checked_label(node).or_else(|| menu_text(node, TextRole::Caption)).unwrap_or_default();
+            item.shortcut = checked_label(node)
+                .or_else(|| menu_text(node, TextRole::Caption))
+                .unwrap_or_default();
             item
         }
-        NodeKind::Value(ValueNode { label: Some(label), value: ValueData::Bool(on), availability, .. }) => {
-            let mut item = Item::action(id, &resolve(label), if id == "agent_chat" { "agent_chat" } else { "select" });
+        NodeKind::Value(ValueNode {
+            label: Some(label),
+            value: ValueData::Bool(on),
+            availability,
+            ..
+        }) => {
+            let mut item = Item::action(
+                id,
+                &resolve(label),
+                if id == "agent_chat" { "agent_chat" } else { "select" },
+            );
             item.checked = Some(*on);
             item.selected = *on;
             item.enabled = *availability == Availability::Enabled;
@@ -104,11 +132,22 @@ fn item(parent: &Node, node: &Node) -> Option<Item> {
         NodeKind::Value(ValueNode {
             label: Some(label),
             value: ValueData::Number(value),
-            ty: ValueType::Number { min: Some(min), max: Some(max), .. },
+            ty:
+                ValueType::Number {
+                    min: Some(min),
+                    max: Some(max),
+                    ..
+                },
             ..
         }) => {
             let mut item = Item::action(id, &resolve(label), "");
-            item.number = Some(MenuNumber { value: *value, min: *min, max: *max, speed: 1.0, suffix: " %".into() });
+            item.number = Some(MenuNumber {
+                value: *value,
+                min: *min,
+                max: *max,
+                speed: 1.0,
+                suffix: " %".into(),
+            });
             item.keep_open = true;
             item
         }
@@ -139,5 +178,8 @@ pub fn entries(menu: &Node) -> Vec<Item> {
 }
 
 pub fn menu(node: &Node) -> Menu {
-    Menu { entries: entries(node), close_on_pick: key(node) != "display" }
+    Menu {
+        entries: entries(node),
+        close_on_pick: key(node) != "display",
+    }
 }

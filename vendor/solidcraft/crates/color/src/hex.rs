@@ -15,7 +15,11 @@ pub fn parse_digits(digits: &str) -> Option<([u8; 3], Option<u8>)> {
     if !matches!(digits.len(), 6 | 8) || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
-    let byte = |at: usize| digits.get(at..at + 2).and_then(|pair| u8::from_str_radix(pair, 16).ok());
+    let byte = |at: usize| {
+        digits
+            .get(at..at + 2)
+            .and_then(|pair| u8::from_str_radix(pair, 16).ok())
+    };
     let alpha = if digits.len() == 8 { Some(byte(6)?) } else { None };
     Some(([byte(0)?, byte(2)?, byte(4)?], alpha))
 }

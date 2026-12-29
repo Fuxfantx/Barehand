@@ -95,14 +95,18 @@ pub fn acquire_with(
 ) -> Result<GoogleToken, String> {
     // A readable authorized-user file is the first choice; anything it cannot supply falls back
     // to `gcloud`, exactly as an unreadable file does.
-    if cancel.is_cancelled() { return Err("the sign-in was cancelled".into()); }
+    if cancel.is_cancelled() {
+        return Err("the sign-in was cancelled".into());
+    }
     if let Some(path) = adc
         && let Ok(credentials) = read_authorized_user(path)
         && let Ok(token) = refresh_authorized_user(transport, cancel, &credentials)
     {
         return Ok(token);
     }
-    if cancel.is_cancelled() { return Err("the sign-in was cancelled".into()); }
+    if cancel.is_cancelled() {
+        return Err("the sign-in was cancelled".into());
+    }
     match gcloud() {
         Ok(token) => {
             let access_token = token.trim().to_owned();
@@ -130,10 +134,8 @@ struct AdcCredentials {
 }
 
 fn read_authorized_user(path: &Path) -> Result<AdcCredentials, String> {
-    let text = std::fs::read_to_string(path)
-        .map_err(|error| format!("{}: {error}", path.display()))?;
-    let value: Value = serde_json::from_str(&text)
-        .map_err(|error| format!("{}: {error}", path.display()))?;
+    let text = std::fs::read_to_string(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    let value: Value = serde_json::from_str(&text).map_err(|error| format!("{}: {error}", path.display()))?;
     if value.get("type").and_then(Value::as_str) != Some("authorized_user") {
         return Err("the credentials are not an authorized-user grant".to_owned());
     }
@@ -167,8 +169,8 @@ fn refresh_authorized_user(
         .header("Accept", "application/json")
         .header("Content-Type", "application/x-www-form-urlencoded");
     let (status, body) = crate::connections::sign_in_reply(transport, cancel, &request)?;
-    let value: Value = serde_json::from_str(&body)
-        .map_err(|error| format!("the Google token reply was not JSON: {error}"))?;
+    let value: Value =
+        serde_json::from_str(&body).map_err(|error| format!("the Google token reply was not JSON: {error}"))?;
     if !(200..300).contains(&status) {
         return Err(value
             .get("error_description")
@@ -212,8 +214,9 @@ fn gcloud_token(cancel: &CancelToken) -> Result<String, String> {
 
 /// Run one gcloud-shaped command and return its trimmed stdout.
 fn read_gcloud_token(command: &mut Command, cancel: &CancelToken) -> Result<String, String> {
-    let output = barehand_shell::process::JobChild::capture(command, cancel, std::time::Duration::from_secs(60), 64 * 1024)
-        .map_err(|error| format!("gcloud could not run: {error}"))?;
+    let output =
+        barehand_shell::process::JobChild::capture(command, cancel, std::time::Duration::from_secs(60), 64 * 1024)
+            .map_err(|error| format!("gcloud could not run: {error}"))?;
     if !output.status.success() {
         let message = String::from_utf8_lossy(&output.stderr).trim().to_owned();
         return Err(if message.is_empty() {
@@ -229,7 +232,6 @@ fn read_gcloud_token(command: &mut Command, cancel: &CancelToken) -> Result<Stri
 mod tests {
     use super::*;
     use crate::test_support::ScriptedTransport;
-
 
     fn cancel() -> CancelToken {
         CancelToken::new()
@@ -273,9 +275,8 @@ mod tests {
 
     #[test]
     fn a_service_account_file_falls_back_to_gcloud() {
-        let path = temp_adc(
-            r#"{"type":"service_account","project_id":"p","private_key":"-----BEGIN PRIVATE KEY-----"}"#,
-        );
+        let path =
+            temp_adc(r#"{"type":"service_account","project_id":"p","private_key":"-----BEGIN PRIVATE KEY-----"}"#);
         let token = acquire_with(
             Some(path.as_path()),
             &|| Ok("gcloud-token\n".to_owned()),
@@ -343,6 +344,12 @@ mod tests {
         let parsed = GoogleToken::from_stored(&token.to_json()).expect("stored token");
         assert_eq!(parsed.access_token, "tok");
         assert!(parsed.needs_refresh(60));
-        assert!(!GoogleToken { expires_at: now() + 3600, ..token }.needs_refresh(60));
+        assert!(
+            !GoogleToken {
+                expires_at: now() + 3600,
+                ..token
+            }
+            .needs_refresh(60)
+        );
     }
 }

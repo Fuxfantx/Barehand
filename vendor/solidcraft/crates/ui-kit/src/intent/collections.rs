@@ -15,13 +15,18 @@ impl Presenter<'_> {
         let fits_parent = start == 0
             && end == list.total_rows
             && (end as f32 + 1.0) * crate::row_height() <= ui.clip_rect().height()
-            && ui.stack().iter().any(|entry| entry.kind() == Some(egui::UiKind::ScrollArea));
+            && ui
+                .stack()
+                .iter()
+                .any(|entry| entry.kind() == Some(egui::UiKind::ScrollArea));
         let scroll = egui::ScrollArea::new([false, !fits_parent])
             .id_salt(widget_id(self.instance, &node.id))
             .vertical_scroll_offset(if fits_parent { 0.0 } else { offset })
             .auto_shrink([false, true])
             .show_viewport(ui, |ui, viewport| {
-                let clip = viewport.translate(ui.min_rect().min.to_vec2()).intersect(ui.clip_rect());
+                let clip = viewport
+                    .translate(ui.min_rect().min.to_vec2())
+                    .intersect(ui.clip_rect());
                 ui.spacing_mut().item_spacing.y = 0.0;
                 let (top, height) = match list.shape {
                     CollectionShape::Table => self.table(ui, node, list, start, list.total_rows - end),
@@ -53,10 +58,16 @@ impl Presenter<'_> {
                     }
                 }
                 let first = first.min(list.total_rows);
-                let last = if clip.is_positive() { last.clamp(first, list.total_rows) } else { first };
+                let last = if clip.is_positive() {
+                    last.clamp(first, list.total_rows)
+                } else {
+                    first
+                };
                 self.state.visible_rows.insert(node.id.clone(), first..last);
             });
-        self.state.scroll.insert(node.id.clone(), scroll.state.clamped_offset().y);
+        self.state
+            .scroll
+            .insert(node.id.clone(), scroll.state.clamped_offset().y);
         let role = match list.shape {
             CollectionShape::List => Role::List,
             CollectionShape::Tree => Role::Tree,
@@ -76,7 +87,14 @@ impl Presenter<'_> {
                 SelectMode::Replace
             }
         });
-        self.post(row, Act::Select { ids: vec![row.clone()], mode }, Phase::Commit);
+        self.post(
+            row,
+            Act::Select {
+                ids: vec![row.clone()],
+                mode,
+            },
+            Phase::Commit,
+        );
     }
 
     fn tree_row(&mut self, ui: &mut Ui, shape: CollectionShape, row: &Row) {
@@ -87,7 +105,13 @@ impl Presenter<'_> {
                 if let NodeKind::Action(a) = &n.kind
                     && a.availability != Availability::Hidden
                 {
-                    Some((n, a, resolve(&a.label), reason(&a.availability), format!("intent:{}", n.id)))
+                    Some((
+                        n,
+                        a,
+                        resolve(&a.label),
+                        reason(&a.availability),
+                        format!("intent:{}", n.id),
+                    ))
                 } else {
                     None
                 }
@@ -118,28 +142,35 @@ impl Presenter<'_> {
         };
         let instance = self.instance;
         let out = ui
-            .scope_builder(egui::UiBuilder::new().scope_id(widget_id(self.instance, &row.id).with("row")), |ui| {
-                if row.availability != Availability::Enabled {
-                    ui.disable();
-                }
-                crate::tree::tree_row_with_badges(
-                    ui,
-                    widget_id(self.instance, &row.id),
-                    &view,
-                    |i| actions.get(i).map(|(node, ..)| widget_id(instance, &node.id)),
-                    |ui, rect| {
-                        if row.badges.is_empty() {
-                            return 0.0;
-                        }
-                        let mut badges = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::right_to_left(egui::Align::Center)));
-                        badges.shrink_clip_rect(rect);
-                        for badge in row.badges.iter().rev() {
-                            self.node(&mut badges, badge);
-                        }
-                        badges.min_rect().width()
-                    },
-                )
-            })
+            .scope_builder(
+                egui::UiBuilder::new().scope_id(widget_id(self.instance, &row.id).with("row")),
+                |ui| {
+                    if row.availability != Availability::Enabled {
+                        ui.disable();
+                    }
+                    crate::tree::tree_row_with_badges(
+                        ui,
+                        widget_id(self.instance, &row.id),
+                        &view,
+                        |i| actions.get(i).map(|(node, ..)| widget_id(instance, &node.id)),
+                        |ui, rect| {
+                            if row.badges.is_empty() {
+                                return 0.0;
+                            }
+                            let mut badges = ui.new_child(
+                                egui::UiBuilder::new()
+                                    .max_rect(rect)
+                                    .layout(egui::Layout::right_to_left(egui::Align::Center)),
+                            );
+                            badges.shrink_clip_rect(rect);
+                            for badge in row.badges.iter().rev() {
+                                self.node(&mut badges, badge);
+                            }
+                            badges.min_rect().width()
+                        },
+                    )
+                },
+            )
             .inner;
         if let Some(rect) = out.rect {
             self.state.measured.insert(row.id.clone(), rect);
@@ -177,7 +208,10 @@ impl Presenter<'_> {
         if labels.is_empty() {
             labels.push(String::new());
         }
-        let columns: Vec<_> = labels.iter().map(|label| crate::Column::new(label, solidcraft_theme::Tokens::get().form_label_width).flex()).collect();
+        let columns: Vec<_> = labels
+            .iter()
+            .map(|label| crate::Column::new(label, solidcraft_theme::Tokens::get().form_label_width).flex())
+            .collect();
         crate::table_fitted(ui, node.id.as_str(), &columns, "", |ui, table| {
             table.headers(ui, |_ui, _| false);
             let top = ui.next_widget_position().y;
@@ -188,26 +222,34 @@ impl Presenter<'_> {
                 }
                 let title = resolve(&row.label);
                 let r = ui
-                    .scope_builder(egui::UiBuilder::new().scope_id(widget_id(self.instance, &row.id).with("row")), |ui| {
-                        if row.availability != Availability::Enabled {
-                            ui.disable();
-                        }
-                        table.row(ui, row.id.as_str(), row.selected, |line| {
-                            for i in 0..columns.len() {
-                                line.cell(|ui| {
-                                    let value = row.cells.get(i).map(resolve).unwrap_or_else(|| if i == 0 { title.clone() } else { String::new() });
-                                    if i + 1 == columns.len() && (!row.actions.is_empty() || !row.badges.is_empty()) {
-                                        crate::label_actions(ui, &value, |ui| {
-                                            self.children(ui, &row.badges);
-                                            self.children(ui, &row.actions);
-                                        });
-                                    } else {
-                                        crate::text(ui, &value, crate::Text::Cell);
-                                    }
-                                });
+                    .scope_builder(
+                        egui::UiBuilder::new().scope_id(widget_id(self.instance, &row.id).with("row")),
+                        |ui| {
+                            if row.availability != Availability::Enabled {
+                                ui.disable();
                             }
-                        })
-                    })
+                            table.row(ui, row.id.as_str(), row.selected, |line| {
+                                for i in 0..columns.len() {
+                                    line.cell(|ui| {
+                                        let value = row
+                                            .cells
+                                            .get(i)
+                                            .map(resolve)
+                                            .unwrap_or_else(|| if i == 0 { title.clone() } else { String::new() });
+                                        if i + 1 == columns.len() && (!row.actions.is_empty() || !row.badges.is_empty())
+                                        {
+                                            crate::label_actions(ui, &value, |ui| {
+                                                self.children(ui, &row.badges);
+                                                self.children(ui, &row.actions);
+                                            });
+                                        } else {
+                                            crate::text(ui, &value, crate::Text::Cell);
+                                        }
+                                    });
+                                }
+                            })
+                        },
+                    )
                     .inner;
                 self.control(&row.id, &r);
                 self.state.measured.insert(row.id.clone(), r.rect);

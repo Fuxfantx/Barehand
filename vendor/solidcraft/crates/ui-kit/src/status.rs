@@ -16,7 +16,11 @@ pub struct StatusHeader<'a> {
 /// Tokens: font_label, text/dim, accent, dialog_rule, sketch_accent, form_icon_size, spacing.
 /// Name, status dot/text and meter for a card. Tokens: `font_label, text/dim, accent, dialog_rule, sketch_accent, form_icon_size, space_3/4/6/8/10`.
 pub fn status_header(ui: &mut egui::Ui, key: &str, name: &str, status: StatusHeader<'_>) -> egui::Response {
-    let fraction = if status.fraction.is_finite() { status.fraction.clamp(0.0, 1.0) } else { 0.0 };
+    let fraction = if status.fraction.is_finite() {
+        status.fraction.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     let t = Tokens::get();
     let response = egui::Frame::NONE
         .inner_margin(egui::Margin::symmetric(t.space_10 as i8, t.space_8 as i8))
@@ -26,17 +30,26 @@ pub fn status_header(ui: &mut egui::Ui, key: &str, name: &str, status: StatusHea
             ui.horizontal(|ui| {
                 let (rect, _) = ui.allocate_exact_size(vec2(t.form_icon_size, t.form_icon_size), egui::Sense::hover());
                 crate::icons::paint_icon(ui.painter(), rect, status.icon, f32::from(t.icon.a()) / 255.0);
-                ui.add(egui::Label::new(RichText::new(name).semibold().size(t.font_label)).truncate()).backing_on_hover_text(name);
+                ui.add(egui::Label::new(RichText::new(name).semibold().size(t.font_label)).truncate())
+                    .backing_on_hover_text(name);
             });
             ui.horizontal(|ui| {
                 let (dot, _) = ui.allocate_exact_size(vec2(t.space_10, t.space_10), egui::Sense::hover());
-                ui.painter().circle_filled(dot.center(), t.space_10 / 2.0, if status.complete { t.form_ink } else { t.form_primary });
+                ui.painter().circle_filled(
+                    dot.center(),
+                    t.space_10 / 2.0,
+                    if status.complete { t.form_ink } else { t.form_primary },
+                );
                 ui.add(egui::Label::new(RichText::new(status.text).size(t.font_label).color(t.form_dim)).wrap());
             });
             let (meter, _) = ui.allocate_exact_size(vec2(ui.available_width(), t.space_6), egui::Sense::hover());
             ui.painter().rect_filled(meter, t.space_3, t.dialog_rule);
             if fraction > 0.0 {
-                ui.painter().rect_filled(egui::Rect::from_min_size(meter.min, vec2(meter.width() * fraction, meter.height())), t.space_3, t.form_ink);
+                ui.painter().rect_filled(
+                    egui::Rect::from_min_size(meter.min, vec2(meter.width() * fraction, meter.height())),
+                    t.space_3,
+                    t.form_ink,
+                );
             }
             solidcraft_ui_registry::publish_rect(&format!("{key}:meter"), meter);
             solidcraft_ui_registry::publish_count(&format!("{key}:constrained_fraction"), f64::from(fraction));
@@ -52,13 +65,27 @@ pub fn status_header(ui: &mut egui::Ui, key: &str, name: &str, status: StatusHea
 /// that names the step. Tokens: `space_3/6, dialog_rule, accent`.
 pub fn progress(ui: &mut egui::Ui, key: &str, fraction: f32) -> egui::Response {
     let t = Tokens::get();
-    let fraction = if fraction.is_finite() { fraction.clamp(0.0, 1.0) } else { 0.0 };
+    let fraction = if fraction.is_finite() {
+        fraction.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     let (bar, response) = ui.allocate_exact_size(vec2(ui.available_width().max(0.0), t.space_6), egui::Sense::hover());
     ui.painter().rect_filled(bar, t.space_3, t.dialog_rule);
     if fraction > 0.0 {
-        ui.painter().rect_filled(egui::Rect::from_min_size(bar.min, vec2(bar.width() * fraction, bar.height())), t.space_3, t.form_primary);
+        ui.painter().rect_filled(
+            egui::Rect::from_min_size(bar.min, vec2(bar.width() * fraction, bar.height())),
+            t.space_3,
+            t.form_primary,
+        );
     }
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ProgressIndicator, ui.is_enabled(), format!("{:.0}%", fraction * 100.0)));
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::Role::ProgressIndicator,
+            ui.is_enabled(),
+            format!("{:.0}%", fraction * 100.0),
+        )
+    });
     solidcraft_ui_registry::publish_rect(&format!("dialog:progress:{key}"), bar);
     response
 }
@@ -75,8 +102,10 @@ pub fn steps(ui: &mut egui::Ui, key: &str, labels: &[&str], current: usize, deta
     let ppp = ui.ctx().pixels_per_point().max(0.5);
     let snap = |v: f32| (v * ppp).round() / ppp;
     for (i, label) in labels.iter().enumerate() {
-        let (row, response) =
-            ui.allocate_exact_size(vec2(super::metrics::dimension(ui.available_width()), super::row_height()), egui::Sense::hover());
+        let (row, response) = ui.allocate_exact_size(
+            vec2(super::metrics::dimension(ui.available_width()), super::row_height()),
+            egui::Sense::hover(),
+        );
         let order = i.cmp(&current);
         let (font, ink) = match order {
             std::cmp::Ordering::Equal => (crate::type_face::semibold(t.font_label), t.form_ink),
@@ -86,8 +115,13 @@ pub fn steps(ui: &mut egui::Ui, key: &str, labels: &[&str], current: usize, deta
         let text_left = row.left() + mark + t.space_8;
         let mut text_right = row.right();
         if let Some(detail) = detail.filter(|_| i == current) {
-            let galley = ui.painter().layout_no_wrap(detail.to_string(), egui::FontId::proportional(t.font_label), t.form_dim);
-            let at = egui::pos2(snap(row.right() - galley.size().x), snap(row.center().y - galley.size().y / 2.0));
+            let galley =
+                ui.painter()
+                    .layout_no_wrap(detail.to_string(), egui::FontId::proportional(t.font_label), t.form_dim);
+            let at = egui::pos2(
+                snap(row.right() - galley.size().x),
+                snap(row.center().y - galley.size().y / 2.0),
+            );
             if at.x > text_left + t.space_8 {
                 text_right = at.x - t.space_8;
                 ui.painter().galley(at, galley, t.form_dim);
@@ -104,7 +138,12 @@ pub fn steps(ui: &mut egui::Ui, key: &str, labels: &[&str], current: usize, deta
         let caps = galley
             .rows
             .first()
-            .and_then(|r| r.row.glyphs.first().map(|g| r.pos.y + g.pos.y + g.uv_rect.offset.y + g.uv_rect.size.y / 2.0))
+            .and_then(|r| {
+                r.row
+                    .glyphs
+                    .first()
+                    .map(|g| r.pos.y + g.pos.y + g.uv_rect.offset.y + g.uv_rect.size.y / 2.0)
+            })
             .map_or(row.center().y, |y| at.y + y);
         let slot = egui::Rect::from_center_size(egui::pos2(row.left() + mark / 2.0, caps), vec2(mark, mark));
         let inner = slot.shrink(t.space_3);
@@ -121,14 +160,19 @@ pub fn steps(ui: &mut egui::Ui, key: &str, labels: &[&str], current: usize, deta
                     .map(|k| start + k as f32 / 24.0 * std::f32::consts::TAU * 0.75)
                     .map(|a| inner.center() + radius * vec2(a.cos(), a.sin()))
                     .collect();
-                painter.add(egui::Shape::line(points, egui::Stroke::new(stroke.width, t.form_primary)));
+                painter.add(egui::Shape::line(
+                    points,
+                    egui::Stroke::new(stroke.width, t.form_primary),
+                ));
                 ui.ctx().request_repaint();
             }
             std::cmp::Ordering::Greater => {
                 painter.circle_stroke(inner.center(), inner.height() / 2.0, egui::Stroke::new(1.0, t.form_dim));
             }
         }
-        ui.painter().with_clip_rect(ui.clip_rect().intersect(row)).galley(at, galley, ink);
+        ui.painter()
+            .with_clip_rect(ui.clip_rect().intersect(row))
+            .galley(at, galley, ink);
         let state = match order {
             std::cmp::Ordering::Less => "done",
             std::cmp::Ordering::Equal => "current",
@@ -150,11 +194,15 @@ pub fn completion_text(ui: &mut egui::Ui, label: &str, complete: bool) -> egui::
     let font = egui::FontId::proportional(t.font_small);
     let text = ui.painter().layout_no_wrap(label.to_owned(), font.clone(), t.form_ink);
     let tick_width = if complete { t.space_14 + t.space_4 } else { 0.0 };
-    let (rect, response) = ui.allocate_exact_size(vec2(text.size().x + tick_width, t.control_height), egui::Sense::hover());
+    let (rect, response) =
+        ui.allocate_exact_size(vec2(text.size().x + tick_width, t.control_height), egui::Sense::hover());
     if complete {
         super::checks::paint_check_glyph(
             ui.painter(),
-            egui::Rect::from_center_size(rect.left_center() + vec2(t.space_14 / 2.0, 0.0), vec2(t.space_14, t.space_14)),
+            egui::Rect::from_center_size(
+                rect.left_center() + vec2(t.space_14 / 2.0, 0.0),
+                vec2(t.space_14, t.space_14),
+            ),
             false,
             t.form_success,
         );
@@ -173,7 +221,12 @@ pub fn completion_text(ui: &mut egui::Ui, label: &str, complete: bool) -> egui::
 
 /// Read-only check row with shared success/warning artwork and token-sized icon.
 pub fn check_line(ui: &mut egui::Ui, key: &str, label: &str, warning: bool) -> egui::Response {
-    check_status_line(ui, key, label, if warning { CheckStatus::Warning } else { CheckStatus::Ok })
+    check_status_line(
+        ui,
+        key,
+        label,
+        if warning { CheckStatus::Warning } else { CheckStatus::Ok },
+    )
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -203,7 +256,11 @@ pub fn check_status_line(ui: &mut egui::Ui, key: &str, label: &str, status: Chec
             match status {
                 CheckStatus::Ok => super::checks::paint_check_glyph(ui.painter(), rect, false, t.form_success),
                 CheckStatus::Warning | CheckStatus::Error => {
-                    let ink = if status == CheckStatus::Warning { t.warning } else { t.form_error };
+                    let ink = if status == CheckStatus::Warning {
+                        t.warning
+                    } else {
+                        t.form_error
+                    };
                     ui.painter().text(
                         rect.center(),
                         egui::Align2::CENTER_CENTER,
@@ -225,11 +282,24 @@ pub fn check_status_line(ui: &mut egui::Ui, key: &str, label: &str, status: Chec
 /// gives way first (cut with an ellipsis, its full text on hover), then the meter narrows
 /// (#11222). Publishes `dialog:progress:KEY`, `KEY:name` with `KEY:name:cut`, and `KEY:cancel`.
 /// The caller dispatches Cancel. Tokens: `font_label, form_ink, space_24, control_height`.
-pub fn progress_action(ui: &mut egui::Ui, key: &str, name: &str, status: &str, fraction: f32, cancel: &str) -> egui::Response {
+pub fn progress_action(
+    ui: &mut egui::Ui,
+    key: &str,
+    name: &str,
+    status: &str,
+    fraction: f32,
+    cancel: &str,
+) -> egui::Response {
     let t = Tokens::get();
     ui.horizontal(|ui| {
         let font = egui::FontId::proportional(t.font_label);
-        let measure = |ui: &egui::Ui, text: &str| ui.painter().layout_no_wrap(text.to_owned(), font.clone(), t.form_ink).size().x.ceil();
+        let measure = |ui: &egui::Ui, text: &str| {
+            ui.painter()
+                .layout_no_wrap(text.to_owned(), font.clone(), t.form_ink)
+                .size()
+                .x
+                .ceil()
+        };
         let gap = ui.spacing().item_spacing.x;
         let status_width = measure(ui, status);
         let cancel_width = measure(ui, cancel) + 2.0 * ui.spacing().button_padding.x;
@@ -242,7 +312,12 @@ pub fn progress_action(ui: &mut egui::Ui, key: &str, name: &str, status: &str, f
         let name_width = name_natural.min((shared - meter_full).max(name_min));
         let meter = (shared - name_width).min(meter_full).max(meter_min);
         let fixed = |ui: &mut egui::Ui, width: f32, add: &dyn Fn(&mut egui::Ui) -> egui::Response| {
-            ui.allocate_ui_with_layout(vec2(width, t.control_height), egui::Layout::left_to_right(egui::Align::Center), add).inner
+            ui.allocate_ui_with_layout(
+                vec2(width, t.control_height),
+                egui::Layout::left_to_right(egui::Align::Center),
+                add,
+            )
+            .inner
         };
         let shown = fixed(ui, name_width, &|ui| super::text(ui, name, super::Text::Inline));
         let cut = name_natural > name_width + 0.5;
@@ -274,9 +349,15 @@ pub struct StatusTip {
 impl StatusTip {
     /// Each part shown, and whether it is the error.
     fn parts(&self) -> impl Iterator<Item = (&str, bool)> {
-        let parts =
-            [(Some(self.head.as_str()), false), (self.error.as_deref(), true), (self.warning.as_deref(), false), (Some(self.tail.as_str()), false)];
-        parts.into_iter().filter_map(|(part, error)| part.filter(|part| !part.is_empty()).map(|part| (part, error)))
+        let parts = [
+            (Some(self.head.as_str()), false),
+            (self.error.as_deref(), true),
+            (self.warning.as_deref(), false),
+            (Some(self.tail.as_str()), false),
+        ];
+        parts
+            .into_iter()
+            .filter_map(|(part, error)| part.filter(|part| !part.is_empty()).map(|part| (part, error)))
     }
 
     /// The tooltip as plain text, a part a line: what Copy Error Message copies and what a
@@ -290,7 +371,11 @@ impl StatusTip {
         let t = Tokens::get();
         ui.set_max_width(ui.spacing().tooltip_width);
         for (part, error) in self.parts() {
-            let text = if error { RichText::new(part).color(t.error) } else { RichText::new(part) };
+            let text = if error {
+                RichText::new(part).color(t.error)
+            } else {
+                RichText::new(part)
+            };
             ui.add(egui::Label::new(text).wrap());
         }
     }

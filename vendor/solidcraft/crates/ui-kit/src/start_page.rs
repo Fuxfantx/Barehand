@@ -149,7 +149,17 @@ pub struct Review<'a, A> {
 /// Draw the page; the entry chosen this frame, if any.
 pub fn show<A>(ui: &mut egui::Ui, page: Page<'_, A>) -> Option<A> {
     let t = Tokens::get();
-    let Page { id, name, interactive, back, rail, title, hint, error, body } = page;
+    let Page {
+        id,
+        name,
+        interactive,
+        back,
+        rail,
+        title,
+        hint,
+        error,
+        body,
+    } = page;
     let mut chosen = None;
     let escape = interactive
         && back.as_ref().is_some_and(|back| back.escape)
@@ -179,21 +189,38 @@ pub fn show<A>(ui: &mut egui::Ui, page: Page<'_, A>) -> Option<A> {
                     });
                 });
                 if let Some(body) = body.take() {
-                    content(ui, id, (title.as_ref(), hint.as_ref(), error.as_deref()), body, true, &mut chosen);
+                    content(
+                        ui,
+                        id,
+                        (title.as_ref(), hint.as_ref(), error.as_deref()),
+                        body,
+                        true,
+                        &mut chosen,
+                    );
                 }
             } else {
                 let rail_rect = egui::Rect::from_min_size(full.min, vec2(t.file_nav_width, full.height()));
                 FileView::rail(ui, rail_rect, |ui| {
-                    egui::ScrollArea::vertical().id_salt(navigation_id.as_str()).auto_shrink([false, false]).show(ui, |ui| {
-                        if let Some((back, rail)) = rail.take() {
-                            navigation(ui, id, back, rail, escape, &mut chosen);
-                        }
-                    });
+                    egui::ScrollArea::vertical()
+                        .id_salt(navigation_id.as_str())
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            if let Some((back, rail)) = rail.take() {
+                                navigation(ui, id, back, rail, escape, &mut chosen);
+                            }
+                        });
                 });
                 let body_rect = egui::Rect::from_min_max(egui::pos2(rail_rect.right(), full.top()), full.max);
                 ui.scope_builder(egui::UiBuilder::new().max_rect(body_rect), |ui| {
                     if let Some(body) = body.take() {
-                        content(ui, id, (title.as_ref(), hint.as_ref(), error.as_deref()), body, false, &mut chosen);
+                        content(
+                            ui,
+                            id,
+                            (title.as_ref(), hint.as_ref(), error.as_deref()),
+                            body,
+                            false,
+                            &mut chosen,
+                        );
                     }
                 });
             }
@@ -209,7 +236,14 @@ pub fn show<A>(ui: &mut egui::Ui, page: Page<'_, A>) -> Option<A> {
     chosen
 }
 
-fn navigation<A>(ui: &mut egui::Ui, id: &str, back: Option<Back<'_, A>>, rail: Vec<RailItem<'_, A>>, escape: bool, chosen: &mut Option<A>) {
+fn navigation<A>(
+    ui: &mut egui::Ui,
+    id: &str,
+    back: Option<Back<'_, A>>,
+    rail: Vec<RailItem<'_, A>>,
+    escape: bool,
+    chosen: &mut Option<A>,
+) {
     if let Some(back) = back {
         let back_id = format!("{id}:back");
         let response = FileView::back_to(ui, &back_id, &back.template, &back.document, &back.shortcut);
@@ -222,7 +256,14 @@ fn navigation<A>(ui: &mut egui::Ui, id: &str, back: Option<Back<'_, A>>, rail: V
         match item {
             RailItem::Separator => FileView::separator(ui),
             RailItem::Entry(entry) => {
-                let response = FileView::nav_row(ui, &entry.id, &entry.label, &entry.shortcut, entry.selected, entry.enabled);
+                let response = FileView::nav_row(
+                    ui,
+                    &entry.id,
+                    &entry.label,
+                    &entry.shortcut,
+                    entry.selected,
+                    entry.enabled,
+                );
                 publish(&entry.id, &response);
                 if response.clicked() {
                     *chosen = Some(entry.chosen);
@@ -237,27 +278,37 @@ fn publish(id: &str, response: &egui::Response) {
     solidcraft_ui_registry::publish_rect(id, response.rect);
 }
 
-fn content<A>(ui: &mut egui::Ui, id: &str, heading: (&str, &str, Option<&str>), body: Body<'_, A>, narrow: bool, chosen: &mut Option<A>) {
+fn content<A>(
+    ui: &mut egui::Ui,
+    id: &str,
+    heading: (&str, &str, Option<&str>),
+    body: Body<'_, A>,
+    narrow: bool,
+    chosen: &mut Option<A>,
+) {
     let t = Tokens::get();
     let (title, hint, error) = heading;
     let mut body = Some(body);
     FileView::content(ui, narrow, |ui| {
-        egui::ScrollArea::vertical().id_salt(format!("{id}_content")).auto_shrink([false, false]).show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 0.0;
-            FileView::title(ui, title);
-            ui.add_space(t.space_6);
-            FileView::subtitle(ui, hint);
-            ui.add_space(t.file_section_gap);
-            if let Some(message) = error {
-                crate::text(ui, message, crate::Text::Error(&format!("{id}_status")));
-            }
-            match body.take() {
-                Some(Body::Start(start)) => start_content(ui, id, *start, chosen),
-                Some(Body::Tiles(tiles)) => tile_grid(ui, tiles, chosen),
-                Some(Body::Reviews(reviews)) => review_list(ui, id, reviews, chosen),
-                None => {}
-            }
-        });
+        egui::ScrollArea::vertical()
+            .id_salt(format!("{id}_content"))
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                FileView::title(ui, title);
+                ui.add_space(t.space_6);
+                FileView::subtitle(ui, hint);
+                ui.add_space(t.file_section_gap);
+                if let Some(message) = error {
+                    crate::text(ui, message, crate::Text::Error(&format!("{id}_status")));
+                }
+                match body.take() {
+                    Some(Body::Start(start)) => start_content(ui, id, *start, chosen),
+                    Some(Body::Tiles(tiles)) => tile_grid(ui, tiles, chosen),
+                    Some(Body::Reviews(reviews)) => review_list(ui, id, reviews, chosen),
+                    None => {}
+                }
+            });
     });
 }
 
@@ -265,7 +316,9 @@ fn tile_grid<A>(ui: &mut egui::Ui, tiles: Tiles<'_, A>, chosen: &mut Option<A>) 
     let Tiles { grid, tiles } = tiles;
     let mut tiles: Vec<Option<Tile<'_, A>>> = tiles.into_iter().map(Some).collect();
     FileView::grid(ui, grid, FileView::tile_min_width(), tiles.len(), |ui, index, width| {
-        let Some(tile) = tiles.get_mut(index).and_then(Option::take) else { return };
+        let Some(tile) = tiles.get_mut(index).and_then(Option::take) else {
+            return;
+        };
         let response = FileView::action_tile(ui, &tile.id, width, tile.icon, &tile.title, &tile.hint, tile.primary);
         publish(&tile.id, &response);
         if response.clicked() {
@@ -276,7 +329,16 @@ fn tile_grid<A>(ui: &mut egui::Ui, tiles: Tiles<'_, A>, chosen: &mut Option<A>) 
 
 fn start_content<A>(ui: &mut egui::Ui, id: &str, start: Start<'_, A>, chosen: &mut Option<A>) {
     let t = Tokens::get();
-    let Start { banner, actions_title, actions, recent_title, recent_empty, recent, samples_title, samples } = start;
+    let Start {
+        banner,
+        actions_title,
+        actions,
+        recent_title,
+        recent_empty,
+        recent,
+        samples_title,
+        samples,
+    } = start;
     if let Some(banner) = banner {
         let banner_id = format!("{id}:recovery");
         let message = RecoveryMessage {
@@ -286,12 +348,24 @@ fn start_content<A>(ui: &mut egui::Ui, id: &str, start: Start<'_, A>, chosen: &m
             after_filename: &banner.after_filename,
         };
         let (recover_label, recover_chosen) = banner.recover;
-        let (discard_label, discard_chosen) = banner.discard.map_or((None, None), |(label, chosen)| (Some(label), Some(chosen)));
-        let (close_label, close_chosen) = banner.close.map_or((None, None), |(label, chosen)| (Some(label), Some(chosen)));
+        let (discard_label, discard_chosen) = banner
+            .discard
+            .map_or((None, None), |(label, chosen)| (Some(label), Some(chosen)));
+        let (close_label, close_chosen) = banner
+            .close
+            .map_or((None, None), |(label, chosen)| (Some(label), Some(chosen)));
         let (recover, discard, close) = match close_label.as_deref() {
-            Some(close) => FileView::recovery_banner_closable(ui, &banner_id, message, &recover_label, discard_label.as_deref(), close),
+            Some(close) => FileView::recovery_banner_closable(
+                ui,
+                &banner_id,
+                message,
+                &recover_label,
+                discard_label.as_deref(),
+                close,
+            ),
             None => {
-                let (recover, discard) = FileView::recovery_banner(ui, &banner_id, message, &recover_label, discard_label.as_deref());
+                let (recover, discard) =
+                    FileView::recovery_banner(ui, &banner_id, message, &recover_label, discard_label.as_deref());
                 (recover, discard, None)
             }
         };
@@ -339,9 +413,14 @@ fn start_content<A>(ui: &mut egui::Ui, id: &str, start: Start<'_, A>, chosen: &m
                 publish(&row_id, &response);
                 if crate::Menu::context_active(&response) {
                     let mut menu = row.menu.into_iter().map(Some).collect::<Vec<_>>();
-                    let entries = menu.iter().filter_map(|entry| entry.as_ref().map(|(item, _)| item.clone())).collect::<Vec<_>>();
+                    let entries = menu
+                        .iter()
+                        .filter_map(|entry| entry.as_ref().map(|(item, _)| item.clone()))
+                        .collect::<Vec<_>>();
                     if let Some(picked) = crate::Menu::context_items(&response, &entries)
-                        && let Some(index) = menu.iter().position(|entry| entry.as_ref().is_some_and(|(item, _)| item.id == picked.id))
+                        && let Some(index) = menu
+                            .iter()
+                            .position(|entry| entry.as_ref().is_some_and(|(item, _)| item.id == picked.id))
                         && let Some((_, action)) = menu.get_mut(index).and_then(Option::take)
                     {
                         *chosen = Some(action);
@@ -355,11 +434,23 @@ fn start_content<A>(ui: &mut egui::Ui, id: &str, start: Start<'_, A>, chosen: &m
     });
     ui.add_space(t.file_section_gap);
     FileView::section(ui, &samples_title, t.space_10, |ui| {
-        let (shown, picks): (Vec<_>, Vec<_>) =
-            samples.into_iter().map(|sample| ((sample.title, sample.description, sample.icon, sample.thumbnail), sample.chosen)).unzip();
+        let (shown, picks): (Vec<_>, Vec<_>) = samples
+            .into_iter()
+            .map(|sample| {
+                (
+                    (sample.title, sample.description, sample.icon, sample.thumbnail),
+                    sample.chosen,
+                )
+            })
+            .unzip();
         let cards: Vec<_> = shown
             .iter()
-            .map(|(title, description, icon, thumbnail)| crate::SampleCard { title, description, icon: *icon, thumbnail: *thumbnail })
+            .map(|(title, description, icon, thumbnail)| crate::SampleCard {
+                title,
+                description,
+                icon: *icon,
+                thumbnail: *thumbnail,
+            })
             .collect();
         let sample_id = format!("{id}:sample");
         let responses = FileView::sample_grid(ui, &sample_id, &cards);
@@ -380,7 +471,14 @@ fn review_list<A>(ui: &mut egui::Ui, id: &str, reviews: Reviews<'_, A>, chosen: 
         let review_id = format!("{id}:recovery:{index}");
         let (recover_label, recover_chosen) = review.recover;
         let (discard_label, discard_chosen) = review.discard;
-        let (recover, discard) = FileView::recovery_review(ui, &review_id, &review.title, &review.detail, &recover_label, &discard_label);
+        let (recover, discard) = FileView::recovery_review(
+            ui,
+            &review_id,
+            &review.title,
+            &review.detail,
+            &recover_label,
+            &discard_label,
+        );
         publish(&format!("{review_id}:recover"), &recover);
         if recover.clicked() {
             *chosen = Some(recover_chosen);
@@ -456,7 +554,10 @@ mod tests {
                 actions_title: "New".into(),
                 actions: Tiles {
                     grid: "start_new",
-                    tiles: vec![tile("start:first", Icon::Kit("new"), true), tile("start:second", Icon::Texture(HOST_ICON), false)],
+                    tiles: vec![
+                        tile("start:first", Icon::Kit("new"), true),
+                        tile("start:second", Icon::Texture(HOST_ICON), false),
+                    ],
                 },
                 recent_title: "Recent".into(),
                 recent_empty: "Nothing yet".into(),
@@ -471,8 +572,14 @@ mod tests {
                         thumbnail_failed: false,
                         chosen: Picked::Recent(i),
                         menu: vec![
-                            (crate::Item::action("forget", "Remove from list", "delete"), Picked::Forget(i)),
-                            (crate::Item::action("folder", "Show in folder", "folder"), Picked::ShowInFolder(i)),
+                            (
+                                crate::Item::action("forget", "Remove from list", "delete"),
+                                Picked::Forget(i),
+                            ),
+                            (
+                                crate::Item::action("folder", "Show in folder", "folder"),
+                                Picked::ShowInFolder(i),
+                            ),
                         ],
                     })
                     .collect(),
@@ -514,7 +621,12 @@ mod tests {
 
         fn frame(&mut self, events: Vec<egui::Event>) -> egui::FullOutput {
             solidcraft_ui_registry::clear_handles();
-            let input = egui::RawInput { screen_rect: Some(self.screen), focused: true, events, ..Default::default() };
+            let input = egui::RawInput {
+                screen_rect: Some(self.screen),
+                focused: true,
+                events,
+                ..Default::default()
+            };
             let (recent, back) = (self.recent, self.back);
             let chosen = &mut self.chosen;
             crate::test_support::raw_frame(&self.ctx, input, |ui| chosen.extend(show(ui, page(recent, back))))
@@ -528,7 +640,15 @@ mod tests {
         fn click_with(&mut self, name: &str, button: egui::PointerButton) {
             let pos = Self::at(name);
             for pressed in [true, false] {
-                self.frame(vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton { pos, button, pressed, modifiers: Default::default() }]);
+                self.frame(vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button,
+                        pressed,
+                        modifiers: Default::default(),
+                    },
+                ]);
             }
         }
 
@@ -537,8 +657,13 @@ mod tests {
         }
 
         fn escape(&mut self) {
-            let key =
-                |pressed| egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed, repeat: false, modifiers: Default::default() };
+            let key = |pressed| egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: Default::default(),
+            };
             self.frame(vec![key(true), key(false)]);
         }
     }
@@ -572,7 +697,10 @@ mod tests {
 
     #[test]
     fn start_page_recent_context_menu_returns_the_entry_picked() {
-        for (entry, picked) in [("menu:Remove from list", Picked::Forget(1)), ("menu:Show in folder", Picked::ShowInFolder(1))] {
+        for (entry, picked) in [
+            ("menu:Remove from list", Picked::Forget(1)),
+            ("menu:Show in folder", Picked::ShowInFolder(1)),
+        ] {
             let mut drive = Drive::new(egui::vec2(1400.0, 900.0), 2);
             drive.click_with("start:recent:1", egui::PointerButton::Secondary);
             drive.frame(Vec::new());
@@ -599,10 +727,16 @@ mod tests {
 
     #[test]
     fn start_page_lays_out_inside_a_narrow_window_and_keeps_its_tiles() {
-        assert_eq!(click(egui::vec2(420.0, 800.0), "start:first", 0), [Picked::Tile("start:first")]);
+        assert_eq!(
+            click(egui::vec2(420.0, 800.0), "start:first", 0),
+            [Picked::Tile("start:first")]
+        );
         let page = solidcraft_ui_registry::rect_of("start:page").unwrap();
         assert!(page.contains_rect(solidcraft_ui_registry::rect_of("start:second").unwrap()));
-        assert!(solidcraft_ui_registry::handle_at("start:back").is_none(), "the rail folds into the page's menu");
+        assert!(
+            solidcraft_ui_registry::handle_at("start:back").is_none(),
+            "the rail folds into the page's menu"
+        );
     }
 
     #[test]
@@ -610,8 +744,14 @@ mod tests {
         let mut drive = Drive::new(egui::vec2(1400.0, 900.0), 0);
         drive.back = false;
         drive.frame(Vec::new());
-        assert!(solidcraft_ui_registry::handle_at("start:back").is_none(), "no Back row without a document");
-        assert!(solidcraft_ui_registry::handle_at("start:home").is_some(), "the rest of the rail is still drawn");
+        assert!(
+            solidcraft_ui_registry::handle_at("start:back").is_none(),
+            "no Back row without a document"
+        );
+        assert!(
+            solidcraft_ui_registry::handle_at("start:home").is_some(),
+            "the rest of the rail is still drawn"
+        );
         drive.escape();
         assert_eq!(drive.chosen, [], "Escape chooses nothing without a Back row");
     }
@@ -634,12 +774,23 @@ mod tests {
     #[test]
     fn start_page_escape_is_left_to_a_host_that_handles_it_itself() {
         let ctx = crate::test_support::context();
-        let key = |pressed| egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed, repeat: false, modifiers: Default::default() };
+        let key = |pressed| egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: Default::default(),
+        };
         let mut chosen = Vec::new();
         for events in [Vec::new(), vec![key(true), key(false)]] {
             solidcraft_ui_registry::clear_handles();
             let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 900.0));
-            let input = egui::RawInput { screen_rect: Some(screen), focused: true, events, ..Default::default() };
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                focused: true,
+                events,
+                ..Default::default()
+            };
             crate::test_support::raw_frame(&ctx, input, |ui| {
                 let mut page = page(0, true);
                 if let Some(back) = page.back.as_mut() {
@@ -648,7 +799,10 @@ mod tests {
                 chosen.extend(show(ui, page));
             });
         }
-        assert!(solidcraft_ui_registry::handle_at("start:back").is_some(), "the Back row is still drawn");
+        assert!(
+            solidcraft_ui_registry::handle_at("start:back").is_some(),
+            "the Back row is still drawn"
+        );
         assert_eq!(chosen, [], "Escape is the host's when Back's escape is off");
     }
 }

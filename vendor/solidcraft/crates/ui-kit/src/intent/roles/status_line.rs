@@ -19,15 +19,26 @@ pub fn colour(t: &Tokens, tint: &str) -> Color32 {
 
 /// `spoken` gives the host's accessible name for a menu item from its node id and shown text;
 /// the kit names none of the host's messages itself.
-pub fn show(ui: &mut egui::Ui, described: &Described, sink: &IntentSink, spoken: &dyn Fn(&str, &str) -> Option<String>) -> Rect {
+pub fn show(
+    ui: &mut egui::Ui,
+    described: &Described,
+    sink: &IntentSink,
+    spoken: &dyn Fn(&str, &str) -> Option<String>,
+) -> Rect {
     let t = Tokens::get();
     let host = Container::new(ui.ctx(), Surface::ApplicationBar);
-    let panel = host.edge("sc_status_bar", Edge::Bottom).exact_size(HEIGHT).show_separator_line(false);
+    let panel = host
+        .edge("sc_status_bar", Edge::Bottom)
+        .exact_size(HEIGHT)
+        .show_separator_line(false);
     let response = host
         .show_edge(ui, panel, host.edge_frame(t.toolbar), |ui| {
             let r = ui.max_rect();
-            ui.painter().hline(r.x_range(), r.top() + 0.5, t.primary_border(t.border));
-            let NodeKind::Group { children, .. } = &described.root.kind else { return };
+            ui.painter()
+                .hline(r.x_range(), r.top() + 0.5, t.primary_border(t.border));
+            let NodeKind::Group { children, .. } = &described.root.kind else {
+                return;
+            };
             let mut right = r.right() - t.space_6;
             for node in children {
                 match &node.kind {
@@ -44,10 +55,17 @@ pub fn show(ui: &mut egui::Ui, described: &Described, sink: &IntentSink, spoken:
                         {
                             log::warn!("Status action {}: {error}", node.id);
                         }
-                        right = button.left() - if node.id.as_str() == "status/units" { t.space_4 } else { t.space_6 };
+                        right = button.left()
+                            - if node.id.as_str() == "status/units" {
+                                t.space_4
+                            } else {
+                                t.space_6
+                            };
                     }
                     NodeKind::StatusItem { value, .. } => {
-                        let Some(rect) = item(ui, right, node, resolve(value)) else { break };
+                        let Some(rect) = item(ui, right, node, resolve(value)) else {
+                            break;
+                        };
                         right = rect.left();
                     }
                     _ => {}
@@ -63,7 +81,11 @@ fn item(ui: &mut egui::Ui, right: f32, node: &Node, text: String) -> Option<Rect
     let t = Tokens::get();
     let r = ui.max_rect();
     let painter = ui.painter();
-    let dot = node.hints.tint.as_ref().map(|solidcraft_ui_intent::Tint(ramp)| colour(&t, &ramp.0));
+    let dot = node
+        .hints
+        .tint
+        .as_ref()
+        .map(|solidcraft_ui_intent::Tint(ramp)| colour(&t, &ramp.0));
     let colour = dot.unwrap_or(t.text_dim);
     let galley = painter.layout_no_wrap(text.clone(), FontId::proportional(t.font_body), colour);
     let dot_width = if dot.is_some() { t.space_8 + t.space_6 } else { 0.0 };
@@ -72,24 +94,40 @@ fn item(ui: &mut egui::Ui, right: f32, node: &Node, text: String) -> Option<Rect
     if left < r.left() + t.space_8 {
         return None;
     }
-    t.secondary_vline(painter, rule, (r.top() + t.space_6)..=(r.bottom() - t.space_6), t.border);
+    t.secondary_vline(
+        painter,
+        rule,
+        (r.top() + t.space_6)..=(r.bottom() - t.space_6),
+        t.border,
+    );
     let item = Rect::from_min_max(pos2(left, r.top()), pos2(rule - t.space_6, r.bottom()));
     if let Some(dot) = dot {
         painter.circle_filled(pos2(item.left() + t.space_4, item.center().y), t.space_3 + 0.5, dot);
     }
     let rise = egui::galley_cap_ink_rise(painter, &galley);
-    painter.galley(pos2(item.left() + dot_width, item.center().y - galley.size().y / 2.0 - rise), galley, colour);
+    painter.galley(
+        pos2(item.left() + dot_width, item.center().y - galley.size().y / 2.0 - rise),
+        galley,
+        colour,
+    );
     let handle = match node.id.as_str() {
         "status/feature" => "status:editing",
         "status/sketch" => "status:sketch",
         id => id,
     };
-    ui.interact(item, egui::Id::unique(handle), Sense::hover()).widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &text));
+    ui.interact(item, egui::Id::unique(handle), Sense::hover())
+        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &text));
     solidcraft_ui_registry::publish_target(handle, item);
     Some(item)
 }
 
-fn menu_button(ui: &mut egui::Ui, right: f32, node: &Node, action: &Action, spoken: &dyn Fn(&str, &str) -> Option<String>) -> (Rect, bool) {
+fn menu_button(
+    ui: &mut egui::Ui,
+    right: f32,
+    node: &Node,
+    action: &Action,
+    spoken: &dyn Fn(&str, &str) -> Option<String>,
+) -> (Rect, bool) {
     let text = resolve(&action.label);
     let handle = match node.id.as_str() {
         "status/units" => "status:units",
@@ -105,19 +143,32 @@ fn menu_button(ui: &mut egui::Ui, right: f32, node: &Node, action: &Action, spok
     let galley = painter.layout_no_wrap(text, FontId::proportional(t.font_body), colour);
     let chevron = t.space_10;
     let width = t.space_6 + galley.size().x + t.space_4 + chevron + t.space_6;
-    let button = Rect::from_min_max(pos2(right - width, r.top() + t.space_3), pos2(right, r.bottom() - t.space_3));
+    let button = Rect::from_min_max(
+        pos2(right - width, r.top() + t.space_3),
+        pos2(right, r.bottom() - t.space_3),
+    );
     let sense = if enabled { Sense::click() } else { Sense::hover() };
     let response = ui.interact(button, egui::Id::unique(("sc_status_menu", handle)), sense);
     if enabled && (response.hovered() || action.pressed) {
         painter.rect_filled(button, t.control_radius, t.hover);
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    let text_at = pos2(button.left() + t.space_6, button.center().y - galley.size().y / 2.0 - egui::galley_cap_ink_rise(painter, &galley));
+    let text_at = pos2(
+        button.left() + t.space_6,
+        button.center().y - galley.size().y / 2.0 - egui::galley_cap_ink_rise(painter, &galley),
+    );
     painter.galley(text_at, galley, colour);
-    let chevron_rect = Rect::from_center_size(pos2(button.right() - t.space_6 - chevron / 2.0, button.center().y), vec2(chevron, chevron));
+    let chevron_rect = Rect::from_center_size(
+        pos2(button.right() - t.space_6 - chevron / 2.0, button.center().y),
+        vec2(chevron, chevron),
+    );
     crate::dropdown_indicator(painter, chevron_rect, t.text_dim);
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, &label));
     solidcraft_ui_registry::publish_target(handle, button);
-    let response = if let Some(help) = &action.help { response.backing_on_hover_text(resolve(help)) } else { response };
+    let response = if let Some(help) = &action.help {
+        response.backing_on_hover_text(resolve(help))
+    } else {
+        response
+    };
     (button, enabled && response.clicked())
 }

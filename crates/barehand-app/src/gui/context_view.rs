@@ -553,13 +553,22 @@ fn draw_legend(ui: &mut Ui, items: &[ContextItem], palette: Palette, language: L
     });
 }
 
-/// Reserve the disclosure gutter first, then fit all three columns inside the actual row.
-fn table_columns(width: f32) -> [f32; 3] {
-    let content = (width - 22.0).max(0.0);
-    let scale = (content / 250.0).min(1.0);
-    let kind = 92.0 * scale;
-    let tokens = 78.0 * scale;
-    [kind, tokens, (content - kind - tokens).max(0.0)]
+const COLUMN_GAP: f32 = 6.0;
+
+/// Size the two short fields in the row font; only Preview grows with the panel.
+fn table_columns(ctx: &egui::Context, width: f32) -> [f32; 3] {
+    let measure = |sample| {
+        widgets::line(ctx, sample, FontId::new(12.0, fonts::regular()), Color32::WHITE)
+            .size()
+            .x
+            .ceil()
+            + COLUMN_GAP
+    };
+    let kind = measure("0000000000").max(measure(Kind::Call.label(Language::English)));
+    let tokens = measure("1,000,000");
+    let content = (width - 22.0).max(0.0); // disclosure gutter
+    let scale = (content / (kind + tokens)).min(1.0);
+    [kind * scale, tokens * scale, (content - kind - tokens).max(0.0)]
 }
 
 fn draw_table(
@@ -571,7 +580,7 @@ fn draw_table(
     palette: Palette,
     language: Language,
 ) {
-    let [kind_width, token_width, preview_width] = table_columns(width);
+    let [kind_width, token_width, preview_width] = table_columns(ui.ctx(), width);
     let previous_spacing_y = ui.spacing().item_spacing.y;
     ui.spacing_mut().item_spacing.y = 0.0;
     ui.horizontal(|ui| {
@@ -581,30 +590,24 @@ fn draw_table(
         // than the heading floating 2 px above the first row.
         let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 28.0), Sense::hover());
         let mut x = rect.left();
-        for (label, column, right_aligned) in [
-            (t(language, "Kind", "类型"), kind_width, false),
-            (t(language, "Tokens", "Token"), token_width, true),
-            (t(language, "Preview", "预览"), preview_width, false),
+        for (label, column) in [
+            (t(language, "Kind", "类型"), kind_width),
+            (t(language, "Tokens", "Token"), token_width),
+            (t(language, "Preview", "预览"), preview_width),
         ] {
             let galley = widgets::truncated_line(
                 ui.ctx(),
                 label,
                 FontId::new(11.0, fonts::regular()),
                 palette.faint,
-                (column - 6.0).max(0.0),
+                (column - COLUMN_GAP).max(0.0),
             );
-            // The token counts are right-aligned in their column; their heading follows them.
-            let text_x = if right_aligned {
-                x + column - 6.0 - galley.size().x
-            } else {
-                x
-            };
             widgets::paint_galley_text_band_centered(
                 &ui.painter().with_clip_rect(Rect::from_min_size(
                     Pos2::new(x, rect.top()),
                     Vec2::new(column, rect.height()),
                 )),
-                text_x,
+                x,
                 rect.center().y,
                 galley,
             );
@@ -650,7 +653,7 @@ fn draw_table(
                 item.kind.label(language),
                 font.clone(),
                 item.kind.color(),
-                (kind_width - 6.0).max(0.0),
+                (kind_width - COLUMN_GAP).max(0.0),
             );
             widgets::paint_galley_text_band_centered(
                 &painter.with_clip_rect(Rect::from_min_size(row.min, Vec2::new(kind_width, row.height()))),
@@ -663,14 +666,14 @@ fn draw_table(
                 &format_tokens(item.tokens),
                 font.clone(),
                 palette.soft,
-                (token_width - 6.0).max(0.0),
+                (token_width - COLUMN_GAP).max(0.0),
             );
             widgets::paint_galley_text_band_centered(
                 &painter.with_clip_rect(Rect::from_min_size(
                     row.min + Vec2::new(kind_width, 0.0),
                     Vec2::new(token_width, row.height()),
                 )),
-                row.left() + kind_width + token_width - 6.0 - tokens.size().x,
+                row.left() + kind_width,
                 row.center().y,
                 tokens,
             );
@@ -863,11 +866,16 @@ mod tests {
 
     #[test]
     fn context_columns_fit_tiny_and_wide_widths() {
+        let ctx = egui::Context::default();
+        barehand_ui::fonts::install(&ctx);
+        ctx.run_ui(egui::RawInput::default(), |_| {}).textures_delta.clear();
         for width in [0.0, 22.0, 64.0, 120.0, 164.0, 200.0, 280.0, 600.0] {
-            let columns = table_columns(width);
+            let columns = table_columns(&ctx, width);
             assert!(columns.iter().all(|column| *column >= 0.0));
-            assert!(columns.iter().sum::<f32>() <= width + 0.001);
-            assert!(columns.iter().sum::<f32>() + 22.0 <= width.max(22.0) + 0.001);
+            if width >= 200.0 {
+                assert_eq!(columns[..2], table_columns(&ctx, 200.0)[..2]);
+            }
+            assert!((columns.iter().sum::<f32>() + 22.0 - width.max(22.0)).abs() < 0.001);
         }
     }
 
@@ -1464,13 +1472,13 @@ mod tests {
     }
 
     #[test]
-    fn the_context_table_header_shares_the_row_axis_and_the_token_column_right_edge() {
+    fn the_context_table_header_shares_the_row_axis_and_the_token_column_left_edge() {
         let ctx = egui::Context::default();
         barehand_ui::fonts::install(&ctx);
         barehand_ui::theme::apply(&ctx, true);
-        let items = vec![summarize(&json!({"role":"assistant", "content":[
-            {"type":"output_text", "text":"a".repeat(400)}
-        ]}))];
+        let mut item = summarize(&json!({"role":"assistant", "content":"Preview text"}));
+        item.tokens = 1_000_000;
+        let items = [item];
         let token_text = format_tokens(items[0].tokens);
         for width in [380.0_f32, 200.0] {
             let mut expanded = std::collections::HashSet::new();
@@ -1514,19 +1522,13 @@ mod tests {
                     && (header_row_axis - (axis(kind_header.0) - kind_header.1.top())).abs() < 0.01,
                 "width {width}: header axis {header_row_axis} vs row axis {data_row_axis}"
             );
-            let [kind_width, token_width, _] = table_columns(width);
-            let column_right = 18.0 + kind_width + token_width - 6.0;
-            let right = |shape: &egui::epaint::TextShape| shape.pos.x + shape.galley.size().x;
-            assert!(
-                (right(header.0) - column_right).abs() < 0.01,
-                "width {width}: Tokens header ends at {}, expected {column_right}",
-                right(header.0)
-            );
-            assert!(
-                (right(row_tokens.0) - column_right).abs() < 0.01,
-                "width {width}: token count ends at {}, expected {column_right}",
-                right(row_tokens.0)
-            );
+            let [kind_width, token_width, _] = table_columns(&ctx, width);
+            let left = row_kind.0.pos.x + kind_width;
+            assert!((header.0.pos.x - left).abs() < 0.01);
+            assert!((row_tokens.0.pos.x - left).abs() < 0.01);
+            assert!(row_tokens.0.galley.size().x + COLUMN_GAP <= token_width);
+            assert!(!row_tokens.0.galley.elided);
+            assert!((find("Preview").0.pos.x - left - token_width).abs() < 0.01);
         }
     }
 

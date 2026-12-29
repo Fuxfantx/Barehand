@@ -6,6 +6,7 @@ use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use barehand_agent::AgentEvent;
 use barehand_core::config::{Density, FontChoice, Language};
@@ -56,9 +57,9 @@ pub fn install_log_scroll_style(ui: &mut Ui) {
 }
 
 /// Maximum row width of the Session Log column.
-const LOG_COLUMN_MAX: f32 = 760.0;
+pub(super) const LOG_COLUMN_MAX: f32 = 760.0;
 /// Width over which the narrow/wide side padding ramps instead of switching at one point.
-const LOG_PADDING_RAMP: f32 = 120.0;
+const LOG_PADDING_RAMP: f32 = 180.0;
 
 /// The Session Log column's row width and left inset.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -76,22 +77,15 @@ pub struct LogColumn {
 /// column while it is revealed. A mid-slide frame therefore clips or centers the already-wrapped
 /// history instead of rewrapping every row on every frame.
 pub fn log_column(layout_width: f32, viewport_width: f32) -> LogColumn {
-    let (pad_left, pad_right) = log_side_padding(layout_width);
-    let content_width = (layout_width - pad_left - pad_right).clamp(0.0, LOG_COLUMN_MAX);
-    let visible_available = (viewport_width - pad_left - pad_right).max(0.0);
+    // Mirror the rail clearance on the other side. Ramp to the narrow tab inset
+    // without a discontinuity at the composer's breakpoint.
+    let t = ((LOG_COLUMN_MAX - layout_width) / LOG_PADDING_RAMP).clamp(0.0, 1.0);
+    let pad = timeline::GUTTER + 14.0 * t * t * (3.0 - 2.0 * t);
+    let content_width = (layout_width - 2.0 * pad).clamp(0.0, LOG_COLUMN_MAX);
     LogColumn {
         content_width,
-        left: pad_left + (visible_available - content_width).max(0.0) * 0.5,
+        left: ((viewport_width - content_width) * 0.5).max(0.0),
     }
-}
-
-/// Wide windows use the reference 38/32 left/right pads; narrow ones use the tab-strip inset
-/// (52/14). The change ramps over 120 px so resizing across the cap moves the column smoothly
-/// without jumping sideways or changing wrap width abruptly.
-fn log_side_padding(layout_width: f32) -> (f32, f32) {
-    let t = ((LOG_COLUMN_MAX - layout_width) / LOG_PADDING_RAMP).clamp(0.0, 1.0);
-    let eased = t * t * (3.0 - 2.0 * t);
-    (timeline::GUTTER + 14.0 * eased, 32.0 - 18.0 * eased)
 }
 
 /// A reader's place at the top of the log, used to keep the same row under the same screen y
@@ -209,33 +203,25 @@ impl RewindRequest {
     }
 }
 
-/// Return a borrowed row: a failed turn's prompt and attachments are copied only on activation.
-fn retry_source(items: &[ConvItem]) -> Option<&ConvItem> {
-    let ConvItem::TurnEnd {
-        status,
-        summary: _,
-        ts: _,
-    } = items.last()?
-    else {
+/// Only the current failure can be retried. Consecutive failures still belong to
+/// the same input; a completed or interrupted turn is a hard boundary.
+fn retry_receipt(items: &[ConvItem]) -> Option<f64> {
+    let (ConvItem::TurnEnd { status, ts, .. }, previous) = items.split_last()? else {
         return None;
     };
-    if !matches!(status.as_str(), "error" | "refused" | "context_full") {
+    let failed = |status: &str| matches!(status, "error" | "refused" | "context_full");
+    if !failed(status) {
         return None;
     }
-    let end = items.len().saturating_sub(1);
-    let start = items[..end]
-        .iter()
-        .rposition(|item| {
-            matches!(
-                item,
-                ConvItem::TurnEnd { .. } | ConvItem::Assistant { final_reply: true, .. }
-            )
-        })
-        .map(|index| index + 1)
-        .unwrap_or(0);
-    items[start..end]
-        .iter()
-        .find(|item| matches!(item, ConvItem::User { queued: false, .. }))
+    for item in previous.iter().rev() {
+        match item {
+            ConvItem::User { queued: false, .. } => return Some(*ts),
+            ConvItem::TurnEnd { status, .. } if !failed(status) => break,
+            ConvItem::Assistant { final_reply: true, .. } => break,
+            _ => {}
+        }
+    }
+    None
 }
 
 /// A request from a final assistant reply's Branch action.
@@ -283,12 +269,29 @@ pub struct LiveTool {
 #[derive(Clone, Debug)]
 pub struct RetryInfo {
     pub retry: u32,
-    pub delay_ms: u64,
+    started_at: Instant,
+    delay: Duration,
     pub message: String,
 }
 
-fn retry_note_text(retry: &RetryInfo, language: Language) -> String {
-    let seconds = (retry.delay_ms / 1000).max(1);
+impl RetryInfo {
+    // Round up until the actual deadline. A late frame skips missed ticks instead of drifting.
+    fn countdown(&self, now: Instant) -> (u64, Option<Duration>) {
+        let remaining = self
+            .delay
+            .saturating_sub(now.saturating_duration_since(self.started_at));
+        if remaining.is_zero() {
+            return (0, None);
+        }
+        let seconds = remaining.as_secs() + u64::from(remaining.subsec_nanos() != 0);
+        (seconds, Some(remaining - Duration::from_secs(seconds - 1)))
+    }
+}
+
+fn retry_note_text(retry: &RetryInfo, language: Language, seconds: u64) -> String {
+    if seconds == 0 {
+        return format!("{} — {}", t(language, "Retrying now", "立即重试"), retry.message);
+    }
     match language {
         Language::Chinese => format!(
             "连接问题 — {seconds} 秒后重试{}. {}",
@@ -394,11 +397,16 @@ pub struct LiveTurn {
     pub nodes: Vec<LiveNode>,
     pub retry: Option<RetryInfo>,
     pub model_call: u32,
+    pub(crate) output_tokens: u64,
+    pub(crate) preparing_tool: Option<String>,
     /// Unix time when the running turn began, for the Working line's elapsed time.
     pub started: f64,
     /// The tool most recently addressed by an output/end event, so a streaming node does not
     /// scan every earlier node in a large Working block. Cleared whenever tools are cleared.
     pub(crate) last_tool: Option<usize>,
+    /// The journal catches up asynchronously after TurnStarted clears the nodes.
+    /// Keep just the last caption, not the previous tool's command or output.
+    pub(crate) last_tool_caption: Option<String>,
 }
 
 const MAX_LIVE_TOOL_BYTES: usize = 256 * 1024;
@@ -434,6 +442,11 @@ impl LiveTurn {
         self.reasoning_text.clear();
         self.reasoning_summary.clear();
         self.summary_phases = 0;
+        self.output_tokens = 0;
+        self.preparing_tool = None;
+        if let Some(tool) = self.tools.last() {
+            self.last_tool_caption = Some(tool_description(&tool.name, &tool.args));
+        }
         self.tools.clear();
         self.nodes.clear();
         self.retry = None;
@@ -463,13 +476,15 @@ impl LiveTurn {
             }
             AgentEvent::Retrying {
                 retry,
+                started_at,
                 delay_ms,
                 message,
             } => {
                 self.reset_call();
                 self.retry = Some(RetryInfo {
                     retry,
-                    delay_ms,
+                    started_at,
+                    delay: Duration::from_millis(delay_ms),
                     message,
                 });
                 self.nodes.push(LiveNode::Retry);
@@ -481,6 +496,9 @@ impl LiveTurn {
             AgentEvent::ReasoningDelta { text } if !text.is_empty() => {
                 self.resume_stream();
                 if self.reasoning_text.is_empty() {
+                    if text.trim().is_empty() {
+                        return;
+                    }
                     self.nodes.push(LiveNode::Reasoning);
                 }
                 self.reasoning_text.push_str(&text);
@@ -488,13 +506,25 @@ impl LiveTurn {
             AgentEvent::ReasoningSummaryDelta { text, phases } if !text.is_empty() => {
                 self.resume_stream();
                 if self.reasoning_summary.is_empty() {
+                    if text.trim().is_empty() {
+                        return;
+                    }
                     self.nodes.push(LiveNode::Summary);
                 }
                 self.reasoning_summary.push_str(&text);
                 self.summary_phases = phases;
             }
+            AgentEvent::OutputTokens { tokens } => {
+                self.resume_stream();
+                self.output_tokens = tokens;
+            }
+            AgentEvent::ToolPreparing { name } => {
+                self.resume_stream();
+                self.preparing_tool = Some(name);
+            }
             AgentEvent::ToolCall { id, name, args, .. } => {
                 self.resume_stream();
+                self.preparing_tool = None;
                 self.add_tool(LiveTool {
                     id,
                     name,
@@ -503,9 +533,18 @@ impl LiveTurn {
                     result: None,
                 });
             }
-            AgentEvent::ToolOutput { id, text } => {
+            AgentEvent::ToolOutput { id, text, replace_from } => {
                 if let Some(index) = self.tool_index(&id) {
-                    append_live_output(&mut self.tools[index].output, &text);
+                    let output = &mut self.tools[index].output;
+                    if let Some(offset) = replace_from {
+                        // Never index inside the clipping notice; a full reset must still clear it.
+                        let visible = output.strip_suffix(LIVE_OUTPUT_CLIPPED).unwrap_or(output);
+                        if !visible.is_char_boundary(offset) {
+                            return;
+                        }
+                        output.truncate(offset);
+                    }
+                    append_live_output(output, &text);
                 }
             }
             AgentEvent::ToolEnd {
@@ -548,10 +587,10 @@ pub struct ConversationUiState {
     pub open_tools: HashSet<Symbol>,
     /// Completed tool runs the person opened; they are folded by default.
     open_work: HashSet<WorkKey>,
-    /// The live turn's work section; open while the model works unless the person folds it.
-    pub live_work_open: bool,
-    /// Whether the live work section was closed automatically when output text began.
-    pub live_text_auto_folded: bool,
+    /// Like saved work, live work opens only on a disclosure click or a find reveal.
+    live_work_open: bool,
+    /// Detect the first reply frame so a later disclosure click remains effective.
+    live_replying: bool,
     /// Reasoning nodes the person opened, keyed by item or live identity.
     open_reasoning: HashSet<usize>,
     live_reasoning_open: bool,
@@ -715,8 +754,8 @@ impl Default for ConversationUiState {
         Self {
             open_tools: HashSet::new(),
             open_work: HashSet::new(),
-            live_work_open: true,
-            live_text_auto_folded: false,
+            live_work_open: false,
+            live_replying: false,
             open_reasoning: HashSet::new(),
             live_reasoning_open: false,
             live_summary_open: false,
@@ -862,11 +901,14 @@ impl ConversationUiState {
     /// During a resize, coalesce the next width after a corrected frame, not the correction.
     /// Reuse the complete layout for one frame instead of painting new rows at an old offset.
     pub fn wrap_width(&self, ctx: &egui::Context, requested: f32) -> f32 {
+        // A height-only correction (e.g. the composer lost a line) may replay
+        // the coalesced frame too. Keep its width until that replay finishes.
+        let frame = ctx.cumulative_frame_nr();
         if let Some(previous) = self.last_reflow_width
             && previous != requested
             && self
                 .last_replay
-                .is_some_and(|frame| frame + 1 == ctx.cumulative_frame_nr())
+                .is_some_and(|replay| replay == frame || replay + 1 == frame)
         {
             ctx.request_repaint();
             return previous;
@@ -885,9 +927,11 @@ impl ConversationUiState {
         followed_offset: Option<f32>,
         user_moved: bool,
     ) -> Option<f32> {
-        let changed = self.last_reflow_width.replace(width).is_some_and(|old| old != width);
+        self.last_reflow_width = Some(width);
         let target = self.settle_viewport(width, offset, viewport_top, followed_offset.is_some(), user_moved);
-        let moved_end = changed && !user_moved && followed_offset.is_some_and(|end| (end - offset).abs() > 0.5);
+        // The composer can change height even when wrap_width reuses the last
+        // layout. Follow the actual end offset, not a change in row width.
+        let moved_end = !user_moved && followed_offset.is_some_and(|end| (end - offset).abs() > 0.5);
         if target.is_some() || moved_end {
             self.last_replay = Some(ctx.cumulative_frame_nr());
             ctx.request_discard("conversation: paint rewrapped rows at the corrected scroll offset");
@@ -1227,19 +1271,47 @@ fn process_node(
 struct Timeline(Option<f32>);
 
 impl Timeline {
-    fn dot(&mut self, ui: &Ui, color: Color32) {
-        let point = ui.cursor().min + Vec2::new(3.5, 11.0);
+    const HEIGHT: f32 = 22.0;
+    const RADIUS: f32 = 3.5;
+    const STROKE: f32 = 1.5;
+    // At full log width the composer and its shield start at the column edge.
+    // Inset the whole stroked circle, including its antialiased fringe.
+    const RAIL_X: f32 = 7.0;
+    const TITLE_X: f32 = 18.0;
+
+    fn center(origin: Pos2) -> Pos2 {
+        origin + Vec2::new(Self::RAIL_X, Self::HEIGHT * 0.5)
+    }
+
+    fn guide(ui: &Ui, x: f32, start: f32, end: f32, color: Color32) {
+        if end > start {
+            ui.painter().vline(x, start..=end, Stroke::new(1.0, color));
+        }
+    }
+
+    fn fold_header(ui: &Ui, rect: Rect, title: Arc<Galley>, color: Color32, id: Id, open: bool, faint: Color32) {
+        let painter = ui.painter();
+        let dot = Self::center(rect.min);
+        painter.circle_stroke(dot, Self::RADIUS, Stroke::new(Self::STROKE, color));
+        let x = rect.left() + Self::TITLE_X;
+        let arrow = Pos2::new(x + title.size().x + 9.0, dot.y);
+        let chrome = chrome_cursor(ui);
+        barehand_ui::widgets::paint_galley_ink_centered(painter, x, dot.y, title);
+        mark_chrome(ui, chrome);
+        barehand_ui::widgets::disclosure(ui, painter, id, arrow, open, faint);
+    }
+
+    fn connect(&mut self, ui: &Ui, color: Color32) {
+        let point = Self::center(ui.cursor().min);
         let Some(previous) = self.0.replace(point.y) else {
             return;
         };
-        let start = previous + 5.5;
-        let end = point.y - 5.5;
+        let gap = Self::RADIUS + 2.0;
+        let start = previous + gap;
+        let end = point.y - gap;
         let clip = ui.clip_rect();
-        if end > start && end >= clip.top() && start <= clip.bottom() {
-            ui.painter().line_segment(
-                [Pos2::new(point.x, start), Pos2::new(point.x, end)],
-                Stroke::new(1.0, color),
-            );
+        if end >= clip.top() && start <= clip.bottom() {
+            Self::guide(ui, point.x, start, end, color);
         }
     }
 }
@@ -1346,7 +1418,7 @@ fn build_tool_card_layout(
     }
     let border = 1.0;
     let pad = 12.0;
-    let body_width = width - 18.0;
+    let body_width = width - Timeline::TITLE_X;
     let full_text_width = (body_width - border * 2.0 - pad * 2.0).max(20.0);
     let command_height = command.map_or(0.0, |text| {
         tool_line(ctx, text, full_text_width, palette)
@@ -1435,7 +1507,7 @@ const FOLD_LIFT: f32 = 4.0;
 /// of hidden children, determines whether only the header remains.
 fn closed_fold_offscreen(ui: &Ui, body_id: Id, open: bool) -> bool {
     !open
-        && outside_viewport(ui, 22.0)
+        && outside_viewport(ui, Timeline::HEIGHT)
         && barehand_ui::motion::fraction_at_rest(ui.ctx(), body_id.with("progress"), 0.0)
 }
 
@@ -1458,7 +1530,7 @@ fn user_galley(ctx: &egui::Context, style: LogStyle, text: &str, width: f32) -> 
     layout_text(
         ctx,
         text,
-        FontId::new(style.font_size, fonts::regular()),
+        fonts::font_named(style.font_size, fonts::READING),
         style.palette.ink,
         (width - 28.0).max(10.0),
         Some(style.font_size * 1.55),
@@ -2182,7 +2254,7 @@ pub(super) struct LogActions {
     pub open_image: Option<ImageOpen>,
     pub rewind: Option<RewindRequest>,
     pub branch: Option<BranchRequest>,
-    pub retry: Option<RewindRequest>,
+    pub retry: Option<f64>,
     pub open_file: Option<PathBuf>,
     pub open_reply_image: Option<super::reply_images::ReplyImage>,
     pub menu: Option<ContextMenu>,
@@ -2238,7 +2310,7 @@ pub(super) fn render(
         // A card hidden by a collapsed group that the reveal has not opened yet still needs its
         // forced line measured; the same outside-viewport test doubles as that flag, because a
         // card whose item is offscreen would otherwise skip before painting anything.
-        let force_body = !state.open_tools.contains(id) || outside_viewport(ui, 22.0);
+        let force_body = !state.open_tools.contains(id) || outside_viewport(ui, Timeline::HEIGHT);
         find_tool_output_target(query, target, ordinal, item, force_body)
     });
     let pacing_call = live.map(|turn| (turn.started.to_bits(), turn.model_call));
@@ -2246,6 +2318,15 @@ pub(super) fn render(
         // A turn this panel has not been pacing is text the reader never watched arrive: coming
         // back to a conversation shows what is already there at once.
         let arriving = state.pacing_call.map(|call| call.0) != pacing_call.map(|call| call.0);
+        if pacing_call != state.pacing_call {
+            // Live tool indices are local to a model call. Reusing slot zero must not open
+            // another command, even when the person keeps the Working group open.
+            state.open_tools.retain(|id| matches!(id, Symbol::History(_)));
+            if arriving && state.pacing_call.is_some() {
+                state.live_work_open = false;
+            }
+            state.live_replying = false;
+        }
         state.pacing.reset();
         state.pacing_call = pacing_call;
         if arriving && let Some(turn) = live {
@@ -2508,13 +2589,13 @@ pub(super) fn render(
                     gap(ui, top, &mut body_margin);
                     let node_top_y = ui.cursor().top();
                     if is_process_item(item) {
-                        timeline.dot(ui, palette.edge);
+                        timeline.connect(ui, palette.edge);
                     }
                     state.item_tops[item_index] = Some(node_top_y - origin);
                     match item {
                         ConvItem::Assistant { text, ts, final_reply } => {
                             number_in_body += 1;
-                            let inner_width = (body_width - 18.0).max(1.0);
+                            let inner_width = (body_width - Timeline::TITLE_X).max(1.0);
                             let cacheable = state.layout.fingerprints[item_index].is_some();
                             process_node(
                                 ui,
@@ -2525,7 +2606,7 @@ pub(super) fn render(
                                 |ui| {
                                     ui.horizontal_top(|ui| {
                                         ui.spacing_mut().item_spacing.x = 0.0;
-                                        ui.add_space(18.0);
+                                        ui.add_space(Timeline::TITLE_X);
                                         ui.vertical(|ui| {
                                             ui.set_width(inner_width);
                                             draw_assistant(
@@ -2619,7 +2700,7 @@ pub(super) fn render(
                     gap(ui, 2.0, &mut body_margin);
                     let tool_start = ui.cursor().min;
                     state.item_tops[tool_index] = Some(tool_start.y - origin);
-                    timeline.dot(ui, palette.edge);
+                    timeline.connect(ui, palette.edge);
                     let open = history_node(ui, state, &view, tool_index, width, icons, can_skip);
                     body_margin = if open { TOOL_CARD_BOTTOM_GAP } else { 2.0 };
                     if pointer_in_content
@@ -2758,7 +2839,7 @@ pub(super) fn render(
                 }
                 ConvItem::TurnEnd { .. } => {
                     let retry = (index + 1 == items.len() && live.is_none())
-                        .then(|| retry_source(items))
+                        .then(|| retry_receipt(items))
                         .flatten();
                     if draw_turn_end(
                         ui,
@@ -2769,7 +2850,7 @@ pub(super) fn render(
                         icons,
                         Id::unique((base_id, "turn-end", index)),
                     ) {
-                        actions.retry = retry.and_then(RewindRequest::from_user);
+                        actions.retry = retry;
                     }
                 }
             }
@@ -2790,7 +2871,7 @@ pub(super) fn render(
                         None
                     },
                     if index + 1 == items.len() && live.is_none() {
-                        retry_source(items)
+                        retry_receipt(items)
                     } else {
                         None
                     },
@@ -2833,21 +2914,20 @@ pub(super) fn render(
         if let Some(delay) = elapsed.and_then(working_repaint_delay) {
             ui.ctx().request_repaint_after(delay);
         }
-        if !live.assistant_text.is_empty() {
-            if !state.live_text_auto_folded {
-                state.live_text_auto_folded = true;
-                state.live_work_open = false;
-            }
-        } else if state.live_text_auto_folded {
-            state.live_text_auto_folded = false;
-            state.live_work_open = true;
+        let replying = !live.assistant_text.is_empty();
+        if replying && !state.live_replying {
+            state.live_work_open = false;
         }
+        state.live_replying = replying;
         let label = live_description(items, live, trailing, language);
         let mut took = String::new();
+        if live.output_tokens > 0 {
+            took = format!(" · {} {}", live.output_tokens, t(language, "tokens", "Token"));
+        }
         if let Some(elapsed) = elapsed
             && elapsed >= 1.0
         {
-            took = format!(" · {}", crate::Elapsed(elapsed));
+            took.push_str(&format!(" · {}", crate::Elapsed(elapsed)));
         }
         gap(ui, 14.0, &mut pending_margin);
         if let Some(run) = trailing {
@@ -2882,7 +2962,7 @@ pub(super) fn render(
                     for index in run.start..run.end {
                         gap(ui, 2.0, &mut pending_margin);
                         state.item_tops[index] = Some(ui.cursor().top() - origin);
-                        timeline.dot(ui, palette.edge);
+                        timeline.connect(ui, palette.edge);
                         let open = history_node(ui, state, &view, index, width, icons, can_skip);
                         pending_margin = if open { TOOL_CARD_BOTTOM_GAP } else { 2.0 };
                     }
@@ -2890,7 +2970,7 @@ pub(super) fn render(
                 }
                 for node in &live.nodes {
                     gap(ui, 2.0, &mut pending_margin);
-                    timeline.dot(ui, palette.edge);
+                    timeline.connect(ui, palette.edge);
                     match node {
                         LiveNode::Reasoning | LiveNode::Summary => {
                             let (text, phases, open) = if matches!(node, LiveNode::Summary) {
@@ -2922,18 +3002,19 @@ pub(super) fn render(
                         }
                         LiveNode::Retry => {
                             if let Some(retry) = &live.retry {
-                                let note = retry_note_text(retry, language);
-                                ui.horizontal_top(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 0.0;
-                                    ui.add_space(16.0);
-                                    super::status_card::draw_retry_status(
-                                        ui,
-                                        icons,
-                                        &note,
-                                        (width - 16.0).max(1.0),
-                                        palette,
-                                    );
-                                });
+                                let (seconds, next) = retry.countdown(Instant::now());
+                                if let Some(next) = next {
+                                    ui.ctx().request_repaint_after(next);
+                                }
+                                let note = retry_note_text(retry, language, seconds);
+                                super::status_card::draw(
+                                    ui,
+                                    icons,
+                                    super::status_card::Status::Retrying,
+                                    &note,
+                                    width,
+                                    palette,
+                                );
                                 pending_margin = 8.0;
                             }
                         }
@@ -3215,7 +3296,7 @@ fn item_context_menu(
     anchor: Pos2,
     language: Language,
     assistant: Option<usize>,
-    retry: Option<&ConvItem>,
+    retry: Option<f64>,
 ) -> ContextMenu {
     let mut menu = ContextMenu::new(anchor);
     match item {
@@ -3337,7 +3418,7 @@ fn item_context_menu(
                 );
             }
         }
-        ConvItem::TurnEnd { status, summary, .. } => {
+        ConvItem::TurnEnd { summary, .. } => {
             menu.heading = Some(t(language, "This turn", "本轮").to_owned());
             if summary.is_empty() {
                 menu.disabled(t(language, "Copy the summary", "复制摘要"), Some("copy"), None);
@@ -3349,9 +3430,7 @@ fn item_context_menu(
                     ContextAction::CopySelectedOr(summary.clone()),
                 );
             }
-            if matches!(status.as_str(), "error" | "refused" | "context_full")
-                && let Some(retry) = retry.and_then(RewindRequest::from_user)
-            {
+            if let Some(retry) = retry {
                 menu.item(
                     t(language, "Try again", "重试"),
                     Some("refresh"),
@@ -3929,6 +4008,12 @@ fn draw_assistant(
 }
 
 fn live_description(items: &[ConvItem], live: &LiveTurn, trailing: Option<&WorkGroup>, language: Language) -> String {
+    if live.retry.is_some() {
+        return t(language, "Retrying", "正在重试").to_owned();
+    }
+    if let Some(name) = &live.preparing_tool {
+        return format!("{} {name}", t(language, "Preparing", "正在准备"));
+    }
     let current = live
         .tools
         .iter()
@@ -3938,17 +4023,18 @@ fn live_description(items: &[ConvItem], live: &LiveTurn, trailing: Option<&WorkG
     if let Some(tool) = current {
         return tool_description(&tool.name, &tool.args);
     }
+    if !live.reasoning_text.is_empty() || !live.reasoning_summary.is_empty() {
+        return t(language, "Thinking", "思考中").to_owned();
+    }
+    if let Some(caption) = &live.last_tool_caption {
+        return caption.clone();
+    }
     if let Some(run) = trailing
         && let Some(ConvItem::Tool { name, args, .. }) = items.get(run.end.saturating_sub(1))
     {
         return tool_description(name, args);
     }
-    // The reasoning node below already carries the text; keep the header from repeating it.
-    if !live.reasoning_text.trim().is_empty() || !live.reasoning_summary.trim().is_empty() {
-        t(language, "Thinking", "思考中").to_owned()
-    } else {
-        t(language, "Working", "正在工作").to_owned()
-    }
+    t(language, "Working", "正在工作").to_owned()
 }
 
 /// One reasoning note: its text, whether it is a summary, whether the disclosure is open, and the
@@ -4046,7 +4132,7 @@ fn draw_reasoning_node(
         id,
     } = *node;
     if closed_fold_offscreen(ui, id.with("unfold"), open) {
-        ui.allocate_space(Vec2::new(width, 22.0));
+        ui.allocate_space(Vec2::new(width, Timeline::HEIGHT));
         return false;
     }
     let title = if open {
@@ -4067,7 +4153,7 @@ fn draw_reasoning_node(
         let first = text[..text.floor_char_boundary(512)].lines().next().unwrap_or_default();
         Cow::Owned(format!("{} · {}", t(language, "Reasoning", "推理"), first.trim_end()))
     };
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 22.0), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, Timeline::HEIGHT), Sense::hover());
     let response = ui
         .interact(rect, id, Sense::click())
         .on_hover_cursor(CursorIcon::PointingHand);
@@ -4085,46 +4171,33 @@ fn draw_reasoning_node(
             },
         ),
         ink,
-        (width - 40.0).max(0.0),
+        (width - Timeline::TITLE_X - 22.0).max(0.0),
     );
-    let painter = ui.painter().clone();
-    let dot = Pos2::new(rect.left() + 3.5, rect.center().y);
-    painter.circle_stroke(dot, 3.5, Stroke::new(1.5, palette.violet));
-    let chrome = chrome_cursor(ui);
-    barehand_ui::widgets::paint_galley_text_band_centered(
-        &painter,
-        rect.left() + 18.0,
-        rect.center().y,
-        galley.clone(),
-    );
-    mark_chrome(ui, chrome);
-    let center = Pos2::new(rect.left() + 18.0 + galley.size().x + 9.0, rect.center().y);
-    barehand_ui::widgets::disclosure(ui, &painter, id, center, open, palette.faint);
+    Timeline::fold_header(ui, rect, galley, palette.violet, id, open, palette.faint);
     let _ = fold_body(ui, id.with("unfold"), open, width, FOLD_LIFT, true, |ui| {
         ui.add_space(3.0);
         let top = ui.cursor().min.y;
         if phases.is_some() {
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
-                ui.add_space(18.0);
+                ui.add_space(Timeline::TITLE_X);
                 ui.vertical(|ui| {
-                    ui.set_width((width - 18.0).max(0.0));
-                    markdown::render_summary(ui, text, (width - 18.0).max(0.0), palette, id.with("body"), icons);
+                    ui.set_width((width - Timeline::TITLE_X).max(0.0));
+                    markdown::render_summary(
+                        ui,
+                        text,
+                        (width - Timeline::TITLE_X).max(0.0),
+                        palette,
+                        id.with("body"),
+                        icons,
+                    );
                 });
             });
         } else {
-            draw_note_body(ui, text, width, palette.muted);
+            draw_note_body(ui, text, width, palette.muted, false);
         }
         let bottom = ui.cursor().min.y;
-        if bottom > top {
-            ui.painter().line_segment(
-                [
-                    Pos2::new(rect.left() + 3.5, top),
-                    Pos2::new(rect.left() + 3.5, bottom - 2.0),
-                ],
-                Stroke::new(1.0, palette.hair),
-            );
-        }
+        Timeline::guide(ui, Timeline::center(rect.min).x, top, bottom - 2.0, palette.hair);
         ui.add_space(5.0);
     });
     response.clicked()
@@ -4236,12 +4309,18 @@ impl WorkCounts {
     /// Paint the current value left-aligned, with the replaced one dissolving over it on the same
     /// clock. `appear` fades the whole block in when it first shows.
     fn paint(&self, painter: &egui::Painter, now: f64, x: f32, center_y: f32, color: Color32, appear: f32) {
-        let t = self.progress(now);
+        // Incoming and outgoing ink share one opacity budget. Drawing the new
+        // title at full opacity under the old one flashes on every node change.
+        let t = if self.previous.is_some() {
+            self.progress(now)
+        } else {
+            1.0
+        };
         if let Some(galley) = &self.galley {
             painter.galley_with_override_text_color(
                 barehand_ui::widgets::text_band_centered_top(galley, x, center_y),
                 galley.clone(),
-                color.gamma_multiply(appear),
+                color.gamma_multiply(t * appear),
             );
         }
         if let Some(previous) = &self.previous
@@ -4265,7 +4344,7 @@ impl WorkCounts {
         };
         if let Some(galley) = &self.galley {
             painter.galley_with_override_text_color(
-                barehand_ui::widgets::text_band_centered_top(galley, right_x - galley.size().x, center_y),
+                barehand_ui::widgets::ink_centered_top(galley, right_x - galley.size().x, center_y),
                 galley.clone(),
                 color.gamma_multiply(t),
             );
@@ -4274,7 +4353,7 @@ impl WorkCounts {
             && t < 1.0
         {
             painter.galley_with_override_text_color(
-                barehand_ui::widgets::text_band_centered_top(previous, right_x - previous.size().x, center_y),
+                barehand_ui::widgets::ink_centered_top(previous, right_x - previous.size().x, center_y),
                 previous.clone(),
                 color.gamma_multiply(1.0 - t),
             );
@@ -4396,17 +4475,21 @@ fn draw_tool(
     let running = live_output.is_some();
     let open = state.open_tools.contains(&id);
     let fold_id = Id::unique((base_id, "tool-unfold", id));
+    let fold_id = match id {
+        Symbol::Live(_) => fold_id.with(state.pacing_call),
+        Symbol::History(_) => fold_id,
+    };
     let progress_id = fold_id.with("progress");
     // The find target lives in this card's output: paint the card even outside the viewport
     // bands so its virtualized line can be materialized and measured.
     let find_target = state.find_output_target.filter(|found| found.id == id);
     if !open
-        && outside_viewport(ui, 22.0)
+        && outside_viewport(ui, Timeline::HEIGHT)
         && find_target.is_none()
         && (!state.tool_cards.contains_key(&base_id)
             || barehand_ui::motion::fraction_at_rest(ui.ctx(), progress_id, 0.0))
     {
-        ui.allocate_space(Vec2::new(width, 22.0));
+        ui.allocate_space(Vec2::new(width, Timeline::HEIGHT));
         state.tool_cards.remove(&base_id);
         #[cfg(test)]
         SKIPPED_TOOL_NODES.with(|n| n.set(n.get() + 1));
@@ -4416,7 +4499,7 @@ fn draw_tool(
     let raw_command = command.unwrap_or(name);
     let description = tool_header_description(args);
     let status = tool_status(result, running, language);
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 22.0), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, Timeline::HEIGHT), Sense::hover());
     let painter = ui.painter().clone();
     let header = ui.interact(rect, Id::unique((base_id, "tool-header", id)), Sense::click());
     let step_failed = result.is_some_and(|result| result.exit_code.unwrap_or(0) != 0 || result.killed);
@@ -4429,18 +4512,26 @@ fn draw_tool(
         base_id.with("state-shelved"),
         !running && !step_failed && raw_command != name,
     );
-    let dot = Pos2::new(rect.left() + 3.5, rect.top() + 11.0);
-    painter.circle_filled(dot, 3.5, palette.bg);
-    painter.circle_stroke(dot, 3.5, Stroke::new(1.5, palette.faint));
+    let dot = Timeline::center(rect.min);
+    painter.circle_filled(dot, Timeline::RADIUS, palette.bg);
+    painter.circle_stroke(dot, Timeline::RADIUS, Stroke::new(Timeline::STROKE, palette.faint));
     // A command node keeps its background disc and darkens its ring; a live or failed node fills
     // the disc as well. Both fade over the resting disc rather than replacing it.
     if shelved_t > 0.01 {
-        painter.circle_stroke(dot, 3.5, Stroke::new(1.5, palette.ink.gamma_multiply(shelved_t)));
+        painter.circle_stroke(
+            dot,
+            Timeline::RADIUS,
+            Stroke::new(Timeline::STROKE, palette.ink.gamma_multiply(shelved_t)),
+        );
     }
     for (color, t) in [(palette.red, failed_t), (palette.pink, running_t)] {
         if t > 0.01 {
-            painter.circle_filled(dot, 3.5, color.gamma_multiply(t));
-            painter.circle_stroke(dot, 3.5, Stroke::new(1.5, color.gamma_multiply(t)));
+            painter.circle_filled(dot, Timeline::RADIUS, color.gamma_multiply(t));
+            painter.circle_stroke(
+                dot,
+                Timeline::RADIUS,
+                Stroke::new(Timeline::STROKE, color.gamma_multiply(t)),
+            );
         }
     }
     // The status text follows the same clock: its ink lerps to the failed red and successive status
@@ -4464,10 +4555,10 @@ fn draw_tool(
         if status.is_empty() { 8.0 } else { 12.0 },
     );
     let status_width = eased_text_width + eased_pad;
-    let text_x = rect.left() + 18.0;
+    let text_x = rect.left() + Timeline::TITLE_X;
     let arrow_width = if description.is_some() { 18.0 } else { 0.0 };
     let chip_width = if description.is_none() { 8.0 } else { 0.0 };
-    let summary_width = (width - 18.0 - status_width - arrow_width - chip_width).max(0.0);
+    let summary_width = (width - Timeline::TITLE_X - status_width - arrow_width - chip_width).max(0.0);
     let (header_text, header_font) = match description.as_deref() {
         Some(description) => (description, FontId::new(13.0, fonts::regular())),
         None => (raw_command, FontId::new(12.5, fonts::named(fonts::MONO))),
@@ -4486,7 +4577,7 @@ fn draw_tool(
         let height = summary_galley.size().y + 2.0;
         header_painter.rect_filled(
             Rect::from_center_size(
-                Pos2::new(text_x + summary_width_rendered * 0.5, rect.center().y),
+                Pos2::new(text_x + summary_width_rendered * 0.5, dot.y),
                 Vec2::new(summary_width_rendered + 8.0, height),
             ),
             barehand_ui::widgets::inline_code_metrics(12.5).1,
@@ -4500,17 +4591,11 @@ fn draw_tool(
     } else {
         None
     };
-    barehand_ui::widgets::paint_galley_text_band_centered(&header_painter, text_x, rect.center().y, summary_galley);
+    barehand_ui::widgets::paint_galley_ink_centered(&header_painter, text_x, dot.y, summary_galley);
     mark_chrome(ui, summary_chrome);
     let status_chrome = chrome_cursor(ui);
     let status_now = ui.ctx().input(|input| input.time);
-    status_label.paint_crossfade_right(
-        &header_painter,
-        status_now,
-        rect.right() - 8.0,
-        rect.center().y,
-        status_ink,
-    );
+    status_label.paint_crossfade_right(&header_painter, status_now, rect.right() - 8.0, dot.y, status_ink);
     if status_label.dissolving(status_now) || eased_text_width != status_text_width {
         ui.ctx().request_repaint();
     }
@@ -4520,7 +4605,7 @@ fn draw_tool(
             ui,
             &header_painter,
             base_id,
-            Pos2::new(text_x + summary_width_rendered + 9.0, rect.center().y),
+            Pos2::new(text_x + summary_width_rendered + 9.0, dot.y),
             open,
             palette.faint,
         );
@@ -4572,7 +4657,7 @@ fn draw_tool(
         ui.add_space(TOOL_CARD_TOP_GAP);
         let (row, _) = ui.allocate_exact_size(Vec2::new(width, layout.row_height), Sense::hover());
         let box_rect = Rect::from_min_size(
-            Pos2::new(row.left() + 18.0, row.top()),
+            Pos2::new(row.left() + Timeline::TITLE_X, row.top()),
             Vec2::new(layout.body_width, layout.row_height),
         );
         // Allocate the entire card exactly once above. Labels below are positioned within it;
@@ -4670,7 +4755,8 @@ fn draw_turn_end(
     let text = turn_end_display_text(status, summary, language);
     match status.as_str() {
         "error" | "context_full" | "refused" => {
-            super::status_card::draw_failed_turn(ui, icons, id, &text, retry.then_some(language), width, palette)
+            let status = super::status_card::Status::Failed(retry.then_some((id, language)));
+            super::status_card::draw(ui, icons, status, &text, width, palette)
         }
         _ => {
             draw_note(ui, &text, width, palette.muted);
@@ -4738,45 +4824,29 @@ fn draw_steer(ui: &mut Ui, view: &LogView<'_>, index: usize, open: bool, actions
     let LogStyle { palette, language, .. } = view.style;
     let (width, images_dir, link_base) = (view.width, view.images_dir, view.link_base);
     if closed_fold_offscreen(ui, id.with("unfold"), open) {
-        ui.allocate_space(Vec2::new(width, 22.0));
+        ui.allocate_space(Vec2::new(width, Timeline::HEIGHT));
         return false;
     }
     let title = t(language, "Steer", "插话");
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 22.0), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, Timeline::HEIGHT), Sense::hover());
     let response = ui.interact(rect, id, Sense::click());
     let hover = barehand_ui::motion::hover(ui.ctx(), id.with("hover"), response.hovered() || response.has_focus());
     let ink = palette.amber.lerp_to_gamma(palette.ink, hover * 0.25);
     let galley = barehand_ui::widgets::truncated_line(
         ui.ctx(),
         title,
-        FontId::new(12.5, fonts::regular()),
+        fonts::font_named(12.5, fonts::READING),
         ink,
-        (width - 40.0).max(0.0),
+        (width - Timeline::TITLE_X - 22.0).max(0.0),
     );
-    let painter = ui.painter().clone();
-    painter.circle_stroke(
-        Pos2::new(rect.left() + 3.5, rect.center().y),
-        3.5,
-        Stroke::new(1.5, palette.amber),
-    );
-    let chrome = chrome_cursor(ui);
-    barehand_ui::widgets::paint_galley_text_band_centered(
-        &painter,
-        rect.left() + 18.0,
-        rect.center().y,
-        galley.clone(),
-    );
-    mark_chrome(ui, chrome);
-    let center = Pos2::new(rect.left() + 18.0 + galley.size().x + 9.0, rect.center().y);
-    barehand_ui::widgets::disclosure(ui, &painter, id, center, open, palette.faint);
-    // The "Steer" title is chrome; the message body below stays selectable and searchable.
+    Timeline::fold_header(ui, rect, galley, palette.amber, id, open, palette.faint);
 
     let mut action = None;
     let _ = fold_body(ui, id.with("unfold"), open, width, FOLD_LIFT, true, |ui| {
         ui.add_space(3.0);
         let top = ui.cursor().min.y;
         if !text.trim().is_empty() {
-            draw_note_body(ui, text, width, palette.soft);
+            draw_note_body(ui, text, width, palette.soft, true);
         }
         if !(images.is_empty() && audio.is_empty() && files.is_empty()) {
             let links = (0..images.len())
@@ -4785,10 +4855,10 @@ fn draw_steer(ui: &mut Ui, view: &LogView<'_>, index: usize, open: bool, actions
                 .chain(files.iter().map(|name| SteerLink::File(name)));
             ui.add_space(4.0);
             for (link_index, link) in links.enumerate() {
-                let inner_width = (width - 18.0).max(20.0);
-                let font = FontId::new(13.0, fonts::regular());
+                let inner_width = (width - Timeline::TITLE_X).max(20.0);
+                let font = fonts::font_named(13.0, fonts::READING);
                 let row = Rect::from_min_size(
-                    Pos2::new(ui.cursor().min.x + 18.0, ui.cursor().top()),
+                    Pos2::new(ui.cursor().min.x + Timeline::TITLE_X, ui.cursor().top()),
                     Vec2::new(inner_width, 21.0),
                 );
                 ui.allocate_rect(
@@ -4833,15 +4903,13 @@ fn draw_steer(ui: &mut Ui, view: &LogView<'_>, index: usize, open: bool, actions
             }
         }
         let bottom = ui.cursor().min.y;
-        if bottom > top {
-            ui.painter().line_segment(
-                [
-                    Pos2::new(rect.left() + 3.5, top),
-                    Pos2::new(rect.left() + 3.5, bottom - 2.0),
-                ],
-                Stroke::new(1.0, palette.amber.gamma_multiply(0.35)),
-            );
-        }
+        Timeline::guide(
+            ui,
+            Timeline::center(rect.min).x,
+            top,
+            bottom - 2.0,
+            palette.amber.gamma_multiply(0.35),
+        );
         ui.add_space(5.0);
     });
     match action {
@@ -4866,39 +4934,58 @@ enum SteerAction {
 }
 
 fn draw_note(ui: &mut Ui, text: &str, width: f32, color: Color32) {
-    let font = FontId::new(12.5, fonts::regular());
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 22.0), Sense::hover());
+    let font = fonts::font_named(12.5, fonts::READING);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, Timeline::HEIGHT), Sense::hover());
     let painter = ui.painter().clone();
-    let galley = barehand_ui::widgets::truncated_line(ui.ctx(), text, font, color, (width - 30.0).max(0.0));
-    let dot = Pos2::new(rect.left() + 3.5, rect.center().y);
-    painter.circle_stroke(dot, 3.5, Stroke::new(1.5, color));
-    barehand_ui::widgets::paint_galley_text_band_centered(
+    let galley =
+        barehand_ui::widgets::truncated_line(ui.ctx(), text, font, color, (width - Timeline::TITLE_X - 12.0).max(0.0));
+    let dot = Timeline::center(rect.min);
+    painter.circle_stroke(dot, Timeline::RADIUS, Stroke::new(Timeline::STROKE, color));
+    barehand_ui::widgets::paint_galley_ink_centered(
         &painter.with_clip_rect(rect.intersect(ui.clip_rect())),
-        rect.left() + 18.0,
-        rect.center().y,
+        rect.left() + Timeline::TITLE_X,
+        dot.y,
         galley,
     );
 }
 
-fn draw_note_body(ui: &mut Ui, text: &str, width: f32, color: Color32) {
-    draw_note_inner(ui, text, width, color, false);
+/// Retain one selectable/searchable source string. Only user-entered breaks between
+/// non-empty paragraphs get extra leading, never soft wraps or explicit blank lines.
+fn space_steer_paragraphs(galley: &mut Arc<egui::Galley>) {
+    if !galley.job.text.contains('\n') {
+        return;
+    }
+    let galley = Arc::make_mut(galley);
+    let gap = (6.0 * galley.pixels_per_point).round() / galley.pixels_per_point;
+    let mut offset = 0.0;
+    let mut after_break = false;
+    for row in &mut galley.rows {
+        let has_text = row.glyphs.iter().any(|glyph| !glyph.chr.is_whitespace());
+        if after_break && has_text {
+            offset += gap;
+        }
+        row.pos.y += offset;
+        after_break = row.ends_with_newline && has_text;
+    }
+    galley.rect.max.y += offset;
+    galley.mesh_bounds.max.y += offset;
 }
 
-fn draw_note_inner(ui: &mut Ui, text: &str, width: f32, color: Color32, marked: bool) {
-    let font = FontId::new(13.5, fonts::regular());
-    let text_width = (width - 18.0).max(20.0);
-    let galley = layout_text(ui.ctx(), text, font, color, text_width, Some(13.5 * 1.55));
+fn draw_note_body(ui: &mut Ui, text: &str, width: f32, color: Color32, steer: bool) {
+    let font = fonts::font_named(13.5, fonts::READING);
+    let text_width = (width - Timeline::TITLE_X).max(20.0);
+    let mut galley = layout_text(ui.ctx(), text, font, color, text_width, Some(13.5 * 1.55));
+    if steer {
+        space_steer_paragraphs(&mut galley);
+    }
     let height = galley.size().y.max(13.5 * 1.55);
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
-    let painter = ui.painter().clone();
-    if marked {
-        let dot = Pos2::new(rect.left() + 3.5, rect.top() + 10.0);
-        painter.circle_filled(dot, 3.5, Color32::TRANSPARENT);
-        painter.circle_stroke(dot, 3.5, Stroke::new(1.5, color));
-    }
     super::selectable::galley(
         ui,
-        Rect::from_min_size(Pos2::new(rect.left() + 18.0, rect.top()), Vec2::new(text_width, height)),
+        Rect::from_min_size(
+            Pos2::new(rect.left() + Timeline::TITLE_X, rect.top()),
+            Vec2::new(text_width, height),
+        ),
         galley,
     );
 }
@@ -4940,10 +5027,6 @@ mod tests {
             font_size: 14.0,
             density: Density::Comfortable,
         }
-    }
-
-    fn retry_target(items: &[ConvItem]) -> Option<RewindRequest> {
-        retry_source(items).and_then(RewindRequest::from_user)
     }
 
     fn work_runs(items: &[ConvItem]) -> Vec<WorkGroup> {
@@ -5146,7 +5229,10 @@ mod tests {
             started: 1.0,
             ..Default::default()
         };
-        let mut state = ConversationUiState::default();
+        let mut state = ConversationUiState {
+            live_work_open: true,
+            ..Default::default()
+        };
         let origin_y = -1200.0;
         let mut input = |events| render_input_frame(&ctx, &[], &mut state, 760.0, origin_y, Some(&live), events);
         let first = input(Vec::new());
@@ -5437,7 +5523,10 @@ mod tests {
         let ctx = egui::Context::default();
         barehand_ui::install(&ctx, false);
         barehand_ui::motion::set_enabled(&ctx, false);
-        let mut state = ConversationUiState::default();
+        let mut state = ConversationUiState {
+            live_work_open: true,
+            ..Default::default()
+        };
         let mut live = LiveTurn::default();
         live.apply(AgentEvent::ReasoningDelta { text: "raw".into() });
         live.apply(AgentEvent::ReasoningSummaryDelta {
@@ -5501,7 +5590,10 @@ mod tests {
         let (_, _, shapes) = render_find_frame(
             &ctx,
             &delta.appended,
-            &mut ConversationUiState::default(),
+            &mut ConversationUiState {
+                live_work_open: true,
+                ..Default::default()
+            },
             FindFrame::new(650.0, 0.0, 50.0),
             Some(&live),
             vec![],
@@ -5563,6 +5655,13 @@ mod tests {
         let mut state = ConversationUiState::default();
         let mut live = LiveTurn::default();
         render_frame(&ctx, &items, &mut state, 500.0, 0.0, Some(&live));
+        assert!(!state.live_work_open);
+        state.live_work_open = true;
+        state.open_tools.insert(Symbol::Live(0));
+        live.apply(AgentEvent::TurnStarted { model_call: 2 });
+        render_frame(&ctx, &items, &mut state, 500.0, 0.0, Some(&live));
+        assert!(state.live_work_open, "manual expansion lasts across calls");
+        assert!(!state.open_tools.contains(&Symbol::Live(0)));
         let positions = state.item_tops.clone();
         assert!(positions.last().unwrap().is_some());
         live.apply(AgentEvent::TextDelta {
@@ -5573,6 +5672,7 @@ mod tests {
         assert!(state.item_tops.last().unwrap().is_some());
         assert!(!state.live_work_open);
         live.apply(AgentEvent::Retrying {
+            started_at: Instant::now(),
             retry: 2,
             delay_ms: 1000,
             message: "retry".into(),
@@ -5580,7 +5680,7 @@ mod tests {
         render_frame(&ctx, &items, &mut state, 500.0, 0.0, Some(&live));
         assert_eq!(positions[..items.len() - 1], state.item_tops[..items.len() - 1]);
         assert!(state.item_tops.last().unwrap().is_some());
-        assert!(state.live_work_open);
+        assert!(!state.live_work_open, "a retry cannot reopen Working");
         assert!(live.assistant_text.is_empty());
     }
 
@@ -6747,9 +6847,42 @@ mod tests {
     }
 
     #[test]
+    fn retry_countdown_follows_the_worker_clock_and_wakes_only_at_boundaries() {
+        let mut live = LiveTurn::default();
+        let started_at = Instant::now();
+        live.apply(AgentEvent::Retrying {
+            retry: 2,
+            started_at,
+            delay_ms: 3500,
+            message: "网络 timeout".into(),
+        });
+        let retry = live.retry.as_ref().unwrap();
+        for (elapsed, seconds, next) in [
+            (0, 4, Some(500)),
+            (500, 3, Some(1000)),
+            (2430, 2, Some(70)),
+            (3499, 1, Some(1)),
+            (3500, 0, None),
+            (9000, 0, None),
+        ] {
+            assert_eq!(
+                retry.countdown(started_at + Duration::from_millis(elapsed)),
+                (seconds, next.map(Duration::from_millis))
+            );
+        }
+        assert!(retry_note_text(retry, Language::English, 2).contains("retrying in 2s (attempt 2)"));
+        assert!(retry_note_text(retry, Language::Chinese, 1).contains("1 秒后重试"));
+        assert_eq!(
+            retry_note_text(retry, Language::English, 0),
+            "Retrying now — 网络 timeout"
+        );
+    }
+
+    #[test]
     fn a_retry_ends_on_resumed_reasoning_and_the_timeline_has_no_empty_retry_row() {
         let mut live = LiveTurn::default();
         live.apply(AgentEvent::Retrying {
+            started_at: Instant::now(),
             retry: 1,
             delay_ms: 50,
             message: "wait".into(),
@@ -6860,6 +6993,20 @@ mod tests {
             live_description(&items, &live, trailing.first(), Language::English),
             "Run the tests"
         );
+        let mut switching = live.clone();
+        switching.apply(AgentEvent::TurnStarted { model_call: 2 });
+        assert_eq!(
+            live_description(&[], &switching, None, Language::English),
+            "Run the tests"
+        );
+        switching.apply(AgentEvent::ReasoningDelta { text: "next".into() });
+        assert_eq!(live_description(&[], &switching, None, Language::English), "Thinking");
+        switching.apply(AgentEvent::ToolPreparing { name: "shell".into() });
+        assert_eq!(
+            live_description(&[], &switching, None, Language::English),
+            "Preparing shell"
+        );
+        assert!(switching.tools.is_empty());
         let idle = LiveTurn::default();
         assert_eq!(
             live_description(&items, &idle, trailing.first(), Language::English),
@@ -6901,43 +7048,37 @@ mod tests {
                 .count(),
             1
         );
-        assert!(std::ptr::eq(retry_source(&items).unwrap(), &items[2]));
     }
 
     #[test]
-    fn retrying_targets_the_latest_failed_turns_user_message() {
-        let items = vec![
+    fn repeated_failures_offer_only_the_latest_receipt_without_crossing_a_completed_turn() {
+        let mut items = vec![
             user("first", 0, false),
+            user("steer", 1, true),
+            turn_end("error"),
+            ConvItem::TurnEnd {
+                status: "refused".into(),
+                summary: String::new(),
+                ts: 7.25,
+            },
+        ];
+        assert_eq!(retry_receipt(&items), Some(7.25));
+        items.push(user("third", 2, false));
+        assert_eq!(retry_receipt(&items), None);
+        assert_eq!(retry_receipt(&[user("queued", 0, true), turn_end("error")]), None);
+        for boundary in [
+            turn_end("interrupted"),
             ConvItem::Assistant {
-                text: "an answer".to_owned(),
-                ts: 1.5,
+                text: "done".into(),
+                ts: 2.0,
                 final_reply: true,
             },
-            turn_end("replied"),
-            user("second", 1, false),
-            turn_end("error"),
-        ];
-        let target = retry_target(&items).unwrap();
-        assert_eq!(target.user_index, 1);
-        assert_eq!(target.text, "second");
-        assert_eq!(target.images, vec!["0001.png".to_owned()]);
-
-        let mut not_latest = items.clone();
-        not_latest.push(user("third", 2, false));
-        assert!(retry_target(&not_latest).is_none());
-        assert!(retry_target(&[user("queued", 0, true), turn_end("error")]).is_none());
-        assert!(retry_target(&[user("first", 0, false), turn_end("interrupted")]).is_none());
-        let steered = vec![
-            user("first", 0, false),
-            ConvItem::Assistant {
-                text: "working".to_owned(),
-                ts: 1.5,
-                final_reply: false,
-            },
-            user("steer", 1, false),
-            turn_end("error"),
-        ];
-        assert_eq!(retry_target(&steered).unwrap().text, "first");
+        ] {
+            assert_eq!(
+                retry_receipt(&[user("first", 0, false), boundary, turn_end("error")]),
+                None
+            );
+        }
     }
 
     #[test]
@@ -6950,7 +7091,10 @@ mod tests {
             parser.event(event_end(), &mut delta);
         }
         let mut items = delta.appended;
-        assert!(retry_target(&items).is_none(), "a completed turn is not a retry target");
+        assert!(
+            retry_receipt(&items).is_none(),
+            "a completed turn is not a retry target"
+        );
         let base_len = items.len();
         let mut delta = JournalDelta {
             base_len,
@@ -6969,10 +7113,7 @@ mod tests {
             parser.event(event, &mut delta);
         }
         delta.apply(&mut items);
-        assert!(retry_target(&items).is_some(), "a failed tail is a retry target");
-        let retry = retry_target(&items).unwrap();
-        assert_eq!(retry.user_index, 20_001);
-        assert_eq!(retry.text, "retry this", "never rewind an earlier successful turn");
+        assert_eq!(retry_receipt(&items), Some(4.0));
     }
 
     #[test]
@@ -7219,6 +7360,29 @@ mod tests {
         assert_eq!(cold.settled, None);
         assert_eq!(cold.fresh, None);
     }
+    #[test]
+    fn terminal_clear_removes_the_live_tail_including_a_clipping_notice() {
+        let mut live = LiveTurn::default();
+        live.add_tool(LiveTool {
+            id: "shell".into(),
+            name: "shell".into(),
+            args: Value::Null,
+            output: String::new(),
+            result: None,
+        });
+        let edit = |offset, text| AgentEvent::ToolOutput {
+            id: "shell".into(),
+            replace_from: Some(offset),
+            text,
+        };
+        live.apply(edit(0, "字".repeat(MAX_LIVE_TOOL_BYTES)));
+        live.apply(edit(MAX_LIVE_TOOL_BYTES + 2, String::new()));
+        assert!(live.tools[0].output.ends_with(LIVE_OUTPUT_CLIPPED));
+        live.apply(edit(0, "new\nupdate".into()));
+        live.apply(edit(4, String::new()));
+        assert_eq!(live.tools[0].output, "new\n");
+    }
+
     #[test]
     fn live_tool_preview_is_bounded_across_twenty_thousand_chunks() {
         let mut output = String::new();
@@ -7479,7 +7643,10 @@ mod tests {
             });
         }
         let items: Vec<ConvItem> = Vec::new();
-        let mut state = ConversationUiState::default();
+        let mut state = ConversationUiState {
+            live_work_open: true,
+            ..Default::default()
+        };
         let frame = |time: f64, state: &mut ConversationUiState| {
             render_find_frame(
                 &ctx,
@@ -7513,6 +7680,25 @@ mod tests {
                 && third_step >= closed_bottom,
             "fold height eases smoothly rather than cutting: open={open_bottom} t1={first_step} t2={second_step} t3={third_step} closed={closed_bottom}"
         );
+
+        // Same header and fold id, but no body yet on the next call. Opening
+        // Working must not borrow even one frame of the old body's height.
+        live.apply(AgentEvent::TurnStarted { model_call: 2 });
+        live.apply(AgentEvent::ReasoningDelta { text: " \n".into() });
+        state.live_work_open = true;
+        for time in [0.5, 0.53, 0.56, 0.59, 0.8] {
+            let bottom = render_find_frame(
+                &ctx,
+                &items,
+                &mut state,
+                FindFrame::new(500.0, 0.0, 0.0).at_time(time),
+                Some(&live),
+                Vec::new(),
+                None,
+            )
+            .0;
+            assert_eq!(bottom, closed_bottom, "empty Working at {time}");
+        }
         barehand_ui::motion::set_enabled(&ctx, false);
     }
 
@@ -7580,7 +7766,9 @@ mod tests {
         assert!(
             mid.iter()
                 .any(|(text, _, ink)| text == old_label && ink.a() > 0 && ink.a() < 255)
-                && mid.iter().any(|(text, _, _)| text == new_label),
+                && mid
+                    .iter()
+                    .any(|(text, _, ink)| text == new_label && ink.a() > 0 && ink.a() < 255),
             "header label crossfades between stage sentences: {mid:?}"
         );
         assert!(
@@ -7650,65 +7838,106 @@ mod tests {
         let ctx = egui::Context::default();
         fonts::install(&ctx);
         barehand_ui::motion::set_enabled(&ctx, false);
-        for palette in [Palette::light(), Palette::dark()] {
-            for width in [180.0, 360.0, 760.0] {
-                let mut icons = IconCache::new();
-                let mut state = ConversationUiState::default();
-                let mut centers = Vec::new();
-                let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-                    ui.spacing_mut().item_spacing.y = 0.0;
-                    centers.push(ui.cursor().top() + 11.0);
-                    draw_reasoning_node(
-                        ui,
-                        &ReasoningNode {
-                            text: "Fixture",
-                            phases: None,
-                            open: false,
-                            width,
-                            id: Id::unique("axis-reasoning"),
-                        },
-                        palette,
-                        Language::English,
-                        &mut icons,
-                    );
-                    centers.push(ui.cursor().top() + 11.0);
-                    draw_tool(
-                        ui,
-                        ToolRow {
-                            id: test_symbol("t1"),
-                            name: "shell",
-                            args: &serde_json::json!({"description":"检查 alignment", "command":"pwd"}),
-                            result: Some(&ToolResultInfo {
-                                result: "ok".into(),
-                                exit_code: Some(0),
-                                killed: false,
-                                cancelled: false,
-                            }),
-                            live_output: None,
-                        },
-                        width,
-                        palette,
-                        Language::English,
-                        Id::unique("axis-tool"),
-                        &mut state,
-                    );
-                    centers.push(ui.cursor().top() + 11.0);
-                    draw_note(ui, "Waiting for network", width, palette.amber);
-                });
-                let mut labels = 0;
-                for shape in &output.shapes {
-                    if let egui::Shape::Text(text) = &shape.shape {
-                        let center = text.pos.y + barehand_ui::widgets::midline_center(&text.galley);
-                        assert!(
-                            centers.iter().any(|axis| (axis - center).abs() < 0.01),
-                            "label {:?} at {center}, axes {centers:?}",
-                            text.galley.job.text
+        for (palette, language) in [
+            (Palette::light(), Language::English),
+            (Palette::dark(), Language::Chinese),
+        ] {
+            for scale in [1.0, 1.25, 1.5, 2.0] {
+                ctx.set_pixels_per_point(scale);
+                for width in [180.0, 360.0, 760.0] {
+                    let mut icons = IconCache::new();
+                    let mut state = ConversationUiState::default();
+                    let mut left = 0.0;
+                    let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        left = ui.cursor().left();
+                        let mut timeline = Timeline::default();
+                        timeline.connect(ui, palette.hair);
+                        draw_reasoning_node(
+                            ui,
+                            &ReasoningNode {
+                                text: "排查 Glyphs",
+                                phases: None,
+                                open: false,
+                                width,
+                                id: Id::unique("axis-reasoning"),
+                            },
+                            palette,
+                            language,
+                            &mut icons,
                         );
-                        labels += 1;
+                        timeline.connect(ui, palette.hair);
+                        for (key, args) in [
+                            (
+                                "t1",
+                                serde_json::json!({"description":"检查 alignment · gyp", "command":"pwd"}),
+                            ),
+                            ("t2", serde_json::json!({"command":"git log -p 路径"})),
+                        ] {
+                            draw_tool(
+                                ui,
+                                ToolRow {
+                                    id: test_symbol(key),
+                                    name: "shell",
+                                    args: &args,
+                                    result: Some(&ToolResultInfo {
+                                        result: "ok".into(),
+                                        exit_code: Some(0),
+                                        killed: false,
+                                        cancelled: false,
+                                    }),
+                                    live_output: None,
+                                },
+                                width,
+                                palette,
+                                language,
+                                Id::unique(("axis-tool", key)),
+                                &mut state,
+                            );
+                            timeline.connect(ui, palette.hair);
+                        }
+                        draw_note(ui, "Waiting for network", width, palette.amber);
+                    });
+                    output.textures_delta.clear();
+                    let mut dots = Vec::new();
+                    let mut links = Vec::new();
+                    let mut labels = 0;
+                    for shape in &output.shapes {
+                        match &shape.shape {
+                            egui::Shape::Circle(dot) if dot.stroke.width > 0.0 => {
+                                if dots.last() != Some(&dot.center) {
+                                    dots.push(dot.center);
+                                }
+                            }
+                            egui::Shape::LineSegment { points, .. } => links.push(*points),
+                            egui::Shape::Text(text) => {
+                                // Measure the displayed glyphs, not the font's logical line box.
+                                let center = text.pos.y + text.galley.mesh_bounds.center().y;
+                                let dot = dots.last().unwrap();
+                                assert!(
+                                    (dot.y - center).abs() < 0.01,
+                                    "{scale}x {:?}: ink at {center}, dot at {dot:?}",
+                                    text.galley.text()
+                                );
+                                labels += 1;
+                            }
+                            _ => {}
+                        }
+                    }
+                    assert_eq!(dots.len(), 4);
+                    assert_eq!(labels, 6, "four titles and both tool statuses");
+                    assert_eq!(links.len(), 3);
+                    for (link, pair) in links.iter().zip(dots.windows(2)) {
+                        assert_eq!((link[0].x, link[1].x), (pair[0].x, pair[1].x));
+                        assert!(pair[0].y < link[0].y && link[0].y < link[1].y && link[1].y < pair[1].y);
+                    }
+                    for shape in &output.shapes {
+                        if let egui::Shape::Circle(dot) = &shape.shape {
+                            // At maximum log width the composer and its bottom shield start at `left`.
+                            assert!(dot.center.x - dot.radius - dot.stroke.width * 0.5 >= left + 1.0 / scale);
+                        }
                     }
                 }
-                assert!(labels >= 4, "headers and status labels should all be tested");
-                output.textures_delta.clear();
             }
         }
     }
@@ -7961,6 +8190,33 @@ mod tests {
             highlights.iter().all(|rect| !rect.intersects(header)),
             "the Worked duration is chrome, not a reply match: {highlights:?}"
         );
+    }
+
+    #[test]
+    fn steer_spacing_preserves_soft_wraps_blank_lines_and_source_text() {
+        let ctx = egui::Context::default();
+        fonts::install(&ctx);
+        ctx.run_ui(Default::default(), |_| {
+            let text = "A line long enough to wrap\n第二段\n\nAlready spaced";
+            let original = layout_text(
+                &ctx,
+                text,
+                fonts::font_named(13.5, fonts::READING),
+                Color32::WHITE,
+                80.0,
+                Some(21.0),
+            );
+            let mut spaced = original.clone();
+            space_steer_paragraphs(&mut spaced);
+            assert_eq!(spaced.text(), text);
+            assert_eq!(spaced.size().y, original.size().y + 6.0);
+            let end = original.rows.iter().position(|r| r.ends_with_newline).unwrap();
+            assert!(end > 0);
+            for (i, (a, b)) in original.rows.iter().zip(&spaced.rows).enumerate() {
+                assert_eq!(b.pos.y - a.pos.y, if i > end { 6.0 } else { 0.0 });
+            }
+        })
+        .drop_without_applying_deltas();
     }
 
     #[test]
@@ -10828,6 +11084,10 @@ mod tests {
         assert!((above.content_width - below.content_width).abs() < 0.05);
         assert!((above.left - below.left).abs() < 0.02);
 
+        for width in [360.0, 610.0, 705.0, 760.0, 810.0, 855.0, 1440.0] {
+            let column = log_column(width, width);
+            assert!((column.left * 2.0 + column.content_width - width).abs() < 0.01);
+        }
         // The narrow end still uses the tighter inset and the wide end the cap.
         let narrow = log_column(600.0, 600.0);
         let wide = log_column(1000.0, 1000.0);

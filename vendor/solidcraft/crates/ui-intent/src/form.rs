@@ -127,7 +127,14 @@ impl<'a> Field<'a> {
         Self::new(id, Element::Content(value))
     }
     fn new(id: &'a str, element: Element<'a>) -> Self {
-        Self { id, element, enabled: true, help: None, target: None, reveals: &[] }
+        Self {
+            id,
+            element,
+            enabled: true,
+            help: None,
+            target: None,
+            reveals: &[],
+        }
     }
     /// The geometry picks this control shows (see [`Field::reveals`]).
     pub fn reveals(mut self, picks: &'a [&'a str]) -> Self {
@@ -143,10 +150,28 @@ impl<'a> Field<'a> {
         self
     }
     pub fn expr(id: &'a str, label: &'a str, value: &'a mut String, hint: &'a str) -> Self {
-        Self::new(id, Element::Expression { label, value, hint, positive: false, quantity: None })
+        Self::new(
+            id,
+            Element::Expression {
+                label,
+                value,
+                hint,
+                positive: false,
+                quantity: None,
+            },
+        )
     }
     pub fn positive(id: &'a str, label: &'a str, value: &'a mut String, hint: &'a str) -> Self {
-        Self::new(id, Element::Expression { label, value, hint, positive: true, quantity: None })
+        Self::new(
+            id,
+            Element::Expression {
+                label,
+                value,
+                hint,
+                positive: true,
+                quantity: None,
+            },
+        )
     }
     pub fn with_quantity(mut self, dimension: Quantity) -> Self {
         if let Element::Expression { quantity, .. } = &mut self.element {
@@ -161,13 +186,52 @@ impl<'a> Field<'a> {
         Self::new(id, Element::Toggle(label, value))
     }
     pub fn choice(id: &'a str, label: &'a str, selected: &'a mut usize, options: &'a [&'a str]) -> Self {
-        Self::new(id, Element::Choice { label, selected, options, targets: None, picked: None })
+        Self::new(
+            id,
+            Element::Choice {
+                label,
+                selected,
+                options,
+                targets: None,
+                picked: None,
+            },
+        )
     }
-    pub fn segments(id: &'a str, label: &'a str, selected: &'a mut usize, options: &'a [&'a str], targets: &'a [&'a str]) -> Self {
-        Self::new(id, Element::Choice { label, selected, options, targets: Some(targets), picked: None })
+    pub fn segments(
+        id: &'a str,
+        label: &'a str,
+        selected: &'a mut usize,
+        options: &'a [&'a str],
+        targets: &'a [&'a str],
+    ) -> Self {
+        Self::new(
+            id,
+            Element::Choice {
+                label,
+                selected,
+                options,
+                targets: Some(targets),
+                picked: None,
+            },
+        )
     }
-    pub fn segments_picked(id: &'a str, label: &'a str, selected: &'a mut usize, options: &'a [&'a str], picked: &'a mut bool) -> Self {
-        Self::new(id, Element::Choice { label, selected, options, targets: Some(&[]), picked: Some(picked) })
+    pub fn segments_picked(
+        id: &'a str,
+        label: &'a str,
+        selected: &'a mut usize,
+        options: &'a [&'a str],
+        picked: &'a mut bool,
+    ) -> Self {
+        Self::new(
+            id,
+            Element::Choice {
+                label,
+                selected,
+                options,
+                targets: Some(&[]),
+                picked: Some(picked),
+            },
+        )
     }
     pub fn step(
         id: &'a str,
@@ -177,16 +241,62 @@ impl<'a> Field<'a> {
         step: &'a str,
         advance: &'a dyn Fn(&str, i64) -> Option<String>,
     ) -> Self {
-        Self::new(id, Element::Step { label, value, hint, step, advance })
+        Self::new(
+            id,
+            Element::Step {
+                label,
+                value,
+                hint,
+                step,
+                advance,
+            },
+        )
     }
-    pub fn pick_choice(id: &'a str, label: &'a str, selected: &'a mut usize, options: &'a [&'a str], picked: &'a mut bool) -> Self {
-        Self::new(id, Element::Choice { label, selected, options, targets: None, picked: Some(picked) })
+    pub fn pick_choice(
+        id: &'a str,
+        label: &'a str,
+        selected: &'a mut usize,
+        options: &'a [&'a str],
+        picked: &'a mut bool,
+    ) -> Self {
+        Self::new(
+            id,
+            Element::Choice {
+                label,
+                selected,
+                options,
+                targets: None,
+                picked: Some(picked),
+            },
+        )
     }
     pub fn text(id: &'a str, label: &'a str, value: &'a mut String, placeholder: &'a str) -> Self {
-        Self::new(id, Element::Text { label, value, placeholder, changed: None })
+        Self::new(
+            id,
+            Element::Text {
+                label,
+                value,
+                placeholder,
+                changed: None,
+            },
+        )
     }
-    pub fn tracked_text(id: &'a str, label: &'a str, value: &'a mut String, placeholder: &'a str, changed: &'a mut bool) -> Self {
-        Self::new(id, Element::Text { label, value, placeholder, changed: Some(changed) })
+    pub fn tracked_text(
+        id: &'a str,
+        label: &'a str,
+        value: &'a mut String,
+        placeholder: &'a str,
+        changed: &'a mut bool,
+    ) -> Self {
+        Self::new(
+            id,
+            Element::Text {
+                label,
+                value,
+                placeholder,
+                changed: Some(changed),
+            },
+        )
     }
     pub fn warning(id: &'a str, text: &'a str) -> Self {
         Self::new(id, Element::Status(text, ResultSeverity::Warning))
@@ -204,7 +314,15 @@ impl<'a> Field<'a> {
         Self::new(id, Element::Value(label, text))
     }
     pub fn section(id: &'a str, label: &'a str, expanded: bool, children: Vec<Self>) -> Self {
-        Self::new(id, Element::Section { label, expanded, reveal: false, children })
+        Self::new(
+            id,
+            Element::Section {
+                label,
+                expanded,
+                reveal: false,
+                children,
+            },
+        )
     }
     pub fn options(id: &'a str, children: Vec<Self>) -> Self {
         Self::section(id, "Options", true, children)
@@ -220,10 +338,32 @@ impl<'a> Field<'a> {
         self
     }
     pub fn action(id: &'a str, label: &'a str, enabled: bool, clicked: &'a mut bool) -> Self {
-        Self::new(id, Element::Action { row_label: None, label, enabled, clicked })
+        Self::new(
+            id,
+            Element::Action {
+                row_label: None,
+                label,
+                enabled,
+                clicked,
+            },
+        )
     }
-    pub fn labeled_action(id: &'a str, row_label: &'a str, label: &'a str, enabled: bool, clicked: &'a mut bool) -> Self {
-        Self::new(id, Element::Action { row_label: Some(row_label), label, enabled, clicked })
+    pub fn labeled_action(
+        id: &'a str,
+        row_label: &'a str,
+        label: &'a str,
+        enabled: bool,
+        clicked: &'a mut bool,
+    ) -> Self {
+        Self::new(
+            id,
+            Element::Action {
+                row_label: Some(row_label),
+                label,
+                enabled,
+                clicked,
+            },
+        )
     }
     /// Retain the requested initial disclosure of an existing reference definition.
     pub fn reference_card(id: &'a str, label: &'a str, icon: &'a str, expanded: bool, children: Vec<Self>) -> Self {
@@ -235,11 +375,28 @@ impl<'a> Field<'a> {
     }
 
     pub fn reference(id: &'a str, label: &'a str, children: Vec<Self>) -> Self {
-        Self::new(id, Element::Reference { label, icon: None, attention: ReferenceAttention::None, children, hovered: None, delete: None })
+        Self::new(
+            id,
+            Element::Reference {
+                label,
+                icon: None,
+                attention: ReferenceAttention::None,
+                children,
+                hovered: None,
+                delete: None,
+            },
+        )
     }
 
     pub fn removable_group(id: &'a str, label: &'a str, children: Vec<Self>, delete: CardDelete<'a>) -> Self {
-        Self::new(id, Element::Group { label, children, delete })
+        Self::new(
+            id,
+            Element::Group {
+                label,
+                children,
+                delete,
+            },
+        )
     }
 
     pub fn with_reference_icon(mut self, summary: &'a str) -> Self {
@@ -252,7 +409,11 @@ impl<'a> Field<'a> {
     /// This reference has authored settings or needs attention before completion.
     pub fn with_reference_attention(mut self, requested: bool) -> Self {
         if let Element::Reference { attention, .. } = &mut self.element {
-            *attention = if requested { ReferenceAttention::Edited } else { ReferenceAttention::None };
+            *attention = if requested {
+                ReferenceAttention::Edited
+            } else {
+                ReferenceAttention::None
+            };
         }
         self
     }
@@ -617,7 +778,12 @@ pub enum Report {
     Line(String, String),
     Error(String),
     Note(String, String),
-    Section { id: String, label: String, expanded: bool, rows: Vec<Report> },
+    Section {
+        id: String,
+        label: String,
+        expanded: bool,
+        rows: Vec<Report>,
+    },
 }
 
 impl Report {
@@ -842,7 +1008,9 @@ impl<'a> Field<'a> {
             | Element::Reference { children, .. }
             | Element::Group { children, .. }
             | Element::Accessory(
-                Accessory::Scroll { children, .. } | Accessory::CountedSection { children, .. } | Accessory::Managed { children, .. },
+                Accessory::Scroll { children, .. }
+                | Accessory::CountedSection { children, .. }
+                | Accessory::Managed { children, .. },
             ) => children,
             _ => &[],
         }
@@ -855,7 +1023,9 @@ impl<'a> Field<'a> {
             | Element::Reference { children, .. }
             | Element::Group { children, .. }
             | Element::Accessory(
-                Accessory::Scroll { children, .. } | Accessory::CountedSection { children, .. } | Accessory::Managed { children, .. },
+                Accessory::Scroll { children, .. }
+                | Accessory::CountedSection { children, .. }
+                | Accessory::Managed { children, .. },
             ) => Some(children),
             _ => None,
         }
@@ -875,7 +1045,13 @@ pub fn validate(fields: &[Field<'_>]) -> Result<(), String> {
         Ok(())
     }
     fn same_length(field: &str, values: usize, descriptions: usize, kind: &str) -> Result<(), String> {
-        if values == descriptions { Ok(()) } else { Err(format!("field {field:?} declares {values} choices and {descriptions} {kind}")) }
+        if values == descriptions {
+            Ok(())
+        } else {
+            Err(format!(
+                "field {field:?} declares {values} choices and {descriptions} {kind}"
+            ))
+        }
     }
     fn check(fields: &[Field<'_>], path: &mut Vec<String>) -> Result<(), String> {
         let mut siblings = std::collections::BTreeSet::new();
@@ -887,26 +1063,43 @@ pub fn validate(fields: &[Field<'_>]) -> Result<(), String> {
                 return Err(format!("duplicate field ID {:?} under {:?}", field.id, path));
             }
             match &field.element {
-                Element::Choice { options, targets: Some(targets), .. } if !targets.is_empty() => {
+                Element::Choice {
+                    options,
+                    targets: Some(targets),
+                    ..
+                } if !targets.is_empty() => {
                     same_length(field.id, options.len(), targets.len(), "targets")?;
                     unique(targets.iter().copied(), field.id)?;
                 }
                 Element::Reference { label, .. } | Element::Group { label, .. } if label.trim().is_empty() => {
                     return Err(format!("group {:?} needs a label", field.id));
                 }
-                Element::Reference { delete: Some(action), .. } | Element::Group { delete: action, .. }
+                Element::Reference {
+                    delete: Some(action), ..
+                }
+                | Element::Group { delete: action, .. }
                     if action.target.trim().is_empty() || action.tooltip.trim().is_empty() =>
                 {
                     return Err(format!("group {:?} needs a named delete action", field.id));
                 }
-                Element::Control(Control::Icons { labels, icons, leading, .. }) => {
+                Element::Control(Control::Icons {
+                    labels, icons, leading, ..
+                }) => {
                     same_length(field.id, labels.len(), icons.len(), "icons")?;
-                    if leading.as_ref().is_some_and(|action| [action.icon, action.label, action.target].iter().any(|id| id.trim().is_empty())) {
+                    if leading.as_ref().is_some_and(|action| {
+                        [action.icon, action.label, action.target]
+                            .iter()
+                            .any(|id| id.trim().is_empty())
+                    }) {
                         return Err(format!("incomplete leading action for {:?}", field.id));
                     }
                 }
-                Element::Control(Control::MixedIcons { options, states, .. }) => same_length(field.id, options.len(), states.len(), "states")?,
-                Element::Control(Control::Actions { buttons }) => unique(buttons.iter().map(|button| button.0), field.id)?,
+                Element::Control(Control::MixedIcons { options, states, .. }) => {
+                    same_length(field.id, options.len(), states.len(), "states")?
+                }
+                Element::Control(Control::Actions { buttons }) => {
+                    unique(buttons.iter().map(|button| button.0), field.id)?
+                }
                 _ => {}
             }
             if !field.children().is_empty() {

@@ -211,17 +211,34 @@ pub fn eye_drag_id() -> egui::Id {
 /// its badge with its label.
 fn paint_icon_badge(p: &egui::Painter, icon: Rect, badge: IconBadge<'_>, opacity: f32) {
     let t = Tokens::get();
-    let centre = pos2(icon.right() + BADGE_PAST_RIGHT - BADGE / 2.0, icon.bottom() + BADGE_PAST_BOTTOM - BADGE / 2.0);
+    let centre = pos2(
+        icon.right() + BADGE_PAST_RIGHT - BADGE / 2.0,
+        icon.bottom() + BADGE_PAST_BOTTOM - BADGE / 2.0,
+    );
     let radius = BADGE / 2.0;
     let ink = badge.ink.gamma_multiply(opacity);
     if badge.outlined {
         p.circle_filled(centre, radius, badge.fill.gamma_multiply(opacity));
-        p.add(egui::Shape::dashed_line(&badge_ring(centre, radius - BADGE_DASH_RING / 2.0), Stroke::new(BADGE_DASH_RING, ink), 2.0, 2.0));
+        p.add(egui::Shape::dashed_line(
+            &badge_ring(centre, radius - BADGE_DASH_RING / 2.0),
+            Stroke::new(BADGE_DASH_RING, ink),
+            2.0,
+            2.0,
+        ));
     } else {
         p.circle_filled(centre, radius, badge.fill.gamma_multiply(opacity));
-        p.circle_stroke(centre, radius - BADGE_RING / 2.0, Stroke::new(BADGE_RING, t.panel.gamma_multiply(opacity)));
+        p.circle_stroke(
+            centre,
+            radius - BADGE_RING / 2.0,
+            Stroke::new(BADGE_RING, t.panel.gamma_multiply(opacity)),
+        );
     }
-    icons::paint_ink(p, Rect::from_center_size(centre, vec2(BADGE_GLYPH, BADGE_GLYPH)), badge.glyph, ink);
+    icons::paint_ink(
+        p,
+        Rect::from_center_size(centre, vec2(BADGE_GLYPH, BADGE_GLYPH)),
+        badge.glyph,
+        ink,
+    );
 }
 
 /// A closed polygon around a circle: what a dashed badge ring is drawn as.
@@ -238,7 +255,12 @@ fn badge_ring(centre: Pos2, radius: f32) -> Vec<Pos2> {
 pub fn tree_row_rect(ui: &egui::Ui, row: &Row<'_>) -> Rect {
     let t = Tokens::get();
     let row_height = if row.compact { t.control_height } else { ROW_H };
-    let height = row_height + if row.compact || row.subtitle.is_empty() { 0.0 } else { t.font_small + t.space_4 };
+    let height = row_height
+        + if row.compact || row.subtitle.is_empty() {
+            0.0
+        } else {
+            t.font_small + t.space_4
+        };
     Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), height))
 }
 
@@ -262,7 +284,10 @@ pub(crate) fn tree_row_with_badges(
     let row_height = if row.compact { t.control_height } else { ROW_H };
     if !ui.is_rect_visible(r) {
         ui.allocate_space(r.size());
-        return RowResp { rect: Some(r), ..Default::default() };
+        return RowResp {
+            rect: Some(r),
+            ..Default::default()
+        };
     }
     // A stable id per row (not the layout position), so a press and its release stay on the
     // same row while rows above open or close.
@@ -270,10 +295,20 @@ pub(crate) fn tree_row_with_badges(
     let resp = ui.interact(r, id, Sense::click_and_drag());
     // While something is dragged (an appearance swatch, drawn under the pointer) `hovered` is
     // off; the row under the pointer still counts, so a drop lands on it.
-    let dragged_over = egui::DragAndDrop::has_any_payload(ui.ctx()) && ui.input(|i| i.pointer.hover_pos()).is_some_and(|p| r.contains(p));
-    let mut out = RowResp { rect: Some(r), row_id: Some(id), hovered: resp.hovered() || dragged_over, ..Default::default() };
+    let dragged_over = egui::DragAndDrop::has_any_payload(ui.ctx())
+        && ui.input(|i| i.pointer.hover_pos()).is_some_and(|p| r.contains(p));
+    let mut out = RowResp {
+        rect: Some(r),
+        row_id: Some(id),
+        hovered: resp.hovered() || dragged_over,
+        ..Default::default()
+    };
     if row.selected {
-        ui.painter().rect_filled(r, if row.compact { 0 } else { t.radius_sm.saturating_sub(1) }, solidcraft_theme::TabAccent::current(ui.ctx()).soft);
+        ui.painter().rect_filled(
+            r,
+            if row.compact { 0 } else { t.radius_sm.saturating_sub(1) },
+            solidcraft_theme::TabAccent::current(ui.ctx()).soft,
+        );
     } else if resp.hovered() || row.mark == Mark::Here {
         ui.painter().rect_filled(r, t.radius_sm.saturating_sub(1), t.hover);
     }
@@ -285,25 +320,44 @@ pub(crate) fn tree_row_with_badges(
         Mark::Here => Some((3.0, t.accent)),
     };
     if let Some((w, colour)) = bar {
-        ui.painter().rect_filled(Rect::from_min_size(r.left_top() + vec2(0.0, t.space_2), vec2(w, r.height() - 4.0)), t.radius_sm / 4, colour);
+        ui.painter().rect_filled(
+            Rect::from_min_size(r.left_top() + vec2(0.0, t.space_2), vec2(w, r.height() - 4.0)),
+            t.radius_sm / 4,
+            colour,
+        );
     }
     // A row's own colour (a component's identification colour): a bar beside the branch bars,
     // left of every control the row has, so it marks the row without crowding the fold arrow,
     // the eye, the radio, the icon or the name (#16677).
     if let Some(colour) = row.colour_bar {
         let left = r.left() + COLOUR_BAR_LEFT;
-        ui.painter().rect_filled(Rect::from_min_size(pos2(left, r.top() + t.space_2), vec2(COLOUR_BAR_W, r.height() - 4.0)), t.radius_sm / 4, colour);
+        ui.painter().rect_filled(
+            Rect::from_min_size(pos2(left, r.top() + t.space_2), vec2(COLOUR_BAR_W, r.height() - 4.0)),
+            t.radius_sm / 4,
+            colour,
+        );
     }
-    let mut x = r.left() + if row.compact { t.space_8 + row.depth as f32 * t.space_14 } else { 2.0 + row.depth as f32 * INDENT };
+    let mut x = r.left()
+        + if row.compact {
+            t.space_8 + row.depth as f32 * t.space_14
+        } else {
+            2.0 + row.depth as f32 * INDENT
+        };
     let cy = r.top() + row_height / 2.0;
     // Where the row's depth puts it, whatever controls it has.
     solidcraft_ui_registry::publish_handle(&format!("indent:{handle}"), pos2(x, cy));
     let action_width = if row.compact { t.space_16 } else { t.form_close_size };
-    let action_left = (r.right() - if row.compact { t.space_8 } else { t.space_4 } - action_width * row.actions.len() as f32).max(r.left());
+    let action_left =
+        (r.right() - if row.compact { t.space_8 } else { t.space_4 } - action_width * row.actions.len() as f32)
+            .max(r.left());
     for (index, action) in row.actions.iter().enumerate() {
-        let rect = Rect::from_center_size(pos2(action_left + (index as f32 + 0.5) * action_width, cy), vec2(action_width, t.space_24));
+        let rect = Rect::from_center_size(
+            pos2(action_left + (index as f32 + 0.5) * action_width, cy),
+            vec2(action_width, t.space_24),
+        );
         // Hover actions keep a stable hit target and disabled tooltip without boxed letters.
-        let show = !action.hover_only || r.contains(ui.input(|i| i.pointer.hover_pos()).unwrap_or_default()) || row.selected;
+        let show =
+            !action.hover_only || r.contains(ui.input(|i| i.pointer.hover_pos()).unwrap_or_default()) || row.selected;
         let response = ui
             .push_id(action.target, |ui| {
                 ui.add_enabled_ui(action.reason.is_none(), |ui| {
@@ -336,7 +390,11 @@ pub(crate) fn tree_row_with_badges(
     // At the row's end the eyes form one column, clear of a floating scroll bar laid over the rows.
     let eye_end = !row.compact && !row.eye_left;
     let scroll = &ui.spacing().scroll;
-    let bar = if scroll.floating { (scroll.bar_width + scroll.bar_outer_margin - scroll.floating_allocated_width).max(0.0) } else { 0.0 };
+    let bar = if scroll.floating {
+        (scroll.bar_width + scroll.bar_outer_margin - scroll.floating_allocated_width).max(0.0)
+    } else {
+        0.0
+    };
     let eye_width = t.space_16 + t.space_3;
     let eye_x = if row.compact {
         action_left - t.space_6
@@ -352,7 +410,11 @@ pub(crate) fn tree_row_with_badges(
     let radio_r = Rect::from_center_size(pos2(radio_x, cy), vec2(t.space_12 + t.space_3, r.height()));
     // The button right after the name takes room from the label; it is placed once the label is laid out.
     let (name_action_gap, name_action_size) = (t.space_8, t.space_16 + t.space_4);
-    let name_action_width = if row.action.is_some() { name_action_gap + name_action_size } else { 0.0 };
+    let name_action_width = if row.action.is_some() {
+        name_action_gap + name_action_size
+    } else {
+        0.0
+    };
     let at = |p: Pos2| -> u8 {
         if !row.actions.is_empty() && p.x >= action_left {
             4
@@ -371,7 +433,12 @@ pub(crate) fn tree_row_with_badges(
     let hover_on = resp.hover_pos().map_or(0, at);
     // Fold arrow.
     if let Some(open) = row.fold {
-        crate::disclosure(ui.painter(), pos2(x + 6.0, cy), open, if hover_on == 1 { t.text } else { t.text_dim });
+        crate::disclosure(
+            ui.painter(),
+            pos2(x + 6.0, cy),
+            open,
+            if hover_on == 1 { t.text } else { t.text_dim },
+        );
         out.fold = resp.clicked() && click_on == 1;
         out.fold_at = Some(fold_r.center());
         solidcraft_ui_registry::publish_handle(&format!("fold:{handle}"), fold_r.center());
@@ -379,10 +446,19 @@ pub(crate) fn tree_row_with_badges(
     x += if row.compact { t.space_16 } else { 14.0 };
     // Eye.
     if let Some(vis) = row.eye {
-        let eye_size = if row.compact { t.space_14 } else { t.space_12 + t.space_3 };
+        let eye_size = if row.compact {
+            t.space_14
+        } else {
+            t.space_12 + t.space_3
+        };
         let er = Rect::from_center_size(eye_r.center(), vec2(eye_size, eye_size));
         // Hidden or faded rows keep main's dimming, with the rounded suppression asset.
-        icons::paint_icon(ui.painter(), er, if vis { "eye" } else { "suppress" }, if vis && !row.dim { 0.85 } else { DIM_ICON_OPACITY });
+        icons::paint_icon(
+            ui.painter(),
+            er,
+            if vis { "eye" } else { "suppress" },
+            if vis && !row.dim { 0.85 } else { DIM_ICON_OPACITY },
+        );
         out.eye = resp.clicked() && click_on == 2;
         // A press on an eye that turns into a drag takes the opposite state, and each eye the
         // pointer then passes over takes that same state (#9680).
@@ -398,9 +474,15 @@ pub(crate) fn tree_row_with_badges(
             // Within a few points of the rows' top or bottom edge, the drag scrolls them.
             let clip = ui.clip_rect();
             if p.y < clip.top() + DRAG_EDGE {
-                ui.scroll_to_rect(Rect::from_min_size(pos2(r.left(), clip.top() - DRAG_SCROLL), vec2(1.0, 1.0)), None);
+                ui.scroll_to_rect(
+                    Rect::from_min_size(pos2(r.left(), clip.top() - DRAG_SCROLL), vec2(1.0, 1.0)),
+                    None,
+                );
             } else if p.y > clip.bottom() - DRAG_EDGE {
-                ui.scroll_to_rect(Rect::from_min_size(pos2(r.left(), clip.bottom() + DRAG_SCROLL), vec2(1.0, 1.0)), None);
+                ui.scroll_to_rect(
+                    Rect::from_min_size(pos2(r.left(), clip.bottom() + DRAG_SCROLL), vec2(1.0, 1.0)),
+                    None,
+                );
             }
             ui.ctx().request_repaint();
         }
@@ -414,7 +496,8 @@ pub(crate) fn tree_row_with_badges(
     // Activation radio (components).
     if let Some(active) = row.radio {
         let rc = pos2(x + 6.0, cy);
-        ui.painter().circle_stroke(rc, 5.0, Stroke::new(1.2, if active { t.accent } else { t.text_dim }));
+        ui.painter()
+            .circle_stroke(rc, 5.0, Stroke::new(1.2, if active { t.accent } else { t.text_dim }));
         if active {
             ui.painter().circle_filled(rc, 2.8, t.accent);
         }
@@ -445,8 +528,17 @@ pub(crate) fn tree_row_with_badges(
         let swatch = Rect::from_center_size(pos2(x + size / 2.0, cy), vec2(size, size));
         let radius = if row.compact { (size / 2.0) as u8 } else { t.radius_sm };
         ui.painter().rect_filled(swatch, radius, color);
-        ui.painter().rect_stroke(swatch, radius, t.control_border_stroke(t.control_border), egui::StrokeKind::Inside);
-        x += if row.compact { t.space_14 + t.space_6 } else { t.space_16 };
+        ui.painter().rect_stroke(
+            swatch,
+            radius,
+            t.control_border_stroke(t.control_border),
+            egui::StrokeKind::Inside,
+        );
+        x += if row.compact {
+            t.space_14 + t.space_6
+        } else {
+            t.space_16
+        };
     }
     let col = if row.selected {
         solidcraft_theme::TabAccent::current(ui.ctx()).ink
@@ -454,11 +546,19 @@ pub(crate) fn tree_row_with_badges(
         row.color.unwrap_or(if row.dim { t.text_dim } else { t.text })
     };
     let label_display = row_text(row.label, row.name);
-    let font = if row.selected { crate::type_face::semibold(t.font_label) } else { FontId::proportional(t.font_label) };
+    let font = if row.selected {
+        crate::type_face::semibold(t.font_label)
+    } else {
+        FontId::proportional(t.font_label)
+    };
     // The label stops before the badges, which follow it, and the count, status and card edge
     // after them; a longer name ends in an ellipsis and its full text is in the tooltip (#22361).
     let badges_width = row.badges.len() as f32 * 15.0;
-    let end = if (row.compact || eye_end) && row.eye.is_some() { eye_r.left() - t.space_4 } else { action_left };
+    let end = if (row.compact || eye_end) && row.eye.is_some() {
+        eye_r.left() - t.space_4
+    } else {
+        action_left
+    };
     let mut right = end;
     if let Some(status) = row.status {
         right -= t.space_16;
@@ -472,12 +572,21 @@ pub(crate) fn tree_row_with_badges(
             continue;
         }
         let max_width = (right - x).max(0.0) * if row.compact { 0.65 } else { 0.45 };
-        let mut job = egui::text::LayoutJob::simple(text.to_string(), FontId::proportional(t.font_small), t.text_dim, max_width);
+        let mut job = egui::text::LayoutJob::simple(
+            text.to_string(),
+            FontId::proportional(t.font_small),
+            t.text_dim,
+            max_width,
+        );
         job.wrap.max_rows = 1;
         job.wrap.overflow_character = Some('\u{2026}');
         let galley = ui.painter().layout_job(job);
         right -= galley.size().x;
-        ui.painter().with_clip_rect(ui.clip_rect().intersect(r)).galley(pos2(right, cy - galley.size().y / 2.0), galley, t.text_dim);
+        ui.painter().with_clip_rect(ui.clip_rect().intersect(r)).galley(
+            pos2(right, cy - galley.size().y / 2.0),
+            galley,
+            t.text_dim,
+        );
         right -= t.space_6;
     }
     if row.modified {
@@ -485,17 +594,30 @@ pub(crate) fn tree_row_with_badges(
         ui.painter().circle_filled(pos2(right, cy), t.space_2, t.accent);
     }
     if !row.compact && !row.subtitle.is_empty() {
-        let mut job = egui::text::LayoutJob::simple(row.subtitle.to_string(), FontId::proportional(t.font_small), t.text_dim, (right - x).max(0.0));
+        let mut job = egui::text::LayoutJob::simple(
+            row.subtitle.to_string(),
+            FontId::proportional(t.font_small),
+            t.text_dim,
+            (right - x).max(0.0),
+        );
         job.wrap.max_rows = 1;
         job.wrap.overflow_character = Some('\u{2026}');
         let galley = ui.painter().layout_job(job);
-        ui.painter().with_clip_rect(ui.clip_rect().intersect(r)).galley(pos2(x, r.top() + ROW_H), galley, t.text_dim);
+        ui.painter()
+            .with_clip_rect(ui.clip_rect().intersect(r))
+            .galley(pos2(x, r.top() + ROW_H), galley, t.text_dim);
     }
     let available = Rect::from_min_max(pos2(x.min(right), r.top()), pos2(right, r.bottom()));
     right -= badges(ui, available).clamp(0.0, available.width());
     let room = (right - badges_width - name_action_width - x).max(0.0);
-    out.label_rect = Some(Rect::from_min_max(pos2(x, r.top() + 1.0), pos2(x + room, cy + row_height / 2.0 - 1.0)));
-    let emphasis = row.emphasis.clone().filter(|span| label_display == row.label && label_display.get(span.clone()).is_some());
+    out.label_rect = Some(Rect::from_min_max(
+        pos2(x, r.top() + 1.0),
+        pos2(x + room, cy + row_height / 2.0 - 1.0),
+    ));
+    let emphasis = row
+        .emphasis
+        .clone()
+        .filter(|span| label_display == row.label && label_display.get(span.clone()).is_some());
     let mut job = match emphasis {
         Some(span) => {
             let plain = egui::TextFormat::simple(font, col);
@@ -515,15 +637,32 @@ pub(crate) fn tree_row_with_badges(
     let galley = ui.painter().layout_job(job);
     let lw = galley.size().x;
     let elided = galley.elided;
-    solidcraft_ui_registry::publish_rect(&format!("row_label:{handle}"), Rect::from_min_size(pos2(x, cy - galley.size().y / 2.0), galley.size()));
-    ui.painter().with_clip_rect(ui.painter().clip_rect().intersect(r)).galley(pos2(x, cy - galley.size().y / 2.0), galley, col);
+    solidcraft_ui_registry::publish_rect(
+        &format!("row_label:{handle}"),
+        Rect::from_min_size(pos2(x, cy - galley.size().y / 2.0), galley.size()),
+    );
+    ui.painter()
+        .with_clip_rect(ui.painter().clip_rect().intersect(r))
+        .galley(pos2(x, cy - galley.size().y / 2.0), galley, col);
     if row.cut {
         let inside = r.shrink2(vec2(t.space_2, t.space_2));
-        let corners = [inside.left_top(), inside.right_top(), inside.right_bottom(), inside.left_bottom(), inside.left_top()];
-        ui.painter().add(egui::Shape::dashed_line(&corners, Stroke::new(1.2, t.text_dim), 4.0, 3.0));
+        let corners = [
+            inside.left_top(),
+            inside.right_top(),
+            inside.right_bottom(),
+            inside.left_bottom(),
+            inside.left_top(),
+        ];
+        ui.painter().add(egui::Shape::dashed_line(
+            &corners,
+            Stroke::new(1.2, t.text_dim),
+            4.0,
+            3.0,
+        ));
     }
     out.label_left = Some(x);
-    let mut bx = (x + lw + 6.0 + name_action_width).min(if eye_end && row.eye.is_some() { end } else { r.right() } - 16.0);
+    let mut bx =
+        (x + lw + 6.0 + name_action_width).min(if eye_end && row.eye.is_some() { end } else { r.right() } - 16.0);
     for b in row.badges {
         let br = Rect::from_center_size(pos2(bx + 6.0, cy), vec2(t.space_12, t.space_12));
         badge(ui.painter(), br, b, t.text_dim);
@@ -534,13 +673,20 @@ pub(crate) fn tree_row_with_badges(
     // The gap before it belongs to the row: a click that lands just past the end of the name, or
     // a press on the name that slips a few points before its release, selects the row instead of
     // opening the feature's sketch (#10079). The gap is wider than egui's click slop (6 points).
-    let action_r = Rect::from_min_size(pos2(x + lw + name_action_gap, r.top()), vec2(name_action_size, r.height()));
+    let action_r = Rect::from_min_size(
+        pos2(x + lw + name_action_gap, r.top()),
+        vec2(name_action_size, r.height()),
+    );
     let over_action = |p: Option<Pos2>| row.action.is_some() && p.is_some_and(|p| action_r.contains(p));
     let action_hover = over_action(resp.hover_pos());
     let action_click = over_action(resp.interact_pointer_pos());
     if let Some((icon, _)) = row.action {
         if action_hover {
-            ui.painter().rect_filled(action_r.shrink2(vec2(1.0, t.space_3)), t.radius_sm.saturating_sub(1), t.hover);
+            ui.painter().rect_filled(
+                action_r.shrink2(vec2(1.0, t.space_3)),
+                t.radius_sm.saturating_sub(1),
+                t.hover,
+            );
         }
         let ir = Rect::from_center_size(action_r.center(), vec2(t.space_14, t.space_14));
         icons::paint_icon(ui.painter(), ir, icon, if action_hover { 1.0 } else { 0.6 });
@@ -550,8 +696,16 @@ pub(crate) fn tree_row_with_badges(
     solidcraft_ui_registry::publish_handle(&format!("row:{handle}"), r.center());
     let tip = match hover_on {
         0 if action_hover => row.action.map(|(_, tip)| solidcraft_ui_text::tr_label(tip)),
-        1 => Some(if row.fold == Some(true) { solidcraft_ui_text::tr_by_id("ui.collapse") } else { solidcraft_ui_text::tr_by_id("ui.expand") }),
-        2 => Some(if row.eye == Some(true) { solidcraft_ui_text::tr_by_id("ui.hide") } else { solidcraft_ui_text::tr_by_id("ui.show") }),
+        1 => Some(if row.fold == Some(true) {
+            solidcraft_ui_text::tr_by_id("ui.collapse")
+        } else {
+            solidcraft_ui_text::tr_by_id("ui.expand")
+        }),
+        2 => Some(if row.eye == Some(true) {
+            solidcraft_ui_text::tr_by_id("ui.hide")
+        } else {
+            solidcraft_ui_text::tr_by_id("ui.show")
+        }),
         3 if !row.radio_hint.is_empty() => Some(row.radio_hint),
         3 => Some(if row.radio == Some(true) {
             solidcraft_ui_text::tr_by_id("ui.active_component")
@@ -601,15 +755,28 @@ pub(crate) fn tree_row_with_badges(
 pub fn tree_header(ui: &mut egui::Ui, title: &str, lens: &mut usize, labels: &[&str], search_label: &str) -> bool {
     let t = Tokens::get();
     let (band, _) = ui.allocate_exact_size(vec2(ui.available_width(), t.form_header_height), Sense::hover());
-    let search = Rect::from_center_size(pos2(band.right() - t.space_8 - t.space_12, band.center().y), vec2(t.space_24, t.space_24));
+    let search = Rect::from_center_size(
+        pos2(band.right() - t.space_8 - t.space_12, band.center().y),
+        vec2(t.space_24, t.space_24),
+    );
     let response = super::quiet_icon_button_at(ui, search, "zoom", search_label);
     solidcraft_ui_registry::publish_target("render:tree:search", search);
     let lens_width = labels
         .iter()
-        .map(|label| ui.painter().layout_no_wrap((*label).into(), crate::type_face::semibold(t.font_small), t.text).size().x + t.space_16 + t.space_4)
+        .map(|label| {
+            ui.painter()
+                .layout_no_wrap((*label).into(), crate::type_face::semibold(t.font_small), t.text)
+                .size()
+                .x
+                + t.space_16
+                + t.space_4
+        })
         .sum::<f32>();
     let lens_rect = Rect::from_min_max(
-        pos2((search.left() - t.space_8 - lens_width).max(band.left() + t.space_24 * 2.0), band.center().y - (t.control_height - t.space_4) / 2.0),
+        pos2(
+            (search.left() - t.space_8 - lens_width).max(band.left() + t.space_24 * 2.0),
+            band.center().y - (t.control_height - t.space_4) / 2.0,
+        ),
         pos2(search.left() - t.space_8, band.bottom()),
     );
     // The header band already owns this space. A scoped layout would advance the
@@ -628,9 +795,21 @@ pub fn tree_header(ui: &mut egui::Ui, title: &str, lens: &mut usize, labels: &[&
             ..Default::default()
         },
     );
-    let title_rect =
-        Rect::from_min_max(band.min + vec2(t.space_12, 0.0), pos2((lens_rect.left() - t.space_8).max(band.left() + t.space_12), band.bottom()));
-    super::text::paint_text(ui, title_rect, title, crate::type_face::semibold(t.font_heading), t.text, false);
+    let title_rect = Rect::from_min_max(
+        band.min + vec2(t.space_12, 0.0),
+        pos2(
+            (lens_rect.left() - t.space_8).max(band.left() + t.space_12),
+            band.bottom(),
+        ),
+    );
+    super::text::paint_text(
+        ui,
+        title_rect,
+        title,
+        crate::type_face::semibold(t.font_heading),
+        t.text,
+        false,
+    );
     t.secondary_hline(ui.painter(), band.x_range(), band.bottom(), t.dialog_rule);
     response.clicked()
 }

@@ -39,7 +39,15 @@ pub(super) fn indented_label(text: &str) -> String {
 /// Measured width of a label in the form label font. Tokens: `font_label, dialog_label`.
 pub(super) fn label_width(ui: &Ui, text: &str) -> f32 {
     let t = Tokens::get();
-    ui.painter().layout_no_wrap(indented_label(text), egui::FontId::proportional(t.font_label), t.dialog_label).size().x.ceil()
+    ui.painter()
+        .layout_no_wrap(
+            indented_label(text),
+            egui::FontId::proportional(t.font_label),
+            t.dialog_label,
+        )
+        .size()
+        .x
+        .ceil()
 }
 
 /// Minimum content widths for table controls, including their token/native control metrics.
@@ -49,7 +57,11 @@ impl ContentWidth {
     /// Width of native tabular text (`Text::MonoInline`) in the body font.
     pub fn monospace(ui: &Ui, text: &str) -> f32 {
         let t = Tokens::get();
-        ui.painter().layout_no_wrap(text.to_owned(), egui::FontId::monospace(t.font_body), t.form_ink).size().x.ceil()
+        ui.painter()
+            .layout_no_wrap(text.to_owned(), egui::FontId::monospace(t.font_body), t.form_ink)
+            .size()
+            .x
+            .ceil()
     }
 
     pub fn label(ui: &Ui, text: &str) -> f32 {
@@ -59,13 +71,22 @@ impl ContentWidth {
     /// Width of a strong configuration name, using the same font as its table cell.
     pub fn name(ui: &Ui, text: &str) -> f32 {
         let t = Tokens::get();
-        ui.painter().layout_no_wrap(text.to_owned(), crate::type_face::semibold(t.font_label), t.form_ink).size().x.ceil()
+        ui.painter()
+            .layout_no_wrap(text.to_owned(), crate::type_face::semibold(t.font_label), t.form_ink)
+            .size()
+            .x
+            .ceil()
     }
 
     /// Width of a grid text cell showing `text` in full: the cell's own font and insets.
     pub fn cell_text(ui: &Ui, text: &str) -> f32 {
         let t = Tokens::get();
-        ui.painter().layout_no_wrap(text.to_owned(), super::grid::cell_font(), t.form_ink).size().x.ceil() + 2.0 * t.form_inset
+        ui.painter()
+            .layout_no_wrap(text.to_owned(), super::grid::cell_font(), t.form_ink)
+            .size()
+            .x
+            .ceil()
+            + 2.0 * t.form_inset
     }
 
     pub fn button(ui: &Ui, label: &str) -> f32 {
@@ -83,7 +104,9 @@ impl ContentWidth {
 pub(super) fn header_column(ui: &Ui, text: &str) -> f32 {
     let t = Tokens::get();
     let base = t.form_label_width;
-    (label_width(ui, text) + t.space_4).clamp(base, base * LABEL_COLUMN_MAX).min(base * TABLE_COLUMN_BASIS * 0.5)
+    (label_width(ui, text) + t.space_4)
+        .clamp(base, base * LABEL_COLUMN_MAX)
+        .min(base * TABLE_COLUMN_BASIS * 0.5)
 }
 
 /// Allocate exactly one control-height row. Long labels elide; controls cannot widen the card.
@@ -93,19 +116,35 @@ pub(super) fn header_column(ui: &Ui, text: &str) -> f32 {
 /// two frames and shrinks again when the long rows go away.
 /// Shared label width, capped at 1.6x. Tokens: `form_label_width, font_label, dialog_label, space_4`.
 pub(super) fn label_column(ui: &Ui, text: &str, row_width: f32) -> f32 {
-    if let Some(width) = ui.stack().iter().find_map(|node| node.tags().get_downcast::<f32>(super::layout::FIXED_LABEL)) {
+    if let Some(width) = ui
+        .stack()
+        .iter()
+        .find_map(|node| node.tags().get_downcast::<f32>(super::layout::FIXED_LABEL))
+    {
         return width.min(row_width * 0.6);
     }
     let t = Tokens::get();
     // Wide manager cards use the approved 104 pt label column; compact cards retain room
     // for their existing controls. Both sizes derive from the same form/spacing tokens.
-    let base = if row_width >= t.form_card_width + t.space_24 * 2.0 { t.form_label_width + t.space_24 + t.space_10 } else { t.form_label_width };
+    let base = if row_width >= t.form_card_width + t.space_24 * 2.0 {
+        t.form_label_width + t.space_24 + t.space_10
+    } else {
+        t.form_label_width
+    };
     let natural = label_width(ui, text);
-    let widest = match ui.stack().iter().find(|node| node.tags().contains(FORM)).map(|node| node.unique_id) {
+    let widest = match ui
+        .stack()
+        .iter()
+        .find(|node| node.tags().contains(FORM))
+        .map(|node| node.unique_id)
+    {
         Some(form) => {
             let key = form.with("label_column");
             let pass = ui.ctx().cumulative_pass_nr();
-            let (seen, current, previous) = ui.ctx().data(|d| d.get_temp::<(u64, f32, f32)>(key)).unwrap_or((pass, 0.0, 0.0));
+            let (seen, current, previous) = ui
+                .ctx()
+                .data(|d| d.get_temp::<(u64, f32, f32)>(key))
+                .unwrap_or((pass, 0.0, 0.0));
             let (current, previous) = if seen == pass {
                 (current, previous)
             } else if seen + 1 == pass {
@@ -120,7 +159,11 @@ pub(super) fn label_column(ui: &Ui, text: &str, row_width: f32) -> f32 {
         None => natural,
     };
     let needed = widest + t.space_4;
-    if let Some(&key) = ui.stack().iter().find_map(|node| node.tags().get_downcast::<egui::Id>(super::layout::GROW_LABEL)) {
+    if let Some(&key) = ui
+        .stack()
+        .iter()
+        .find_map(|node| node.tags().get_downcast::<egui::Id>(super::layout::GROW_LABEL))
+    {
         // A growing card (#10620): labels up to the ordinary 1.6x cap keep the design's card
         // width; a longer label grows the column past the cap, and the extra the card must
         // gain is published under `key` so the card widens by the same amount and the
@@ -173,7 +216,11 @@ pub fn compact_table_row_height() -> f32 {
 /// Label/control gutter for the same responsive form grid as label_column.
 pub(super) fn label_gap(ui: &Ui, width: f32) -> f32 {
     let t = Tokens::get();
-    if ui.stack().iter().any(|node| node.tags().contains(super::layout::FIXED_LABEL)) {
+    if ui
+        .stack()
+        .iter()
+        .any(|node| node.tags().contains(super::layout::FIXED_LABEL))
+    {
         t.space_14
     } else if width >= t.form_card_width + t.space_24 * 2.0 {
         t.space_10

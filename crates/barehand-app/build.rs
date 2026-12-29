@@ -57,12 +57,9 @@ fn main() {
     println!("cargo:rerun-if-changed=assets/barehand.rc");
     println!("cargo:rerun-if-changed=assets/barehand.ico");
     let rc = search_rc().unwrap_or_else(|| {
-        panic!(
-            "rc.exe was not found. Install the Windows SDK or set BAREHAND_RC to the resource compiler."
-        )
+        panic!("rc.exe was not found. Install the Windows SDK or set BAREHAND_RC to the resource compiler.")
     });
-    let out = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR is set"))
-        .join("barehand.res");
+    let out = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR is set")).join("barehand.res");
     let mut command = Command::new(&rc);
     command.arg("/nologo").arg("/fo").arg(&out);
     for include in sdk_includes(&rc) {

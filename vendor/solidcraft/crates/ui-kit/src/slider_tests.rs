@@ -5,7 +5,16 @@ use solidcraft_ui_registry as registry;
 
 #[test]
 fn blur_meter_boundaries_and_off_thumb() {
-    for (radius, bars) in [(0.0, 0), (1.0, 1), (8.0, 1), (9.0, 2), (18.0, 3), (33.0, 5), (40.0, 5), (60.0, 5)] {
+    for (radius, bars) in [
+        (0.0, 0),
+        (1.0, 1),
+        (8.0, 1),
+        (9.0, 2),
+        (18.0, 3),
+        (33.0, 5),
+        (40.0, 5),
+        (60.0, 5),
+    ] {
         assert_eq!(blur_cost_bars(radius), bars, "{radius}");
     }
     for dark in [false, true] {
@@ -16,15 +25,35 @@ fn blur_meter_boundaries_and_off_thumb() {
             let mut value = radius;
             let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
                 scope(ui, |ui| {
-                    slider(ui, &mut value, 0.0..=40.0, Slider { step: Some(1.0), show_value: false, off_endpoint: true, ..Default::default() });
+                    slider(
+                        ui,
+                        &mut value,
+                        0.0..=40.0,
+                        Slider {
+                            step: Some(1.0),
+                            show_value: false,
+                            off_endpoint: true,
+                            ..Default::default()
+                        },
+                    );
                 });
             });
             out.textures_delta.clear();
             assert_eq!(value, radius, "drawing cannot round persisted fractional values");
-            assert_eq!(out.shapes.iter().filter(|s| matches!(s.shape, egui::Shape::Circle(_))).count(), 1, "off/solid thumb has no native duplicate");
+            assert_eq!(
+                out.shapes
+                    .iter()
+                    .filter(|s| matches!(s.shape, egui::Shape::Circle(_)))
+                    .count(),
+                1,
+                "off/solid thumb has no native duplicate"
+            );
             let hit = registry::rect_of("dialog:slider_track:").expect("blur slider track");
             assert_eq!(
-                out.shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.rect.left() < hit.right())).count(),
+                out.shapes
+                    .iter()
+                    .filter(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.rect.left() < hit.right()))
+                    .count(),
                 2,
                 "off/solid track has no native rail or backing rectangle"
             );
@@ -37,8 +66,18 @@ fn blur_meter_boundaries_and_off_thumb() {
                     _ => None,
                 })
                 .unwrap();
-            assert_eq!(thumb.fill, if radius == 0.0 { egui::Color32::TRANSPARENT } else { t.form_primary });
-            assert_eq!(thumb.stroke.color, if radius == 0.0 { t.form_dim } else { t.form_primary });
+            assert_eq!(
+                thumb.fill,
+                if radius == 0.0 {
+                    egui::Color32::TRANSPARENT
+                } else {
+                    t.form_primary
+                }
+            );
+            assert_eq!(
+                thumb.stroke.color,
+                if radius == 0.0 { t.form_dim } else { t.form_primary }
+            );
         }
     }
 }
@@ -54,7 +93,10 @@ fn every_slider_option_uses_the_same_token_thumb_in_both_themes() {
                 let t = Tokens::get();
                 let mut value: f64 = 1.0;
                 let mut output = ctx.run_ui(
-                    egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 200.0))), ..Default::default() },
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 200.0))),
+                        ..Default::default()
+                    },
                     |ui| {
                         scope(ui, |ui| {
                             ui.add_enabled_ui(enabled, |ui| {
@@ -64,7 +106,11 @@ fn every_slider_option_uses_the_same_token_thumb_in_both_themes() {
                                     0.0..=2.0,
                                     Slider {
                                         step: formatted.then_some(0.05),
-                                        format: if formatted { |v| format!("{:.0} %", v * 100.0) } else { |v| format!("{v:.2}") },
+                                        format: if formatted {
+                                            |v| format!("{:.0} %", v * 100.0)
+                                        } else {
+                                            |v| format!("{v:.2}")
+                                        },
                                         show_value,
                                         integer,
                                         workspace_accent: false,
@@ -108,7 +154,17 @@ fn slider_steps_endpoints_disabled_input_and_hidden_editor_keep_native_behaviour
         let track = std::cell::Cell::new(Rect::NOTHING);
         let mut draw = |ui: &mut Ui| {
             ui.add_enabled_ui(enabled, |ui| {
-                let response = slider(ui, &mut value, min..=max, Slider { step: Some(0.05), show_value, integer, ..Default::default() });
+                let response = slider(
+                    ui,
+                    &mut value,
+                    min..=max,
+                    Slider {
+                        step: Some(0.05),
+                        show_value,
+                        integer,
+                        ..Default::default()
+                    },
+                );
                 track.set(registry::rect_of("dialog:slider_track:").expect("slider track"));
                 assert_eq!(response.rect.height(), Tokens::get().control_height);
             });
@@ -132,7 +188,17 @@ fn slider_steps_endpoints_disabled_input_and_hidden_editor_keep_native_behaviour
         for (at, expected) in [(hit.left_center(), min), (hit.right_center(), max)] {
             let mut draw = |ui: &mut Ui| {
                 ui.add_enabled_ui(enabled, |ui| {
-                    slider(ui, &mut value, min..=max, Slider { step: Some(0.05), show_value, integer, ..Default::default() });
+                    slider(
+                        ui,
+                        &mut value,
+                        min..=max,
+                        Slider {
+                            step: Some(0.05),
+                            show_value,
+                            integer,
+                            ..Default::default()
+                        },
+                    );
                 });
             };
             test_support::frame(&ctx, test_support::pointer(at, true), &mut draw);
@@ -166,13 +232,28 @@ fn formatted_slider_editor_fits_without_shifting_the_track_during_a_scale_drag()
     for mut value in [0.5, 1.0, 1.5, 2.5] {
         test_support::frame(&ctx, vec![], |ui| {
             let right = ui.available_rect_before_wrap().right();
-            let response =
-                slider(ui, &mut value, 0.5..=2.5, Slider { step: Some(0.05), format: |v| format!("{:.0} %", v * 100.0), ..Default::default() });
-            assert!(response.rect.right() <= right, "formatted editor must fit: {:?} > {right}", response.rect);
+            let response = slider(
+                ui,
+                &mut value,
+                0.5..=2.5,
+                Slider {
+                    step: Some(0.05),
+                    format: |v| format!("{:.0} %", v * 100.0),
+                    ..Default::default()
+                },
+            );
+            assert!(
+                response.rect.right() <= right,
+                "formatted editor must fit: {:?} > {right}",
+                response.rect
+            );
             widths.push(registry::rect_of("dialog:slider_track:").expect("slider track").width());
         });
     }
-    assert!(widths.windows(2).all(|pair| pair[0] == pair[1]), "dragging must not move the input range: {widths:?}");
+    assert!(
+        widths.windows(2).all(|pair| pair[0] == pair[1]),
+        "dragging must not move the input range: {widths:?}"
+    );
 }
 
 /// The value box of a slider takes typed numbers (the per-axis speeds among them): Tab order reaches it
@@ -184,10 +265,20 @@ fn a_sliders_value_box_takes_typed_numbers_and_clamps_them_to_its_range() {
         let ctx = crate::test_support::context();
         let mut value = 1.0_f32;
         let mut draw = |ui: &mut Ui| {
-            slider(ui, &mut value, 0.0..=3.0, Slider { step: Some(0.05), format: |v| format!("{v:.2}×"), ..Default::default() });
+            slider(
+                ui,
+                &mut value,
+                0.0..=3.0,
+                Slider {
+                    step: Some(0.05),
+                    format: |v| format!("{v:.2}×"),
+                    ..Default::default()
+                },
+            );
         };
         frame(&ctx, vec![], &mut draw);
-        let track = registry::rect_of("dialog:slider_track:").unwrap_or_else(|| registry::rects("dialog:slider").first().expect("the slider").1);
+        let track = registry::rect_of("dialog:slider_track:")
+            .unwrap_or_else(|| registry::rects("dialog:slider").first().expect("the slider").1);
         let at = egui::pos2(track.right() + 30.0, track.center().y);
         frame(&ctx, pointer(at, true), &mut draw);
         frame(&ctx, pointer(at, false), &mut draw);
@@ -210,7 +301,16 @@ fn slider_endpoints_have_no_duplicate_native_handle_or_rail_and_keep_the_editor(
                 let ctx = crate::test_support::context();
                 let mut value = endpoint;
                 let output = slider_test_frame(&ctx, vec![], |ui| {
-                    slider(ui, &mut value, 0.0..=2.0, Slider { step: Some(0.05), show_value, ..Default::default() });
+                    slider(
+                        ui,
+                        &mut value,
+                        0.0..=2.0,
+                        Slider {
+                            step: Some(0.05),
+                            show_value,
+                            ..Default::default()
+                        },
+                    );
                 });
                 let hit = registry::rect_of("dialog:slider_track:").expect("slider track");
                 assert_slider_paint(&output.shapes, hit, Tokens::get(), endpoint, show_value, 1.0);
@@ -232,7 +332,15 @@ fn narrow_sliders_do_not_retain_native_chrome_when_the_handle_range_reverses() {
                 let mut value = saved;
                 let output = slider_test_frame(&ctx, vec![], |ui| {
                     ui.set_width(width);
-                    slider(ui, &mut value, 0.0..=2.0, Slider { show_value: false, ..Default::default() });
+                    slider(
+                        ui,
+                        &mut value,
+                        0.0..=2.0,
+                        Slider {
+                            show_value: false,
+                            ..Default::default()
+                        },
+                    );
                 });
                 let hit = registry::rect_of("dialog:slider_track:").expect("narrow slider track");
                 assert!(hit.width() < 28.0, "the fixture must constrain the native track");
@@ -248,7 +356,12 @@ fn slider_test_frame(ctx: &egui::Context, events: Vec<egui::Event>, mut add: imp
     registry::clear_handles();
     crate::test_support::raw_frame(
         ctx,
-        egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 200.0))), events, focused: true, ..Default::default() },
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 200.0))),
+            events,
+            focused: true,
+            ..Default::default()
+        },
         |ui| {
             ui.set_width(280.0);
             scope(ui, &mut add);
@@ -258,16 +371,41 @@ fn slider_test_frame(ctx: &egui::Context, events: Vec<egui::Event>, mut add: imp
 
 /// Assert observable paint geometry, including absence of a surface-coloured backing.
 /// `shapes` is only the slider's paint span; parent/sibling paints are checked separately.
-fn assert_slider_paint(shapes: &[egui::epaint::ClippedShape], hit: Rect, t: Tokens, value: f64, show_value: bool, opacity: f32) {
-    let track = Rect::from_center_size(hit.center(), vec2((hit.width() - 2.0 * hit.height() / 2.5).max(0.0), t.space_4));
+fn assert_slider_paint(
+    shapes: &[egui::epaint::ClippedShape],
+    hit: Rect,
+    t: Tokens,
+    value: f64,
+    show_value: bool,
+    opacity: f32,
+) {
+    let track = Rect::from_center_size(
+        hit.center(),
+        vec2((hit.width() - 2.0 * hit.height() / 2.5).max(0.0), t.space_4),
+    );
     let center = pos2(egui::lerp(track.x_range(), (value / 2.0) as f32), track.center().y);
-    let circles: Vec<_> = shapes.iter().filter_map(|s| if let egui::Shape::Circle(c) = &s.shape { Some(c) } else { None }).collect();
+    let circles: Vec<_> = shapes
+        .iter()
+        .filter_map(|s| {
+            if let egui::Shape::Circle(c) = &s.shape {
+                Some(c)
+            } else {
+                None
+            }
+        })
+        .collect();
     assert_eq!(circles.len(), 1, "no duplicate native handle, even at the very edge");
     let thumb = circles[0];
-    assert_eq!(thumb.center, center, "the custom thumb reaches the native input endpoints");
+    assert_eq!(
+        thumb.center, center,
+        "the custom thumb reaches the native input endpoints"
+    );
     assert_eq!(thumb.radius, t.space_8);
     assert_eq!(thumb.fill, t.control_fill.gamma_multiply(opacity));
-    assert_eq!(thumb.stroke, egui::Stroke::new(t.space_2, t.form_primary.gamma_multiply(opacity)));
+    assert_eq!(
+        thumb.stroke,
+        egui::Stroke::new(t.space_2, t.form_primary.gamma_multiply(opacity))
+    );
     let rails: Vec<_> = shapes
         .iter()
         .filter_map(|s| match &s.shape {
@@ -275,20 +413,44 @@ fn assert_slider_paint(shapes: &[egui::epaint::ClippedShape], hit: Rect, t: Toke
             _ => None,
         })
         .collect();
-    assert_eq!(rails.len(), 2, "only the token track and filled portion; no native rail or backing rectangle");
+    assert_eq!(
+        rails.len(),
+        2,
+        "only the token track and filled portion; no native rail or backing rectangle"
+    );
     assert_eq!(rails[0].rect, track);
     assert_eq!(rails[0].fill, t.dialog_rule.gamma_multiply(opacity));
-    assert_eq!(rails[1].rect, Rect::from_min_max(track.min, pos2(center.x, track.bottom())));
+    assert_eq!(
+        rails[1].rect,
+        Rect::from_min_max(track.min, pos2(center.x, track.bottom()))
+    );
     assert_eq!(rails[1].fill, t.form_primary.gamma_multiply(opacity));
-    let editor: Vec<_> = shapes.iter().filter_map(|s| if let egui::Shape::Text(text) = &s.shape { Some(text) } else { None }).collect();
+    let editor: Vec<_> = shapes
+        .iter()
+        .filter_map(|s| {
+            if let egui::Shape::Text(text) = &s.shape {
+                Some(text)
+            } else {
+                None
+            }
+        })
+        .collect();
     if show_value {
         assert!(
             editor.iter().any(|text| text.galley.text() == format!("{value:.2}")),
             "the native value editor must remain painted: {:?}",
             editor.iter().map(|text| text.galley.text()).collect::<Vec<_>>()
         );
-        assert!(editor.iter().all(|text| text.pos.x > hit.right()), "the editor must remain beside the track");
-        assert!(shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.rect.left() > hit.right())), "native editor chrome survives");
+        assert!(
+            editor.iter().all(|text| text.pos.x > hit.right()),
+            "the editor must remain beside the track"
+        );
+        assert!(
+            shapes
+                .iter()
+                .any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.rect.left() > hit.right())),
+            "native editor chrome survives"
+        );
     } else {
         assert!(editor.is_empty(), "show_value(false) still hides the editor");
     }
@@ -312,7 +474,15 @@ fn slider_preserves_translucent_parent_paints_and_inherited_opacity_without_a_ba
                         let ctx = crate::test_support::context();
                         let mut value = saved;
                         slider_test_frame(&ctx, vec![], |ui| {
-                            slider(ui, &mut value, 0.0..=2.0, Slider { show_value, ..Default::default() });
+                            slider(
+                                ui,
+                                &mut value,
+                                0.0..=2.0,
+                                Slider {
+                                    show_value,
+                                    ..Default::default()
+                                },
+                            );
                         });
                         let hit = registry::rect_of("dialog:slider_track:").expect("slider track");
                         slider_test_frame(&ctx, vec![], |ui| {
@@ -321,22 +491,48 @@ fn slider_preserves_translucent_parent_paints_and_inherited_opacity_without_a_ba
                             // this test observes paint retention, without invoking a GPU.
                             ui.painter().add(egui::Shape::Vec(vec![
                                 egui::Shape::rect_filled(hit.expand(12.0), t.control_radius, t.dialog_body),
-                                egui::Shape::Callback(egui::PaintCallback { rect: hit, callback: std::sync::Arc::new(()) }),
+                                egui::Shape::Callback(egui::PaintCallback {
+                                    rect: hit,
+                                    callback: std::sync::Arc::new(()),
+                                }),
                             ]));
                             // Earlier sibling paints deliberately have the native signature.
                             ui.painter().rect_filled(
-                                Rect::from_center_size(hit.center(), vec2(hit.width(), ui.spacing().slider_rail_height)),
+                                Rect::from_center_size(
+                                    hit.center(),
+                                    vec2(hit.width(), ui.spacing().slider_rail_height),
+                                ),
                                 t.control_radius,
                                 t.control_fill,
                             );
-                            ui.painter().circle_filled(hit.center(), hit.height() / 2.5, t.control_fill);
+                            ui.painter()
+                                .circle_filled(hit.center(), hit.height() / 2.5, t.control_fill);
                             let layer = ui.layer_id();
-                            let parent = ui.ctx().graphics(|g| g.get(layer).expect("parent paints").all_entries().cloned().collect::<Vec<_>>());
-                            slider(ui, &mut value, 0.0..=2.0, Slider { show_value, ..Default::default() });
+                            let parent = ui.ctx().graphics(|g| {
+                                g.get(layer)
+                                    .expect("parent paints")
+                                    .all_entries()
+                                    .cloned()
+                                    .collect::<Vec<_>>()
+                            });
+                            slider(
+                                ui,
+                                &mut value,
+                                0.0..=2.0,
+                                Slider {
+                                    show_value,
+                                    ..Default::default()
+                                },
+                            );
                             assert_eq!(ui.opacity(), opacity, "slider must retain the parent's painter opacity");
                             ui.ctx().graphics(|g| {
-                                let shapes: Vec<_> = g.get(layer).expect("slider paints").all_entries().cloned().collect();
-                                assert_eq!(&shapes[..parent.len()], &parent, "parent callback/fill and earlier siblings must survive unchanged");
+                                let shapes: Vec<_> =
+                                    g.get(layer).expect("slider paints").all_entries().cloned().collect();
+                                assert_eq!(
+                                    &shapes[..parent.len()],
+                                    &parent,
+                                    "parent callback/fill and earlier siblings must survive unchanged"
+                                );
                                 assert_slider_paint(&shapes[parent.len()..], hit, t, saved, show_value, opacity);
                             });
                             ui.painter().circle_filled(hit.right_center(), t.space_2, t.form_dim);
@@ -368,9 +564,27 @@ fn clipping_out_the_native_track_preserves_the_editor_when_the_paint_signature_d
             ui.set_clip_rect(ui.clip_rect().with_min_x(hit.right() + 1.0));
             slider(ui, &mut value, 0.0..=2.0, Default::default());
         });
-        assert!(output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.rect.left() > hit.right())));
-        assert!(output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(text) if text.galley.text() == "1.00")));
-        assert_eq!(output.shapes.iter().filter(|s| matches!(s.shape, egui::Shape::Circle(_))).count(), 1, "only the clipped custom thumb is added");
+        assert!(
+            output
+                .shapes
+                .iter()
+                .any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.rect.left() > hit.right()))
+        );
+        assert!(
+            output
+                .shapes
+                .iter()
+                .any(|s| matches!(&s.shape, egui::Shape::Text(text) if text.galley.text() == "1.00"))
+        );
+        assert_eq!(
+            output
+                .shapes
+                .iter()
+                .filter(|s| matches!(s.shape, egui::Shape::Circle(_)))
+                .count(),
+            1,
+            "only the clipped custom thumb is added"
+        );
         assert_eq!(value, 1.0);
     }
     solidcraft_theme::set_dark(previous);
@@ -394,14 +608,31 @@ fn slider_keyboard_focus_and_accessibility_keep_native_steps_and_editor_focus() 
                 let draw = |events| {
                     slider_test_frame(&ctx, events, |ui| {
                         let mut next = value.get();
-                        slider(ui, &mut next, 0.0..=2.0, Slider { step: Some(0.05), show_value, ..Default::default() });
+                        slider(
+                            ui,
+                            &mut next,
+                            0.0..=2.0,
+                            Slider {
+                                step: Some(0.05),
+                                show_value,
+                                ..Default::default()
+                            },
+                        );
                         value.set(next);
                     })
                 };
                 draw(vec![]);
                 let idle = draw(vec![]);
-                let tree = idle.platform_output.accesskit_update.as_ref().expect("native accessibility tree");
-                let nodes: Vec<_> = tree.nodes.iter().filter(|(_, n)| n.role() == egui::accesskit::Role::Slider).collect();
+                let tree = idle
+                    .platform_output
+                    .accesskit_update
+                    .as_ref()
+                    .expect("native accessibility tree");
+                let nodes: Vec<_> = tree
+                    .nodes
+                    .iter()
+                    .filter(|(_, n)| n.role() == egui::accesskit::Role::Slider)
+                    .collect();
                 assert_eq!(nodes.len(), 1);
                 let node = &nodes[0].1;
                 assert_eq!(node.numeric_value(), Some(1.0));
@@ -428,7 +659,12 @@ fn slider_keyboard_focus_and_accessibility_keep_native_steps_and_editor_focus() 
                     let editor_id = ctx.memory(|m| m.focused()).expect("Tab reaches the native editor");
                     assert_ne!(editor_id, focus);
                     assert!(egui::TextEdit::load_state(&ctx, editor_id).is_some());
-                    assert!(editing.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(text) if text.pos.x > hit.right())));
+                    assert!(
+                        editing
+                            .shapes
+                            .iter()
+                            .any(|s| matches!(&s.shape, egui::Shape::Text(text) if text.pos.x > hit.right()))
+                    );
                     draw(vec![egui::Event::Text("1.75".into())]);
                     draw(test_support::key(egui::Key::Enter));
                     draw(vec![]);
@@ -464,7 +700,15 @@ fn disabled_and_invisible_sliders_keep_native_input_and_paint_suppression() {
                                 ui.set_invisible();
                             }
                             let mut next = value.get();
-                            let response = slider(ui, &mut next, 0.0..=2.0, Slider { show_value, ..Default::default() });
+                            let response = slider(
+                                ui,
+                                &mut next,
+                                0.0..=2.0,
+                                Slider {
+                                    show_value,
+                                    ..Default::default()
+                                },
+                            );
                             assert!(!response.enabled());
                             assert!(!response.changed());
                             value.set(next);
@@ -475,15 +719,39 @@ fn disabled_and_invisible_sliders_keep_native_input_and_paint_suppression() {
                 let idle = draw(vec![]);
                 let hit = registry::rect_of("dialog:slider_track:").expect("hidden slider still allocates its track");
                 if visible {
-                    let tree = idle.platform_output.accesskit_update.as_ref().expect("disabled accessibility tree");
-                    assert!(tree.nodes.iter().any(|(_, n)| n.role() == egui::accesskit::Role::Slider && n.is_disabled()));
-                    let circles: Vec<_> =
-                        idle.shapes.iter().filter_map(|s| if let egui::Shape::Circle(c) = &s.shape { Some(c) } else { None }).collect();
+                    let tree = idle
+                        .platform_output
+                        .accesskit_update
+                        .as_ref()
+                        .expect("disabled accessibility tree");
+                    assert!(
+                        tree.nodes
+                            .iter()
+                            .any(|(_, n)| n.role() == egui::accesskit::Role::Slider && n.is_disabled())
+                    );
+                    let circles: Vec<_> = idle
+                        .shapes
+                        .iter()
+                        .filter_map(|s| {
+                            if let egui::Shape::Circle(c) = &s.shape {
+                                Some(c)
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
                     assert_eq!(circles.len(), 1, "disabled slider still has only the token thumb");
                     assert_eq!(circles[0].radius, Tokens::get().space_8);
-                    assert_ne!(circles[0].fill, Tokens::get().control_fill, "native disabled fade remains active");
+                    assert_ne!(
+                        circles[0].fill,
+                        Tokens::get().control_fill,
+                        "native disabled fade remains active"
+                    );
                 } else {
-                    assert!(idle.shapes.iter().all(|s| matches!(s.shape, egui::Shape::Noop)), "invisible slider paints no chrome or editor");
+                    assert!(
+                        idle.shapes.iter().all(|s| matches!(s.shape, egui::Shape::Noop)),
+                        "invisible slider paints no chrome or editor"
+                    );
                 }
                 draw(test_support::pointer(hit.right_center(), true));
                 draw(test_support::pointer(hit.right_center(), false));
@@ -492,7 +760,10 @@ fn disabled_and_invisible_sliders_keep_native_input_and_paint_suppression() {
                 draw(vec![egui::Event::Text("2".into())]);
                 draw(test_support::key(egui::Key::Enter));
                 assert_eq!(value.get(), 0.73123456789);
-                assert!(ctx.memory(|m| m.focused()).is_none(), "disabled/invisible slider cannot take focus");
+                assert!(
+                    ctx.memory(|m| m.focused()).is_none(),
+                    "disabled/invisible slider cannot take focus"
+                );
             }
         }
     }
@@ -510,13 +781,19 @@ fn leaving_a_slider_value_box_untouched_keeps_the_exact_value() {
         let mut changed = false;
         let mut draw = |events| {
             let mut result = None;
-            let mut output = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
-                scope(ui, |ui| {
-                    let response = slider(ui, &mut value, 0.0..=1.0, Slider::default());
-                    changed |= response.changed();
-                    result = Some(response.rect);
-                });
-            });
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    scope(ui, |ui| {
+                        let response = slider(ui, &mut value, 0.0..=1.0, Slider::default());
+                        changed |= response.changed();
+                        result = Some(response.rect);
+                    });
+                },
+            );
             output.textures_delta.clear();
             result.unwrap()
         };
@@ -525,7 +802,12 @@ fn leaving_a_slider_value_box_untouched_keeps_the_exact_value() {
         for pressed in [true, false] {
             draw(vec![
                 egui::Event::PointerMoved(at),
-                egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() },
+                egui::Event::PointerButton {
+                    pos: at,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Default::default(),
+                },
             ]);
         }
         draw(vec![]);
@@ -539,7 +821,13 @@ fn leaving_a_slider_value_box_untouched_keeps_the_exact_value() {
             ctx.memory_mut(|m| m.surrender_focus(id));
             draw(vec![]);
         } else {
-            draw(vec![egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }]);
+            draw(vec![egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Default::default(),
+            }]);
         }
         draw(vec![]);
         assert_eq!((value, changed), (start, false), "{finish}");
@@ -553,11 +841,17 @@ fn an_edited_slider_value_box_reads_its_text_back() {
     let mut value: f64 = 0.5;
     let mut draw = |events| {
         let mut result = None;
-        let mut output = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
-            scope(ui, |ui| {
-                result = Some(slider(ui, &mut value, 0.0..=1.0, Slider::default()).rect);
-            });
-        });
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                scope(ui, |ui| {
+                    result = Some(slider(ui, &mut value, 0.0..=1.0, Slider::default()).rect);
+                });
+            },
+        );
         output.textures_delta.clear();
         (result.unwrap(), value)
     };
@@ -566,13 +860,24 @@ fn an_edited_slider_value_box_reads_its_text_back() {
     for pressed in [true, false] {
         draw(vec![
             egui::Event::PointerMoved(at),
-            egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() },
+            egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            },
         ]);
     }
     draw(vec![]);
     assert_eq!(draw(vec![egui::Event::Text("0.123".into())]).1, 0.123);
     // Deleting the last digit leaves "0.12", which is also how 0.123 is shown.
-    let backspace = egui::Event::Key { key: egui::Key::Backspace, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
+    let backspace = egui::Event::Key {
+        key: egui::Key::Backspace,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Default::default(),
+    };
     assert_eq!(draw(vec![backspace]).1, 0.12);
 }
 
@@ -585,11 +890,18 @@ fn a_slider_value_box_commits_only_typed_text() {
         let mut value = start;
         let mut draw = |events| {
             let mut result = None;
-            let mut output = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
-                scope(ui, |ui| {
-                    result = Some(slider(ui, &mut value, T::from_f64(0.0)..=T::from_f64(1.0), Slider::default()).rect);
-                });
-            });
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    scope(ui, |ui| {
+                        result =
+                            Some(slider(ui, &mut value, T::from_f64(0.0)..=T::from_f64(1.0), Slider::default()).rect);
+                    });
+                },
+            );
             output.textures_delta.clear();
             (result.unwrap(), value.to_f64())
         };
@@ -598,7 +910,12 @@ fn a_slider_value_box_commits_only_typed_text() {
         for pressed in [true, false] {
             draw(vec![
                 egui::Event::PointerMoved(at),
-                egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() },
+                egui::Event::PointerButton {
+                    pos: at,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Default::default(),
+                },
             ]);
         }
         draw(vec![]);
@@ -611,7 +928,13 @@ fn a_slider_value_box_commits_only_typed_text() {
         draw(vec![]).1
     }
     let text = |t: &str| egui::Event::Text(t.into());
-    let backspace = egui::Event::Key { key: egui::Key::Backspace, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
+    let backspace = egui::Event::Key {
+        key: egui::Key::Backspace,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Default::default(),
+    };
     assert_eq!(run(0.123_456_789_f64, vec![vec![text("0.123"), backspace]]), 0.12);
     assert_eq!(run(0.5_f32, vec![vec![text("0.123")], vec![]]), f64::from(0.123_f32));
 }
@@ -624,14 +947,24 @@ fn a_slider_value_box_commits_only_typed_text() {
 fn typing_key_by_key_into_f32_stepped_slider_sets_exact_step() {
     let ctx = crate::test_support::context();
     let mut value: f32 = 1.0;
-    let options = || Slider { step: Some(0.005), format: |v| format!("{v:.3}×"), ..Default::default() };
+    let options = || Slider {
+        step: Some(0.005),
+        format: |v| format!("{v:.3}×"),
+        ..Default::default()
+    };
     let mut draw = |events| {
         let mut result = None;
-        let mut output = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
-            scope(ui, |ui| {
-                result = Some(slider(ui, &mut value, 0.5_f32..=2.0_f32, options()).rect);
-            });
-        });
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                scope(ui, |ui| {
+                    result = Some(slider(ui, &mut value, 0.5_f32..=2.0_f32, options()).rect);
+                });
+            },
+        );
         output.textures_delta.clear();
         (result.unwrap(), value)
     };
@@ -640,7 +973,12 @@ fn typing_key_by_key_into_f32_stepped_slider_sets_exact_step() {
     for pressed in [true, false] {
         draw(vec![
             egui::Event::PointerMoved(at),
-            egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() },
+            egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            },
         ]);
     }
     draw(vec![]);
@@ -649,41 +987,74 @@ fn typing_key_by_key_into_f32_stepped_slider_sets_exact_step() {
     for ch in ["0", ".", "8", "5", "5"] {
         draw(vec![egui::Event::Text(ch.into())]);
     }
-    draw(vec![egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }]);
+    draw(vec![egui::Event::Key {
+        key: egui::Key::Enter,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Default::default(),
+    }]);
     let (_, got) = draw(vec![]);
-    assert!((got - 0.855_f32).abs() < 1e-6, "expected 0.855 after key-by-key typing, got {got}");
+    assert!(
+        (got - 0.855_f32).abs() < 1e-6,
+        "expected 0.855 after key-by-key typing, got {got}"
+    );
 
     // Typing a value that retains the display suffix (`×`) also commits cleanly.
     for pressed in [true, false] {
         draw(vec![
             egui::Event::PointerMoved(at),
-            egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() },
+            egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            },
         ]);
     }
     draw(vec![]);
     draw(vec![egui::Event::Text("1.235×".into())]);
-    draw(vec![egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }]);
+    draw(vec![egui::Event::Key {
+        key: egui::Key::Enter,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Default::default(),
+    }]);
     let (_, got_suffix) = draw(vec![]);
-    assert!((got_suffix - 1.235_f32).abs() < 1e-6, "expected 1.235 with suffix, got {got_suffix}");
+    assert!(
+        (got_suffix - 1.235_f32).abs() < 1e-6,
+        "expected 1.235 with suffix, got {got_suffix}"
+    );
 
     // A scaled percentage formatter (`{:.0}%` of `v * 100.0`) must not strip `%` as unscaled.
     let ctx_pct = crate::test_support::context();
     let mut scale: f32 = 1.0;
     let mut draw_pct = |events| {
         let mut result = None;
-        let mut output = ctx_pct.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
-            scope(ui, |ui| {
-                result = Some(
-                    slider(
-                        ui,
-                        &mut scale,
-                        0.5_f32..=2.5_f32,
-                        Slider { step: Some(0.25), format: |v| format!("{:.0}%", v * 100.0), ..Default::default() },
-                    )
-                    .rect,
-                );
-            });
-        });
+        let mut output = ctx_pct.run_ui(
+            egui::RawInput {
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                scope(ui, |ui| {
+                    result = Some(
+                        slider(
+                            ui,
+                            &mut scale,
+                            0.5_f32..=2.5_f32,
+                            Slider {
+                                step: Some(0.25),
+                                format: |v| format!("{:.0}%", v * 100.0),
+                                ..Default::default()
+                            },
+                        )
+                        .rect,
+                    );
+                });
+            },
+        );
         output.textures_delta.clear();
         result.unwrap()
     };
@@ -692,14 +1063,28 @@ fn typing_key_by_key_into_f32_stepped_slider_sets_exact_step() {
     for pressed in [true, false] {
         draw_pct(vec![
             egui::Event::PointerMoved(p_pct),
-            egui::Event::PointerButton { pos: p_pct, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() },
+            egui::Event::PointerButton {
+                pos: p_pct,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            },
         ]);
     }
     draw_pct(vec![]);
     draw_pct(vec![egui::Event::Text("100%".into())]);
-    draw_pct(vec![egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }]);
+    draw_pct(vec![egui::Event::Key {
+        key: egui::Key::Enter,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Default::default(),
+    }]);
     draw_pct(vec![]);
-    assert!((scale - 1.0_f32).abs() < 1e-6, "scaled percent suffix must not clamp to max: got {scale}");
+    assert!(
+        (scale - 1.0_f32).abs() < 1e-6,
+        "scaled percent suffix must not clamp to max: got {scale}"
+    );
 }
 
 /// Dragging a stepped slider pixel by pixel at 100% scale (1 px per point) reaches every
@@ -710,11 +1095,19 @@ fn dragging_stepped_slider_pixel_by_pixel_reaches_odd_steps() {
     let ctx = crate::test_support::context();
     let mut value: f32 = 1.0;
     let width = 440.0;
-    let options = || Slider { step: Some(0.005), format: |v| format!("{v:.3}×"), ..Default::default() };
+    let options = || Slider {
+        step: Some(0.005),
+        format: |v| format!("{v:.3}×"),
+        ..Default::default()
+    };
     let mut draw = |events| {
         let mut result = None;
         let mut output = ctx.run_ui(
-            egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(600.0, 200.0))), events, ..Default::default() },
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(600.0, 200.0))),
+                events,
+                ..Default::default()
+            },
             |ui| {
                 ui.set_width(width);
                 scope(ui, |ui| {
@@ -732,7 +1125,12 @@ fn dragging_stepped_slider_pixel_by_pixel_reaches_odd_steps() {
     let start_x = rect.left() + 8.0;
     draw(vec![
         egui::Event::PointerMoved(pos2(start_x, y)),
-        egui::Event::PointerButton { pos: pos2(start_x, y), button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() },
+        egui::Event::PointerButton {
+            pos: pos2(start_x, y),
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: Default::default(),
+        },
     ]);
     let mut seen = std::collections::BTreeSet::new();
     let x_end = (rect.right() - 70.0).ceil() as i32;
@@ -747,7 +1145,12 @@ fn dragging_stepped_slider_pixel_by_pixel_reaches_odd_steps() {
         modifiers: Default::default(),
     }]);
     for target in [805, 815, 825, 835, 845, 855, 865, 875] {
-        assert!(seen.contains(&target), "pixel drag skipped step {:.3}; reached {:?}", f64::from(target) / 1000.0, seen);
+        assert!(
+            seen.contains(&target),
+            "pixel drag skipped step {:.3}; reached {:?}",
+            f64::from(target) / 1000.0,
+            seen
+        );
     }
 }
 
@@ -761,7 +1164,16 @@ fn integer_and_integral_sliders_use_effective_step_and_round_typed_values() {
     let ctx = context();
     let mut f_val: f64 = 0.0;
     let mut draw_f = |ui: &mut Ui| {
-        slider(ui, &mut f_val, 0.0..=10.0, Slider { step: Some(0.8), integer: true, ..Default::default() });
+        slider(
+            ui,
+            &mut f_val,
+            0.0..=10.0,
+            Slider {
+                step: Some(0.8),
+                integer: true,
+                ..Default::default()
+            },
+        );
     };
     frame(&ctx, vec![], &mut draw_f);
     let track = registry::rect_of("dialog:slider_track:").expect("f64 slider track");

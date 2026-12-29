@@ -57,23 +57,16 @@ const ROW_GAP: f32 = 20.0;
 pub(super) const ROW_MIN: f32 = 64.0;
 const CARD_RADIUS: f32 = 16.0;
 const CONTROL_HEIGHT: f32 = barehand_ui::theme::CONTROL_HEIGHT;
-/// Top margin of a non-first section heading in a settings pane, matching FreeHand's
-/// `dialog.settings .pane h3 { margin: 40px 0 14px }` rhythm (`h3:first-child` uses 0).
-pub(super) const SECTION_GAP: f32 = 40.0;
+/// Space between settings categories, measured from the previous block to the title row.
+const SECTION_GAP: f32 = 32.0;
 /// The gap a section heading owns below itself, shared with the page head so the page title, the
 /// first heading and the first block of content keep one vertical rhythm.
 pub(super) const SECTION_HEAD_GAP: f32 = 14.0;
 
-/// Position of a section heading relative to the content immediately above it.
-///
-/// Section rhythm belongs to the heading, never to ad-hoc `ui.add_space` calls sprinkled before
-/// call sites: manual spaces stacked with the heading's own margin inside nested subpage `scope`s
-/// produced double gaps (e.g. hero + 40 + 24 + 40 = 104 px above "Edit Provider"), or vanished in
-/// fresh child `Ui`s.
+/// A nested `Ui` can start mid-page. The heading owns its margin, not the enclosing scope.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SectionLead {
-    /// The heading is the first item in a column/subpage whose outer container already supplied
-    /// the top gap (for example right below `page_head`, a hero card, or modal chrome).
+    /// First content below the page title or modal chrome.
     ColumnTop,
     /// The heading follows an earlier card or section in the same flow: it owns the canonical
     /// `SECTION_GAP` above it and nothing else.
@@ -343,6 +336,8 @@ pub(super) struct SettingsState {
     key_draft: String,
     base_draft: String,
     label_draft: String,
+    icon_draft: String,
+    color_draft: String,
     /// The user-chosen Provider ID for a new Custom API connection. Existing profiles keep their key.
     provider_id_draft: String,
     /// Whether the Provider ID field has been edited or submitted, so its inline error can show.
@@ -666,6 +661,7 @@ struct ModelEditor {
     context_window: String,
     max_output: String,
     input_type: InputType,
+    delegate_allowed: bool,
     efforts: String,
     error: Option<String>,
 }
@@ -680,6 +676,7 @@ impl ModelEditor {
             context_window: String::new(),
             max_output: String::new(),
             input_type: InputType::Text,
+            delegate_allowed: true,
             efforts: String::new(),
             error: None,
         }
@@ -694,6 +691,7 @@ impl ModelEditor {
             context_window: entry.context_window.map(|value| value.to_string()).unwrap_or_default(),
             max_output: entry.max_output.map(|value| value.to_string()).unwrap_or_default(),
             input_type: entry.input_type(),
+            delegate_allowed: entry.delegate_allowed,
             efforts: entry.efforts.join(", "),
             error: None,
         }
@@ -738,6 +736,7 @@ impl ModelEditor {
         entry.context_window = Some(context_window);
         entry.max_output = max_output;
         entry.set_input_type(self.input_type);
+        entry.delegate_allowed = self.delegate_allowed;
         entry.efforts = efforts;
         Ok(entry)
     }
@@ -1091,6 +1090,8 @@ impl SettingsState {
             key_draft: String::new(),
             base_draft: String::new(),
             label_draft: String::new(),
+            icon_draft: String::new(),
+            color_draft: String::new(),
             provider_id_draft: String::new(),
             provider_id_touched: false,
             model_draft: String::new(),
@@ -1384,6 +1385,8 @@ fn start_form(app: &mut App, state: &mut SettingsState, connection_id: &str, ser
     state.key_draft.clear();
     state.base_draft = saved.and_then(|config| config.api_base.clone()).unwrap_or_default();
     state.label_draft = saved.and_then(|config| config.label.clone()).unwrap_or_default();
+    state.icon_draft = saved.and_then(|config| config.icon.clone()).unwrap_or_default();
+    state.color_draft = saved.and_then(|config| config.color.clone()).unwrap_or_default();
     state.provider_id_draft = if service_id == "custom" && editing {
         connection_id.to_owned()
     } else {
@@ -2289,18 +2292,15 @@ fn section_head_actions(
         title_w,
         Some(23.25),
     );
-    let row_height = if stacked {
-        heading.size().y + 12.0 + CONTROL_HEIGHT
-    } else if actions.is_empty() {
+    // Keep the same title axis when actions wrap below a category instead of beside it.
+    let title_h = if lead == SectionLead::ColumnTop && (actions.is_empty() || stacked) {
         heading.size().y.max(23.25)
     } else {
-        CONTROL_HEIGHT.max(heading.size().y)
+        heading.size().y.max(CONTROL_HEIGHT)
     };
+    let row_height = title_h + if stacked { 12.0 + CONTROL_HEIGHT } else { 0.0 };
     let (row, _) = ui.allocate_exact_size(Vec2::new(width, row_height), Sense::hover());
-    let heading_rect = Rect::from_min_size(
-        row.min,
-        Vec2::new(title_w, if stacked { heading.size().y } else { row_height }),
-    );
+    let heading_rect = Rect::from_min_size(row.min, Vec2::new(title_w, title_h));
     widgets::paint_galley_text_band_centered(
         &ui.painter().with_clip_rect(heading_rect.intersect(ui.clip_rect())),
         row.left(),
@@ -3202,6 +3202,16 @@ fn draw_appearance_page(app: &mut App, ui: &mut Ui, width: f32, palette: Palette
             control_width: density_width,
             extra_height: 0.0,
         },
+        RowSpec {
+            title: t(language, "Show provider in sidebar", "在侧栏显示服务商"),
+            desc: Some(t(
+                language,
+                "Show the active provider next to Settings",
+                "在设置旁显示当前服务商",
+            )),
+            control_width: 40.0,
+            extra_height: 0.0,
+        },
     ];
     let controls = draw_rows(ui, width, &specs, palette);
     if let Some(index) = seg_at(
@@ -3256,6 +3266,16 @@ fn draw_appearance_page(app: &mut App, ui: &mut Ui, width: f32, palette: Palette
         palette,
     ) {
         app.cfg.density = [Density::Comfortable, Density::Compact][index];
+        app.save_config();
+    }
+    if toggle_at(
+        ui,
+        controls[3],
+        app.cfg.show_sidebar_provider,
+        Id::unique("settings-sidebar-provider"),
+        palette,
+    ) {
+        app.cfg.show_sidebar_provider = !app.cfg.show_sidebar_provider;
         app.save_config();
     }
 
@@ -3393,8 +3413,10 @@ fn draw_sidebar_limits(app: &mut App, ui: &mut Ui, width: f32, palette: Palette)
         let minus = Rect::from_min_size(rect.min, Vec2::new(side, CONTROL_HEIGHT));
         let plus = minus.translate(Vec2::new(rect.width() - side, 0.0));
         let field = rect.shrink2(Vec2::new(side + 6.0, 0.0));
+        // The enclosing card has already advanced the column past all three rows.
+        // A put here would rewind it to the bottom of the last inset control.
         let response = ui
-            .put(
+            .place(
                 field,
                 egui::DragValue::new(value)
                     .range(SIDEBAR_LIMIT_MIN..=SIDEBAR_LIMIT_MAX)
@@ -3475,7 +3497,6 @@ fn draw_models_page(app: &mut App, ui: &mut Ui, state: &mut SettingsState, width
     let start = motion::mark(ui.ctx(), layer);
     let entrance = motion::Entrance::swift(Id::unique(("settings-models-enter", models_view_key(drawn_view))));
     let opacity = entrance.opacity(ui.ctx());
-    ui.add_space(SECTION_GAP);
     ui.scope(|ui| {
         ui.multiply_opacity(opacity);
         draw_models_view(app, ui, state, width, palette, hero.as_ref());
@@ -3526,7 +3547,7 @@ fn draw_models_view(
             width,
             t(language, "Add a connection", "添加连接"),
             cancel,
-            SectionLead::ColumnTop,
+            SectionLead::BetweenSections,
             palette,
         ) {
             leave_form_to_list(state);
@@ -3572,7 +3593,7 @@ fn draw_models_view(
         width,
         t(language, "Your connections", "你的连接"),
         add,
-        SectionLead::ColumnTop,
+        SectionLead::BetweenSections,
         palette,
     ) {
         state.pick_service = true;
@@ -3644,7 +3665,6 @@ fn hero_info(app: &App) -> Option<HeroInfo> {
     Some(HeroInfo {
         connection_id: connection.id.clone(),
         service_id: connection.service.id.to_owned(),
-        model_id: model.id.clone(),
         service_name: connection.label.clone(),
         model_label: if model.label.trim().is_empty() {
             model.id.clone()
@@ -3659,7 +3679,6 @@ fn hero_info(app: &App) -> Option<HeroInfo> {
 struct HeroInfo {
     connection_id: String,
     service_id: String,
-    model_id: String,
     service_name: String,
     model_label: String,
     status: String,
@@ -3776,13 +3795,13 @@ fn draw_hero(app: &mut App, ui: &mut Ui, width: f32, hero: Option<&HeroInfo>, pa
             Pos2::new(card.left() + 22.0 + 20.0, card.center().y),
             Vec2::new(40.0, 40.0),
         );
-        draw_service_mark(
-            app,
+        draw_connection_mark(
+            &mut app.icons,
             ui,
-            &hero.service_id,
-            Some((&hero.model_id, &hero.model_label)),
             mark_box,
-            true,
+            &hero.service_id,
+            &hero.service_name,
+            app.cfg.connections.get(&hero.connection_id),
             palette,
         );
         let text_x = card.left() + 22.0 + 40.0 + 16.0;
@@ -3811,6 +3830,72 @@ fn draw_hero(app: &mut App, ui: &mut Ui, width: f32, hero: Option<&HeroInfo>, pa
             Color32::PLACEHOLDER,
         );
     }
+}
+
+const PROFILE_COLORS: [&str; 6] = ["#5379C7", "#258879", "#B76534", "#9455B4", "#BF5266", "#536178"];
+
+fn profile_color(value: &str) -> Option<Color32> {
+    let value = value.trim();
+    (value.len() == 7 && value.starts_with('#'))
+        .then(|| Color32::from_hex(value).ok())
+        .flatten()
+}
+
+/// Same identity in the sidebar and the connection list, independent of the
+/// selected model. Model rows still show the model's own mark.
+pub(super) fn draw_connection_mark(
+    icons: &mut barehand_ui::icons::IconCache,
+    ui: &Ui,
+    rect: Rect,
+    service: &str,
+    label: &str,
+    profile: Option<&ConnectionConfig>,
+    palette: Palette,
+) {
+    let icon = profile.and_then(|c| c.icon.as_deref()).unwrap_or_default().trim();
+    let color = profile.and_then(|c| profile_color(c.color.as_deref()?));
+    if icon.is_empty()
+        && color.is_none()
+        && let Some(mark) = service_mark(service)
+    {
+        icons.paint_mark(ui.ctx(), ui.painter(), mark, rect.shrink(2.0), palette.ink);
+        return;
+    }
+    let color = color.unwrap_or_else(|| {
+        let index = egui::util::hash(label) as usize % PROFILE_COLORS.len();
+        profile_color(PROFILE_COLORS[index]).unwrap_or(palette.fill_strong)
+    });
+    let text = if icon.is_empty() {
+        label
+            .trim()
+            .chars()
+            .next()
+            .unwrap_or('?')
+            .to_ascii_uppercase()
+            .to_string()
+    } else {
+        icon.chars().take(2).collect()
+    };
+    let ink = if egui::Rgba::from(color).intensity() > 0.18 {
+        Color32::BLACK
+    } else {
+        Color32::WHITE
+    };
+    let size = rect.height() - 2.0;
+    let font_size = size * if text.chars().count() > 1 { 0.40 } else { 0.56 };
+    let letter = widgets::line(
+        ui.ctx(),
+        &text,
+        fonts::font_named(font_size, fonts::READING_HEADING),
+        ink,
+    );
+    ui.painter().rect_filled(rect.shrink(1.0), size * 0.3, color);
+    widgets::paint_galley_text_band_centered(
+        ui.painter(),
+        rect.center().x - letter.size().x * 0.5,
+        rect.center().y,
+        letter,
+    );
 }
 
 fn draw_service_mark(
@@ -3972,7 +4057,6 @@ struct ConnectionRow {
     connection_id: String,
     /// The service definition, used for the mark and the form.
     service_id: String,
-    model_id: String,
     name: String,
     model_label: String,
     status: String,
@@ -4010,11 +4094,6 @@ fn connection_rows(app: &App, hero: Option<&HeroInfo>) -> Vec<ConnectionRow> {
         out.push(ConnectionRow {
             connection_id: connection.id.clone(),
             service_id: connection.service.id.to_owned(),
-            model_id: connection
-                .models
-                .first()
-                .map(|model| model.id.clone())
-                .unwrap_or_default(),
             name: connection.label.clone(),
             model_label,
             status,
@@ -4108,13 +4187,13 @@ fn draw_connection_rows(
             Pos2::new(rect.left() + 20.0 + 14.0, rect.center().y),
             Vec2::new(28.0, 28.0),
         );
-        draw_service_mark(
-            app,
+        draw_connection_mark(
+            &mut app.icons,
             ui,
-            &row.service_id,
-            Some((&row.model_id, &row.model_label)),
             mark_box,
-            false,
+            &row.service_id,
+            &row.name,
+            app.cfg.connections.get(&row.connection_id),
             palette,
         );
         let chevron_left = rect.right() - 20.0 - 15.0;
@@ -4247,7 +4326,7 @@ fn draw_connection_form(
         (t(language, "Cancel", "取消"), None, Id::unique("settings-form-cancel")),
     ];
     let visible = &actions[usize::from(!can_fetch)..];
-    let clicked = section_head_actions(app, ui, width, &title, visible, SectionLead::ColumnTop, palette);
+    let clicked = section_head_actions(app, ui, width, &title, visible, SectionLead::BetweenSections, palette);
     if can_fetch && clicked == Some(0) && state.model_discovery.worker.is_none() {
         match discovery_target(app, service, state, connection_id) {
             Ok(target) => state.model_discovery.start(ui.ctx(), target),
@@ -4434,6 +4513,19 @@ fn draw_connection_form(
         });
         specs.len() - 1
     });
+    let icon_row = name_row.map(|_| {
+        specs.push(RowSpec {
+            title: t(language, "Connection icon", "连接图标"),
+            desc: Some(t(
+                language,
+                "One or two characters and a color. Clear both for automatic.",
+                "一至两个字符及底色。全部留空则自动选择。",
+            )),
+            control_width: 280.0,
+            extra_height: 0.0,
+        });
+        specs.len() - 1
+    });
     specs.push(RowSpec {
         title: key_title,
         desc: Some(key_desc),
@@ -4548,6 +4640,54 @@ fn draw_connection_form(
             false,
             palette,
         );
+    }
+    if let Some(row) = icon_row {
+        let area = controls[row];
+        let icon_width = 54.0_f32.min(area.width() * 0.32);
+        let mut field = area;
+        field.set_width(icon_width);
+        text_input_at(
+            ui,
+            field,
+            Id::unique("connection-icon"),
+            &mut state.icon_draft,
+            "Aa",
+            false,
+            palette,
+        );
+        field.set_left(field.right() + 8.0);
+        field.set_right((field.left() + 96.0).min(area.right()));
+        text_input_at(
+            ui,
+            field,
+            Id::unique("connection-color"),
+            &mut state.color_draft,
+            "#RRGGBB",
+            false,
+            palette,
+        );
+        for (index, &value) in PROFILE_COLORS.iter().enumerate() {
+            let x = field.right() + 8.0 + index as f32 * 20.0;
+            if x + 20.0 > area.right() {
+                break;
+            }
+            let rect = Rect::from_center_size(Pos2::new(x + 10.0, area.center().y), Vec2::splat(20.0));
+            let id = Id::unique(("connection-color", index));
+            let response = ui
+                .interact(rect, id, Sense::click())
+                .on_hover_cursor(CursorIcon::PointingHand);
+            let on = state.color_draft.trim().eq_ignore_ascii_case(value);
+            let hover = motion::hover(ui.ctx(), id, response.hovered() || on);
+            ui.painter()
+                .circle_filled(rect.center(), 6.0 + hover, profile_color(value).unwrap_or(palette.fill));
+            if on {
+                ui.painter()
+                    .circle_stroke(rect.center(), 9.0, Stroke::new(1.0, palette.muted));
+            }
+            if response.clicked() {
+                state.color_draft = if on { String::new() } else { value.into() };
+            }
+        }
     }
     if let Some(row) = provider_id_row {
         let rect = controls[row];
@@ -5650,6 +5790,16 @@ fn draw_model_editor(
                     control_width: 320.0,
                     extra_height: 0.0,
                 },
+                RowSpec {
+                    title: t(language, "Delegate Allowed", "允许委派"),
+                    desc: Some(t(
+                        language,
+                        "List in barehand -h and allow barehand -d.",
+                        "在 barehand -h 中列出并允许 barehand -d 使用。",
+                    )),
+                    control_width: 40.0,
+                    extra_height: 0.0,
+                },
             ];
             let error_galley = editor.error.as_deref().map(|error| {
                 layout_text(
@@ -5715,6 +5865,15 @@ fn draw_model_editor(
                     1 => InputType::TextImages,
                     _ => InputType::Full,
                 };
+            }
+            if toggle_at(
+                ui,
+                controls[6],
+                editor.delegate_allowed,
+                Id::unique("settings-model-delegate"),
+                palette,
+            ) {
+                editor.delegate_allowed = !editor.delegate_allowed;
             }
             if let Some(error) = error_galley {
                 ui.add_space(8.0);
@@ -5864,6 +6023,22 @@ fn save_connection(app: &mut App, state: &mut SettingsState, connection_id: &str
             return;
         }
     }
+    let icon = state.icon_draft.trim();
+    let color = state.color_draft.trim();
+    if icon.chars().count() > 2
+        || icon.chars().any(|c| c.is_whitespace() || c.is_control())
+        || (!color.is_empty() && profile_color(color).is_none())
+    {
+        state.status = Some(
+            t(
+                app.cfg.language,
+                "Use up to two characters and a #RRGGBB color, or leave them blank.",
+                "图标限一至两个字符，颜色格式为 #RRGGBB，也可留空。",
+            )
+            .to_owned(),
+        );
+        return;
+    }
     let clean_label: String = state
         .label_draft
         .trim()
@@ -5926,6 +6101,8 @@ fn save_connection(app: &mut App, state: &mut SettingsState, connection_id: &str
         .or_insert_with(ConnectionConfig::enabled);
     config.service = (connection_id != service.id).then(|| service.id.to_owned());
     config.label = (!clean_label.is_empty()).then_some(clean_label);
+    config.icon = (!icon.is_empty()).then(|| icon.to_owned());
+    config.color = (!color.is_empty()).then(|| color.to_ascii_uppercase());
     config.api_base = (!base.is_empty() && !auth_owns_base(service)).then(|| base.to_owned());
     config.default_model = (!model.is_empty()).then(|| model.to_owned());
     if service.id == "custom" {
@@ -6455,8 +6632,8 @@ fn draw_tools_page(app: &mut App, ui: &mut Ui, state: &mut SettingsState, width:
         title: t(language, "Project instructions", "项目说明"),
         desc: Some(t(
             language,
-            "Only a configured project's root AGENTS.md is recognized. The first user message reports agents-md: found, let it be your long-term memory or agents-md: none, create AGENTS.md as your long-term memory without copying its text. Global agent files, CLAUDE.md, Skills and automatic summaries are not used.",
-            "只识别已配置项目根目录的 AGENTS.md。第一条用户消息报告 agents-md: found, let it be your long-term memory 或 agents-md: none, create AGENTS.md as your long-term memory，但不复制其内容。全局 agent 文件、CLAUDE.md、Skills 和自动摘要都不使用。",
+            "Only a configured project's root AGENTS.md is recognized. The first user message reports agents-md: found, let it be your long-term memory or agents-md: none in cwd, create AGENTS.md as your long-term memory without copying its text. Global agent files, CLAUDE.md, Skills and automatic summaries are not used.",
+            "只识别已配置项目根目录的 AGENTS.md。第一条用户消息报告 agents-md: found, let it be your long-term memory 或 agents-md: none in cwd, create AGENTS.md as your long-term memory，但不复制其内容。全局 agent 文件、CLAUDE.md、Skills 和自动摘要都不使用。",
         )),
         control_width: 0.0,
         extra_height: 0.0,
@@ -7390,30 +7567,34 @@ mod tests {
     }
 
     #[test]
-    fn section_spacing_is_single_source_and_independent_of_nested_scopes() {
-        assert_eq!(section_top_space(SectionLead::ColumnTop), 0.0);
-        assert_eq!(section_top_space(SectionLead::BetweenSections), SECTION_GAP);
-        // ColumnTop never doubles the gap an outer container (page_head or hero) already added;
-        // BetweenSections never relies on child-Ui `min_rect` guesses. Draw nested scopes to verify
-        // headings inside `ui.scope` keep their leading position untouched.
+    fn section_spacing_is_independent_of_scopes_and_actions() {
+        use crate::gui::app::tests::test_app;
+        let (mut app, root) = test_app("settings-section-spacing");
         let ctx = egui::Context::default();
         barehand_ui::install(&ctx, false);
-        let mut column_tops = Vec::new();
-        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-            ui.vertical(|ui| {
-                ui.set_width(400.0);
-                ui.add_space(SECTION_GAP); // hero-to-subpage gap supplied by the outer column
+        fonts::install(&ctx);
+        let palette = Palette::light();
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            ui.set_width(480.0);
+            let lead = SectionLead::BetweenSections;
+            let button = |n| Some(("Reset", None, Id::unique(("section-reset", n))));
+            for (width, action, extra) in [
+                (480.0, None, 0.0),
+                (480.0, button(1), 0.0),
+                (160.0, button(2), 12.0 + CONTROL_HEIGHT),
+            ] {
+                let before = ui.cursor().top();
                 ui.scope(|ui| {
-                    let before = ui.cursor().top();
-                    // ColumnTop contributes exactly 0 before laying out the heading.
-                    ui.add_space(section_top_space(SectionLead::ColumnTop));
-                    column_tops.push((before, ui.cursor().top()));
+                    section_head(&mut app, ui, width, "Title", action, lead, palette);
                 });
-            });
-        });
-        output.textures_delta.clear();
-        assert_eq!(column_tops.len(), 1);
-        assert!((column_tops[0].1 - column_tops[0].0).abs() < f32::EPSILON);
+                let used = ui.cursor().top() - before;
+                assert_eq!(used, SECTION_GAP + CONTROL_HEIGHT + extra + SECTION_HEAD_GAP);
+            }
+            assert_eq!(section_top_space(SectionLead::ColumnTop), 0.0);
+        })
+        .drop_without_applying_deltas();
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
@@ -7664,6 +7845,20 @@ mod tests {
                 })
                 .collect();
             assert_eq!(headings, ["Interface", "Sidebar", "Text"]);
+            let mut bottom = None;
+            let mut gaps = Vec::new();
+            for shape in &out.shapes {
+                match &shape.shape {
+                    egui::Shape::Rect(r) if (r.rect.width() - width).abs() < 0.5 && r.fill == set_card(app.palette) => {
+                        bottom = Some(r.rect.bottom());
+                    }
+                    egui::Shape::Text(label) if matches!(label.galley.text(), "Sidebar" | "Text") => {
+                        gaps.push(label.pos.y + widgets::midline_center(&label.galley) - bottom.unwrap());
+                    }
+                    _ => {}
+                }
+            }
+            assert!((gaps[0] - gaps[1]).abs() < 0.5, "uneven section heading axes: {gaps:?}");
             out.drop_without_applying_deltas();
         };
         for width in [720.0, 364.0] {
@@ -7678,6 +7873,9 @@ mod tests {
                 assert_eq!(rect, ctx.read_response(id).unwrap().rect);
             };
             let id = |name: &str| Id::unique(("sidebar-limit", name));
+            let shown = app.cfg.show_sidebar_provider;
+            click(&mut app, Id::unique("settings-sidebar-provider"));
+            assert_eq!(app.cfg.show_sidebar_provider, !shown);
             click(&mut app, id("conversations").with("plus"));
             click(&mut app, id("sessions").with("minus"));
             click(&mut app, id("projects").with("plus"));
@@ -7861,6 +8059,7 @@ mod tests {
             efforts: vec!["low".into()],
             input_modalities: vec!["text".into(), "image".into()],
             reasoning: true,
+            delegate_allowed: false,
         };
         let mut edit = ModelEditor::from_entry(0, &original);
         edit.label.clear();
@@ -7880,6 +8079,7 @@ mod tests {
         assert_eq!(edited.max_output, None);
         assert!(edited.efforts.is_empty());
         assert_eq!(edited.input_modalities, original.input_modalities);
+        assert!(!edited.delegate_allowed);
         assert!(edited.reasoning);
 
         let mut full = ModelEditor::new();

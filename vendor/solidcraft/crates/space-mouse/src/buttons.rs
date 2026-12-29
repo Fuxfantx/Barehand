@@ -183,7 +183,10 @@ const PRINTED: &[(u16, u16, u8, Printed)] = &[
 
 /// What is printed on button `number` of this device, or `None` for a key we have not measured.
 pub fn printed(vendor: u16, product: u16, number: u8) -> Option<Printed> {
-    PRINTED.iter().find(|row| (row.0, row.1, row.2) == (vendor, product, number)).map(|row| row.3)
+    PRINTED
+        .iter()
+        .find(|row| (row.0, row.1, row.2) == (vendor, product, number))
+        .map(|row| row.3)
 }
 
 /// The highest button number a row may have.
@@ -208,7 +211,10 @@ pub fn long_defaults(vendor: u16, product: u16) -> Option<BTreeMap<u8, Action>> 
 pub fn measured(vendor: u16, product: u16) -> Vec<u8> {
     let mut numbers: Vec<u8> = Vec::new();
     for row in MEASURED.iter().filter(|row| row.0 == vendor && row.1 == product) {
-        if let Some(number) = u8::try_from(row.2).ok().filter(|&number| number >= 1 && !numbers.contains(&number)) {
+        if let Some(number) = u8::try_from(row.2)
+            .ok()
+            .filter(|&number| number >= 1 && !numbers.contains(&number))
+        {
             numbers.push(number);
         }
     }
@@ -238,13 +244,30 @@ mod tests {
         for number in [3, 9, 13, 22, 27, 77, 78, 103, 105, 176] {
             assert!(enterprise.contains(&number), "{number}");
         }
-        let at = |number: u8| enterprise.iter().position(|&n| n == number).unwrap_or_else(|| panic!("{number}"));
+        let at = |number: u8| {
+            enterprise
+                .iter()
+                .position(|&n| n == number)
+                .unwrap_or_else(|| panic!("{number}"))
+        };
         // Printed order: the views, V1–V3, 1–12 (numbers 13–22, then 77 and 78), the keyboard keys, the lock.
-        assert_eq!((at(1), at(9), at(103), at(105), at(13)), (0, 6, 7, 9, 10), "{enterprise:?}");
-        assert_eq!((at(22), at(77), at(78), at(23)), (19, 20, 21, 22), "11 and 12 right after 10: {enterprise:?}");
+        assert_eq!(
+            (at(1), at(9), at(103), at(105), at(13)),
+            (0, 6, 7, 9, 10),
+            "{enterprise:?}"
+        );
+        assert_eq!(
+            (at(22), at(77), at(78), at(23)),
+            (19, 20, 21, 22),
+            "11 and 12 right after 10: {enterprise:?}"
+        );
         assert_eq!(enterprise.last(), Some(&27), "the lock last: {enterprise:?}");
         let pro = measured(0x046d, 0xc62b);
-        assert_eq!(pro, [1, 2, 3, 5, 6, 9, 13, 14, 15, 16, 23, 24, 25, 26, 27], "the Pro's table is in printed order already");
+        assert_eq!(
+            pro,
+            [1, 2, 3, 5, 6, 9, 13, 14, 15, 16, 23, 24, 25, 26, 27],
+            "the Pro's table is in printed order already"
+        );
         assert!(measured(0x1234, 0x5678).is_empty());
     }
 
@@ -267,7 +290,10 @@ mod tests {
         for n in [4, 7, 8, 10, 13, 14, 15, 16, 28, 32] {
             assert_eq!(at(n), None);
         }
-        assert!(long_defaults(0x046d, 0xc62b).is_none(), "the Pro reports no long presses");
+        assert!(
+            long_defaults(0x046d, 0xc62b).is_none(),
+            "the Pro reports no long presses"
+        );
     }
 
     /// The Enterprise's keys past 32 resolve, and its long presses give the opposite views.
@@ -327,10 +353,18 @@ mod tests {
         assert_eq!(printed(0, 0, 1), None);
         for &(vendor, product, number, _, _) in MEASURED {
             let number = u8::try_from(number).unwrap();
-            assert!(printed(vendor, product, number).is_some(), "button {number} of {vendor:04x}:{product:04x} has no name");
+            assert!(
+                printed(vendor, product, number).is_some(),
+                "button {number} of {vendor:04x}:{product:04x} has no name"
+            );
         }
         for &(vendor, product, number, _) in PRINTED {
-            assert!(MEASURED.iter().any(|row| (row.0, row.1, row.2) == (vendor, product, usize::from(number))), "{number} is not measured");
+            assert!(
+                MEASURED
+                    .iter()
+                    .any(|row| (row.0, row.1, row.2) == (vendor, product, usize::from(number))),
+                "{number} is not measured"
+            );
         }
     }
 
@@ -338,7 +372,11 @@ mod tests {
     fn measured_table_has_no_duplicates() {
         for (i, a) in MEASURED.iter().enumerate() {
             for b in MEASURED.iter().skip(i + 1) {
-                assert!((a.0, a.1, a.2, a.3) != (b.0, b.1, b.2, b.3), "duplicate row for button {}", a.2);
+                assert!(
+                    (a.0, a.1, a.2, a.3) != (b.0, b.1, b.2, b.3),
+                    "duplicate row for button {}",
+                    a.2
+                );
             }
         }
     }

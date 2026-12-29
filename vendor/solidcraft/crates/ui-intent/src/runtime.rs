@@ -3,8 +3,8 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use crate::validate::{validate_tree, validate_window};
 use crate::{
-    Act, Described, Effect, Frame, Host, HostInstance, InstanceEpoch, Intent, IntentQueue, IntentSink, Module, ModuleId, Node, NodeId, NodeKind,
-    Phase, RowWindow, UndoClass, ValidationError,
+    Act, Described, Effect, Frame, Host, HostInstance, InstanceEpoch, Intent, IntentQueue, IntentSink, Module,
+    ModuleId, Node, NodeId, NodeKind, Phase, RowWindow, UndoClass, ValidationError,
 };
 
 #[derive(Debug, PartialEq)]
@@ -78,7 +78,12 @@ impl<Cx> Runtime<Cx> {
         self.describe(cx, include, &mut Vec::new())
     }
 
-    fn describe(&self, cx: &Cx, include: impl Fn(&ModuleId) -> bool, invalid: &mut Vec<(ModuleId, Vec<ValidationError>)>) -> Frame {
+    fn describe(
+        &self,
+        cx: &Cx,
+        include: impl Fn(&ModuleId) -> bool,
+        invalid: &mut Vec<(ModuleId, Vec<ValidationError>)>,
+    ) -> Frame {
         let mut frame = Frame::default();
         for (id, module) in &self.modules {
             if !include(id) {
@@ -87,7 +92,12 @@ impl<Cx> Runtime<Cx> {
             let root = module.describe(cx);
             match description_ids(id, &root) {
                 Ok(_) => {
-                    frame.modules.push(Described { module: id.clone(), role: module.role(), instance: module.instance(), root });
+                    frame.modules.push(Described {
+                        module: id.clone(),
+                        role: module.role(),
+                        instance: module.instance(),
+                        root,
+                    });
                 }
                 Err(errors) => {
                     invalid.push((id.clone(), errors));
@@ -106,11 +116,19 @@ impl<Cx> Runtime<Cx> {
     }
 
     /// Validate new placement snapshots once. An unchanged shared snapshot is immutable.
-    pub fn placement(&self, cx: &Cx, id: &str, previous: Option<&std::sync::Arc<Described>>) -> Option<std::sync::Arc<Described>> {
+    pub fn placement(
+        &self,
+        cx: &Cx,
+        id: &str,
+        previous: Option<&std::sync::Arc<Described>>,
+    ) -> Option<std::sync::Arc<Described>> {
         let module = self.modules.get(id)?;
         let placement = module.placement(cx);
         if previous.is_none_or(|old| !std::sync::Arc::ptr_eq(old, &placement)) {
-            if placement.module != *module.id() || placement.role != module.role() || placement.instance != module.instance() {
+            if placement.module != *module.id()
+                || placement.role != module.role()
+                || placement.instance != module.instance()
+            {
                 return None;
             }
             description_ids(module.id(), &placement.root).ok()?;
@@ -120,17 +138,25 @@ impl<Cx> Runtime<Cx> {
 
     /// Request rows that fit the collection snapshot the host will update.
     pub fn rows(&self, cx: &Cx, node: &Node, start: u32, len: u32) -> Option<RowWindow> {
-        let NodeKind::Collection(collection) = &node.kind else { return None };
+        let NodeKind::Collection(collection) = &node.kind else {
+            return None;
+        };
         let module = self.modules.get(node.id.first_segment())?;
         let epoch = module.instance();
         let window = module.rows(cx, &node.id, start, len)?;
-        self.remember(module.id(), epoch, validate_window(&node.id, collection.total_rows, &window, module.id()).ok()?);
+        self.remember(
+            module.id(),
+            epoch,
+            validate_window(&node.id, collection.total_rows, &window, module.id()).ok()?,
+        );
         Some(window)
     }
 
     fn remember(&self, module: &ModuleId, epoch: InstanceEpoch, ids: HashSet<&NodeId>) {
         let mut fetched = self.fetched.borrow_mut();
-        let (stored_epoch, stored_ids) = fetched.entry(module.clone()).or_insert_with(|| (epoch.clone(), HashSet::new()));
+        let (stored_epoch, stored_ids) = fetched
+            .entry(module.clone())
+            .or_insert_with(|| (epoch.clone(), HashSet::new()));
         if *stored_epoch != epoch {
             *stored_epoch = epoch;
             stored_ids.clear();
@@ -165,14 +191,26 @@ impl<Cx> Runtime<Cx> {
         self.apply_presented(cx, std::slice::from_ref(placement), true, host)
     }
 
-    fn apply_presented(&mut self, cx: &mut Cx, modules: &[Described], partial: bool, host: &mut dyn Host) -> FrameReport {
+    fn apply_presented(
+        &mut self,
+        cx: &mut Cx,
+        modules: &[Described],
+        partial: bool,
+        host: &mut dyn Host,
+    ) -> FrameReport {
         let mut report = FrameReport::default();
         let effects = self.dispatch(cx, modules, partial, &mut report);
         host.apply_effects(&effects);
         report
     }
 
-    fn dispatch(&mut self, cx: &mut Cx, modules: &[Described], partial: bool, report: &mut FrameReport) -> Vec<(ModuleId, Effect)> {
+    fn dispatch(
+        &mut self,
+        cx: &mut Cx,
+        modules: &[Described],
+        partial: bool,
+        report: &mut FrameReport,
+    ) -> Vec<(ModuleId, Effect)> {
         let mut effects = Vec::new();
         let mut batch = self.queue.drain().into_iter().peekable();
         let mut targets = BTreeMap::new();
@@ -189,14 +227,20 @@ impl<Cx> Runtime<Cx> {
                 continue;
             }
             let id = module.id();
-            let fetched = self.fetched.get_mut().get(id).is_some_and(|(epoch, ids)| epoch == &intent.instance && ids.contains(&intent.node));
+            let fetched = self
+                .fetched
+                .get_mut()
+                .get(id)
+                .is_some_and(|(epoch, ids)| epoch == &intent.instance && ids.contains(&intent.node));
             if !fetched {
                 let nodes = targets.entry(id.clone()).or_insert_with(|| {
                     if report.handled == 0 && report.invalid.iter().any(|(invalid, _)| invalid == id) {
                         None
                     } else {
                         if report.handled == 0
-                            && let Some(m) = modules.iter().find(|m| &m.module == id && m.instance == intent.instance)
+                            && let Some(m) = modules
+                                .iter()
+                                .find(|m| &m.module == id && m.instance == intent.instance)
                         {
                             let ids = node_ids(&m.root);
                             if !partial || ids.contains(&intent.node) {
@@ -218,11 +262,13 @@ impl<Cx> Runtime<Cx> {
                 }
             }
             if live_set(&intent)
-                && batch
-                    .peek()
-                    .is_some_and(|next| live_set(&next.intent) && next.intent.node == intent.node && next.intent.instance == intent.instance)
+                && batch.peek().is_some_and(|next| {
+                    live_set(&next.intent) && next.intent.node == intent.node && next.intent.instance == intent.instance
+                })
             {
-                report.outcomes.insert(post.sequence, IntentOutcome::Handled(Vec::new()));
+                report
+                    .outcomes
+                    .insert(post.sequence, IntentOutcome::Handled(Vec::new()));
                 continue;
             }
             let epoch = intent.instance.clone();
@@ -241,7 +287,9 @@ impl<Cx> Runtime<Cx> {
                 }
                 effects.push((id.clone(), effect.clone()));
             }
-            report.outcomes.insert(post.sequence, IntentOutcome::Handled(outcome.effects));
+            report
+                .outcomes
+                .insert(post.sequence, IntentOutcome::Handled(outcome.effects));
         }
 
         effects
@@ -263,7 +311,10 @@ fn node_ids(root: &Node) -> BTreeSet<NodeId> {
 
 fn description_ids<'a>(id: &ModuleId, root: &'a Node) -> Result<HashSet<&'a NodeId>, Vec<ValidationError>> {
     if &root.id != id.as_node_id() {
-        return Err(vec![ValidationError::InvalidModuleRoot { module: id.clone(), node: root.id.clone() }]);
+        return Err(vec![ValidationError::InvalidModuleRoot {
+            module: id.clone(),
+            node: root.id.clone(),
+        }]);
     }
     validate_tree(root, Some(id))
 }
@@ -287,21 +338,35 @@ mod tests {
             Role::Inspector
         }
         fn instance(&self) -> InstanceEpoch {
-            InstanceEpoch { module: self.0.to_string(), instance: 1 }
+            InstanceEpoch {
+                module: self.0.to_string(),
+                instance: 1,
+            }
         }
         fn describe(&self, _: &()) -> Node {
-            Node { id: self.0.as_node_id().clone(), kind: NodeKind::FocusScope { children: Vec::new() }, hints: Default::default() }
+            Node {
+                id: self.0.as_node_id().clone(),
+                kind: NodeKind::FocusScope { children: Vec::new() },
+                hints: Default::default(),
+            }
         }
         fn handle(&mut self, _: &mut (), _: Intent) -> Outcome {
-            Outcome { effects: vec![Effect::WakeAfter { ms: 10 }], ..Default::default() }
+            Outcome {
+                effects: vec![Effect::WakeAfter { ms: 10 }],
+                ..Default::default()
+            }
         }
     }
 
     #[test]
     fn frame_reports_coalesced_and_dispatched_posts_by_sequence() {
         let module = Probe(ModuleId::new("probe").unwrap());
-        let preview =
-            Intent { node: module.id().as_node_id().clone(), instance: module.instance(), act: Act::Set(ValueData::Integer(1)), phase: Phase::Live };
+        let preview = Intent {
+            node: module.id().as_node_id().clone(),
+            instance: module.instance(),
+            act: Act::Set(ValueData::Integer(1)),
+            phase: Phase::Live,
+        };
         let mut rt = Runtime::new();
         rt.visible.insert(module.id().clone());
         rt.register(Box::new(module));
@@ -311,7 +376,10 @@ mod tests {
         assert_eq!(report.handled, 1);
         assert_eq!(
             report.outcomes,
-            BTreeMap::from([(first, IntentOutcome::Handled(vec![])), (second, IntentOutcome::Handled(vec![Effect::WakeAfter { ms: 10 }]))])
+            BTreeMap::from([
+                (first, IntentOutcome::Handled(vec![])),
+                (second, IntentOutcome::Handled(vec![Effect::WakeAfter { ms: 10 }]))
+            ])
         );
     }
 }

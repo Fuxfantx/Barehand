@@ -41,8 +41,8 @@
 use crate::BackingTooltipExt as _;
 use crate::icons::glyphs::paint_glyph;
 use egui::{
-    Color32, CursorIcon, Id, LayerId, Order, PointerButton, Pos2, Rect, ResizeDirection, Sense, Stroke, Ui, ViewportBuilder, ViewportCommand, pos2,
-    vec2,
+    Color32, CursorIcon, Id, LayerId, Order, PointerButton, Pos2, Rect, ResizeDirection, Sense, Stroke, Ui,
+    ViewportBuilder, ViewportCommand, pos2, vec2,
 };
 use solidcraft_theme::Tokens;
 
@@ -176,7 +176,9 @@ impl TitleBar {
         TitleBarLayout {
             drag: (self.traffic_lights || self.caption_buttons).then_some(bar),
             content: Rect::from_min_max(pos2(left, bar.top()), pos2(right, bar.bottom())),
-            captions: self.shows_caption_buttons().then(|| Rect::from_min_max(pos2(right, bar.top()), bar.right_bottom())),
+            captions: self
+                .shows_caption_buttons()
+                .then(|| Rect::from_min_max(pos2(right, bar.top()), bar.right_bottom())),
         }
     }
 
@@ -194,7 +196,11 @@ impl TitleBar {
             drag_area(ui, r);
         }
         contents(ui, layout.content);
-        if self.shows_caption_buttons() { caption_buttons(ui, bar) } else { None }
+        if self.shows_caption_buttons() {
+            caption_buttons(ui, bar)
+        } else {
+            None
+        }
     }
 }
 
@@ -239,7 +245,13 @@ pub fn drag_area(ui: &Ui, rect: Rect) {
 #[cfg(target_os = "macos")]
 fn mac_title_bar_double_click(resp: &egui::Response) -> bool {
     let ctx = &resp.ctx;
-    let (now, lost_focus, clicked) = ctx.input(|i| (i.time, i.raw.events.contains(&egui::Event::WindowFocused(false)), i.pointer.any_click()));
+    let (now, lost_focus, clicked) = ctx.input(|i| {
+        (
+            i.time,
+            i.raw.events.contains(&egui::Event::WindowFocused(false)),
+            i.pointer.any_click(),
+        )
+    });
     let key = bar_key(ctx).with("clicks-after-focus-loss");
     if lost_focus {
         ctx.data_mut(|d| d.insert_temp(key, (now, false)));
@@ -281,7 +293,12 @@ pub fn hand_press_to_os(ctx: &egui::Context, cmd: ViewportCommand) {
 /// it does arrive later, egui ignores it, as no button is down then and it is no click.
 pub fn release_press_taken_by_os(ctx: &egui::Context, raw: &mut egui::RawInput) {
     if let Some(pos) = ctx.data_mut(|d| d.remove_temp::<Pos2>(press_taken_by_os_id())) {
-        let release = egui::Event::PointerButton { pos, button: PointerButton::Primary, pressed: false, modifiers: ctx.input(|i| i.modifiers) };
+        let release = egui::Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: ctx.input(|i| i.modifiers),
+        };
         raw.events.insert(0, release);
     }
 }
@@ -315,7 +332,10 @@ pub fn collapse_pointer_motion(ctx: &egui::Context, raw: &mut egui::RawInput) {
             button_down = pressed;
         }
         if !button_down {
-            let run = events.iter_mut().rev().take_while(|e| matches!(e, egui::Event::PointerMoved(_) | egui::Event::MouseMoved(_)));
+            let run = events
+                .iter_mut()
+                .rev()
+                .take_while(|e| matches!(e, egui::Event::PointerMoved(_) | egui::Event::MouseMoved(_)));
             for queued in run {
                 match (queued, &event) {
                     (egui::Event::PointerMoved(last), egui::Event::PointerMoved(pos)) => {
@@ -368,7 +388,11 @@ pub fn release_stale_input_with_tracked_buttons(ctx: &egui::Context, raw: &mut e
 /// [`release_stale_input_with_tracked_buttons`] with touch contacts the platform identifies as
 /// pen input. Keep their mirrored press/start pairs intact for the pen source filter; a finger's
 /// new press must still recover a release that was lost.
-pub fn release_stale_input_with_tracked_buttons_and_pen_touches(ctx: &egui::Context, raw: &mut egui::RawInput, pen_touches: &[egui::TouchId]) {
+pub fn release_stale_input_with_tracked_buttons_and_pen_touches(
+    ctx: &egui::Context,
+    raw: &mut egui::RawInput,
+    pen_touches: &[egui::TouchId],
+) {
     recover_after_focus(ctx, raw, false);
     release_lost_presses(ctx, raw, pen_touches);
 }
@@ -380,7 +404,10 @@ pub fn release_stale_input_with_tracked_buttons_and_pen_touches(ctx: &egui::Cont
 /// regained focus also clears the modifiers; the OS reports the real ones after. With
 /// `release_buttons` false the platform keeps the buttons right itself, and only the modifiers go.
 fn recover_after_focus(ctx: &egui::Context, raw: &mut egui::RawInput, release_buttons: bool) {
-    let last_lost = raw.events.iter().rposition(|e| matches!(e, egui::Event::WindowFocused(false)));
+    let last_lost = raw
+        .events
+        .iter()
+        .rposition(|e| matches!(e, egui::Event::WindowFocused(false)));
     let regained = raw.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(true)));
     let stale = ctx.data(|d| d.get_temp::<StaleInput>(stale_input_id()));
     let (was_focused, current_modifiers) = ctx.input(|i| (i.focused, i.modifiers));
@@ -442,17 +469,28 @@ fn recover_after_focus(ctx: &egui::Context, raw: &mut egui::RawInput, release_bu
                 }
             }
             if regained && clear_modifiers {
-                raw.events.insert(0, egui::Event::ModifiersChanged(egui::Modifiers::NONE));
+                raw.events
+                    .insert(0, egui::Event::ModifiersChanged(egui::Modifiers::NONE));
             }
             return;
         }
     };
     ctx.data_mut(|d| d.remove_temp::<StaleInput>(stale_input_id()));
-    let (pos, modifiers) = ctx.input(|i| (i.pointer.latest_pos().or(i.pointer.interact_pos()).unwrap_or(Pos2::ZERO), i.modifiers));
+    let (pos, modifiers) = ctx.input(|i| {
+        (
+            i.pointer
+                .latest_pos()
+                .or(i.pointer.interact_pos())
+                .unwrap_or(Pos2::ZERO),
+            i.modifiers,
+        )
+    });
     let held: Vec<PointerButton> = BUTTONS
         .into_iter()
         .enumerate()
-        .filter(|&(idx, b)| release_buttons && stale_buttons[idx] && (last_lost.is_some() || ctx.input(|i| i.pointer.button_down(b))))
+        .filter(|&(idx, b)| {
+            release_buttons && stale_buttons[idx] && (last_lost.is_some() || ctx.input(|i| i.pointer.button_down(b)))
+        })
         .map(|(_, b)| b)
         .collect();
     let mut recovery = Vec::new();
@@ -461,7 +499,12 @@ fn recover_after_focus(ctx: &egui::Context, raw: &mut egui::RawInput, release_bu
         // the widget under it: egui drops click eligibility once the pointer is far from the press.
         let away = pos + egui::vec2(1000.0, 1000.0);
         recovery.push(egui::Event::PointerMoved(away));
-        recovery.extend(held.into_iter().map(|button| egui::Event::PointerButton { pos: away, button, pressed: false, modifiers }));
+        recovery.extend(held.into_iter().map(|button| egui::Event::PointerButton {
+            pos: away,
+            button,
+            pressed: false,
+            modifiers,
+        }));
         recovery.push(egui::Event::PointerGone);
     }
     if last_lost.is_some() || clear_modifiers {
@@ -484,13 +527,29 @@ const BUTTONS: [PointerButton; 3] = [PointerButton::Primary, PointerButton::Seco
 /// Either way the stale press is let go first, away from where it was pressed so it is no click.
 fn release_lost_presses(ctx: &egui::Context, raw: &mut egui::RawInput, pen_touches: &[egui::TouchId]) {
     let window = raw.screen_rect.unwrap_or_else(|| ctx.viewport_rect());
-    let mut held: Vec<PointerButton> = BUTTONS.into_iter().filter(|b| ctx.input(|i| i.pointer.button_down(*b))).collect();
+    let mut held: Vec<PointerButton> = BUTTONS
+        .into_iter()
+        .filter(|b| ctx.input(|i| i.pointer.button_down(*b)))
+        .collect();
     let mut left_holding = ctx.data(|d| d.get_temp::<bool>(left_holding_id())).unwrap_or(false);
-    let (last, modifiers) = ctx.input(|i| (i.pointer.latest_pos().or(i.pointer.interact_pos()).unwrap_or(Pos2::ZERO), i.modifiers));
+    let (last, modifiers) = ctx.input(|i| {
+        (
+            i.pointer
+                .latest_pos()
+                .or(i.pointer.interact_pos())
+                .unwrap_or(Pos2::ZERO),
+            i.modifiers,
+        )
+    });
     let release_all = |held: &mut Vec<PointerButton>, at: Pos2, out: &mut Vec<egui::Event>| {
         let away = at + egui::vec2(1000.0, 1000.0);
         out.push(egui::Event::PointerMoved(away));
-        out.extend(held.drain(..).map(|button| egui::Event::PointerButton { pos: away, button, pressed: false, modifiers }));
+        out.extend(held.drain(..).map(|button| egui::Event::PointerButton {
+            pos: away,
+            button,
+            pressed: false,
+            modifiers,
+        }));
     };
     let mut events = Vec::with_capacity(raw.events.len());
     let mut at = last;
@@ -505,7 +564,12 @@ fn release_lost_presses(ctx: &egui::Context, raw: &mut egui::RawInput, pen_touch
                 left_holding = false;
                 at = *p;
             }
-            egui::Event::PointerButton { pos, button, pressed: true, .. } => {
+            egui::Event::PointerButton {
+                pos,
+                button,
+                pressed: true,
+                ..
+            } => {
                 // The browser identifies a pen's mirrored touch before source filtering runs.
                 // A finger has the same event pair, so only known pen contacts are duplicates.
                 let mirrored_touch = *button == PointerButton::Primary
@@ -514,7 +578,12 @@ fn release_lost_presses(ctx: &egui::Context, raw: &mut egui::RawInput, pen_touch
                     held.retain(|b| b != button);
                     let away = *pos + egui::vec2(1000.0, 1000.0);
                     events.push(egui::Event::PointerMoved(away));
-                    events.push(egui::Event::PointerButton { pos: away, button: *button, pressed: false, modifiers });
+                    events.push(egui::Event::PointerButton {
+                        pos: away,
+                        button: *button,
+                        pressed: false,
+                        modifiers,
+                    });
                     events.push(egui::Event::PointerMoved(*pos));
                 }
                 if !held.contains(button) {
@@ -523,7 +592,9 @@ fn release_lost_presses(ctx: &egui::Context, raw: &mut egui::RawInput, pen_touch
                 left_holding = false;
                 at = *pos;
             }
-            egui::Event::PointerButton { button, pressed: false, .. } => held.retain(|b| b != button),
+            egui::Event::PointerButton {
+                button, pressed: false, ..
+            } => held.retain(|b| b != button),
             _ => {}
         }
         events.push(event);
@@ -540,7 +611,8 @@ fn release_lost_presses(ctx: &egui::Context, raw: &mut egui::RawInput, pen_touch
 /// build has no window cursor to refresh.
 pub fn reapply_cursor_on_return(ctx: &egui::Context, raw: &egui::RawInput) {
     let focus_back = raw.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(true)));
-    let pointer_back = ctx.input(|i| i.pointer.latest_pos().is_none()) && raw.events.iter().any(|e| matches!(e, egui::Event::PointerMoved(_)));
+    let pointer_back = ctx.input(|i| i.pointer.latest_pos().is_none())
+        && raw.events.iter().any(|e| matches!(e, egui::Event::PointerMoved(_)));
     if focus_back || pointer_back {
         ctx.send_viewport_cmd(ViewportCommand::CursorVisible(true));
     }
@@ -566,7 +638,10 @@ pub fn caption_buttons(ui: &mut Ui, bar: Rect) -> Option<WindowAction> {
     let systems = systems_window(ui.ctx());
     let mut clicked = None;
     for (i, c) in CAPTIONS.into_iter().enumerate() {
-        let r = Rect::from_min_size(pos2(bar.right() - WIDTH + i as f32 * BUTTON_WIDTH, bar.top()), vec2(BUTTON_WIDTH, bar.height()));
+        let r = Rect::from_min_size(
+            pos2(bar.right() - WIDTH + i as f32 * BUTTON_WIDTH, bar.top()),
+            vec2(BUTTON_WIDTH, bar.height()),
+        );
         let resp = ui.interact(r, caption_id(c), Sense::click());
         // The pointer over the system's maximize button reaches the UI as anywhere else; the
         // press is the system's, and the window procedure says while it is held.
@@ -622,14 +697,46 @@ pub fn zones(w: Rect, edge: f32) -> [(Rect, ResizeDirection, CursorIcon); 8] {
     use ResizeDirection::*;
     let (e, c) = (edge, corner_size(edge));
     [
-        (Rect::from_min_max(w.left_top(), pos2(w.right(), w.top() + e)), North, CursorIcon::ResizeVertical),
-        (Rect::from_min_max(pos2(w.left(), w.bottom() - e), w.right_bottom()), South, CursorIcon::ResizeVertical),
-        (Rect::from_min_max(w.left_top(), pos2(w.left() + e, w.bottom())), West, CursorIcon::ResizeHorizontal),
-        (Rect::from_min_max(pos2(w.right() - e, w.top()), w.right_bottom()), East, CursorIcon::ResizeHorizontal),
-        (Rect::from_min_size(w.left_top(), vec2(c, c)), NorthWest, CursorIcon::ResizeNwSe),
-        (Rect::from_min_size(w.right_top() - vec2(c, 0.0), vec2(c, c)), NorthEast, CursorIcon::ResizeNeSw),
-        (Rect::from_min_size(w.left_bottom() - vec2(0.0, c), vec2(c, c)), SouthWest, CursorIcon::ResizeNeSw),
-        (Rect::from_min_size(w.right_bottom() - vec2(c, c), vec2(c, c)), SouthEast, CursorIcon::ResizeNwSe),
+        (
+            Rect::from_min_max(w.left_top(), pos2(w.right(), w.top() + e)),
+            North,
+            CursorIcon::ResizeVertical,
+        ),
+        (
+            Rect::from_min_max(pos2(w.left(), w.bottom() - e), w.right_bottom()),
+            South,
+            CursorIcon::ResizeVertical,
+        ),
+        (
+            Rect::from_min_max(w.left_top(), pos2(w.left() + e, w.bottom())),
+            West,
+            CursorIcon::ResizeHorizontal,
+        ),
+        (
+            Rect::from_min_max(pos2(w.right() - e, w.top()), w.right_bottom()),
+            East,
+            CursorIcon::ResizeHorizontal,
+        ),
+        (
+            Rect::from_min_size(w.left_top(), vec2(c, c)),
+            NorthWest,
+            CursorIcon::ResizeNwSe,
+        ),
+        (
+            Rect::from_min_size(w.right_top() - vec2(c, 0.0), vec2(c, c)),
+            NorthEast,
+            CursorIcon::ResizeNeSw,
+        ),
+        (
+            Rect::from_min_size(w.left_bottom() - vec2(0.0, c), vec2(c, c)),
+            SouthWest,
+            CursorIcon::ResizeNeSw,
+        ),
+        (
+            Rect::from_min_size(w.right_bottom() - vec2(c, c), vec2(c, c)),
+            SouthEast,
+            CursorIcon::ResizeNwSe,
+        ),
     ]
 }
 
@@ -640,7 +747,11 @@ pub fn resize_hit(w: Rect, p: Pos2, edge: f32) -> Option<ResizeDirection> {
     if !(w.is_positive() && edge > 0.0 && p.x >= w.left() && p.x < w.right() && p.y >= w.top() && p.y < w.bottom()) {
         return None;
     }
-    zones(w, edge).into_iter().rev().find(|(r, ..)| p.x >= r.left() && p.x < r.right() && p.y >= r.top() && p.y < r.bottom()).map(|(_, d, _)| d)
+    zones(w, edge)
+        .into_iter()
+        .rev()
+        .find(|(r, ..)| p.x >= r.left() && p.x < r.right() && p.y >= r.top() && p.y < r.bottom())
+        .map(|(_, d, _)| d)
 }
 
 /// The window's new physical size when it moves from `old_dpi` to `new_dpi` (Windows'
@@ -669,7 +780,9 @@ pub fn resize_zones(ui: &mut Ui) {
     let layer = LayerId::new(Order::Foreground, Id::unique("titlebar-resize"));
     let zui = ui.new_child(egui::UiBuilder::new().layer_id(layer).max_rect(w));
     for (i, (r, dir, cursor)) in zones(w, edge).into_iter().enumerate() {
-        let resp = zui.interact(r, Id::unique(("titlebar-resize", i)), Sense::DRAG).on_hover_cursor(cursor);
+        let resp = zui
+            .interact(r, Id::unique(("titlebar-resize", i)), Sense::DRAG)
+            .on_hover_cursor(cursor);
         if resp.drag_started_by(PointerButton::Primary) {
             hand_press_to_os(&ctx, ViewportCommand::BeginResize(dir));
         }
@@ -704,7 +817,9 @@ fn bar_key(ctx: &egui::Context) -> Id {
 /// The bar this window laid out this pass ([`drag_area`]), if it laid one out.
 fn bar_this_pass(ctx: &egui::Context) -> Option<Rect> {
     let (key, pass) = (bar_key(ctx), ctx.cumulative_pass_nr());
-    ctx.data(|d| d.get_temp::<(Rect, u64)>(key)).filter(|(_, at)| *at == pass).map(|(r, _)| r)
+    ctx.data(|d| d.get_temp::<(Rect, u64)>(key))
+        .filter(|(_, at)| *at == pass)
+        .map(|(r, _)| r)
 }
 
 /// Make every window of `ctx` that draws the bar hand it to the platform's side ([`caption`]).
@@ -730,7 +845,9 @@ impl egui::Plugin for SystemCaption {
     // Raw input, before the pass: what the system kept for itself goes in as the input the UI
     // would otherwise have had.
     fn input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
-        let Some(window) = input.viewports.get(&input.viewport_id).and_then(|v| v.native_window) else { return };
+        let Some(window) = input.viewports.get(&input.viewport_id).and_then(|v| v.native_window) else {
+            return;
+        };
         if let Some(reported) = caption::take_reported(window) {
             give_reported(ctx, input, &reported);
         }
@@ -744,7 +861,12 @@ impl egui::Plugin for SystemCaption {
 
 /// The events of a click with `button` at `pos`: the pointer there, the button down, the button up.
 fn click(pos: Pos2, button: PointerButton, modifiers: egui::Modifiers) -> [egui::Event; 3] {
-    let button_event = |pressed| egui::Event::PointerButton { pos, button, pressed, modifiers };
+    let button_event = |pressed| egui::Event::PointerButton {
+        pos,
+        button,
+        pressed,
+        modifiers,
+    };
     [egui::Event::PointerMoved(pos), button_event(true), button_event(false)]
 }
 
@@ -776,7 +898,10 @@ fn give_reported(ctx: &egui::Context, input: &mut egui::RawInput, reported: &cap
         // told it is on the caption: it still is.
         caption::PointerChange::Same => {
             if let Some(p) = reported.pointer_at
-                && input.events.iter().any(|event| matches!(event, egui::Event::PointerGone))
+                && input
+                    .events
+                    .iter()
+                    .any(|event| matches!(event, egui::Event::PointerGone))
             {
                 input.events.push(egui::Event::PointerMoved(at(p)));
             }
@@ -813,7 +938,9 @@ fn caption_layout(ctx: &egui::Context, bar: Rect) -> Option<caption::CaptionLayo
     let mut interactive = Vec::new();
     let mut maximize = None;
     let laid_out = ctx.viewport(|v| {
-        let Some((drag_layer, drag_index)) = v.this_pass.widgets.order(drag_id) else { return false };
+        let Some((drag_layer, drag_index)) = v.this_pass.widgets.order(drag_id) else {
+            return false;
+        };
         let drag_depth = depth(drag_layer);
         for (layer, widgets) in v.this_pass.widgets.layers() {
             let first = if *layer == drag_layer {
@@ -852,7 +979,11 @@ fn caption_layout(ctx: &egui::Context, bar: Rect) -> Option<caption::CaptionLayo
             (r.max.y * ppp).ceil() as i32,
         )
     };
-    Some(caption::CaptionLayout { bar: px(bar), interactive: interactive.into_iter().map(px).collect(), maximize: maximize.map(px) })
+    Some(caption::CaptionLayout {
+        bar: px(bar),
+        interactive: interactive.into_iter().map(px).collect(),
+        maximize: maximize.map(px),
+    })
 }
 
 #[cfg(test)]
@@ -867,15 +998,36 @@ mod tests {
     #[test]
     fn queued_pointer_motion_collapses_between_other_events() {
         let ctx = crate::test_support::context();
-        let button = |pressed| Event::PointerButton { pos: pos2(3.0, 3.0), button: PointerButton::Primary, pressed, modifiers: Default::default() };
+        let button = |pressed| Event::PointerButton {
+            pos: pos2(3.0, 3.0),
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
         let collapse = |events: Vec<Event>| {
-            let mut raw = RawInput { events, ..Default::default() };
+            let mut raw = RawInput {
+                events,
+                ..Default::default()
+            };
             collapse_pointer_motion(&ctx, &mut raw);
             raw.events
         };
         // Window and raw motion come interleaved, one of each per report.
-        let reports = (0..1000).flat_map(|i| [Event::PointerMoved(pos2(i as f32, 1.0)), Event::MouseMoved(vec2(1.0, 0.5))]).collect();
-        assert_eq!(collapse(reports), [Event::PointerMoved(pos2(999.0, 1.0)), Event::MouseMoved(vec2(1000.0, 500.0))]);
+        let reports = (0..1000)
+            .flat_map(|i| {
+                [
+                    Event::PointerMoved(pos2(i as f32, 1.0)),
+                    Event::MouseMoved(vec2(1.0, 0.5)),
+                ]
+            })
+            .collect();
+        assert_eq!(
+            collapse(reports),
+            [
+                Event::PointerMoved(pos2(999.0, 1.0)),
+                Event::MouseMoved(vec2(1000.0, 500.0))
+            ]
+        );
         let events = vec![
             Event::PointerMoved(pos2(1.0, 1.0)),
             button(true),
@@ -919,7 +1071,10 @@ mod tests {
         let pop_out = ViewportId::from_hash_of("pop-out view with a caption");
         // One frame of both windows: whether each saw a press.
         let frame = || {
-            let mut input = RawInput { screen_rect: Some(screen), ..Default::default() };
+            let mut input = RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
             if let Some(v) = input.viewports.get_mut(&ViewportId::ROOT) {
                 v.native_window = Some(main_window);
             }
@@ -927,8 +1082,16 @@ mod tests {
             ctx.run_ui(input, |ui| {
                 drag_area(ui, bar);
                 main = ui.input(|i| i.pointer.any_pressed());
-                let mut child = RawInput { viewport_id: pop_out, screen_rect: Some(screen), ..Default::default() };
-                let info = egui::ViewportInfo { parent: Some(ViewportId::ROOT), native_window: Some(pop_out_window), ..Default::default() };
+                let mut child = RawInput {
+                    viewport_id: pop_out,
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                };
+                let info = egui::ViewportInfo {
+                    parent: Some(ViewportId::ROOT),
+                    native_window: Some(pop_out_window),
+                    ..Default::default()
+                };
                 child.viewports.insert(pop_out, info);
                 ui.ctx()
                     .run_ui(child, |ui| {
@@ -971,7 +1134,17 @@ mod tests {
             let ctx = crate::test_support::context();
             // As the app does at its start.
             install(&ctx);
-            Self { ctx, bar, width, time: 0.0, maximized: false, window: None, content: None, action: None, pressed: false }
+            Self {
+                ctx,
+                bar,
+                width,
+                time: 0.0,
+                maximized: false,
+                window: None,
+                content: None,
+                action: None,
+                pressed: false,
+            }
         }
 
         fn rect(&self) -> Rect {
@@ -998,13 +1171,21 @@ mod tests {
             });
             out.textures_delta.clear();
             (self.content, self.action, self.pressed) = (content, action, pressed);
-            out.viewport_output.remove(&ViewportId::ROOT).map(|v| v.commands).unwrap_or_default()
+            out.viewport_output
+                .remove(&ViewportId::ROOT)
+                .map(|v| v.commands)
+                .unwrap_or_default()
         }
 
         /// Move to `path[0]`, press, move along `path`, release: the commands sent and the
         /// actions returned.
         fn gesture(&mut self, path: &[Pos2]) -> (Vec<ViewportCommand>, Vec<WindowAction>) {
-            let button = |p: Pos2, pressed| Event::PointerButton { pos: p, button: PointerButton::Primary, pressed, modifiers: Default::default() };
+            let button = |p: Pos2, pressed| Event::PointerButton {
+                pos: p,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            };
             let mut events = vec![vec![Event::PointerMoved(path[0])], vec![button(path[0], true)]];
             events.extend(path[1..].iter().map(|p| vec![Event::PointerMoved(*p)]));
             events.push(vec![button(*path.last().unwrap_or(&path[0]), false)]);
@@ -1021,7 +1202,11 @@ mod tests {
     fn caption_tooltips_come_from_the_catalog_and_follow_the_window_state() {
         crate::test_support::install_catalog();
         let tips = |max| CAPTIONS.map(|c| caption_tip(c, max));
-        assert_eq!(tips(false), ["Minimize", "Maximize", "Close"], "SolidCraft's English tooltips are unchanged");
+        assert_eq!(
+            tips(false),
+            ["Minimize", "Maximize", "Close"],
+            "SolidCraft's English tooltips are unchanged"
+        );
         assert_eq!(tips(true), ["Minimize", "Restore", "Close"]);
     }
 
@@ -1029,33 +1214,79 @@ mod tests {
     fn title_bar_from_plain_inputs_insets_for_the_traffic_lights_and_drags_from_empty_space() {
         let bar = Rect::from_min_size(Pos2::ZERO, vec2(1200.0, BAR));
         // macOS: the OS draws the traffic lights over the bar's left end; no caption buttons.
-        let mac = TitleBar { traffic_lights: true, caption_buttons: false, hide_caption_buttons: false };
+        let mac = TitleBar {
+            traffic_lights: true,
+            caption_buttons: false,
+            hide_caption_buttons: false,
+        };
         let layout = mac.layout(bar);
         assert_eq!(layout.drag, Some(bar));
-        assert_eq!(layout.content, Rect::from_min_max(pos2(TRAFFIC_LIGHTS, 0.0), pos2(1200.0, BAR)));
+        assert_eq!(
+            layout.content,
+            Rect::from_min_max(pos2(TRAFFIC_LIGHTS, 0.0), pos2(1200.0, BAR))
+        );
         assert_eq!(layout.captions, None);
         // Windows and Linux without OS decorations: caption buttons at the right end.
-        let own = TitleBar { traffic_lights: false, caption_buttons: true, hide_caption_buttons: false };
+        let own = TitleBar {
+            traffic_lights: false,
+            caption_buttons: true,
+            hide_caption_buttons: false,
+        };
         let layout = own.layout(bar);
         assert_eq!(layout.drag, Some(bar));
-        assert_eq!(layout.content, Rect::from_min_max(pos2(0.0, 0.0), pos2(1200.0 - WIDTH, BAR)));
-        assert_eq!(layout.captions, Some(Rect::from_min_max(pos2(1200.0 - WIDTH, 0.0), pos2(1200.0, BAR))));
+        assert_eq!(
+            layout.content,
+            Rect::from_min_max(pos2(0.0, 0.0), pos2(1200.0 - WIDTH, BAR))
+        );
+        assert_eq!(
+            layout.captions,
+            Some(Rect::from_min_max(pos2(1200.0 - WIDTH, 0.0), pos2(1200.0, BAR)))
+        );
         // The OS's own title bar: the bar is plain content and moves nothing.
-        let os = TitleBar { traffic_lights: false, caption_buttons: false, hide_caption_buttons: false };
-        assert_eq!(os.layout(bar), TitleBarLayout { drag: None, content: bar, captions: None });
+        let os = TitleBar {
+            traffic_lights: false,
+            caption_buttons: false,
+            hide_caption_buttons: false,
+        };
+        assert_eq!(
+            os.layout(bar),
+            TitleBarLayout {
+                drag: None,
+                content: bar,
+                captions: None
+            }
+        );
 
         let mut w = Bar::new(mac, 1200.0);
         w.frame(vec![]);
-        assert_eq!(w.content, Some(mac.layout(bar).content), "the contents get the inset rect");
+        assert_eq!(
+            w.content,
+            Some(mac.layout(bar).content),
+            "the contents get the inset rect"
+        );
         let empty = pos2(600.0, 17.0);
         let (cmds, _) = w.gesture(&[empty, empty + vec2(12.0, 4.0), empty + vec2(30.0, 8.0)]);
-        assert_eq!(cmds.iter().filter(|c| matches!(c, ViewportCommand::StartDrag)).count(), 1, "{cmds:?}");
+        assert_eq!(
+            cmds.iter().filter(|c| matches!(c, ViewportCommand::StartDrag)).count(),
+            1,
+            "{cmds:?}"
+        );
         w.time += 1.0;
         let (mut cmds, _) = w.gesture(&[empty]);
         cmds.extend(w.gesture(&[empty]).0);
-        assert!(cmds.contains(&ViewportCommand::Maximized(true)), "double-click maximizes: {cmds:?}");
+        assert!(
+            cmds.contains(&ViewportCommand::Maximized(true)),
+            "double-click maximizes: {cmds:?}"
+        );
 
-        let mut w = Bar::new(TitleBar { traffic_lights: false, caption_buttons: false, hide_caption_buttons: false }, 1200.0);
+        let mut w = Bar::new(
+            TitleBar {
+                traffic_lights: false,
+                caption_buttons: false,
+                hide_caption_buttons: false,
+            },
+            1200.0,
+        );
         w.frame(vec![]);
         let (cmds, _) = w.gesture(&[empty, empty + vec2(30.0, 8.0)]);
         assert!(cmds.is_empty(), "no drag area under the OS's own title bar: {cmds:?}");
@@ -1063,19 +1294,37 @@ mod tests {
 
     #[test]
     fn caption_buttons_return_actions_and_leave_close_to_the_app() {
-        let mut w = Bar::new(TitleBar { traffic_lights: false, caption_buttons: true, hide_caption_buttons: false }, 1200.0);
+        let mut w = Bar::new(
+            TitleBar {
+                traffic_lights: false,
+                caption_buttons: true,
+                hide_caption_buttons: false,
+            },
+            1200.0,
+        );
         w.frame(vec![]);
-        let at = |c: Caption| w.ctx.read_response(caption_id(c)).map(|r| r.rect.center()).unwrap_or(Pos2::ZERO);
+        let at = |c: Caption| {
+            w.ctx
+                .read_response(caption_id(c))
+                .map(|r| r.rect.center())
+                .unwrap_or(Pos2::ZERO)
+        };
         let (min, max, close) = (at(Caption::Minimize), at(Caption::Maximize), at(Caption::Close));
         assert_eq!(close, pos2(1200.0 - BUTTON_WIDTH / 2.0, BAR / 2.0));
         assert_eq!(w.gesture(&[min]).1, vec![WindowAction::Minimize]);
         assert_eq!(w.gesture(&[max]).1, vec![WindowAction::Toggle]);
         let (cmds, actions) = w.gesture(&[close]);
         assert_eq!(actions, vec![WindowAction::Close]);
-        assert!(!cmds.contains(&ViewportCommand::Close), "the app decides whether the window closes: {cmds:?}");
+        assert!(
+            !cmds.contains(&ViewportCommand::Close),
+            "the app decides whether the window closes: {cmds:?}"
+        );
         // A drag from a caption button doesn't move the window.
         let (cmds, _) = w.gesture(&[min, min + vec2(-30.0, 8.0)]);
-        assert!(!cmds.iter().any(|c| matches!(c, ViewportCommand::StartDrag)), "{cmds:?}");
+        assert!(
+            !cmds.iter().any(|c| matches!(c, ViewportCommand::StartDrag)),
+            "{cmds:?}"
+        );
     }
 
     /// #21283: in the web app the focus moving from the canvas to eframe's hidden text input (and
@@ -1088,7 +1337,12 @@ mod tests {
         let run = |hook: Hook, batches: &[(Vec<Event>, bool)]| {
             let ctx = crate::test_support::context();
             let at = pos2(200.0, 300.0);
-            let press = Event::PointerButton { pos: at, button: PointerButton::Middle, pressed: true, modifiers: Default::default() };
+            let press = Event::PointerButton {
+                pos: at,
+                button: PointerButton::Middle,
+                pressed: true,
+                modifiers: Default::default(),
+            };
             let mut time = 0.0;
             let mut frame = |events: Vec<Event>, focused: bool| {
                 time += 0.05;
@@ -1112,18 +1366,28 @@ mod tests {
             ctx.input(|i| (i.pointer.button_down(PointerButton::Middle), i.modifiers))
         };
         let one_batch = vec![(vec![Event::WindowFocused(false), Event::WindowFocused(true)], true)];
-        let two_frames = vec![(vec![Event::WindowFocused(false)], false), (vec![Event::WindowFocused(true)], true)];
+        let two_frames = vec![
+            (vec![Event::WindowFocused(false)], false),
+            (vec![Event::WindowFocused(true)], true),
+        ];
         for batches in [&one_batch, &two_frames] {
             assert_eq!(
                 run(release_stale_input_with_tracked_buttons, batches),
                 (true, egui::Modifiers::NONE),
                 "the platform's buttons are kept: {batches:?}"
             );
-            assert!(!run(release_stale_input, batches).0, "the native hook lets go of a button it may not hear released: {batches:?}");
+            assert!(
+                !run(release_stale_input, batches).0,
+                "the native hook lets go of a button it may not hear released: {batches:?}"
+            );
         }
     }
 
-    const OWN: TitleBar = TitleBar { traffic_lights: false, caption_buttons: true, hide_caption_buttons: false };
+    const OWN: TitleBar = TitleBar {
+        traffic_lights: false,
+        caption_buttons: true,
+        hide_caption_buttons: false,
+    };
 
     #[test]
     fn a_window_that_draws_the_bar_publishes_it_for_the_systems_hit_test() {
@@ -1140,17 +1404,32 @@ mod tests {
         // With one, each pass publishes the bar it laid out.
         w.window = Some(window);
         w.frame(vec![]);
-        let at = |c: Caption| w.ctx.read_response(caption_id(c)).map(|r| r.rect.center()).unwrap_or(Pos2::ZERO);
+        let at = |c: Caption| {
+            w.ctx
+                .read_response(caption_id(c))
+                .map(|r| r.rect.center())
+                .unwrap_or(Pos2::ZERO)
+        };
         assert_eq!(hit(bare), CaptionHit::Drag, "the bare bar is the caption");
         assert_eq!(hit(at(Caption::Maximize)), CaptionHit::MaximizeButton);
         assert_eq!(hit(at(Caption::Minimize)), CaptionHit::Client);
         assert_eq!(hit(at(Caption::Close)), CaptionHit::Client);
         assert_eq!(hit(pos2(600.0, 300.0)), CaptionHit::Outside);
         let (bar, maximize) = caption::title_bar(window).expect("the bar is published");
-        assert_eq!((bar.min_x, bar.min_y, bar.max_x, bar.max_y), (0, 0, (1200.0 * ppp).ceil() as i32, (BAR * ppp).ceil() as i32));
-        assert!(maximize.is_some_and(|m| m.min_x > bar.min_x && m.max_x < bar.max_x), "{maximize:?} in {bar:?}");
+        assert_eq!(
+            (bar.min_x, bar.min_y, bar.max_x, bar.max_y),
+            (0, 0, (1200.0 * ppp).ceil() as i32, (BAR * ppp).ceil() as i32)
+        );
+        assert!(
+            maximize.is_some_and(|m| m.min_x > bar.min_x && m.max_x < bar.max_x),
+            "{maximize:?} in {bar:?}"
+        );
         // A pass that draws no bar (the system's own title bar, full screen): no caption.
-        w.bar = TitleBar { traffic_lights: false, caption_buttons: false, hide_caption_buttons: false };
+        w.bar = TitleBar {
+            traffic_lights: false,
+            caption_buttons: false,
+            hide_caption_buttons: false,
+        };
         w.frame(vec![]);
         assert_eq!((hit(bare), caption::title_bar(window)), (CaptionHit::Outside, None));
         // And the bar again as soon as it is drawn again.
@@ -1172,7 +1451,10 @@ mod tests {
         let pop_out_bar = Rect::from_min_size(Pos2::ZERO, vec2(480.0, BAR));
         let pop_out = ViewportId::from_hash_of("pop-out view");
         let main_input = || {
-            let mut input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 700.0))), ..Default::default() };
+            let mut input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 700.0))),
+                ..Default::default()
+            };
             if let Some(v) = input.viewports.get_mut(&ViewportId::ROOT) {
                 v.native_window = Some(main_window);
             }
@@ -1181,9 +1463,16 @@ mod tests {
         let (mut main, mut other) = (None, None);
         ctx.run_ui(main_input(), |ui| {
             drag_area(ui, bar);
-            let mut child =
-                RawInput { viewport_id: pop_out, screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(480.0, 320.0))), ..Default::default() };
-            let info = egui::ViewportInfo { parent: Some(ViewportId::ROOT), native_window: Some(pop_out_window), ..Default::default() };
+            let mut child = RawInput {
+                viewport_id: pop_out,
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(480.0, 320.0))),
+                ..Default::default()
+            };
+            let info = egui::ViewportInfo {
+                parent: Some(ViewportId::ROOT),
+                native_window: Some(pop_out_window),
+                ..Default::default()
+            };
             child.viewports.insert(pop_out, info);
             ui.ctx()
                 .run_ui(child, |ui| {
@@ -1195,16 +1484,25 @@ mod tests {
         })
         .drop_without_applying_deltas();
         assert_eq!(other, Some(pop_out_bar), "the pop-out's own bar");
-        assert_eq!(main, Some(bar), "the main window's bar, not the pop-out's laid out after it");
+        assert_eq!(
+            main,
+            Some(bar),
+            "the main window's bar, not the pop-out's laid out after it"
+        );
         let ppp = ctx.pixels_per_point();
         let px = |v: f32| (v * ppp) as i32;
         assert_eq!(caption::hit(main_window, px(900.0), px(BAR / 2.0)), CaptionHit::Drag);
-        assert_eq!(caption::hit(pop_out_window, px(900.0), px(BAR / 2.0)), CaptionHit::Outside, "the pop-out's bar is 480 wide");
+        assert_eq!(
+            caption::hit(pop_out_window, px(900.0), px(BAR / 2.0)),
+            CaptionHit::Outside,
+            "the pop-out's bar is 480 wide"
+        );
         assert_eq!(caption::hit(pop_out_window, px(240.0), px(BAR / 2.0)), CaptionHit::Drag);
         // A window that lays out no bar this pass has none: last pass's bar is not this pass's.
         // The pop-out, not drawn in this frame, keeps the bar of its own last pass.
         let mut stale = Some(bar);
-        ctx.run_ui(main_input(), |ui| stale = bar_this_pass(ui.ctx())).drop_without_applying_deltas();
+        ctx.run_ui(main_input(), |ui| stale = bar_this_pass(ui.ctx()))
+            .drop_without_applying_deltas();
         assert_eq!(stale, None);
         assert_eq!(caption::hit(main_window, px(900.0), px(BAR / 2.0)), CaptionHit::Outside);
         assert_eq!(caption::hit(pop_out_window, px(240.0), px(BAR / 2.0)), CaptionHit::Drag);
@@ -1263,7 +1561,10 @@ mod tests {
         caption::hooked(window);
         let at = pos2(400.0, BAR / 2.0);
         let ppp = w.ctx.pixels_per_point();
-        let right_click = |w: &Bar| w.ctx.input(|i| (i.pointer.secondary_clicked(), i.pointer.interact_pos()));
+        let right_click = |w: &Bar| {
+            w.ctx
+                .input(|i| (i.pointer.secondary_clicked(), i.pointer.interact_pos()))
+        };
         assert!(!right_click(&w).0);
         caption::secondary_click(window, (at.x * ppp) as i32, (at.y * ppp) as i32);
         w.frame(vec![]);
@@ -1284,7 +1585,11 @@ mod tests {
         let commands = w.frame(vec![]);
         assert!(!w.pressed && commands.is_empty(), "for one frame: {commands:?}");
         // A press on the system's maximize button is a press too, and no click on the UI's.
-        let maximize = w.ctx.read_response(caption_id(Caption::Maximize)).map(|r| r.rect.center()).unwrap_or(Pos2::ZERO);
+        let maximize = w
+            .ctx
+            .read_response(caption_id(Caption::Maximize))
+            .map(|r| r.rect.center())
+            .unwrap_or(Pos2::ZERO);
         caption::pressed(window, (maximize.x * ppp) as i32, (maximize.y * ppp) as i32);
         let commands = w.frame(vec![]);
         assert!(w.pressed);
@@ -1308,11 +1613,21 @@ mod tests {
         w.frame(vec![]);
         w.ctx.memory_mut(|m| m.request_focus(caption_id(Caption::Maximize)));
         w.frame(vec![]);
-        let enter = |pressed| Event::Key { key: egui::Key::Enter, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+        let enter = |pressed| Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
         w.frame(vec![enter(true)]);
         let on_press = w.action;
         w.frame(vec![enter(false)]);
-        assert!(on_press == Some(WindowAction::Toggle) || w.action == Some(WindowAction::Toggle), "{on_press:?}, then {:?}", w.action);
+        assert!(
+            on_press == Some(WindowAction::Toggle) || w.action == Some(WindowAction::Toggle),
+            "{on_press:?}, then {:?}",
+            w.action
+        );
         caption::closed(window);
     }
 
@@ -1326,7 +1641,10 @@ mod tests {
         install(&ctx);
         let bar = Rect::from_min_size(Pos2::ZERO, vec2(1200.0, BAR));
         let frame = |menu: bool| {
-            let mut input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 700.0))), ..Default::default() };
+            let mut input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 700.0))),
+                ..Default::default()
+            };
             if let Some(v) = input.viewports.get_mut(&ViewportId::ROOT) {
                 v.native_window = Some(window);
             }
@@ -1334,11 +1652,23 @@ mod tests {
                 // The view fills the window and takes clicks and drags.
                 ui.interact(ui.max_rect(), Id::unique("view"), Sense::click_and_drag());
                 let layer = |order, name: &'static str| LayerId::new(order, Id::unique(name));
-                let top = ui.new_child(egui::UiBuilder::new().layer_id(layer(Order::Middle, "bar over the view")).max_rect(bar));
+                let top = ui.new_child(
+                    egui::UiBuilder::new()
+                        .layer_id(layer(Order::Middle, "bar over the view"))
+                        .max_rect(bar),
+                );
                 drag_area(&top, bar);
                 if menu {
-                    let front = ui.new_child(egui::UiBuilder::new().layer_id(layer(Order::Foreground, "menu over the bar")).max_rect(ui.max_rect()));
-                    front.interact(Rect::from_min_size(pos2(300.0, 0.0), vec2(200.0, 300.0)), Id::unique("menu row"), Sense::click());
+                    let front = ui.new_child(
+                        egui::UiBuilder::new()
+                            .layer_id(layer(Order::Foreground, "menu over the bar"))
+                            .max_rect(ui.max_rect()),
+                    );
+                    front.interact(
+                        Rect::from_min_size(pos2(300.0, 0.0), vec2(200.0, 300.0)),
+                        Id::unique("menu row"),
+                        Sense::click(),
+                    );
                 }
             })
             .drop_without_applying_deltas();
@@ -1346,9 +1676,17 @@ mod tests {
         let ppp = ctx.pixels_per_point();
         let hit = |x: f32| caption::hit(window, (x * ppp) as i32, (BAR / 2.0 * ppp) as i32);
         frame(false);
-        assert_eq!(hit(400.0), CaptionHit::Drag, "the view under the bar takes nothing of it");
+        assert_eq!(
+            hit(400.0),
+            CaptionHit::Drag,
+            "the view under the bar takes nothing of it"
+        );
         frame(true);
-        assert_eq!((hit(400.0), hit(900.0)), (CaptionHit::Client, CaptionHit::Drag), "a menu in front of the bar takes its part");
+        assert_eq!(
+            (hit(400.0), hit(900.0)),
+            (CaptionHit::Client, CaptionHit::Drag),
+            "a menu in front of the bar takes its part"
+        );
         caption::closed(window);
     }
 
@@ -1359,7 +1697,10 @@ mod tests {
         let zones_laid_out = || {
             // Two passes: a response is read from the pass before as well.
             for _ in 0..2 {
-                let mut input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 700.0))), ..Default::default() };
+                let mut input = RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 700.0))),
+                    ..Default::default()
+                };
                 if let Some(v) = input.viewports.get_mut(&ViewportId::ROOT) {
                     v.native_window = Some(window);
                 }
@@ -1379,7 +1720,10 @@ mod tests {
         for a in WindowAction::ALL {
             assert_eq!(WindowAction::parse(a.name()), Ok(a));
         }
-        assert_eq!(WindowAction::parse("shrink"), Err("unknown window action `shrink` (minimize, maximize, restore, toggle, close)".to_string()));
+        assert_eq!(
+            WindowAction::parse("shrink"),
+            Err("unknown window action `shrink` (minimize, maximize, restore, toggle, close)".to_string())
+        );
     }
 
     #[test]
@@ -1389,15 +1733,28 @@ mod tests {
             assert_eq!(v.title.as_deref(), Some("Test"));
             assert_eq!(v.app_id.as_deref(), Some("org.example.Test"));
             assert_eq!(v.decorations, Some(!custom));
-            assert_eq!((v.fullsize_content_view, v.titlebar_shown, v.title_shown), (Some(true), Some(false), Some(false)));
-            assert_eq!((v.inner_size, v.min_inner_size), (Some(vec2(1600.0, 1000.0)), Some(vec2(960.0, 600.0))));
+            assert_eq!(
+                (v.fullsize_content_view, v.titlebar_shown, v.title_shown),
+                (Some(true), Some(false), Some(false))
+            );
+            assert_eq!(
+                (v.inner_size, v.min_inner_size),
+                (Some(vec2(1600.0, 1000.0)), Some(vec2(960.0, 600.0)))
+            );
             assert_eq!(v.drag_and_drop, Some(true));
         }
     }
 
     #[test]
     fn resize_border_is_windows_default_for_the_scale() {
-        for (dpi, px) in [(96.0, 8.0), (120.0, 10.0), (144.0, 12.0), (168.0, 14.0), (192.0, 16.0), (288.0, 24.0)] {
+        for (dpi, px) in [
+            (96.0, 8.0),
+            (120.0, 10.0),
+            (144.0, 12.0),
+            (168.0, 14.0),
+            (192.0, 16.0),
+            (288.0, 24.0),
+        ] {
             assert_eq!(resize_border_px(dpi / 96.0), px, "at {dpi} DPI");
         }
         // Never 0 px, whatever the scale says.
@@ -1453,7 +1810,12 @@ mod tests {
         // Every DPI has a zone on every edge.
         for dpi in [96.0, 120.0, 144.0, 192.0] {
             let e = resize_border_px(dpi / 96.0);
-            for (p, d) in [((l, 400.0), West), ((r, 400.0), East), ((600.0, t), North), ((600.0, b), South)] {
+            for (p, d) in [
+                ((l, 400.0), West),
+                ((r, 400.0), East),
+                ((600.0, t), North),
+                ((600.0, b), South),
+            ] {
                 assert_eq!(resize_hit(w, pos2(p.0, p.1), e), Some(d), "{d:?} at {dpi} DPI");
             }
         }
@@ -1477,7 +1839,10 @@ mod tests {
 
     impl Hooked {
         fn new() -> Self {
-            Self { ctx: crate::test_support::context(), time: 0.0 }
+            Self {
+                ctx: crate::test_support::context(),
+                time: 0.0,
+            }
         }
 
         fn frame(&mut self, events: Vec<Event>, focused: bool, add: impl FnMut(&mut egui::Ui)) -> Vec<Event> {
@@ -1500,7 +1865,12 @@ mod tests {
             vec![
                 Event::PointerMoved(at),
                 Event::ModifiersChanged(mods),
-                Event::PointerButton { pos: at, button: PointerButton::Primary, pressed: true, modifiers: mods },
+                Event::PointerButton {
+                    pos: at,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: mods,
+                },
             ]
         }
     }
@@ -1508,40 +1878,80 @@ mod tests {
     #[test]
     fn focus_lost_with_a_button_held_releases_it_on_regain_and_clears_modifiers() {
         let mut h = Hooked::new();
-        let ctrl = egui::Modifiers { ctrl: true, ..Default::default() };
+        let ctrl = egui::Modifiers {
+            ctrl: true,
+            ..Default::default()
+        };
         let at = pos2(50.0, 60.0);
         h.frame(h.press(at, ctrl), true, |_| {});
         assert!(h.ctx.input(|i| i.pointer.primary_down()));
         h.frame(vec![Event::PointerGone, Event::WindowFocused(false)], false, |_| {});
         assert!(h.ctx.input(|i| i.pointer.primary_down()), "egui keeps the button down");
         let events = h.frame(vec![Event::WindowFocused(true)], true, |_| {});
-        assert!(events.iter().any(|e| matches!(e, Event::PointerButton { button: PointerButton::Primary, pressed: false, .. })));
-        assert!(events.iter().any(|e| matches!(e, Event::ModifiersChanged(m) if m.is_none())));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            Event::PointerButton {
+                button: PointerButton::Primary,
+                pressed: false,
+                ..
+            }
+        )));
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, Event::ModifiersChanged(m) if m.is_none()))
+        );
         assert!(!h.ctx.input(|i| i.pointer.primary_down()));
         assert!(h.ctx.input(|i| i.modifiers.is_none()));
-        assert!(h.frame(vec![], true, |_| {}).is_empty(), "nothing is stale the second time");
+        assert!(
+            h.frame(vec![], true, |_| {}).is_empty(),
+            "nothing is stale the second time"
+        );
     }
 
     #[test]
     fn a_closed_native_dialog_releases_a_held_button_and_modifier() {
         let mut h = Hooked::new();
-        let ctrl = egui::Modifiers { ctrl: true, ..Default::default() };
+        let ctrl = egui::Modifiers {
+            ctrl: true,
+            ..Default::default()
+        };
         h.frame(h.press(pos2(10.0, 10.0), ctrl), true, |_| {});
         assert!(h.ctx.input(|i| i.pointer.primary_down() && i.modifiers.ctrl));
         mark_input_stale(&h.ctx);
         h.frame(vec![], true, |_| {});
         assert!(!h.ctx.input(|i| i.pointer.primary_down()));
-        assert!(h.ctx.input(|i| i.modifiers.is_none()), "Ctrl released inside the dialog is not still held");
+        assert!(
+            h.ctx.input(|i| i.modifiers.is_none()),
+            "Ctrl released inside the dialog is not still held"
+        );
     }
 
     #[test]
     fn a_press_after_focus_returns_in_the_same_batch_stays_held() {
         let mut h = Hooked::new();
         h.frame(h.press(pos2(10.0, 10.0), Default::default()), true, |_| {});
-        let fresh = Event::PointerButton { pos: pos2(80.0, 80.0), button: PointerButton::Primary, pressed: true, modifiers: Default::default() };
-        h.frame(vec![Event::WindowFocused(false), Event::WindowFocused(true), Event::PointerMoved(pos2(80.0, 80.0)), fresh], true, |_| {});
+        let fresh = Event::PointerButton {
+            pos: pos2(80.0, 80.0),
+            button: PointerButton::Primary,
+            pressed: true,
+            modifiers: Default::default(),
+        };
+        h.frame(
+            vec![
+                Event::WindowFocused(false),
+                Event::WindowFocused(true),
+                Event::PointerMoved(pos2(80.0, 80.0)),
+                fresh,
+            ],
+            true,
+            |_| {},
+        );
         assert!(h.ctx.input(|i| i.pointer.primary_down()), "the new press is the user's");
-        assert!(h.frame(vec![], true, |_| {}).is_empty(), "and the next frame does not release it");
+        assert!(
+            h.frame(vec![], true, |_| {}).is_empty(),
+            "and the next frame does not release it"
+        );
         assert!(h.ctx.input(|i| i.pointer.primary_down()));
     }
 
@@ -1550,14 +1960,26 @@ mod tests {
         let mut h = Hooked::new();
         let clicked = std::cell::Cell::new(false);
         let button = |ui: &mut egui::Ui| {
-            let r = ui.put(Rect::from_min_size(pos2(20.0, 20.0), vec2(100.0, 40.0)), egui::Button::new("Go"));
+            let r = ui.put(
+                Rect::from_min_size(pos2(20.0, 20.0), vec2(100.0, 40.0)),
+                egui::Button::new("Go"),
+            );
             if r.clicked() {
                 clicked.set(true);
             }
         };
         let at = pos2(40.0, 30.0);
         h.frame(vec![Event::PointerMoved(at)], true, button);
-        h.frame(vec![Event::PointerButton { pos: at, button: PointerButton::Primary, pressed: true, modifiers: Default::default() }], true, button);
+        h.frame(
+            vec![Event::PointerButton {
+                pos: at,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Default::default(),
+            }],
+            true,
+            button,
+        );
         h.frame(vec![Event::WindowFocused(false)], false, button);
         h.frame(vec![Event::WindowFocused(true)], true, button);
         assert!(!h.ctx.input(|i| i.pointer.primary_down()));
@@ -1566,7 +1988,11 @@ mod tests {
 
     #[test]
     fn a_pointer_back_without_its_release_lets_go_but_a_drag_tracked_outside_stays() {
-        let released = |events: &[Event]| events.iter().any(|e| matches!(e, Event::PointerButton { pressed: false, .. }));
+        let released = |events: &[Event]| {
+            events
+                .iter()
+                .any(|e| matches!(e, Event::PointerButton { pressed: false, .. }))
+        };
         // A compositor took the release: the pointer left with the button held and comes back
         // with nothing reported in between (#16460).
         let mut h = Hooked::new();
@@ -1576,12 +2002,24 @@ mod tests {
         let events = h.frame(vec![Event::PointerMoved(pos2(70.0, 80.0))], true, |_| {});
         assert!(released(&events));
         assert!(!h.ctx.input(|i| i.pointer.primary_down()));
-        assert_eq!(h.ctx.input(|i| i.pointer.latest_pos()), Some(pos2(70.0, 80.0)), "the pointer is where it came back");
+        assert_eq!(
+            h.ctx.input(|i| i.pointer.latest_pos()),
+            Some(pos2(70.0, 80.0)),
+            "the pointer is where it came back"
+        );
         // A drag the platform kept reporting outside the window is still the user's.
         let mut h = Hooked::new();
         h.frame(h.press(pos2(50.0, 60.0), Default::default()), true, |_| {});
-        h.frame(vec![Event::PointerGone, Event::PointerMoved(pos2(450.0, 60.0))], true, |_| {});
-        assert!(!released(&h.frame(vec![Event::PointerMoved(pos2(300.0, 60.0))], true, |_| {})));
+        h.frame(
+            vec![Event::PointerGone, Event::PointerMoved(pos2(450.0, 60.0))],
+            true,
+            |_| {},
+        );
+        assert!(!released(&h.frame(
+            vec![Event::PointerMoved(pos2(300.0, 60.0))],
+            true,
+            |_| {}
+        )));
         assert!(h.ctx.input(|i| i.pointer.primary_down()));
     }
 
@@ -1590,7 +2028,12 @@ mod tests {
         let ctx = crate::test_support::context();
         ctx.options_mut(|o| o.input_options.max_click_dist = 12.0);
         let at = pos2(780.5, 372.5);
-        let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Default::default() };
+        let button = |pos, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
         let input = |time, events| {
             let mut raw = RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1366.0, 892.0))),
@@ -1599,7 +2042,10 @@ mod tests {
                 events,
                 ..Default::default()
             };
-            raw.viewports.get_mut(&ViewportId::ROOT).unwrap().native_pixels_per_point = Some(2.0);
+            raw.viewports
+                .get_mut(&ViewportId::ROOT)
+                .unwrap()
+                .native_pixels_per_point = Some(2.0);
             raw
         };
         let mut raw = input(114.203, vec![button(at, true)]);
@@ -1616,15 +2062,25 @@ mod tests {
             },
         ];
         let mut raw = input(114.208, mirrored.clone());
-        release_stale_input_with_tracked_buttons_and_pen_touches(&ctx, &mut raw, &[egui::TouchId((-1676258992_i64) as u64)]);
-        assert_eq!(raw.events, mirrored, "a stylus touch mirrors the pointer press; its release is still coming");
+        release_stale_input_with_tracked_buttons_and_pen_touches(
+            &ctx,
+            &mut raw,
+            &[egui::TouchId((-1676258992_i64) as u64)],
+        );
+        assert_eq!(
+            raw.events, mirrored,
+            "a stylus touch mirrors the pointer press; its release is still coming"
+        );
         // The pen source filter removes this pair after window recovery has run.
         raw.events.clear();
         ctx.run_ui(raw, |_| {}).drop_without_applying_deltas();
         let mut raw = input(114.245, vec![Event::PointerMoved(at + vec2(-0.5, -2.0))]);
         release_stale_input_with_tracked_buttons(&ctx, &mut raw);
         ctx.run_ui(raw, |_| {}).drop_without_applying_deltas();
-        assert!(ctx.input(|i| i.pointer.could_any_button_be_click()), "the recorded tap remains a click");
+        assert!(
+            ctx.input(|i| i.pointer.could_any_button_be_click()),
+            "the recorded tap remains a click"
+        );
         let mut raw = input(114.266, vec![button(at + vec2(2.5, -6.0), false)]);
         release_stale_input_with_tracked_buttons(&ctx, &mut raw);
         ctx.run_ui(raw, |_| {}).drop_without_applying_deltas();
@@ -1634,7 +2090,12 @@ mod tests {
         ctx.run_ui(raw, |_| {}).drop_without_applying_deltas();
         let mut raw = input(114.5, vec![button(at, true)]);
         release_stale_input_with_tracked_buttons(&ctx, &mut raw);
-        assert!(raw.events.iter().any(|e| matches!(e, Event::PointerButton { pressed: false, .. })), "a genuine repeated press still recovers");
+        assert!(
+            raw.events
+                .iter()
+                .any(|e| matches!(e, Event::PointerButton { pressed: false, .. })),
+            "a genuine repeated press still recovers"
+        );
         ctx.run_ui(raw, |_| {}).drop_without_applying_deltas();
         assert!(ctx.input(|i| i.pointer.primary_down()));
     }
@@ -1643,8 +2104,19 @@ mod tests {
     fn a_finger_press_after_a_lost_release_uses_the_new_click_target() {
         let ctx = crate::test_support::context();
         let clicks = std::cell::Cell::new([0, 0]);
-        let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Default::default() };
-        let touch = |phase, pos| Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(7), phase, pos, force: None };
+        let button = |pos, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        let touch = |phase, pos| Event::Touch {
+            device_id: egui::TouchDeviceId(1),
+            id: egui::TouchId(7),
+            phase,
+            pos,
+            force: None,
+        };
         let frame = |time, events| {
             let mut raw = RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 300.0))),
@@ -1680,40 +2152,86 @@ mod tests {
     #[test]
     fn a_second_press_of_a_held_button_lets_go_of_the_first() {
         let mut h = Hooked::new();
-        let right =
-            |pressed| Event::PointerButton { pos: pos2(40.0, 40.0), button: PointerButton::Secondary, pressed, modifiers: Default::default() };
+        let right = |pressed| Event::PointerButton {
+            pos: pos2(40.0, 40.0),
+            button: PointerButton::Secondary,
+            pressed,
+            modifiers: Default::default(),
+        };
         h.frame(vec![Event::PointerMoved(pos2(40.0, 40.0)), right(true)], true, |_| {});
         // Its release never came: the next press of the same button is a new one.
         let events = h.frame(vec![right(true)], true, |_| {});
-        let release = events.iter().position(|e| matches!(e, Event::PointerButton { button: PointerButton::Secondary, pressed: false, .. }));
-        let press = events.iter().rposition(|e| matches!(e, Event::PointerButton { button: PointerButton::Secondary, pressed: true, .. }));
-        assert!(release.zip(press).is_some_and(|(r, p)| r < p), "the old press goes before the new one: {events:?}");
+        let release = events.iter().position(|e| {
+            matches!(
+                e,
+                Event::PointerButton {
+                    button: PointerButton::Secondary,
+                    pressed: false,
+                    ..
+                }
+            )
+        });
+        let press = events.iter().rposition(|e| {
+            matches!(
+                e,
+                Event::PointerButton {
+                    button: PointerButton::Secondary,
+                    pressed: true,
+                    ..
+                }
+            )
+        });
+        assert!(
+            release.zip(press).is_some_and(|(r, p)| r < p),
+            "the old press goes before the new one: {events:?}"
+        );
         assert!(h.ctx.input(|i| i.pointer.secondary_down()));
         h.frame(vec![right(false)], true, |_| {});
-        assert!(!h.ctx.input(|i| i.pointer.secondary_down()), "and its own release lets go");
+        assert!(
+            !h.ctx.input(|i| i.pointer.secondary_down()),
+            "and its own release lets go"
+        );
     }
 
     #[test]
     fn focus_or_pointer_return_asks_the_window_to_set_its_cursor_again() {
         let ctx = crate::test_support::context();
         let run = |events: Vec<Event>| {
-            let raw =
-                RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 300.0))), time: Some(0.1), events, ..Default::default() };
+            let raw = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 300.0))),
+                time: Some(0.1),
+                events,
+                ..Default::default()
+            };
             reapply_cursor_on_return(&ctx, &raw);
             let mut out = ctx.run_ui(raw, |_| {});
             out.textures_delta.clear();
-            out.viewport_output.remove(&ViewportId::ROOT).map(|v| v.commands).unwrap_or_default()
+            out.viewport_output
+                .remove(&ViewportId::ROOT)
+                .map(|v| v.commands)
+                .unwrap_or_default()
         };
-        let reapplies = |cmds: &[ViewportCommand]| cmds.iter().any(|c| matches!(c, ViewportCommand::CursorVisible(true)));
+        let reapplies =
+            |cmds: &[ViewportCommand]| cmds.iter().any(|c| matches!(c, ViewportCommand::CursorVisible(true)));
         assert!(reapplies(&run(vec![Event::WindowFocused(true)])), "focus regained");
-        assert!(reapplies(&run(vec![Event::PointerMoved(pos2(5.0, 5.0))])), "pointer back in the window");
-        assert!(!reapplies(&run(vec![Event::PointerMoved(pos2(6.0, 6.0))])), "an ordinary move changes nothing");
+        assert!(
+            reapplies(&run(vec![Event::PointerMoved(pos2(5.0, 5.0))])),
+            "pointer back in the window"
+        );
+        assert!(
+            !reapplies(&run(vec![Event::PointerMoved(pos2(6.0, 6.0))])),
+            "an ordinary move changes nothing"
+        );
         assert!(!reapplies(&run(vec![Event::WindowFocused(false)])), "focus lost");
     }
 
     #[test]
     fn modifiers_reported_while_unfocused_survive_focus_return() {
-        let ctrl = egui::Modifiers { ctrl: true, command: !cfg!(target_os = "macos"), ..Default::default() };
+        let ctrl = egui::Modifiers {
+            ctrl: true,
+            command: !cfg!(target_os = "macos"),
+            ..Default::default()
+        };
         let at = pos2(80.0, 90.0);
         for tracked in [false, true] {
             let ctx = crate::test_support::context();
@@ -1742,11 +2260,25 @@ mod tests {
             assert!(ctx.input(|i| !i.focused && i.modifiers.ctrl));
             // Clicking into the window regains focus without a duplicate ModifiersChanged.
             frame(
-                vec![Event::WindowFocused(true), Event::PointerButton { pos: at, button: PointerButton::Middle, pressed: true, modifiers: ctrl }],
+                vec![
+                    Event::WindowFocused(true),
+                    Event::PointerButton {
+                        pos: at,
+                        button: PointerButton::Middle,
+                        pressed: true,
+                        modifiers: ctrl,
+                    },
+                ],
                 true,
             );
-            assert!(ctx.input(|i| i.focused && i.modifiers.ctrl), "tracked={tracked}: Ctrl must stay held");
-            assert!(ctx.input(|i| i.pointer.middle_down()), "tracked={tracked}: fresh middle press stays held");
+            assert!(
+                ctx.input(|i| i.focused && i.modifiers.ctrl),
+                "tracked={tracked}: Ctrl must stay held"
+            );
+            assert!(
+                ctx.input(|i| i.pointer.middle_down()),
+                "tracked={tracked}: fresh middle press stays held"
+            );
         }
     }
 
@@ -1757,12 +2289,35 @@ mod tests {
         h.frame(vec![Event::WindowFocused(true), Event::PointerMoved(at)], true, |_| {});
         h.frame(vec![Event::WindowFocused(false)], false, |_| {});
         // User presses the middle button while the window is still unfocused.
-        h.frame(vec![Event::PointerButton { pos: at, button: PointerButton::Middle, pressed: true, modifiers: Default::default() }], false, |_| {});
+        h.frame(
+            vec![Event::PointerButton {
+                pos: at,
+                button: PointerButton::Middle,
+                pressed: true,
+                modifiers: Default::default(),
+            }],
+            false,
+            |_| {},
+        );
         assert!(h.ctx.input(|i| i.pointer.middle_down()));
         // Focus and held modifiers arrive on the following frame.
-        let ctrl = egui::Modifiers { ctrl: true, command: !cfg!(target_os = "macos"), ..Default::default() };
-        h.frame(vec![Event::WindowFocused(true), Event::ModifiersChanged(ctrl)], true, |_| {});
-        assert!(h.ctx.input(|i| i.pointer.middle_down()), "fresh unfocused press must not be killed on focus gain");
-        assert!(h.ctx.input(|i| i.modifiers.ctrl), "modifiers arriving with focus must apply");
+        let ctrl = egui::Modifiers {
+            ctrl: true,
+            command: !cfg!(target_os = "macos"),
+            ..Default::default()
+        };
+        h.frame(
+            vec![Event::WindowFocused(true), Event::ModifiersChanged(ctrl)],
+            true,
+            |_| {},
+        );
+        assert!(
+            h.ctx.input(|i| i.pointer.middle_down()),
+            "fresh unfocused press must not be killed on focus gain"
+        );
+        assert!(
+            h.ctx.input(|i| i.modifiers.ctrl),
+            "modifiers arriving with focus must apply"
+        );
     }
 }

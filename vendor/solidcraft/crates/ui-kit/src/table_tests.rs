@@ -5,7 +5,11 @@ use solidcraft_ui_registry as registry;
 #[test]
 fn minimum_card_width_matches_the_rendered_card() {
     let ctx = harness::context();
-    let columns = [Column::new("Item", 0.0), Column::new("Description", 1.0).flex(), Column::new("Qty", 0.0)];
+    let columns = [
+        Column::new("Item", 0.0),
+        Column::new("Description", 1.0).flex(),
+        Column::new("Qty", 0.0),
+    ];
     for ppp in [1.0, 1.25, 2.0] {
         ctx.set_pixels_per_point(ppp);
         for _ in 0..2 {
@@ -24,7 +28,10 @@ fn minimum_card_width_matches_the_rendered_card() {
         }
         let viewport = registry::rect_of("dialog:table:minimum-width:viewport").unwrap();
         let content = registry::count_of("dialog:table:minimum-width:content_width").unwrap() as f32;
-        assert!((content - viewport.width()).abs() <= 1.0 / ppp, "minimum includes the card's margins and border at {ppp}: {content}, {viewport:?}");
+        assert!(
+            (content - viewport.width()).abs() <= 1.0 / ppp,
+            "minimum includes the card's margins and border at {ppp}: {content}, {viewport:?}"
+        );
     }
 }
 
@@ -35,13 +42,20 @@ fn rects(output: &egui::FullOutput) -> impl Iterator<Item = &egui::epaint::RectS
     })
 }
 
-fn cell_frame(ctx: &egui::Context, selection: &mut CellSelection, events: Vec<egui::Event>, modifiers: egui::Modifiers) -> egui::FullOutput {
+fn cell_frame(
+    ctx: &egui::Context,
+    selection: &mut CellSelection,
+    events: Vec<egui::Event>,
+    modifiers: egui::Modifiers,
+) -> egui::FullOutput {
     registry::clear_handles();
     harness::raw_frame(
         ctx,
         egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 800.0))),
-            events: std::iter::once(egui::Event::ModifiersChanged(modifiers)).chain(events).collect(),
+            events: std::iter::once(egui::Event::ModifiersChanged(modifiers))
+                .chain(events)
+                .collect(),
             focused: true,
             ..Default::default()
         },
@@ -69,8 +83,30 @@ fn cell_frame(ctx: &egui::Context, selection: &mut CellSelection, events: Vec<eg
 }
 
 fn cell_key(ctx: &egui::Context, selection: &mut CellSelection, key: egui::Key, modifiers: egui::Modifiers) {
-    cell_frame(ctx, selection, vec![egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }], modifiers);
-    cell_frame(ctx, selection, vec![egui::Event::Key { key, physical_key: None, pressed: false, repeat: false, modifiers }], modifiers);
+    cell_frame(
+        ctx,
+        selection,
+        vec![egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }],
+        modifiers,
+    );
+    cell_frame(
+        ctx,
+        selection,
+        vec![egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: false,
+            repeat: false,
+            modifiers,
+        }],
+        modifiers,
+    );
 }
 
 #[test]
@@ -98,7 +134,10 @@ fn cell_range_is_one_snapped_fill_and_inside_outline_across_hairlines_and_bands(
             let ctx = harness::context();
             ctx.set_pixels_per_point(ppp);
             ctx.enable_accesskit();
-            let mut selection = CellSelection { anchor: Some((1, 1)), focus: Some((3, 3)) };
+            let mut selection = CellSelection {
+                anchor: Some((1, 1)),
+                focus: Some((3, 3)),
+            };
             let output = cell_frame(&ctx, &mut selection, vec![], Default::default());
             let first = registry::rect_of("dialog:table:cells:1:cell:Expression").unwrap();
             let last = registry::rect_of("dialog:table:cells:3:cell:Unit").unwrap();
@@ -108,9 +147,17 @@ fn cell_range_is_one_snapped_fill_and_inside_outline_across_hairlines_and_bands(
             assert!((block.max - expected.max).abs().max_elem() <= 1.0 / ppp);
             assert_eq!(registry::count_of("dialog:table:cells:selection:cells"), Some(9.0));
             let tree = output.platform_output.accesskit_update.as_ref().unwrap();
-            let selected_cells = tree.nodes.iter().filter(|(_, node)| node.role() == egui::Role::Cell && node.is_selected() == Some(true)).count();
+            let selected_cells = tree
+                .nodes
+                .iter()
+                .filter(|(_, node)| node.role() == egui::Role::Cell && node.is_selected() == Some(true))
+                .count();
             assert_eq!(selected_cells, 9);
-            let background = t.panel.blend(t.card_fill).blend(t.selected_bg).blend(t.form_primary.gamma_multiply(0.15));
+            let background = t
+                .panel
+                .blend(t.card_fill)
+                .blend(t.selected_bg)
+                .blend(t.form_primary.gamma_multiply(0.15));
             assert!(solidcraft_theme::contrast_ratio(t.form_ink, background) >= 4.5);
             let mut fills = Vec::new();
             let mut outlines = Vec::new();
@@ -140,8 +187,15 @@ fn cell_range_is_one_snapped_fill_and_inside_outline_across_hairlines_and_bands(
             assert_eq!(outlines[0].1.rect, block);
             assert_eq!(outlines[0].1.corner_radius, egui::CornerRadius::same(t.control_radius));
             assert_eq!(outlines[0].1.stroke_kind, egui::StrokeKind::Inside);
-            let text = output.shapes.iter().position(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.job.text == "Width")).unwrap();
-            assert!(fills[0].0 < text && outlines[0].0 < text, "contents remain above the block");
+            let text = output
+                .shapes
+                .iter()
+                .position(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.job.text == "Width"))
+                .unwrap();
+            assert!(
+                fills[0].0 < text && outlines[0].0 < text,
+                "contents remain above the block"
+            );
         }
     }
 }
@@ -151,14 +205,26 @@ fn cells_shift_click_drag_keyboard_escape_and_select_all() {
     let ctx = harness::context();
     let mut selection = CellSelection::default();
     cell_frame(&ctx, &mut selection, vec![], Default::default());
-    let first = registry::rect_of("dialog:table:cells:1:cell:Expression").unwrap().center();
+    let first = registry::rect_of("dialog:table:cells:1:cell:Expression")
+        .unwrap()
+        .center();
     let last = registry::rect_of("dialog:table:cells:3:cell:Unit").unwrap().center();
     for pressed in [true, false] {
-        cell_frame(&ctx, &mut selection, harness::pointer(first, pressed), Default::default());
+        cell_frame(
+            &ctx,
+            &mut selection,
+            harness::pointer(first, pressed),
+            Default::default(),
+        );
     }
     assert_eq!(selection.single(), Some((1, 1)));
     for pressed in [true, false] {
-        cell_frame(&ctx, &mut selection, harness::pointer(last, pressed), egui::Modifiers::SHIFT);
+        cell_frame(
+            &ctx,
+            &mut selection,
+            harness::pointer(last, pressed),
+            egui::Modifiers::SHIFT,
+        );
     }
     assert_eq!(selection.range(), Some((1..=3, 1..=3)));
     cell_key(&ctx, &mut selection, egui::Key::ArrowUp, Default::default());
@@ -174,25 +240,46 @@ fn cells_shift_click_drag_keyboard_escape_and_select_all() {
     cell_key(&ctx, &mut selection, egui::Key::Escape, Default::default());
     assert!(selection.is_empty());
     cell_frame(&ctx, &mut selection, harness::pointer(first, true), Default::default());
-    cell_frame(&ctx, &mut selection, vec![egui::Event::PointerMoved(last)], Default::default());
+    cell_frame(
+        &ctx,
+        &mut selection,
+        vec![egui::Event::PointerMoved(last)],
+        Default::default(),
+    );
     cell_frame(&ctx, &mut selection, harness::pointer(last, false), Default::default());
     assert_eq!(selection.range(), Some((1..=3, 1..=3)));
     cell_frame(&ctx, &mut selection, harness::pointer(first, true), Default::default());
-    cell_frame(&ctx, &mut selection, vec![egui::Event::PointerMoved(last)], Default::default());
+    cell_frame(
+        &ctx,
+        &mut selection,
+        vec![egui::Event::PointerMoved(last)],
+        Default::default(),
+    );
     cell_key(&ctx, &mut selection, egui::Key::Escape, Default::default());
-    assert!(selection.is_empty(), "Esc cancels the drag as well as its current range");
+    assert!(
+        selection.is_empty(),
+        "Esc cancels the drag as well as its current range"
+    );
     cell_frame(&ctx, &mut selection, harness::pointer(last, false), Default::default());
-    assert!(selection.is_empty(), "releasing a cancelled drag does not recreate the range");
+    assert!(
+        selection.is_empty(),
+        "releasing a cancelled drag does not recreate the range"
+    );
 }
 
 #[test]
 fn hostile_cell_indices_are_clamped_after_shrinking_or_emptying_the_table() {
     let ctx = harness::context();
-    let mut selection = CellSelection { anchor: Some((usize::MAX, usize::MAX)), focus: Some((usize::MAX - 1, usize::MAX)) };
+    let mut selection = CellSelection {
+        anchor: Some((usize::MAX, usize::MAX)),
+        focus: Some((usize::MAX - 1, usize::MAX)),
+    };
     cell_frame(&ctx, &mut selection, vec![], Default::default());
     assert_eq!(selection.single(), Some((4, 3)));
     painted_frame(&ctx, vec![], |ui| {
-        table_custom(ui, "empty_cells", &[], "Empty", |_, table| table.cell_selection(&mut selection, SelectionMode::Range));
+        table_custom(ui, "empty_cells", &[], "Empty", |_, table| {
+            table.cell_selection(&mut selection, SelectionMode::Range)
+        });
     });
     assert!(selection.is_empty());
 }
@@ -201,7 +288,10 @@ fn hostile_cell_indices_are_clamped_after_shrinking_or_emptying_the_table() {
 fn single_cell_mode_paints_one_selection_ring_and_does_not_extend() {
     let ctx = harness::context();
     let t = Tokens::get();
-    let mut selection = CellSelection { anchor: Some((0, 0)), focus: Some((1, 1)) };
+    let mut selection = CellSelection {
+        anchor: Some((0, 0)),
+        focus: Some((1, 1)),
+    };
     let output = painted_frame(&ctx, vec![], |ui| {
         let columns = [Column::new("Name", 1.0).flex(), Column::new("Value", 1.0).flex()];
         table_custom(ui, "single_cell", &columns, "Empty", |ui, table| {
@@ -217,7 +307,11 @@ fn single_cell_mode_paints_one_selection_ring_and_does_not_extend() {
     assert_eq!(selection.single(), Some((1, 1)));
     let block = registry::rect_of("dialog:table:single_cell:selection").unwrap();
     let cell = registry::rect_of("dialog:table:single_cell:1:cell:Value").unwrap();
-    assert_eq!(block, cell.expand(t.space_4), "the ring has padding without moving the text");
+    assert_eq!(
+        block,
+        cell.expand(t.space_4),
+        "the ring has padding without moving the text"
+    );
     let mut fills = 0;
     for shape in &output.shapes {
         harness::each_shape(&shape.shape, &mut |shape| {
@@ -242,7 +336,10 @@ fn single_cell_mode_paints_one_selection_ring_and_does_not_extend() {
 #[test]
 fn cell_range_records_virtual_rows_and_frozen_scrolled_cells_without_rebuilding_content() {
     let ctx = harness::context();
-    let mut selection = CellSelection { anchor: Some((0, 0)), focus: Some((7, 2)) };
+    let mut selection = CellSelection {
+        anchor: Some((0, 0)),
+        focus: Some((7, 2)),
+    };
     let mut built = Vec::new();
     let mut expected = egui::Rect::NOTHING;
     let scroll = std::cell::Cell::new(0.0);
@@ -274,11 +371,16 @@ fn cell_range_records_virtual_rows_and_frozen_scrolled_cells_without_rebuilding_
                 }
                 let frozen = table.cells.first().unwrap().rect;
                 let scrolling = table.cells.get(1).unwrap().rect;
-                assert!(scrolling.left() >= frozen.right(), "scrolling cells stay behind the frozen region");
+                assert!(
+                    scrolling.left() >= frozen.right(),
+                    "scrolling cells stay behind the frozen region"
+                );
             });
         };
         painted_frame(&ctx, vec![], &mut draw);
-        let pointer = registry::rect_of("dialog:table:virtual_cells:0:cell:Expression").unwrap().center();
+        let pointer = registry::rect_of("dialog:table:virtual_cells:0:cell:Expression")
+            .unwrap()
+            .center();
         painted_frame(
             &ctx,
             vec![
@@ -357,18 +459,33 @@ fn cell_selection_leaves_buttons_and_editors_in_charge_of_their_clicks() {
         painted_frame(
             &ctx,
             vec![
-                egui::Event::ModifiersChanged(egui::Modifiers { ctrl: true, command: true, ..Default::default() }),
+                egui::Event::ModifiersChanged(egui::Modifiers {
+                    ctrl: true,
+                    command: true,
+                    ..Default::default()
+                }),
                 egui::Event::Key {
                     key: egui::Key::A,
                     physical_key: None,
                     pressed: true,
                     repeat: false,
-                    modifiers: egui::Modifiers { ctrl: true, command: true, ..Default::default() },
+                    modifiers: egui::Modifiers {
+                        ctrl: true,
+                        command: true,
+                        ..Default::default()
+                    },
                 },
             ],
             &mut draw,
         );
-        painted_frame(&ctx, vec![egui::Event::ModifiersChanged(egui::Modifiers::NONE), egui::Event::Text("25 mm".into())], &mut draw);
+        painted_frame(
+            &ctx,
+            vec![
+                egui::Event::ModifiersChanged(egui::Modifiers::NONE),
+                egui::Event::Text("25 mm".into()),
+            ],
+            &mut draw,
+        );
         for at in [copy_rect.get().center(), dropdown.get().center()] {
             for pressed in [true, false] {
                 painted_frame(&ctx, harness::pointer(at, pressed), &mut draw);
@@ -396,7 +513,11 @@ fn fitting_flex_tables_have_no_horizontal_scrollbar_at_card_widths_and_pixel_sca
                     table_custom(
                         ui,
                         "fit",
-                        &[Column::new("Name", 1.1).flex(), Column::new("Expression", 1.5).flex(), Column::new("Value", 1.1).flex()],
+                        &[
+                            Column::new("Name", 1.1).flex(),
+                            Column::new("Expression", 1.5).flex(),
+                            Column::new("Value", 1.1).flex(),
+                        ],
                         "Empty",
                         |ui, table| {
                             table.headers(ui, |_, _| false);
@@ -418,7 +539,10 @@ fn fitting_flex_tables_have_no_horizontal_scrollbar_at_card_widths_and_pixel_sca
             }
             let viewport = registry::rect_of("dialog:table:fit:viewport").unwrap();
             let content = registry::count_of("dialog:table:fit:content_width").unwrap() as f32;
-            assert!(content <= viewport.width() + 0.01, "{width} at {ppp}: content {content}, viewport {viewport:?}");
+            assert!(
+                content <= viewport.width() + 0.01,
+                "{width} at {ppp}: content {content}, viewport {viewport:?}"
+            );
             let row = registry::rect_of("dialog:table:fit:row").unwrap();
             let first = registry::rect_of("dialog:table:fit:row:cell:Name").unwrap();
             let last = registry::rect_of("dialog:table:fit:row:cell:Value").unwrap();
@@ -440,16 +564,27 @@ fn fitting_flex_tables_have_no_horizontal_scrollbar_at_card_widths_and_pixel_sca
 fn genuinely_wide_tables_keep_horizontal_scrolling() {
     let ctx = crate::test_support::context();
     harness::frame(&ctx, vec![], |ui| {
-        table_custom(ui, "overflow", &[Column::new("Name", 1.0).flex().min_content_width(400.0)], "Empty", |ui, table| {
-            table.headers(ui, |_, _| false);
-            table.row(ui, "row", false, |row| {
-                row.cell(|ui| crate::text(ui, "Name", crate::Text::Cell));
-            });
-        });
+        table_custom(
+            ui,
+            "overflow",
+            &[Column::new("Name", 1.0).flex().min_content_width(400.0)],
+            "Empty",
+            |ui, table| {
+                table.headers(ui, |_, _| false);
+                table.row(ui, "row", false, |row| {
+                    row.cell(|ui| crate::text(ui, "Name", crate::Text::Cell));
+                });
+            },
+        );
     });
     assert!(
         registry::count_of("dialog:table:overflow:content_width").unwrap()
-            > f64::from(registry::rect_of("dialog:table:overflow:viewport").unwrap().width().ceil())
+            > f64::from(
+                registry::rect_of("dialog:table:overflow:viewport")
+                    .unwrap()
+                    .width()
+                    .ceil()
+            )
     );
 }
 
@@ -489,31 +624,49 @@ fn row_hover_paints_under_every_interactive_child_and_respects_clip_and_enabled(
             },
         );
     };
-    let mut output = ctx
-        .run_ui(egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 400.0))), ..Default::default() }, |ui| {
-            crate::scope(ui, &mut draw)
-        });
+    let mut output = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 400.0))),
+            ..Default::default()
+        },
+        |ui| crate::scope(ui, &mut draw),
+    );
     output.textures_delta.clear();
     let row = registry::rect_of("dialog:table:hover:row").unwrap();
     let mut targets = vec![row.left_center() + vec2(1.0, 0.0)];
-    for handle in ["dialog:cell:Width", "dialog:Field", "dialog:Choice", "dialog:button:Action:Delete"] {
+    for handle in [
+        "dialog:cell:Width",
+        "dialog:Field",
+        "dialog:Choice",
+        "dialog:button:Action:Delete",
+    ] {
         targets.push(registry::handle_at(handle).unwrap());
     }
     for (enabled, clipped) in [(true, false), (false, false), (true, true)] {
         for at in &targets {
             for _ in 0..2 {
-                let mut output = ctx.run_ui(egui::RawInput { events: vec![egui::Event::PointerMoved(*at)], ..Default::default() }, |ui| {
-                    if clipped {
-                        ui.set_clip_rect(egui::Rect::from_min_max(egui::Pos2::ZERO, row.left_top()));
-                    }
-                    ui.add_enabled_ui(enabled, |ui| crate::scope(ui, &mut draw));
-                });
+                let mut output = ctx.run_ui(
+                    egui::RawInput {
+                        events: vec![egui::Event::PointerMoved(*at)],
+                        ..Default::default()
+                    },
+                    |ui| {
+                        if clipped {
+                            ui.set_clip_rect(egui::Rect::from_min_max(egui::Pos2::ZERO, row.left_top()));
+                        }
+                        ui.add_enabled_ui(enabled, |ui| crate::scope(ui, &mut draw));
+                    },
+                );
                 output.textures_delta.clear();
                 let highlight = output
                     .shapes
                     .iter()
                     .any(|shape| matches!(&shape.shape, egui::Shape::Rect(paint) if paint.rect == row && paint.fill == Tokens::get().hover));
-                assert_eq!(highlight, enabled && !clipped, "pointer {at:?}, enabled {enabled}, clipped {clipped}");
+                assert_eq!(
+                    highlight,
+                    enabled && !clipped,
+                    "pointer {at:?}, enabled {enabled}, clipped {clipped}"
+                );
             }
         }
     }
@@ -523,15 +676,24 @@ fn row_hover_paints_under_every_interactive_child_and_respects_clip_and_enabled(
 fn add_prompt_is_short_rounded_and_uses_a_hand_cursor() {
     let ctx = crate::test_support::context();
     let mut draw = |ui: &mut Ui| {
-        table_custom(ui, "prompt", &[Column::new("Name", 1.0).flex()], "Empty", |ui, table| {
-            table.headers(ui, |_, _| false);
-            table.add_prompt(ui, "Add configuration", "Add configuration");
-        });
+        table_custom(
+            ui,
+            "prompt",
+            &[Column::new("Name", 1.0).flex()],
+            "Empty",
+            |ui, table| {
+                table.headers(ui, |_, _| false);
+                table.add_prompt(ui, "Add configuration", "Add configuration");
+            },
+        );
     };
     harness::frame(&ctx, vec![], &mut draw);
     let rect = registry::rect_of("dialog:table:prompt:add").unwrap();
     assert_eq!(rect.height(), row_height() - Tokens::get().space_4);
-    assert_eq!(harness::frame_cursor(&ctx, rect.center(), &mut draw), egui::CursorIcon::PointingHand);
+    assert_eq!(
+        harness::frame_cursor(&ctx, rect.center(), &mut draw),
+        egui::CursorIcon::PointingHand
+    );
     let idle = crate::test_support::context();
     let mut output = idle.run_ui(egui::RawInput::default(), |ui| {
         ui.set_width(280.0);
@@ -554,7 +716,11 @@ fn add_prompt_is_short_rounded_and_uses_a_hand_cursor() {
 fn hover_remove_bin_prompt_and_plus_menu_share_one_grid() {
     for dark in [false, true] {
         let ctx = crate::test_support::context();
-        ctx.set_visuals(if dark { egui::Visuals::dark() } else { egui::Visuals::light() });
+        ctx.set_visuals(if dark {
+            egui::Visuals::dark()
+        } else {
+            egui::Visuals::light()
+        });
         let mut pending = false;
         let mut removed = false;
         let mut deleted = false;
@@ -567,7 +733,10 @@ fn hover_remove_bin_prompt_and_plus_menu_share_one_grid() {
             table_custom(
                 ui,
                 "shared",
-                &[Column::new("Name", 1.0), Column::new("Actions", 0.0).icon_only().min_content_width(40.0)],
+                &[
+                    Column::new("Name", 1.0),
+                    Column::new("Actions", 0.0).icon_only().min_content_width(40.0),
+                ],
                 "Empty",
                 |ui, table| {
                     table.headers(ui, |ui, index| {
@@ -629,9 +798,15 @@ fn add_column_is_a_labelled_button_of_normal_height() {
         add_column_button(ui, |_| {});
     };
     let render = |events| {
-        let mut output = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
-            crate::scope(ui, draw);
-        });
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                crate::scope(ui, draw);
+            },
+        );
         output.textures_delta.clear();
         output
     };
@@ -640,9 +815,16 @@ fn add_column_is_a_labelled_button_of_normal_height() {
     assert_eq!(rect.height(), Tokens::get().control_height);
     assert!(rect.width() > rect.height() * 2.0, "the button carries its label");
     let fills = |out: &egui::FullOutput, fill| {
-        out.shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.rect == rect && r.fill == fill)).count()
+        out.shapes
+            .iter()
+            .filter(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.rect == rect && r.fill == fill))
+            .count()
     };
-    assert_eq!(fills(&out, Tokens::get().control_fill), 1, "idle add-column is filled like a normal button");
+    assert_eq!(
+        fills(&out, Tokens::get().control_fill),
+        1,
+        "idle add-column is filled like a normal button"
+    );
     render(vec![egui::Event::PointerMoved(rect.center())]);
     let out = render(vec![egui::Event::PointerMoved(rect.center())]);
     assert_eq!(fills(&out, Tokens::get().control_fill), 0, "hover highlights it");
@@ -669,11 +851,21 @@ fn add_row_and_plus_button_expose_handles_and_cursors() {
     let col_btn = registry::rect_of("dialog:menu:Add Column").unwrap();
     let row_btn = registry::rect_of("dialog:menu:Add Row").unwrap();
     let plus_btn = registry::rect_of("dialog:button::Add configuration").unwrap();
-    assert_eq!(row_btn.size(), col_btn.size(), "Add row keeps the same width and height as Add column so adjacent controls do not shift");
+    assert_eq!(
+        row_btn.size(),
+        col_btn.size(),
+        "Add row keeps the same width and height as Add column so adjacent controls do not shift"
+    );
     assert_eq!(row_btn.height(), Tokens::get().control_height);
     assert_eq!(plus_btn.height(), row_height());
-    assert_eq!(harness::frame_cursor(&ctx, row_btn.center(), draw), egui::CursorIcon::PointingHand);
-    assert_eq!(harness::frame_cursor(&ctx, plus_btn.center(), draw), egui::CursorIcon::PointingHand);
+    assert_eq!(
+        harness::frame_cursor(&ctx, row_btn.center(), draw),
+        egui::CursorIcon::PointingHand
+    );
+    assert_eq!(
+        harness::frame_cursor(&ctx, plus_btn.center(), draw),
+        egui::CursorIcon::PointingHand
+    );
     harness::frame(&ctx, harness::pointer(row_btn.center(), true), draw);
     harness::frame(&ctx, harness::pointer(row_btn.center(), false), draw);
     harness::frame(&ctx, vec![], draw);
@@ -692,7 +884,10 @@ fn frozen_right_column_stays_pinned_behind_vertical_divider_while_middle_columns
         Column::new("Default", 1.0).flex().min_content_width(140.0),
         Column::new("Medium", 1.0).flex().min_content_width(140.0),
         Column::new("Large", 1.0).flex().min_content_width(140.0),
-        Column::new("Add", 0.0).icon_only().min_content_width(t.control_height).frozen_right(),
+        Column::new("Add", 0.0)
+            .icon_only()
+            .min_content_width(t.control_height)
+            .frozen_right(),
     ];
     let mut clips = Vec::new();
     let draw = |scroll: bool, clips: &mut Vec<egui::Rect>| {
@@ -739,8 +934,14 @@ fn frozen_right_column_stays_pinned_behind_vertical_divider_while_middle_columns
     let plus_before = registry::rect_of("dialog:button::Add configuration").unwrap();
     let divider_before = registry::rect_of("dialog:table:frozen_right:frozen_right_divider").unwrap();
     let default_before = registry::rect_of("dialog:column:frozen_right:Default").unwrap();
-    assert!(plus_before.right() <= vp_before.right(), "plus stays inside viewport before scroll: {plus_before:?} vs {vp_before:?}");
-    assert!(divider_before.left() < plus_before.left(), "grey vertical divider sits to the left of the frozen plus button");
+    assert!(
+        plus_before.right() <= vp_before.right(),
+        "plus stays inside viewport before scroll: {plus_before:?} vs {vp_before:?}"
+    );
+    assert!(
+        divider_before.left() < plus_before.left(),
+        "grey vertical divider sits to the left of the frozen plus button"
+    );
     assert!(
         clips.iter().all(|c| c.right() <= divider_before.left() + 1.0),
         "scrollable columns are clipped at the frozen-right divider: clips={clips:?}, divider={divider_before:?}"
@@ -754,7 +955,10 @@ fn frozen_right_column_stays_pinned_behind_vertical_divider_while_middle_columns
     let plus_after = registry::rect_of("dialog:button::Add configuration").unwrap();
     let divider_after = registry::rect_of("dialog:table:frozen_right:frozen_right_divider").unwrap();
     let default_after = registry::rect_of("dialog:column:frozen_right:Default").unwrap();
-    assert!(default_after.left() < default_before.left() - 20.0, "middle columns scrolled left: {default_before:?} -> {default_after:?}");
+    assert!(
+        default_after.left() < default_before.left() - 20.0,
+        "middle columns scrolled left: {default_before:?} -> {default_after:?}"
+    );
     assert!(
         (plus_after.left() - plus_before.left()).abs() <= 1.0,
         "frozen plus button stays pinned while scrolling: {plus_before:?} -> {plus_after:?}"
@@ -778,9 +982,18 @@ fn last_scrollable_column_before_frozen_right_remains_resizable() {
         ui.set_width(360.0);
         let dragged: Vec<Option<f32>> = ui.ctx().data_mut(|m| m.get_persisted(key).unwrap_or_default());
         let columns = [
-            Column::new("Item", 0.0).min_content_width(90.0).manual_width(dragged.first().copied().flatten()).frozen(),
-            Column::new("Default", 1.0).flex().min_content_width(100.0).manual_width(dragged.get(1).copied().flatten()),
-            Column::new("Add", 0.0).icon_only().min_content_width(t.control_height).frozen_right(),
+            Column::new("Item", 0.0)
+                .min_content_width(90.0)
+                .manual_width(dragged.first().copied().flatten())
+                .frozen(),
+            Column::new("Default", 1.0)
+                .flex()
+                .min_content_width(100.0)
+                .manual_width(dragged.get(1).copied().flatten()),
+            Column::new("Add", 0.0)
+                .icon_only()
+                .min_content_width(t.control_height)
+                .frozen_right(),
         ];
         table_custom(ui, "frozen_right_resize", &columns, "Empty", |ui, table| {
             table.headers_resizable(ui, key, |ui, index| {
@@ -804,8 +1017,14 @@ fn last_scrollable_column_before_frozen_right_remains_resizable() {
     let default_before = registry::rect_of("dialog:column:frozen_right_resize:Default").unwrap();
     let plus = registry::rect_of("dialog:button::Add configuration").unwrap();
     let divider = registry::rect_of("dialog:column_divider:frozen_right_resize:1").unwrap();
-    assert!(registry::rect_of("dialog:column_divider:frozen_right_resize:2").is_none(), "frozen-right action column itself has no resize divider");
-    assert!(divider.right() <= plus.left(), "last scrollable column divider does not overlap plus button: {divider:?} vs {plus:?}");
+    assert!(
+        registry::rect_of("dialog:column_divider:frozen_right_resize:2").is_none(),
+        "frozen-right action column itself has no resize divider"
+    );
+    assert!(
+        divider.right() <= plus.left(),
+        "last scrollable column divider does not overlap plus button: {divider:?} vs {plus:?}"
+    );
 
     // Drag the last scrollable column's divider narrower, then double-click to reset.
     let start = divider.center();
@@ -815,9 +1034,14 @@ fn last_scrollable_column_before_frozen_right_remains_resizable() {
     harness::frame(&ctx, harness::pointer(end, false), draw);
     harness::frame(&ctx, vec![], draw);
     let default_dragged = registry::rect_of("dialog:column:frozen_right_resize:Default").unwrap();
-    assert!(default_dragged.width() < default_before.width() - 20.0, "Default column resized: {default_before:?} -> {default_dragged:?}");
+    assert!(
+        default_dragged.width() < default_before.width() - 20.0,
+        "Default column resized: {default_before:?} -> {default_dragged:?}"
+    );
 
-    let divider_dragged = registry::rect_of("dialog:column_divider:frozen_right_resize:1").unwrap().center();
+    let divider_dragged = registry::rect_of("dialog:column_divider:frozen_right_resize:1")
+        .unwrap()
+        .center();
     harness::frame(&ctx, harness::pointer(divider_dragged, true), draw);
     harness::frame(&ctx, harness::pointer(divider_dragged, false), draw);
     harness::frame(&ctx, harness::pointer(divider_dragged, true), draw);
@@ -836,9 +1060,15 @@ fn empty_table_note_is_inset_to_align_with_column_headers() {
     let t = Tokens::get();
     harness::frame(&ctx, vec![], |ui| {
         ui.set_width(360.0);
-        table_custom(ui, "rules_empty", &[Column::new("Enabled", 0.0), Column::new("Rule name", 1.0).flex()], "No matching rows.", |ui, table| {
-            table.headers(ui, |_, _| false);
-        });
+        table_custom(
+            ui,
+            "rules_empty",
+            &[Column::new("Enabled", 0.0), Column::new("Rule name", 1.0).flex()],
+            "No matching rows.",
+            |ui, table| {
+                table.headers(ui, |_, _| false);
+            },
+        );
     });
     let viewport = registry::rect_of("dialog:table:rules_empty:viewport").unwrap();
     let header = registry::rect_of("dialog:column:rules_empty:Enabled").unwrap();
@@ -850,7 +1080,10 @@ fn empty_table_note_is_inset_to_align_with_column_headers() {
         header.left(),
         viewport.left()
     );
-    assert!(note.left() >= viewport.left() + t.space_12 - 1.0, "empty note should have space_12 left margin inside the table");
+    assert!(
+        note.left() >= viewport.left() + t.space_12 - 1.0,
+        "empty note should have space_12 left margin inside the table"
+    );
 }
 
 #[test]
@@ -860,11 +1093,17 @@ fn horizontal_bar_is_painted_only_for_actual_table_overflow() {
         ctx.global_style_mut(|style| style.spacing.scroll = egui::style::ScrollStyle::solid());
         for frame in 0..4 {
             let mut output = ctx.run_ui(
-                egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(320.0, 400.0))), ..Default::default() },
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(320.0, 400.0))),
+                    ..Default::default()
+                },
                 |ui| {
                     ui.set_width(280.0);
                     crate::scope(ui, |ui| {
-                        let column = Column::new("Name", 1.0).flex().min_content_width(if overflow { 400.0 } else { 0.0 });
+                        let column =
+                            Column::new("Name", 1.0)
+                                .flex()
+                                .min_content_width(if overflow { 400.0 } else { 0.0 });
                         table_custom(ui, "bar", &[column], "Empty", |ui, table| {
                             table.headers(ui, |_, _| false);
                             table.row(ui, "row", false, |row| {
@@ -919,15 +1158,34 @@ fn name_list_gives_the_name_the_width_the_other_cells_leave() {
         let size = registry::rect_of(&format!("dialog:table:files:{long}:cell:Size")).unwrap();
         let actions = registry::rect_of(&format!("dialog:table:files:{long}:cell:Actions")).unwrap();
         // The actions end at the row's inset: nothing is left over on the right.
-        assert!((row.right() - actions.right() - t.space_8).abs() <= 1.0, "{width}: row {row:?} actions {actions:?}");
+        assert!(
+            (row.right() - actions.right() - t.space_8).abs() <= 1.0,
+            "{width}: row {row:?} actions {actions:?}"
+        );
         // The size and actions are as wide as their content, not wider; the name has the rest.
-        assert!(size.width() < 80.0 && actions.width() < 320.0, "{width}: size {size:?} actions {actions:?}");
+        assert!(
+            size.width() < 80.0 && actions.width() < 320.0,
+            "{width}: size {size:?} actions {actions:?}"
+        );
         // ...and never narrower: the size is not cut and every action button keeps its label.
-        let ctx_label = |text: &str| ctx.fonts_mut(|f| f.layout_no_wrap(text.into(), egui::FontId::proportional(t.font_label), t.form_ink).size().x);
+        let ctx_label = |text: &str| {
+            ctx.fonts_mut(|f| {
+                f.layout_no_wrap(text.into(), egui::FontId::proportional(t.font_label), t.form_ink)
+                    .size()
+                    .x
+            })
+        };
         assert!(size.width() >= ctx_label("12.3 KB") * 0.8, "{width}: size {size:?}");
-        assert!(actions.width() >= ctx_label("OpenSave to computer…Delete"), "{width}: actions {actions:?}");
+        assert!(
+            actions.width() >= ctx_label("OpenSave to computer…Delete"),
+            "{width}: actions {actions:?}"
+        );
         assert!((size.left() - name.right() - t.space_8).abs() <= 1.0);
-        assert_eq!(registry::count_of(&format!("dialog:name:{long}:cut")), Some(f64::from(u8::from(cut))), "{width}: name {name:?}");
+        assert_eq!(
+            registry::count_of(&format!("dialog:name:{long}:cut")),
+            Some(f64::from(u8::from(cut))),
+            "{width}: name {name:?}"
+        );
         assert_eq!(registry::count_of("dialog:name:b.step:cut"), Some(0.0));
     }
 }
@@ -935,17 +1193,65 @@ fn name_list_gives_the_name_the_width_the_other_cells_leave() {
 /// #8563: names sort in natural order: numbers by value, letters without regard to case.
 #[test]
 fn natural_order_compares_numbers_by_value_and_ignores_case() {
-    let mut names = vec!["d10", "width", "d2", "Alpha", "d1", "alpha", "Beta", "d02", "x", "x1", "p99999999999999999999999", "p100"];
+    let mut names = vec![
+        "d10",
+        "width",
+        "d2",
+        "Alpha",
+        "d1",
+        "alpha",
+        "Beta",
+        "d02",
+        "x",
+        "x1",
+        "p99999999999999999999999",
+        "p100",
+    ];
     Sort::Ascending.apply(&mut names, |s| *s);
-    assert_eq!(names, ["Alpha", "alpha", "Beta", "d1", "d2", "d02", "d10", "p100", "p99999999999999999999999", "width", "x", "x1"]);
+    assert_eq!(
+        names,
+        [
+            "Alpha",
+            "alpha",
+            "Beta",
+            "d1",
+            "d2",
+            "d02",
+            "d10",
+            "p100",
+            "p99999999999999999999999",
+            "width",
+            "x",
+            "x1"
+        ]
+    );
     Sort::Descending.apply(&mut names, |s| *s);
-    assert_eq!(names, ["x1", "x", "width", "p99999999999999999999999", "p100", "d10", "d02", "d2", "d1", "Beta", "alpha", "Alpha"]);
+    assert_eq!(
+        names,
+        [
+            "x1",
+            "x",
+            "width",
+            "p99999999999999999999999",
+            "p100",
+            "d10",
+            "d02",
+            "d2",
+            "d1",
+            "Beta",
+            "alpha",
+            "Alpha"
+        ]
+    );
     let mut listed = vec!["d10", "d2", "d1"];
     Sort::Listed.apply(&mut listed, |s| *s);
     assert_eq!(listed, ["d10", "d2", "d1"], "the listed order is left alone");
     assert_eq!(natural_cmp("", ""), std::cmp::Ordering::Equal);
     assert_eq!(natural_cmp("", "a"), std::cmp::Ordering::Less);
-    assert_eq!([Sort::Listed.next(), Sort::Ascending.next(), Sort::Descending.next()], [Sort::Ascending, Sort::Descending, Sort::Listed]);
+    assert_eq!(
+        [Sort::Listed.next(), Sort::Ascending.next(), Sort::Descending.next()],
+        [Sort::Ascending, Sort::Descending, Sort::Listed]
+    );
 }
 
 /// A frozen first column stays at the table's left edge while the others scroll sideways beneath
@@ -988,11 +1294,27 @@ fn a_frozen_column_stays_in_view_while_the_table_scrolls_sideways() {
     draw(false, &mut clips);
     draw(false, &mut clips);
     let scrolled = registry::rect_of("dialog:table:frozen:row:cell:Wide A").unwrap();
-    assert!(scrolled.left() < wide.left() - 100.0, "the table scrolled sideways: {wide:?} -> {scrolled:?}");
-    assert_eq!(registry::rect_of("dialog:table:frozen:row:cell:Name").unwrap().x_range(), name.x_range(), "the frozen cell stays put");
-    assert_eq!(registry::rect_of("dialog:column:frozen:Name").unwrap().x_range(), name.x_range(), "its heading too");
+    assert!(
+        scrolled.left() < wide.left() - 100.0,
+        "the table scrolled sideways: {wide:?} -> {scrolled:?}"
+    );
+    assert_eq!(
+        registry::rect_of("dialog:table:frozen:row:cell:Name")
+            .unwrap()
+            .x_range(),
+        name.x_range(),
+        "the frozen cell stays put"
+    );
+    assert_eq!(
+        registry::rect_of("dialog:column:frozen:Name").unwrap().x_range(),
+        name.x_range(),
+        "its heading too"
+    );
     for clip in &clips {
-        assert!(clip.left() >= name.right(), "a scrolled cell is clipped beside the frozen one: {clip:?} vs {name:?}");
+        assert!(
+            clip.left() >= name.right(),
+            "a scrolled cell is clipped beside the frozen one: {clip:?} vs {name:?}"
+        );
     }
 }
 
@@ -1001,7 +1323,10 @@ fn a_frozen_column_stays_in_view_while_the_table_scrolls_sideways() {
 #[test]
 fn a_frozen_column_too_wide_for_the_view_scrolls_with_the_rest() {
     let ctx = crate::test_support::context();
-    let columns = [Column::new("Name", 1.0).flex().min_content_width(300.0).frozen(), Column::new("Wide A", 1.0).flex().min_content_width(400.0)];
+    let columns = [
+        Column::new("Name", 1.0).flex().min_content_width(300.0).frozen(),
+        Column::new("Wide A", 1.0).flex().min_content_width(400.0),
+    ];
     let draw = |scroll: bool| {
         harness::frame(&ctx, vec![], |ui| {
             ui.set_width(360.0);
@@ -1025,7 +1350,10 @@ fn a_frozen_column_too_wide_for_the_view_scrolls_with_the_rest() {
     draw(true);
     draw(false);
     draw(false);
-    assert!(registry::rect_of("dialog:table:too_wide:row:cell:Name").unwrap().left() < name.left() - 100.0, "the name column scrolled away");
+    assert!(
+        registry::rect_of("dialog:table:too_wide:row:cell:Name").unwrap().left() < name.left() - 100.0,
+        "the name column scrolled away"
+    );
 }
 
 fn painted_frame(ctx: &egui::Context, events: Vec<egui::Event>, mut add: impl FnMut(&mut Ui)) -> egui::FullOutput {
@@ -1080,8 +1408,10 @@ fn card_and_header_are_translucent_in_both_themes_and_keep_the_token_geometry() 
         let header = registry::rect_of("dialog:column:card:Name").unwrap();
         assert_eq!(header.height(), row_height() + t.space_6);
         assert_eq!(row.height(), crate::table_row_height());
-        assert!(output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.fill == crate::CardSurface(t).band_fill()
-            && r.rect.width() == viewport.width() && r.rect.height() == header.height())));
+        assert!(output.shapes.iter().any(
+            |s| matches!(&s.shape, egui::Shape::Rect(r) if r.fill == crate::CardSurface(t).band_fill()
+            && r.rect.width() == viewport.width() && r.rect.height() == header.height())
+        ));
     }
     solidcraft_theme::set_dark(previous);
 }
@@ -1092,36 +1422,69 @@ fn consecutive_selection_is_one_rounded_painted_block_without_internal_rules_or_
         let ctx = crate::test_support::context();
         ctx.set_pixels_per_point(ppp);
         let output = painted_frame(&ctx, vec![], |ui| {
-            table_custom(ui, "selection", &[Column::new("Name", 1.0).flex()], "Empty", |ui, table| {
-                table.headers(ui, |_, _| false);
-                for (key, selected) in [("before", false), ("a", true), ("b", true), ("c", true), ("after", false)] {
-                    table.row_visible(ui, key, selected, false, |row| {
-                        row.cell(|ui| crate::text(ui, key, crate::Text::Cell));
-                    });
-                }
-            });
+            table_custom(
+                ui,
+                "selection",
+                &[Column::new("Name", 1.0).flex()],
+                "Empty",
+                |ui, table| {
+                    table.headers(ui, |_, _| false);
+                    for (key, selected) in [
+                        ("before", false),
+                        ("a", true),
+                        ("b", true),
+                        ("c", true),
+                        ("after", false),
+                    ] {
+                        table.row_visible(ui, key, selected, false, |row| {
+                            row.cell(|ui| crate::text(ui, key, crate::Text::Cell));
+                        });
+                    }
+                },
+            );
         });
         let t = Tokens::get();
-        let rows: Vec<_> = ["a", "b", "c"].map(|key| registry::rect_of(&format!("dialog:table:selection:{key}")).unwrap()).into();
+        let rows: Vec<_> = ["a", "b", "c"]
+            .map(|key| registry::rect_of(&format!("dialog:table:selection:{key}")).unwrap())
+            .into();
         for pair in rows.windows(2) {
             assert_eq!(pair[0].bottom(), pair[1].top(), "no layout gap at {ppp}");
             assert!(
-                !output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::LineSegment { points, .. }
+                !output
+                    .shapes
+                    .iter()
+                    .any(|s| matches!(&s.shape, egui::Shape::LineSegment { points, .. }
                 if points[0].y == pair[0].bottom() && points[1].y == pair[0].bottom())),
                 "no internal hairline at {ppp}"
             );
         }
         let union = rows[0].union(rows[2]);
-        let fills: Vec<_> = rects(&output).filter(|r| r.fill == crate::CardSurface(t).selection_fill()).collect();
-        assert_eq!(fills.len(), 1, "one fill means no overlapping alpha or rounded internal seams");
+        let fills: Vec<_> = rects(&output)
+            .filter(|r| r.fill == crate::CardSurface(t).selection_fill())
+            .collect();
+        assert_eq!(
+            fills.len(),
+            1,
+            "one fill means no overlapping alpha or rounded internal seams"
+        );
         assert_eq!(fills[0].rect, union);
         assert_eq!(fills[0].corner_radius, egui::CornerRadius::same(t.radius_md));
-        let bars: Vec<_> = output.shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.fill == t.form_primary)).collect();
+        let bars: Vec<_> = output
+            .shapes
+            .iter()
+            .filter(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.fill == t.form_primary))
+            .collect();
         assert_eq!(bars.len(), 1);
-        assert_eq!(bars[0].clip_rect, egui::Rect::from_min_max(union.min, egui::pos2(union.left() + t.space_3, union.bottom())));
+        assert_eq!(
+            bars[0].clip_rect,
+            egui::Rect::from_min_max(union.min, egui::pos2(union.left() + t.space_3, union.bottom()))
+        );
         let last = registry::rect_of("dialog:table:selection:after").unwrap();
         assert!(
-            !output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::LineSegment { points, .. }
+            !output
+                .shapes
+                .iter()
+                .any(|s| matches!(&s.shape, egui::Shape::LineSegment { points, .. }
             if points[0].y == last.bottom() && points[1].y == last.bottom())),
             "no last-row hairline"
         );
@@ -1139,10 +1502,15 @@ fn section_counts_are_filled_round_pills_in_both_themes() {
                 table.group(ui, "group", "Parameters", 12, &mut false);
             });
         });
-        let pills: Vec<_> = rects(&output).filter(|r| r.rect.height() == t.space_16 && r.fill == t.selected_bg).collect();
+        let pills: Vec<_> = rects(&output)
+            .filter(|r| r.rect.height() == t.space_16 && r.fill == t.selected_bg)
+            .collect();
         assert_eq!(pills.len(), 1);
         assert_eq!(pills[0].stroke, egui::Stroke::NONE);
-        assert_eq!(pills[0].corner_radius, egui::CornerRadius::same((t.space_16 / 2.0) as u8));
+        assert_eq!(
+            pills[0].corner_radius,
+            egui::CornerRadius::same((t.space_16 / 2.0) as u8)
+        );
         assert!(output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(text)
             if text.galley.job.text == "12" && text.galley.job.sections[0].format.color == t.form_dim)));
     }
@@ -1154,11 +1522,17 @@ fn selected_hover_strengthens_the_same_block_and_focus_is_inside_and_rounded() {
     let ctx = harness::context();
     let ids = std::cell::Cell::new([egui::Id::NULL; 2]);
     let draw = |ui: &mut Ui| {
-        table_custom(ui, "states", &[Column::new("Name", 1.0).flex()], "Empty", |ui, table| {
-            let group = table.group(ui, "group", "Parameters", 1, &mut true);
-            let row = table.row(ui, "selected", true, |_| {});
-            ids.set([group.id, row.id]);
-        });
+        table_custom(
+            ui,
+            "states",
+            &[Column::new("Name", 1.0).flex()],
+            "Empty",
+            |ui, table| {
+                let group = table.group(ui, "group", "Parameters", 1, &mut true);
+                let row = table.row(ui, "selected", true, |_| {});
+                ids.set([group.id, row.id]);
+            },
+        );
     };
     let idle = painted_frame(&ctx, vec![], draw);
     let rect = registry::rect_of("dialog:table:states:selected").unwrap();
@@ -1168,11 +1542,21 @@ fn selected_hover_strengthens_the_same_block_and_focus_is_inside_and_rounded() {
     let hovered = painted_frame(&ctx, vec![egui::Event::PointerMoved(rect.center())], draw);
     assert!(hovered.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r)
         if r.rect == rect && r.fill == crate::CardSurface(t).selection_fill().lerp_to_gamma(t.form_primary, 0.08))));
-    assert!(!hovered.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.fill == t.hover)));
-    for (index, bounds) in [registry::rect_of("dialog:table:states:group:group").unwrap(), rect].into_iter().enumerate() {
+    assert!(
+        !hovered
+            .shapes
+            .iter()
+            .any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.fill == t.hover))
+    );
+    for (index, bounds) in [registry::rect_of("dialog:table:states:group:group").unwrap(), rect]
+        .into_iter()
+        .enumerate()
+    {
         ctx.memory_mut(|m| m.request_focus(ids.get()[index]));
         let output = painted_frame(&ctx, vec![], draw);
-        let rings: Vec<_> = rects(&output).filter(|r| r.stroke == egui::Stroke::new(1.5, t.form_primary)).collect();
+        let rings: Vec<_> = rects(&output)
+            .filter(|r| r.stroke == egui::Stroke::new(1.5, t.form_primary))
+            .collect();
         assert_eq!(rings.len(), 1);
         assert!(bounds.contains_rect(rings[0].rect));
         assert_eq!(rings[0].stroke_kind, egui::StrokeKind::Inside);
@@ -1211,19 +1595,33 @@ fn first_and_last_selected_rows_stay_within_the_rounded_card() {
     // Sample the rounded selection's four arcs against the card's corner circles.
     for sx in [-1.0, 1.0] {
         for sy in [-1.0, 1.0] {
-            let corner = egui::pos2(if sx < 0.0 { card.left() } else { card.right() }, if sy < 0.0 { card.top() } else { card.bottom() });
+            let corner = egui::pos2(
+                if sx < 0.0 { card.left() } else { card.right() },
+                if sy < 0.0 { card.top() } else { card.bottom() },
+            );
             let center = corner - vec2(sx, sy) * f32::from(t.radius_lg);
             let r = f32::from(t.radius_md);
             let selection_center = egui::pos2(
-                if sx < 0.0 { selected.rect.left() + r } else { selected.rect.right() - r },
-                if sy < 0.0 { selected.rect.top() + r } else { selected.rect.bottom() - r },
+                if sx < 0.0 {
+                    selected.rect.left() + r
+                } else {
+                    selected.rect.right() - r
+                },
+                if sy < 0.0 {
+                    selected.rect.top() + r
+                } else {
+                    selected.rect.bottom() - r
+                },
             );
             for step in 0..=32 {
                 let angle = step as f32 / 32.0 * std::f32::consts::FRAC_PI_2;
                 let p = selection_center + vec2(sx * angle.cos(), sy * angle.sin()) * r;
                 assert!(card.contains(p));
                 if (p.x - center.x) * sx > 0.0 && (p.y - center.y) * sy > 0.0 {
-                    assert!(p.distance(center) <= f32::from(t.radius_lg) + 0.01, "selection pokes past card: {p:?}");
+                    assert!(
+                        p.distance(center) <= f32::from(t.radius_lg) + 0.01,
+                        "selection pokes past card: {p:?}"
+                    );
                 }
             }
         }
@@ -1237,15 +1635,21 @@ fn focused_table_dropdown_paints_one_inside_control_radius_ring() {
     let id = std::cell::Cell::new(egui::Id::NULL);
     let rect = std::cell::Cell::new(egui::Rect::NOTHING);
     let mut draw = |ui: &mut Ui| {
-        table_custom(ui, "choice_ring", &[Column::new("Unit", 1.0).flex()], "Empty", |ui, table| {
-            table.row(ui, "row", false, |row| {
-                row.cell(|ui| {
-                    let response = crate::dropdown(ui, "unit", &mut 0, &["mm", "in"]);
-                    id.set(response.id);
-                    rect.set(response.rect);
+        table_custom(
+            ui,
+            "choice_ring",
+            &[Column::new("Unit", 1.0).flex()],
+            "Empty",
+            |ui, table| {
+                table.row(ui, "row", false, |row| {
+                    row.cell(|ui| {
+                        let response = crate::dropdown(ui, "unit", &mut 0, &["mm", "in"]);
+                        id.set(response.id);
+                        rect.set(response.rect);
+                    });
                 });
-            });
-        });
+            },
+        );
     };
     painted_frame(&ctx, vec![], &mut draw);
     ctx.memory_mut(|m| m.request_focus(id.get()));
@@ -1276,18 +1680,31 @@ fn active_configuration_pill_keeps_an_opaque_contrasting_surface_on_selection() 
         let _tokens = solidcraft_theme::scoped_tokens(t);
         let ctx = harness::context();
         let output = painted_frame(&ctx, vec![], |ui| {
-            table_custom(ui, "active", &[Column::new("Name", 1.0).flex()], "Empty", |ui, table| {
-                table.row(ui, "configuration", true, |row| {
-                    row.cell(active_pill);
-                });
-            });
+            table_custom(
+                ui,
+                "active",
+                &[Column::new("Name", 1.0).flex()],
+                "Empty",
+                |ui, table| {
+                    table.row(ui, "configuration", true, |row| {
+                        row.cell(active_pill);
+                    });
+                },
+            );
         });
         let rect = registry::rect_of("dialog:inline:Active").unwrap();
-        assert!(output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.rect == rect && r.fill == t.control_fill)));
+        assert!(
+            output
+                .shapes
+                .iter()
+                .any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.rect == rect && r.fill == t.control_fill))
+        );
         assert_eq!(t.control_fill.a(), 255);
         assert!(solidcraft_theme::contrast_ratio(t.form_primary, t.control_fill) >= 4.5);
         assert!(
-            harness::text_shapes(&output).any(|text| text.galley.job.text == "Active" && text.galley.job.sections[0].format.color == t.form_primary)
+            harness::text_shapes(&output)
+                .any(|text| text.galley.job.text == "Active"
+                    && text.galley.job.sections[0].format.color == t.form_primary)
         );
     }
 }
@@ -1298,16 +1715,22 @@ fn section_bands_toggle_by_pointer_space_and_enter_with_stable_identity() {
     let open = std::cell::Cell::new(false);
     let id = std::cell::Cell::new(egui::Id::NULL);
     let mut draw = |ui: &mut Ui| {
-        table_custom(ui, "groups", &[Column::new("Name", 1.0).flex()], "Empty", |ui, table| {
-            table.headers(ui, |_, _| false);
-            let mut value = open.get();
-            let response = table.group(ui, "first", "Parameters", 2, &mut value);
-            id.set(response.id);
-            open.set(value);
-            if value {
-                table.row(ui, "row", false, |_| {});
-            }
-        });
+        table_custom(
+            ui,
+            "groups",
+            &[Column::new("Name", 1.0).flex()],
+            "Empty",
+            |ui, table| {
+                table.headers(ui, |_, _| false);
+                let mut value = open.get();
+                let response = table.group(ui, "first", "Parameters", 2, &mut value);
+                id.set(response.id);
+                open.set(value);
+                if value {
+                    table.row(ui, "row", false, |_| {});
+                }
+            },
+        );
     };
     painted_frame(&ctx, vec![], &mut draw);
     let band = registry::rect_of("dialog:table:groups:group:first").unwrap();
@@ -1325,7 +1748,13 @@ fn section_bands_toggle_by_pointer_space_and_enter_with_stable_identity() {
         assert_eq!(id.get(), stable_id);
         painted_frame(
             &ctx,
-            vec![egui::Event::Key { key, physical_key: None, pressed: false, repeat: false, modifiers: Default::default() }],
+            vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: false,
+                repeat: false,
+                modifiers: Default::default(),
+            }],
             &mut draw,
         );
     }
@@ -1337,11 +1766,17 @@ fn empty_groups_do_not_hide_the_empty_state_and_nonempty_collapsed_groups_do() {
     for count in [0, 2] {
         let ctx = crate::test_support::context();
         let output = painted_frame(&ctx, vec![], |ui| {
-            table_custom(ui, "empty_groups", &[Column::new("Name", 1.0).flex()], "Empty", |ui, table| {
-                table.headers(ui, |_, _| false);
-                table.group(ui, "group", "Parameters", count, &mut false);
-                table.add_prompt(ui, "Add parameter", "Add parameter");
-            });
+            table_custom(
+                ui,
+                "empty_groups",
+                &[Column::new("Name", 1.0).flex()],
+                "Empty",
+                |ui, table| {
+                    table.headers(ui, |_, _| false);
+                    table.group(ui, "group", "Parameters", count, &mut false);
+                    table.add_prompt(ui, "Add parameter", "Add parameter");
+                },
+            );
         });
         let empty = output
             .shapes
@@ -1357,19 +1792,29 @@ fn empty_groups_do_not_hide_the_empty_state_and_nonempty_collapsed_groups_do() {
 fn section_bands_break_selection_blocks_and_keep_header_and_cell_columns_aligned() {
     let ctx = crate::test_support::context();
     let output = painted_frame(&ctx, vec![], |ui| {
-        table_custom(ui, "sections", &[Column::new("Name", 1.0).flex()], "Empty", |ui, table| {
-            table.headers(ui, |_, _| false);
-            for key in ["first", "second"] {
-                table.group(ui, key, "Parameters", 1, &mut true);
-                table.row(ui, key, true, |row| {
-                    row.cell(|ui| crate::text(ui, "Width", crate::Text::Cell));
-                });
-            }
-            table.add_prompt(ui, "Add parameter", "Add parameter");
-        });
+        table_custom(
+            ui,
+            "sections",
+            &[Column::new("Name", 1.0).flex()],
+            "Empty",
+            |ui, table| {
+                table.headers(ui, |_, _| false);
+                for key in ["first", "second"] {
+                    table.group(ui, key, "Parameters", 1, &mut true);
+                    table.row(ui, key, true, |row| {
+                        row.cell(|ui| crate::text(ui, "Width", crate::Text::Cell));
+                    });
+                }
+                table.add_prompt(ui, "Add parameter", "Add parameter");
+            },
+        );
     });
     let t = Tokens::get();
-    let fills = output.shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.fill == crate::CardSurface(t).selection_fill())).count();
+    let fills = output
+        .shapes
+        .iter()
+        .filter(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.fill == crate::CardSurface(t).selection_fill()))
+        .count();
     assert_eq!(fills, 2);
     for key in ["first", "second"] {
         let band = registry::rect_of(&format!("dialog:table:sections:group:{key}")).unwrap();
@@ -1377,7 +1822,10 @@ fn section_bands_break_selection_blocks_and_keep_header_and_cell_columns_aligned
         let cell = registry::rect_of(&format!("dialog:table:sections:{key}:cell:Name")).unwrap();
         assert_eq!(band.bottom(), row.top());
         assert_eq!(band.left() + t.space_4, row.left());
-        assert_eq!(cell.x_range(), registry::rect_of("dialog:column:sections:Name").unwrap().x_range());
+        assert_eq!(
+            cell.x_range(),
+            registry::rect_of("dialog:column:sections:Name").unwrap().x_range()
+        );
         assert!(output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::LineSegment { points, stroke }
             if points[0].y == band.bottom() && points[1].y == band.bottom() && *stroke == crate::CardSurface(t).rule_stroke())));
     }
@@ -1390,17 +1838,23 @@ fn virtual_rows_keep_selection_geometry_and_forced_cells_and_reveal_targets() {
     let mut rects = Vec::new();
     let output = painted_frame(&ctx, vec![], |ui| {
         ui.set_clip_rect(egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(600.0, 100.0)));
-        table_custom(ui, "virtual", &[Column::new("Name", 1.0).flex()], "Empty", |ui, table| {
-            table.headers(ui, |_, _| false);
-            for index in 0..8 {
-                let response = table.row_visible(ui, &index.to_string(), true, index == 7, |_| built.push(index));
-                rects.push(response.rect);
-                if index == 7 {
-                    table.reveal_row(response.rect);
-                    assert_eq!(table.reveal, Some(response.rect));
+        table_custom(
+            ui,
+            "virtual",
+            &[Column::new("Name", 1.0).flex()],
+            "Empty",
+            |ui, table| {
+                table.headers(ui, |_, _| false);
+                for index in 0..8 {
+                    let response = table.row_visible(ui, &index.to_string(), true, index == 7, |_| built.push(index));
+                    rects.push(response.rect);
+                    if index == 7 {
+                        table.reveal_row(response.rect);
+                        assert_eq!(table.reveal, Some(response.rect));
+                    }
                 }
-            }
-        });
+            },
+        );
     });
     assert!(built.contains(&0) && built.contains(&7));
     assert!(!built.contains(&6));
@@ -1412,7 +1866,9 @@ fn virtual_rows_keep_selection_geometry_and_forced_cells_and_reveal_targets() {
         .shapes
         .iter()
         .filter_map(|s| match &s.shape {
-            egui::Shape::Rect(r) if r.fill == crate::CardSurface(Tokens::get()).selection_fill() => Some((r.rect, s.clip_rect)),
+            egui::Shape::Rect(r) if r.fill == crate::CardSurface(Tokens::get()).selection_fill() => {
+                Some((r.rect, s.clip_rect))
+            }
             _ => None,
         })
         .collect();
@@ -1436,7 +1892,12 @@ fn hostile_column_counts_weights_and_minimums_are_bounded() {
             assert_eq!(table.columns.len(), MAX_COLUMNS);
             // Upstream grids support more than the old card implementation's 64 columns.
             assert!(table.columns.len() > 64);
-            assert!(table.widths.iter().all(|width| width.is_finite() && *width >= 0.0 && *width <= Tokens::get().form_card_width * 64.0));
+            assert!(
+                table
+                    .widths
+                    .iter()
+                    .all(|width| width.is_finite() && *width >= 0.0 && *width <= Tokens::get().form_card_width * 64.0)
+            );
             table.row(ui, "row", false, |_| {});
         });
     });
@@ -1451,8 +1912,8 @@ fn fitted_tables_keep_overlarge_column_minimums_inside_the_hovered_card() {
             ctx.set_pixels_per_point(ppp);
             let draw = |ui: &mut egui::Ui| {
                 ui.set_width(width);
-                let columns =
-                    ["Axis", "Live input", "Invert", "Speed", "Source"].map(|label| Column::new(label, 1.0).flex().min_content_width(200.0));
+                let columns = ["Axis", "Live input", "Invert", "Speed", "Source"]
+                    .map(|label| Column::new(label, 1.0).flex().min_content_width(200.0));
                 table_fitted(ui, "fitted", &columns, "", |ui, table| {
                     table.headers(ui, |_, _| false);
                     for index in 0..6 {
@@ -1479,7 +1940,10 @@ fn fitted_tables_keep_overlarge_column_minimums_inside_the_hovered_card() {
                 );
                 let bottom = registry::rect_of("dialog:table:fitted:5").unwrap().bottom();
                 assert!(
-                    !output.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Rect(rect)
+                    !output
+                        .shapes
+                        .iter()
+                        .any(|shape| matches!(&shape.shape, egui::Shape::Rect(rect)
                     if rect.fill.a() > 0 && rect.rect.width() > 100.0 && rect.rect.height() <= 10.0
                         && rect.rect.top() >= bottom && rect.rect.bottom() <= bottom + 20.0)),
                     "{width}/{ppp}: no horizontal bar while hovered"
@@ -1487,9 +1951,16 @@ fn fitted_tables_keep_overlarge_column_minimums_inside_the_hovered_card() {
             }
             let viewport = registry::rect_of("dialog:table:fitted:viewport").unwrap();
             let content = registry::count_of("dialog:table:fitted:content_width").unwrap();
-            assert!(content <= f64::from(viewport.width()) + 0.5, "{width}/{ppp}: content {content} exceeds {viewport:?}");
+            assert!(
+                content <= f64::from(viewport.width()) + 0.5,
+                "{width}/{ppp}: content {content} exceeds {viewport:?}"
+            );
             for index in 0..6 {
-                assert!(viewport.expand(0.5).contains_rect(registry::rect_of(&format!("dialog:table:fitted:{index}")).unwrap()));
+                assert!(
+                    viewport
+                        .expand(0.5)
+                        .contains_rect(registry::rect_of(&format!("dialog:table:fitted:{index}")).unwrap())
+                );
             }
         }
     }
@@ -1544,10 +2015,13 @@ fn compact_table_drops_space_8_and_fits_editors_dropdowns_groups_and_add_row() {
                             table.row(ui, "p0", true, |row| {
                                 row.cell(|ui| crate::text(ui, "1", crate::Text::MonoCell));
                                 row.cell(|ui| {
-                                    editor_rect = crate::cell_editor(ui, ui.scope_id().with("pin"), &mut text, "Pin", false).rect;
+                                    editor_rect =
+                                        crate::cell_editor(ui, ui.scope_id().with("pin"), &mut text, "Pin", false).rect;
                                 });
                                 row.cell(|ui| {
-                                    dropdown_rect = crate::dropdown(ui, "pin_type", &mut choice, &["Input", "Output", "Power"]).rect;
+                                    dropdown_rect =
+                                        crate::dropdown(ui, "pin_type", &mut choice, &["Input", "Output", "Power"])
+                                            .rect;
                                 });
                                 row.cell(|ui| {
                                     check_rect = crate::checkbox(ui, "", &mut checked).rect;
@@ -1586,10 +2060,22 @@ fn compact_table_drops_space_8_and_fits_editors_dropdowns_groups_and_add_row() {
             let type_cell = registry::rect_of("dialog:table:compact_tbl:p0:cell:Type").unwrap();
             let on_cell = registry::rect_of("dialog:table:compact_tbl:p0:cell:On").unwrap();
             let act_cell = registry::rect_of("dialog:table:compact_tbl:p0:cell:Actions").unwrap();
-            assert!(name_cell.expand(0.5).contains_rect(editor_rect), "dark={dark} ppp={ppp}: editor {editor_rect:?} outside {name_cell:?}");
-            assert!(type_cell.expand(0.5).contains_rect(dropdown_rect), "dark={dark} ppp={ppp}: dropdown {dropdown_rect:?} outside {type_cell:?}");
-            assert!(on_cell.expand(0.5).contains_rect(check_rect), "dark={dark} ppp={ppp}: checkbox {check_rect:?} outside {on_cell:?}");
-            assert!(act_cell.expand(0.5).contains_rect(bin_rect), "dark={dark} ppp={ppp}: bin {bin_rect:?} outside {act_cell:?}");
+            assert!(
+                name_cell.expand(0.5).contains_rect(editor_rect),
+                "dark={dark} ppp={ppp}: editor {editor_rect:?} outside {name_cell:?}"
+            );
+            assert!(
+                type_cell.expand(0.5).contains_rect(dropdown_rect),
+                "dark={dark} ppp={ppp}: dropdown {dropdown_rect:?} outside {type_cell:?}"
+            );
+            assert!(
+                on_cell.expand(0.5).contains_rect(check_rect),
+                "dark={dark} ppp={ppp}: checkbox {check_rect:?} outside {on_cell:?}"
+            );
+            assert!(
+                act_cell.expand(0.5).contains_rect(bin_rect),
+                "dark={dark} ppp={ppp}: bin {bin_rect:?} outside {act_cell:?}"
+            );
             // Text in compact cells is never vertically clipped.
             for label in ["VDD_CORE", "Input", "Add pin"] {
                 let found = output
@@ -1615,7 +2101,10 @@ fn compact_table_drops_space_8_and_fits_editors_dropdowns_groups_and_add_row() {
 fn compact_table_skip_rows_reveal_and_cell_selection_use_compact_height() {
     let ctx = harness::context();
     let t = Tokens::get();
-    let mut selection = CellSelection { anchor: Some((1, 0)), focus: Some((2, 1)) };
+    let mut selection = CellSelection {
+        anchor: Some((1, 0)),
+        focus: Some((2, 1)),
+    };
     let mut revealed = None;
     let output = painted_frame(&ctx, vec![], |ui| {
         let columns = [Column::new("Pin", 1.0).flex(), Column::new("Signal", 1.0).flex()];

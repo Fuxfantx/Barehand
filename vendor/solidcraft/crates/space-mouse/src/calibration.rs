@@ -57,10 +57,16 @@ fn source_that_reads<'de, D: serde::Deserializer<'de>>(saved: D) -> Result<usize
 /// 3Dconnexion devices we measured report as positive: slide right, pull towards you, press down,
 /// tilt the top towards you (the near edge down), tilt left, twist clockwise seen from above.
 pub const STEPS: [Step; 12] = {
-    let mut steps = [Step { axis: 0, positive: true }; 12];
+    let mut steps = [Step {
+        axis: 0,
+        positive: true,
+    }; 12];
     let mut i = 0;
     while i < 12 {
-        steps[i] = Step { axis: i / 2, positive: i % 2 == 0 };
+        steps[i] = Step {
+            axis: i / 2,
+            positive: i % 2 == 0,
+        };
         i += 1;
     }
     steps
@@ -129,7 +135,11 @@ pub struct Settle {
 impl Settle {
     /// This frame's reading, `seconds` after the previous one, with the settled axes at 0.
     pub fn filter(&mut self, reading: [i16; 6], seconds: f64) -> [i16; 6] {
-        let seconds = if seconds.is_finite() { seconds.clamp(0.0, 1.0) } else { 0.0 };
+        let seconds = if seconds.is_finite() {
+            seconds.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         let band = (SETTLE_SHARE * f64::from(FULL_SCALE)).round() as i32;
         for (axis, &value) in reading.iter().enumerate() {
             if (i32::from(value) - i32::from(self.last[axis])).abs() <= i32::from(SETTLE_WANDER) {
@@ -145,11 +155,9 @@ impl Settle {
         // Evaluate translation (0..3) and rotation (3..6) activity independently so multi-axis
         // motion in one group stays fluid without single-axis locking (#20256, #14273), while a
         // quiet or leaning companion group still settles cleanly.
-        let trans_active = reading[0..3]
-            .iter()
-            .enumerate()
-            .any(|(axis, &value)| value != 0 && (i32::from(value).abs() > band || self.steady[axis] < SETTLE_AFTER_SECONDS))
-            || trans_sq > band_sq;
+        let trans_active = reading[0..3].iter().enumerate().any(|(axis, &value)| {
+            value != 0 && (i32::from(value).abs() > band || self.steady[axis] < SETTLE_AFTER_SECONDS)
+        }) || trans_sq > band_sq;
 
         let rot_active = reading[3..6].iter().enumerate().any(|(offset, &value)| {
             let axis = 3 + offset;
@@ -159,7 +167,11 @@ impl Settle {
         std::array::from_fn(|axis| {
             let value = reading[axis];
             let active = if axis < 3 { trans_active } else { rot_active };
-            if !active && i32::from(value).abs() <= band && self.steady[axis] >= SETTLE_AFTER_SECONDS { 0 } else { value }
+            if !active && i32::from(value).abs() <= band && self.steady[axis] >= SETTLE_AFTER_SECONDS {
+                0
+            } else {
+                value
+            }
         })
     }
 }
@@ -173,7 +185,11 @@ impl Calibration {
     /// dead zone a cap's response feathers in ([`FEATHER_SHARE`]) instead of starting at full rate;
     /// a trackball's reads its speed straight, so a slow roll stays slow and in proportion.
     pub fn apply(&self, raw: [i16; 6]) -> [i16; 6] {
-        let share = if self.dead_zone_share.is_finite() { self.dead_zone_share.clamp(0.0, MAX_DEAD_ZONE_SHARE) } else { 0.0 };
+        let share = if self.dead_zone_share.is_finite() {
+            self.dead_zone_share.clamp(0.0, MAX_DEAD_ZONE_SHARE)
+        } else {
+            0.0
+        };
         let shared = (f64::from(share) * f64::from(FULL_SCALE)).round() as i32;
         self.axes.map(|axis| {
             let Some(&value) = raw.get(axis.source) else { return 0 };
@@ -196,8 +212,16 @@ impl Calibration {
             // Feathered: over the first `knee` past the dead zone the response eases in (a
             // parabola from no slope to full slope), then carries on in a straight line, rescaled
             // so full deflection is still full scale. Even, so both pieces meet on a whole unit.
-            let knee = if self.kind == Kind::Trackball { 0 } else { 2 * (FEATHER_SHARE * f64::from(FULL_SCALE) / 2.0).round() as i64 };
-            let eased = if scaled < knee { scaled * scaled / (2 * knee) } else { scaled - knee / 2 };
+            let knee = if self.kind == Kind::Trackball {
+                0
+            } else {
+                2 * (FEATHER_SHARE * f64::from(FULL_SCALE) / 2.0).round() as i64
+            };
+            let eased = if scaled < knee {
+                scaled * scaled / (2 * knee)
+            } else {
+                scaled - knee / 2
+            };
             // Never 0 past the dead zone, so its edge stays where the motion starts.
             let scaled = (eased * full_scale / (full_scale - knee / 2)).clamp(1, i64::from(i16::MAX));
             let signed = if (offset < 0) != axis.reversed { -scaled } else { scaled };
@@ -219,9 +243,15 @@ impl Calibration {
     /// How much of each canonical axis's travel reads as no motion, `[negative, positive]` as
     /// shares of it: the measured dead zone with the user's on top, as [`Calibration::apply`] has it.
     pub fn dead_zone_shares(&self) -> [[f32; 2]; 6] {
-        let user = if self.dead_zone_share.is_finite() { self.dead_zone_share.clamp(0.0, MAX_DEAD_ZONE_SHARE) } else { 0.0 };
+        let user = if self.dead_zone_share.is_finite() {
+            self.dead_zone_share.clamp(0.0, MAX_DEAD_ZONE_SHARE)
+        } else {
+            0.0
+        };
         self.axes.map(|axis| {
-            let [below, above] = axis.full.map(|full| (f32::from(axis.dead_zone) / f32::from(full).max(1.0)).min(1.0));
+            let [below, above] = axis
+                .full
+                .map(|full| (f32::from(axis.dead_zone) / f32::from(full).max(1.0)).min(1.0));
             let sides = if axis.reversed { [above, below] } else { [below, above] };
             sides.map(|measured| measured + (1.0 - measured) * user)
         })
@@ -251,7 +281,9 @@ impl Calibration {
             && self.axes.iter().all(|axis| {
                 axis.source == NO_SOURCE
                     || axis.full.iter().all(|&full| full > axis.dead_zone)
-                        && used.get_mut(axis.source).is_some_and(|used| !std::mem::replace(used, true))
+                        && used
+                            .get_mut(axis.source)
+                            .is_some_and(|used| !std::mem::replace(used, true))
             })
     }
 }
@@ -278,7 +310,12 @@ struct Samples {
 
 impl Default for Samples {
     fn default() -> Self {
-        Self { sum: [0.0; 6], count: 0, min: [i16::MAX; 6], max: [i16::MIN; 6] }
+        Self {
+            sum: [0.0; 6],
+            count: 0,
+            min: [i16::MAX; 6],
+            max: [i16::MIN; 6],
+        }
     }
 }
 
@@ -360,10 +397,19 @@ impl Recording {
     /// How far raw axis `source` went from `rest` with a hand on the cap: the [`TOUCH_PERCENTILE`]th
     /// of its distances, so the jolt of a few frames doesn't count; 0 without readings.
     fn touch_wander(&self, source: usize, rest: f64) -> f64 {
-        let mut away: Vec<f64> = self.touch.iter().filter_map(|raw| raw.get(source)).map(|&value| (f64::from(value) - rest).abs()).collect();
+        let mut away: Vec<f64> = self
+            .touch
+            .iter()
+            .filter_map(|raw| raw.get(source))
+            .map(|&value| (f64::from(value) - rest).abs())
+            .collect();
         away.sort_by(f64::total_cmp);
         let index = (away.len() as f64 * TOUCH_PERCENTILE).ceil() as usize;
-        index.checked_sub(1).and_then(|index| away.get(index)).copied().unwrap_or(0.0)
+        index
+            .checked_sub(1)
+            .and_then(|index| away.get(index))
+            .copied()
+            .unwrap_or(0.0)
     }
 
     /// Notes that the device doesn't have canonical axis `axis` (a trackball can't tilt, and not
@@ -423,14 +469,33 @@ impl Recording {
             }
         }
         // travel[c][r]: how far raw axis r moved from canonical axis c's negative step to its positive one.
-        let travel: [[f64; 6]; 6] = std::array::from_fn(|c| std::array::from_fn(|r| means[2 * c][r] - means[2 * c + 1][r]));
-        let widest: [f64; 6] = std::array::from_fn(|r| travel.iter().map(|row| row[r].abs()).fold(4.0 * self.rest.spread(r), f64::max).max(1.0));
+        let travel: [[f64; 6]; 6] =
+            std::array::from_fn(|c| std::array::from_fn(|r| means[2 * c][r] - means[2 * c + 1][r]));
+        let widest: [f64; 6] = std::array::from_fn(|r| {
+            travel
+                .iter()
+                .map(|row| row[r].abs())
+                .fold(4.0 * self.rest.spread(r), f64::max)
+                .max(1.0)
+        });
         let shares: [[f64; 6]; 6] = std::array::from_fn(|c| std::array::from_fn(|r| travel[c][r].abs() / widest[r]));
         let sources = best_assignment(&shares);
-        let mut axes = [AxisCalibration { source: 0, reversed: false, rest: 0, dead_zone: 0, full: [0; 2] }; 6];
+        let mut axes = [AxisCalibration {
+            source: 0,
+            reversed: false,
+            rest: 0,
+            dead_zone: 0,
+            full: [0; 2],
+        }; 6];
         for (c, (axis, source)) in axes.iter_mut().zip(sources).enumerate() {
             if !self.has_axis(c) {
-                *axis = AxisCalibration { source: NO_SOURCE, reversed: false, rest: 0, dead_zone: 0, full: [1; 2] };
+                *axis = AxisCalibration {
+                    source: NO_SOURCE,
+                    reversed: false,
+                    rest: 0,
+                    dead_zone: 0,
+                    full: [1; 2],
+                };
                 continue;
             }
             let (rest_value, wander) = self.rest.rest_and_wander(source).unwrap_or((rest[source].round(), 0.0));
@@ -438,8 +503,15 @@ impl Recording {
             let (positive, negative) = (&self.steps[2 * c], &self.steps[2 * c + 1]);
             let reversed = travel[c][source] < 0.0;
             // The steps that push the raw axis above and below rest, and how far each got.
-            let (above, below) = if reversed { (negative, positive) } else { (positive, negative) };
-            let full = [rest_value - f64::from(below.min[source]), f64::from(above.max[source]) - rest_value];
+            let (above, below) = if reversed {
+                (negative, positive)
+            } else {
+                (positive, negative)
+            };
+            let full = [
+                rest_value - f64::from(below.min[source]),
+                f64::from(above.max[source]) - rest_value,
+            ];
             if full.iter().any(|&full| full < 2.0 * wander || full < 1.0) {
                 return Err(Problem::NoResponse(c));
             }
@@ -458,14 +530,28 @@ impl Recording {
         // A trackball reads exactly 0 at rest, so it has no resting hand to turn away, and its
         // scroll ring clicks one unit at a time where the ball reports tens.
         let present = |axis: &&AxisCalibration| axis.source != NO_SOURCE;
-        let most = axes.iter().filter(present).flat_map(|axis| axis.full).max().unwrap_or(0);
+        let most = axes
+            .iter()
+            .filter(present)
+            .flat_map(|axis| axis.full)
+            .max()
+            .unwrap_or(0);
         if self.kind == Kind::ReturnToCenter
-            && let Some(c) =
-                axes.iter().position(|axis| axis.source != NO_SOURCE && axis.full.iter().any(|&full| f64::from(full) < MIN_SHARE * f64::from(most)))
+            && let Some(c) = axes.iter().position(|axis| {
+                axis.source != NO_SOURCE
+                    && axis
+                        .full
+                        .iter()
+                        .any(|&full| f64::from(full) < MIN_SHARE * f64::from(most))
+            })
         {
             return Err(Problem::NoResponse(c));
         }
-        Ok(Calibration { dead_zone_share: 0.0, kind: self.kind, axes })
+        Ok(Calibration {
+            dead_zone_share: 0.0,
+            kind: self.kind,
+            axes,
+        })
     }
 }
 
@@ -490,7 +576,14 @@ impl Recording {
 
 /// The raw axis for each canonical one, each raw axis used once, with the highest total share.
 fn best_assignment(shares: &[[f64; 6]; 6]) -> [usize; 6] {
-    fn search(shares: &[[f64; 6]; 6], canonical: usize, used: [bool; 6], current: &mut [usize; 6], total: f64, best: &mut ([usize; 6], f64)) {
+    fn search(
+        shares: &[[f64; 6]; 6],
+        canonical: usize,
+        used: [bool; 6],
+        current: &mut [usize; 6],
+        total: f64,
+        best: &mut ([usize; 6], f64),
+    ) {
         if canonical == 6 {
             if total > best.1 {
                 *best = (*current, total);
@@ -502,7 +595,14 @@ fn best_assignment(shares: &[[f64; 6]; 6]) -> [usize; 6] {
                 let mut now_used = used;
                 now_used[raw] = true;
                 current[canonical] = raw;
-                search(shares, canonical + 1, now_used, current, total + shares[canonical][raw], best);
+                search(
+                    shares,
+                    canonical + 1,
+                    now_used,
+                    current,
+                    total + shares[canonical][raw],
+                    best,
+                );
             }
         }
     }
@@ -649,7 +749,10 @@ impl Default for Wizard {
 impl Wizard {
     /// A calibration of a `kind` of device, starting with it at rest.
     pub fn new(kind: Kind) -> Self {
-        let mut wizard = Self { kind, ..Self::default() };
+        let mut wizard = Self {
+            kind,
+            ..Self::default()
+        };
         wizard.recording.kind = kind;
         for axis in (0..6).filter(|&axis| !kind.asks(axis)) {
             wizard.recording.absent(axis);
@@ -659,14 +762,20 @@ impl Wizard {
 
     /// A calibration that first asks which kind of device it is.
     pub fn choosing() -> Self {
-        Self { stage: Stage::Choose, ..Self::default() }
+        Self {
+            stage: Stage::Choose,
+            ..Self::default()
+        }
     }
 
     /// Answers [`Stage::Choose`] (or switches kind and starts over, as [`Wizard::mismatch`]
     /// suggests); the dead zone set so far stays.
     pub fn choose(&mut self, kind: Kind) {
         let dead_zone_share = self.dead_zone_share;
-        *self = Self { dead_zone_share, ..Self::new(kind) };
+        *self = Self {
+            dead_zone_share,
+            ..Self::new(kind)
+        };
     }
 
     pub fn stage(&self) -> Stage {
@@ -740,9 +849,17 @@ impl Wizard {
     /// peak it is. Once nothing has arrived for the gap, a plateau below half the peak for the settle
     /// time is taken as where the ball stopped.
     pub fn feed_reading(&mut self, raw: [i16; 6], seconds: f64, fresh: bool) {
-        self.since_fresh = if fresh { 0.0 } else { self.since_fresh + seconds.clamp(0.0, 0.1) };
+        self.since_fresh = if fresh {
+            0.0
+        } else {
+            self.since_fresh + seconds.clamp(0.0, 0.1)
+        };
         // A stalled frame shouldn't finish a stage on its own.
-        let seconds = if seconds.is_finite() { seconds.clamp(0.0, 0.1) } else { 0.0 };
+        let seconds = if seconds.is_finite() {
+            seconds.clamp(0.0, 0.1)
+        } else {
+            0.0
+        };
         // Steady while every axis's readings since the run began stay within its noise.
         let mut run = self.run;
         run.add(raw);
@@ -789,7 +906,9 @@ impl Wizard {
                 // cap's noise.
                 let untouched = match self.kind {
                     Kind::ReturnToCenter => self.settled.is_some_and(|settled| self.near(settled, raw)),
-                    Kind::Trackball => self.settled.is_some_and(|settled| settled.count > 0 && settled.min == raw && settled.max == raw),
+                    Kind::Trackball => self
+                        .settled
+                        .is_some_and(|settled| settled.count > 0 && settled.min == raw && settled.max == raw),
                 };
                 if untouched {
                     return;
@@ -856,7 +975,10 @@ impl Wizard {
             Stage::Choose => return,
             Stage::Rest => {
                 let dead_zone_share = self.dead_zone_share;
-                *self = Self { dead_zone_share, ..Self::choosing() };
+                *self = Self {
+                    dead_zone_share,
+                    ..Self::choosing()
+                };
                 return;
             }
             Stage::Touch => 0,
@@ -872,7 +994,10 @@ impl Wizard {
             }
             None => {
                 let (kind, dead_zone_share, absent) = (self.kind, self.dead_zone_share, self.recording.absent);
-                *self = Self { dead_zone_share, ..Self::new(kind) };
+                *self = Self {
+                    dead_zone_share,
+                    ..Self::new(kind)
+                };
                 for axis in (0..6).filter(|&axis| absent[axis]) {
                     self.recording.absent(axis);
                 }
@@ -882,8 +1007,12 @@ impl Wizard {
 
     /// Once every step is recorded, the calibration they give, with the dead zone set here.
     pub fn result(&self) -> Option<Result<Calibration, Problem>> {
-        (self.stage == Stage::Done)
-            .then(|| self.recording.solve().map(|calibration| Calibration { dead_zone_share: self.dead_zone_share, ..calibration }))
+        (self.stage == Stage::Done).then(|| {
+            self.recording.solve().map(|calibration| Calibration {
+                dead_zone_share: self.dead_zone_share,
+                ..calibration
+            })
+        })
     }
 
     pub fn dead_zone_share(&self) -> f32 {
@@ -893,7 +1022,11 @@ impl Wizard {
     /// Sets the dead zone the result carries, a share from 0 to [`MAX_DEAD_ZONE_SHARE`]; anything
     /// else is held to that range, and a value that isn't a number reads as 0.
     pub fn set_dead_zone_share(&mut self, share: f32) {
-        self.dead_zone_share = if share.is_finite() { share.clamp(0.0, MAX_DEAD_ZONE_SHARE) } else { 0.0 };
+        self.dead_zone_share = if share.is_finite() {
+            share.clamp(0.0, MAX_DEAD_ZONE_SHARE)
+        } else {
+            0.0
+        };
     }
 
     fn enter(&mut self, stage: Stage) {
@@ -909,7 +1042,9 @@ impl Wizard {
 
     /// The first step from `index` on that asks about a motion the device has, or done.
     fn next_step(&self, index: usize) -> Stage {
-        (index..STEPS.len()).find(|&i| STEPS.get(i).is_some_and(|step| self.recording.has_axis(step.axis))).map_or(Stage::Done, Stage::Step)
+        (index..STEPS.len())
+            .find(|&i| STEPS.get(i).is_some_and(|step| self.recording.has_axis(step.axis)))
+            .map_or(Stage::Done, Stage::Step)
     }
 
     /// One reading of a trackball's step: the time away from rest adds up, pauses and all, and the
@@ -942,7 +1077,9 @@ impl Wizard {
 
     /// How far each raw axis is from rest, in raw units.
     fn offsets(&self, raw: [i16; 6]) -> [f64; 6] {
-        std::array::from_fn(|r| (f64::from(raw[r]) - self.recording.rest.rest_and_wander(r).map_or(0.0, |(rest, _)| rest)).abs())
+        std::array::from_fn(|r| {
+            (f64::from(raw[r]) - self.recording.rest.rest_and_wander(r).map_or(0.0, |(rest, _)| rest)).abs()
+        })
     }
 
     /// How far apart raw axis `r`'s readings may be and still be one position: its noise's whole
@@ -950,7 +1087,9 @@ impl Wizard {
     /// has gone in any step.
     fn tolerance(&self, r: usize) -> f64 {
         let wander = self.recording.rest.rest_and_wander(r).map_or(0.0, |(_, wander)| wander);
-        (2.0 * wander).max(4.0).max(STEADY_SHARE * self.reach.get(r).copied().unwrap_or(0.0))
+        (2.0 * wander)
+            .max(4.0)
+            .max(STEADY_SHARE * self.reach.get(r).copied().unwrap_or(0.0))
     }
 
     /// Whether `raw` is still where `settled` was: adding it keeps every axis within [`Self::tolerance`],
@@ -1031,7 +1170,10 @@ mod tests {
             let calibration = record(steps, STILL).solve().unwrap();
             for (c, axis) in calibration.axes.iter().enumerate() {
                 assert_eq!((axis.source, axis.reversed), (c, false), "axis {c}");
-                assert!(axis.full.iter().all(|full| (150..=350).contains(full)), "axis {c}: {axis:?}");
+                assert!(
+                    axis.full.iter().all(|full| (150..=350).contains(full)),
+                    "axis {c}: {axis:?}"
+                );
             }
         }
     }
@@ -1063,8 +1205,18 @@ mod tests {
 
     #[test]
     fn readings_within_the_rest_wander_are_zero_and_full_deflection_is_full_scale() {
-        let axis = AxisCalibration { source: 1, reversed: true, rest: 10, dead_zone: 5, full: [105; 2] };
-        let calibration = Calibration { dead_zone_share: 0.0, kind: Kind::default(), axes: [axis; 6] };
+        let axis = AxisCalibration {
+            source: 1,
+            reversed: true,
+            rest: 10,
+            dead_zone: 5,
+            full: [105; 2],
+        };
+        let calibration = Calibration {
+            dead_zone_share: 0.0,
+            kind: Kind::default(),
+            axes: [axis; 6],
+        };
         assert_eq!(calibration.apply([0, 14, 0, 0, 0, 0]), [0; 6]);
         assert_eq!(calibration.apply([0, 115, 0, 0, 0, 0]), [-FULL_SCALE; 6]);
         assert_eq!(calibration.apply([0, -95, 0, 0, 0, 0]), [FULL_SCALE; 6]);
@@ -1074,8 +1226,18 @@ mod tests {
 
     #[test]
     fn a_device_that_goes_further_one_way_reaches_full_scale_both_ways() {
-        let axis = AxisCalibration { source: 0, reversed: false, rest: 0, dead_zone: 0, full: [200, 500] };
-        let calibration = Calibration { dead_zone_share: 0.0, kind: Kind::default(), axes: [axis; 6] };
+        let axis = AxisCalibration {
+            source: 0,
+            reversed: false,
+            rest: 0,
+            dead_zone: 0,
+            full: [200, 500],
+        };
+        let calibration = Calibration {
+            dead_zone_share: 0.0,
+            kind: Kind::default(),
+            axes: [axis; 6],
+        };
         assert_eq!(calibration.apply([500, 0, 0, 0, 0, 0]), [FULL_SCALE; 6]);
         assert_eq!(calibration.apply([-200, 0, 0, 0, 0, 0]), [-FULL_SCALE; 6]);
         // Halfway reads a little under half: the first stretch past rest feathers in.
@@ -1084,19 +1246,75 @@ mod tests {
 
     #[test]
     fn the_users_dead_zone_comes_off_the_bottom_and_full_deflection_stays_full_scale() {
-        let axis = AxisCalibration { source: 0, reversed: false, rest: 0, dead_zone: 0, full: [350; 2] };
-        let calibration = Calibration { dead_zone_share: 0.2, kind: Kind::default(), axes: [axis; 6] };
-        assert_eq!(calibration.apply([70, 0, 0, 0, 0, 0])[0], 0, "a fifth of the travel is inside it");
-        assert_eq!(calibration.apply([210, 0, 0, 0, 0, 0])[0], 170, "60% of the travel is halfway past it, feathered");
+        let axis = AxisCalibration {
+            source: 0,
+            reversed: false,
+            rest: 0,
+            dead_zone: 0,
+            full: [350; 2],
+        };
+        let calibration = Calibration {
+            dead_zone_share: 0.2,
+            kind: Kind::default(),
+            axes: [axis; 6],
+        };
+        assert_eq!(
+            calibration.apply([70, 0, 0, 0, 0, 0])[0],
+            0,
+            "a fifth of the travel is inside it"
+        );
+        assert_eq!(
+            calibration.apply([210, 0, 0, 0, 0, 0])[0],
+            170,
+            "60% of the travel is halfway past it, feathered"
+        );
         assert_eq!(calibration.apply([-350, 0, 0, 0, 0, 0])[0], -FULL_SCALE);
         // Out of range or not a number: held to the range, or none.
-        assert_eq!(Calibration { dead_zone_share: 9.0, ..calibration }.apply([170, 0, 0, 0, 0, 0])[0], 0);
-        assert_eq!(Calibration { dead_zone_share: f32::NAN, ..calibration }.apply([70, 0, 0, 0, 0, 0])[0], 62);
+        assert_eq!(
+            Calibration {
+                dead_zone_share: 9.0,
+                ..calibration
+            }
+            .apply([170, 0, 0, 0, 0, 0])[0],
+            0
+        );
+        assert_eq!(
+            Calibration {
+                dead_zone_share: f32::NAN,
+                ..calibration
+            }
+            .apply([70, 0, 0, 0, 0, 0])[0],
+            62
+        );
         let solved = record(PRO, STILL).solve().unwrap();
-        assert!(Calibration { dead_zone_share: 0.5, ..solved }.is_usable());
-        assert!(!Calibration { dead_zone_share: 0.6, ..solved }.is_usable());
-        assert!(!Calibration { dead_zone_share: f32::NAN, ..solved }.is_usable());
-        assert!(!Calibration { dead_zone_share: -0.1, ..solved }.is_usable());
+        assert!(
+            Calibration {
+                dead_zone_share: 0.5,
+                ..solved
+            }
+            .is_usable()
+        );
+        assert!(
+            !Calibration {
+                dead_zone_share: 0.6,
+                ..solved
+            }
+            .is_usable()
+        );
+        assert!(
+            !Calibration {
+                dead_zone_share: f32::NAN,
+                ..solved
+            }
+            .is_usable()
+        );
+        assert!(
+            !Calibration {
+                dead_zone_share: -0.1,
+                ..solved
+            }
+            .is_usable()
+        );
     }
 
     #[test]
@@ -1110,7 +1328,11 @@ mod tests {
             full: [1, 1],
         });
         for dead_zone_share in [0.0, MAX_DEAD_ZONE_SHARE] {
-            let calibration = Calibration { dead_zone_share, kind: Kind::default(), axes };
+            let calibration = Calibration {
+                dead_zone_share,
+                kind: Kind::default(),
+                axes,
+            };
             assert!(calibration.is_usable());
             let read = |raw: [i16; 6]| calibration.apply(raw);
             for (raw, sign) in [(i16::MAX, 1), (i16::MIN, -1)] {
@@ -1123,7 +1345,10 @@ mod tests {
                         let positive = (offset > 0) != axis.reversed;
                         if positive { i16::MAX } else { -i16::MAX }
                     };
-                    assert_eq!(out[c], expected, "share {dead_zone_share}, raw {raw} (sign {sign}), axis {c}: {axis:?}");
+                    assert_eq!(
+                        out[c], expected,
+                        "share {dead_zone_share}, raw {raw} (sign {sign}), axis {c}: {axis:?}"
+                    );
                 }
             }
         }
@@ -1147,11 +1372,24 @@ mod tests {
 
     #[test]
     fn a_device_at_its_raw_rest_reads_no_motion() {
-        let axis = |source, rest| AxisCalibration { source, reversed: source % 2 == 1, rest, dead_zone: 0, full: [350; 2] };
+        let axis = |source, rest| AxisCalibration {
+            source,
+            reversed: source % 2 == 1,
+            rest,
+            dead_zone: 0,
+            full: [350; 2],
+        };
         let calibration = Calibration {
             dead_zone_share: 0.0,
             kind: Kind::default(),
-            axes: [axis(3, 100), axis(0, -40), axis(1, 7), axis(2, 0), axis(5, 1000), axis(4, -1)],
+            axes: [
+                axis(3, 100),
+                axis(0, -40),
+                axis(1, 7),
+                axis(2, 0),
+                axis(5, 1000),
+                axis(4, -1),
+            ],
         };
         assert_eq!(calibration.raw_rest(), [-40, 7, 0, 100, -1, 1000]);
         assert_eq!(calibration.apply(calibration.raw_rest()), [0; 6]);
@@ -1159,8 +1397,22 @@ mod tests {
 
     #[test]
     fn a_source_the_device_doesnt_have_reads_zero() {
-        let axis = AxisCalibration { source: 9, reversed: false, rest: 0, dead_zone: 0, full: [350; 2] };
-        assert_eq!(Calibration { dead_zone_share: 0.0, kind: Kind::default(), axes: [axis; 6] }.apply([350; 6]), [0; 6]);
+        let axis = AxisCalibration {
+            source: 9,
+            reversed: false,
+            rest: 0,
+            dead_zone: 0,
+            full: [350; 2],
+        };
+        assert_eq!(
+            Calibration {
+                dead_zone_share: 0.0,
+                kind: Kind::default(),
+                axes: [axis; 6]
+            }
+            .apply([350; 6]),
+            [0; 6]
+        );
     }
 
     #[test]
@@ -1215,7 +1467,13 @@ mod tests {
         }
         assert_eq!(wizard.stage(), Stage::Done);
         let calibration = wizard.result().unwrap().unwrap();
-        assert!(calibration.axes.iter().enumerate().all(|(c, axis)| axis.source == c && !axis.reversed));
+        assert!(
+            calibration
+                .axes
+                .iter()
+                .enumerate()
+                .all(|(c, axis)| axis.source == c && !axis.reversed)
+        );
     }
 
     #[test]
@@ -1254,7 +1512,9 @@ mod tests {
 
     #[test]
     fn a_device_whose_rotations_go_a_fifth_as_far_as_its_slides_finishes_and_calibrates() {
-        let weak = |reading: [i16; 6]| -> [i16; 6] { std::array::from_fn(|r| if r < 3 { reading[r] } else { reading[r] / 5 }) };
+        let weak = |reading: [i16; 6]| -> [i16; 6] {
+            std::array::from_fn(|r| if r < 3 { reading[r] } else { reading[r] / 5 })
+        };
         let mut wizard = Wizard::default();
         rest_then(&mut wizard);
         for (index, reading) in PRO.map(weak).into_iter().enumerate() {
@@ -1263,7 +1523,14 @@ mod tests {
             hold(&mut wizard, STILL[0], 0.1);
         }
         let calibration = wizard.result().unwrap().unwrap();
-        assert!(calibration.axes.iter().enumerate().all(|(c, axis)| axis.source == c && !axis.reversed), "{calibration:?}");
+        assert!(
+            calibration
+                .axes
+                .iter()
+                .enumerate()
+                .all(|(c, axis)| axis.source == c && !axis.reversed),
+            "{calibration:?}"
+        );
     }
 
     #[test]
@@ -1347,7 +1614,14 @@ mod tests {
         }
         assert_eq!(wizard.stage(), Stage::Done);
         let calibration = wizard.result().unwrap().unwrap();
-        assert!(calibration.axes.iter().enumerate().all(|(c, axis)| axis.source == c && !axis.reversed), "{calibration:?}");
+        assert!(
+            calibration
+                .axes
+                .iter()
+                .enumerate()
+                .all(|(c, axis)| axis.source == c && !axis.reversed),
+            "{calibration:?}"
+        );
         for stuck in STUCK {
             assert_eq!(calibration.apply(stuck), [0; 6], "{stuck:?} {calibration:?}");
         }
@@ -1395,10 +1669,21 @@ mod tests {
         }
         assert_eq!(wizard.stage(), Stage::Done);
         let calibration = wizard.result().unwrap().unwrap();
-        assert!(calibration.axes.iter().enumerate().all(|(c, axis)| axis.source == c && !axis.reversed), "{calibration:?}");
+        assert!(
+            calibration
+                .axes
+                .iter()
+                .enumerate()
+                .all(|(c, axis)| axis.source == c && !axis.reversed),
+            "{calibration:?}"
+        );
         for stuck in &STUCK[1..] {
             let shaken: [i16; 6] = std::array::from_fn(|r| stuck[r] + NOISE[r]);
-            assert_eq!((calibration.apply(*stuck), calibration.apply(shaken)), ([0; 6], [0; 6]), "{stuck:?} {calibration:?}");
+            assert_eq!(
+                (calibration.apply(*stuck), calibration.apply(shaken)),
+                ([0; 6], [0; 6]),
+                "{stuck:?} {calibration:?}"
+            );
         }
         assert!(calibration.apply(PRO[0])[0] >= FULL_SCALE - 1, "{calibration:?}");
     }
@@ -1412,7 +1697,11 @@ mod tests {
             let mut wizard = Wizard::default();
             hold(&mut wizard, [0; 6], REST_SECONDS + TOUCH_SECONDS + 0.1);
             hold(&mut wizard, [250, 0, 0, 0, 0, 0], 0.5);
-            cycle(&mut wizard, &[[10, 0, 0, 0, 0, 0], [15, 0, 0, 0, 0, 0]], SETTLE_SECONDS + 0.1);
+            cycle(
+                &mut wizard,
+                &[[10, 0, 0, 0, 0, 0], [15, 0, 0, 0, 0, 0]],
+                SETTLE_SECONDS + 0.1,
+            );
             assert_eq!(wizard.stage(), Stage::Step(1));
             wizard
         };
@@ -1472,9 +1761,16 @@ mod tests {
         let mut wizard = Wizard::default();
         rest_then(&mut wizard);
         hold(&mut wizard, PRO[0], 0.5);
-        cycle(&mut wizard, &[[37, 0, 0, 0, 0, 0], [40, 0, 0, 0, 0, 0], [43, 0, 0, 0, 0, 0]], SETTLE_SECONDS + 0.1);
+        cycle(
+            &mut wizard,
+            &[[37, 0, 0, 0, 0, 0], [40, 0, 0, 0, 0, 0], [43, 0, 0, 0, 0, 0]],
+            SETTLE_SECONDS + 0.1,
+        );
         assert_eq!(wizard.stage(), Stage::Step(1));
-        assert_eq!(wizard.recording.settled[0].mean().map(|mean| mean[0].round()), Some(40.0));
+        assert_eq!(
+            wizard.recording.settled[0].mean().map(|mean| mean[0].round()),
+            Some(40.0)
+        );
     }
 
     #[test]
@@ -1484,7 +1780,11 @@ mod tests {
         let mut wizard = Wizard::default();
         hold(&mut wizard, [0; 6], REST_SECONDS + TOUCH_SECONDS + 0.1);
         hold(&mut wizard, [100, 0, 0, 0, 0, 0], 0.5);
-        cycle(&mut wizard, &[[8, 0, 0, 0, 0, 0], [10, 0, 0, 0, 0, 0], [12, 0, 0, 0, 0, 0]], SETTLE_SECONDS + 0.1);
+        cycle(
+            &mut wizard,
+            &[[8, 0, 0, 0, 0, 0], [10, 0, 0, 0, 0, 0], [12, 0, 0, 0, 0, 0]],
+            SETTLE_SECONDS + 0.1,
+        );
         assert_eq!(wizard.stage(), Stage::Step(1));
     }
 
@@ -1495,11 +1795,23 @@ mod tests {
         let mut wizard = Wizard::default();
         hold(&mut wizard, [0; 6], REST_SECONDS + TOUCH_SECONDS + 0.1);
         hold(&mut wizard, [100, 0, 0, 0, 0, 0], 0.5);
-        cycle(&mut wizard, &[[8, 0, 0, 0, 0, 0], [10, 0, 0, 0, 0, 0], [12, 0, 0, 0, 0, 0]], SETTLE_SECONDS + 0.1);
+        cycle(
+            &mut wizard,
+            &[[8, 0, 0, 0, 0, 0], [10, 0, 0, 0, 0, 0], [12, 0, 0, 0, 0, 0]],
+            SETTLE_SECONDS + 0.1,
+        );
         assert_eq!(wizard.stage(), Stage::Step(1));
-        cycle(&mut wizard, &[[8, 0, 0, 0, 0, 0], [10, 0, 0, 0, 0, 0], [12, 0, 0, 0, 0, 0]], 0.2);
+        cycle(
+            &mut wizard,
+            &[[8, 0, 0, 0, 0, 0], [10, 0, 0, 0, 0, 0], [12, 0, 0, 0, 0, 0]],
+            0.2,
+        );
         assert_eq!(wizard.progress(), 0.0);
-        cycle(&mut wizard, &[[7, 0, 0, 0, 0, 0], [10, 0, 0, 0, 0, 0], [13, 0, 0, 0, 0, 0]], 0.2);
+        cycle(
+            &mut wizard,
+            &[[7, 0, 0, 0, 0, 0], [10, 0, 0, 0, 0, 0], [13, 0, 0, 0, 0, 0]],
+            0.2,
+        );
         assert!(wizard.progress() > 0.0);
     }
 
@@ -1596,7 +1908,12 @@ mod tests {
         let mut wizard = Wizard::default();
         hold(&mut wizard, [0; 6], REST_SECONDS + TOUCH_SECONDS + 0.1);
         hold(&mut wizard, [100, 0, 0, 0, 0, 0], 0.5);
-        let lopsided = [[10, 0, 0, 0, 0, 0], [10, 0, 0, 0, 0, 0], [10, 0, 0, 0, 0, 0], [14, 0, 0, 0, 0, 0]];
+        let lopsided = [
+            [10, 0, 0, 0, 0, 0],
+            [10, 0, 0, 0, 0, 0],
+            [10, 0, 0, 0, 0, 0],
+            [14, 0, 0, 0, 0, 0],
+        ];
         cycle(&mut wizard, &lopsided, SETTLE_SECONDS + 0.1);
         assert_eq!(wizard.stage(), Stage::Step(1));
         cycle(&mut wizard, &lopsided, 1.0);
@@ -1626,12 +1943,18 @@ mod tests {
         hold(&mut wizard, PRO[0], 0.5);
         hold(&mut wizard, low, SETTLE_SECONDS + 0.1);
         assert_eq!(wizard.stage(), Stage::Step(1));
-        assert_eq!((wizard.recording.settled[0].min, wizard.recording.settled[0].max), (low, low));
+        assert_eq!(
+            (wizard.recording.settled[0].min, wizard.recording.settled[0].max),
+            (low, low)
+        );
         // Coming back to its true rest afterwards doesn't undo that: the next step is waiting.
         hold(&mut wizard, STILL[0], 0.5);
         assert_eq!((wizard.stage(), wizard.progress()), (Stage::Step(1), 0.0));
         // No frame of where it settled went into the step as held.
-        assert_eq!((wizard.recording.steps[0].min[0], wizard.recording.steps[0].max[4]), (PRO[0][0], PRO[0][4]));
+        assert_eq!(
+            (wizard.recording.steps[0].min[0], wizard.recording.steps[0].max[4]),
+            (PRO[0][0], PRO[0][4])
+        );
     }
 
     #[test]
@@ -1649,7 +1972,11 @@ mod tests {
         for (index, reading) in PRO.into_iter().enumerate() {
             assert_eq!(wizard.stage(), Stage::Step(index));
             hold(&mut wizard, reading, 0.5);
-            cycle(&mut wizard, if index % 2 == 0 { &above } else { &below }, SETTLE_SECONDS + 0.1);
+            cycle(
+                &mut wizard,
+                if index % 2 == 0 { &above } else { &below },
+                SETTLE_SECONDS + 0.1,
+            );
         }
         let calibration = wizard.result().unwrap().unwrap();
         for still in above.iter().chain(&below).chain(&wander) {
@@ -1686,7 +2013,13 @@ mod tests {
     fn the_dead_zone_shares_are_where_apply_starts_moving() {
         // A lopsided, reversed axis with the user's dead zone on top.
         let mut calibration = walk(STILL, PRO).result().unwrap().unwrap();
-        calibration.axes[0] = AxisCalibration { source: 0, reversed: true, rest: 10, dead_zone: 20, full: [100, 400] };
+        calibration.axes[0] = AxisCalibration {
+            source: 0,
+            reversed: true,
+            rest: 10,
+            dead_zone: 20,
+            full: [100, 400],
+        };
         calibration.dead_zone_share = 0.1;
         let [negative, positive] = calibration.dead_zone_shares()[0];
         // Canonical negative is raw above rest here: 400 of travel, 20 measured.
@@ -1721,11 +2054,25 @@ mod tests {
         steps[1][0] = -50;
         let noisy_x = [[-4, 0, 0, 0, 0, 0], [4, 0, 0, 0, 0, 0]];
         let calibration = walk(noisy_x, steps).result().unwrap().unwrap();
-        assert_eq!((calibration.axes[0].source, calibration.axes[0].dead_zone, calibration.axes[0].full), (0, 4, [50, 500]));
+        assert_eq!(
+            (
+                calibration.axes[0].source,
+                calibration.axes[0].dead_zone,
+                calibration.axes[0].full
+            ),
+            (0, 4, [50, 500])
+        );
         // Rz wanders ±40 at rest: every other axis still records against its own quiet rest.
         let noisy_rz = [[0, 0, 0, 0, 0, -40], [0, 0, 0, 0, 0, 40]];
         let calibration = walk(noisy_rz, PRO).result().unwrap().unwrap();
-        assert!(calibration.axes.iter().enumerate().all(|(c, axis)| axis.source == c && !axis.reversed), "{calibration:?}");
+        assert!(
+            calibration
+                .axes
+                .iter()
+                .enumerate()
+                .all(|(c, axis)| axis.source == c && !axis.reversed),
+            "{calibration:?}"
+        );
     }
 
     #[test]
@@ -1788,7 +2135,11 @@ mod tests {
     fn a_trackball_calibrates_from_strokes_with_pauses_and_has_no_tilt() {
         let mut wizard = Wizard::choosing();
         hold(&mut wizard, [5; 6], 1.0);
-        assert_eq!(wizard.stage(), Stage::Choose, "nothing is recorded before the kind is picked");
+        assert_eq!(
+            wizard.stage(),
+            Stage::Choose,
+            "nothing is recorded before the kind is picked"
+        );
         wizard.choose(Kind::Trackball);
         hold(&mut wizard, [0; 6], REST_SECONDS + TOUCH_SECONDS + 0.1);
         assert_eq!(wizard.counter(), (1, 8));
@@ -1802,9 +2153,16 @@ mod tests {
         let calibration = wizard.result().unwrap().unwrap();
         assert_eq!(calibration.kind, Kind::Trackball);
         for (axis, source) in [(0, 0), (1, 1), (2, 2), (5, 5)] {
-            assert_eq!((calibration.axes[axis].source, calibration.axes[axis].reversed), (source, false), "axis {axis}");
+            assert_eq!(
+                (calibration.axes[axis].source, calibration.axes[axis].reversed),
+                (source, false),
+                "axis {axis}"
+            );
         }
-        assert_eq!((calibration.axes[3].source, calibration.axes[4].source), (NO_SOURCE, NO_SOURCE));
+        assert_eq!(
+            (calibration.axes[3].source, calibration.axes[4].source),
+            (NO_SOURCE, NO_SOURCE)
+        );
         assert!(calibration.is_usable());
         // The raw axes it has no use for read nothing; the ones it has read at full scale.
         assert_eq!(calibration.apply([0, 0, 0, 99, 99, 0]), [0; 6]);
@@ -1833,9 +2191,17 @@ mod tests {
             strokes(&mut wizard, reading, index);
         }
         let calibration = wizard.result().unwrap().expect("no NoResponse for the first axis");
-        assert!(calibration.axes[0].rest == 0 && calibration.axes[0].dead_zone < 5, "{:?}", calibration.axes[0]);
+        assert!(
+            calibration.axes[0].rest == 0 && calibration.axes[0].dead_zone < 5,
+            "{:?}",
+            calibration.axes[0]
+        );
         // The same readings as a kept value (no freshness) keep the old reading of a plateau.
-        assert_eq!(run(false).stage(), Stage::Step(1), "a kept value that stops changing is where it stopped");
+        assert_eq!(
+            run(false).stage(),
+            Stage::Step(1),
+            "a kept value that stops changing is where it stopped"
+        );
     }
 
     /// Reports that arrive only on some frames (a device slower than the display) still count as arriving,
@@ -1862,7 +2228,11 @@ mod tests {
         assert_eq!(wizard.stage(), Stage::Step(0));
         // A quantized ball rolling at one speed for longer than a cap is ever held.
         hold(&mut wizard, [40, 3, 0, 0, 0, 0], HELD_SECONDS + 0.1);
-        assert_eq!(wizard.stage(), Stage::Step(0), "the step is not done by a reading that stays high");
+        assert_eq!(
+            wizard.stage(),
+            Stage::Step(0),
+            "the step is not done by a reading that stays high"
+        );
         // Letting it stop finishes the step, and the rest of the strokes go as usual.
         hold(&mut wizard, [0; 6], 0.2);
         assert_eq!(wizard.stage(), Stage::Step(1));
@@ -1870,7 +2240,11 @@ mod tests {
             strokes(&mut wizard, reading, index);
         }
         let calibration = wizard.result().unwrap().expect("no NoResponse for the first axis");
-        assert!(calibration.axes[0].dead_zone < 20 && calibration.axes[0].rest == 0, "{:?}", calibration.axes[0]);
+        assert!(
+            calibration.axes[0].dead_zone < 20 && calibration.axes[0].rest == 0,
+            "{:?}",
+            calibration.axes[0]
+        );
         assert!(calibration.is_usable());
     }
 
@@ -1908,7 +2282,11 @@ mod tests {
         assert!(!wizard.can_skip());
         wizard.skip();
         assert_eq!(wizard.stage(), Stage::Step(10));
-        let none = Calibration { dead_zone_share: 0.0, kind: Kind::Trackball, axes: [calibration.axes[3]; 6] };
+        let none = Calibration {
+            dead_zone_share: 0.0,
+            kind: Kind::Trackball,
+            axes: [calibration.axes[3]; 6],
+        };
         assert!(!none.is_usable());
     }
 
@@ -1931,7 +2309,15 @@ mod tests {
         // Switching starts over as the other kind, keeping the dead zone.
         wizard.set_dead_zone_share(0.1);
         wizard.choose(Kind::ReturnToCenter);
-        assert_eq!((wizard.stage(), wizard.kind(), wizard.dead_zone_share(), wizard.mismatch()), (Stage::Rest, Kind::ReturnToCenter, 0.1, None));
+        assert_eq!(
+            (
+                wizard.stage(),
+                wizard.kind(),
+                wizard.dead_zone_share(),
+                wizard.mismatch()
+            ),
+            (Stage::Rest, Kind::ReturnToCenter, 0.1, None)
+        );
         wizard.back();
         assert_eq!(wizard.stage(), Stage::Choose);
     }
@@ -1963,7 +2349,10 @@ mod tests {
         let mut recording = record(PRO, STILL);
         recording.touch([300, 0, 0, 0, 0, 0]);
         let pushed = recording.solve().unwrap();
-        assert!(f64::from(pushed.axes[0].dead_zone) <= MAX_TOUCH_SHARE * f64::from(pushed.axes[0].full[0].min(pushed.axes[0].full[1])) + 1.0);
+        assert!(
+            f64::from(pushed.axes[0].dead_zone)
+                <= MAX_TOUCH_SHARE * f64::from(pushed.axes[0].full[0].min(pushed.axes[0].full[1])) + 1.0
+        );
         assert!(pushed.is_usable());
     }
 
@@ -1997,18 +2386,41 @@ mod tests {
 
     #[test]
     fn a_slow_trackball_roll_maps_straight_while_a_cap_feathers_in() {
-        let axis = AxisCalibration { source: 0, reversed: false, rest: 0, dead_zone: 0, full: [350; 2] };
-        let ball = Calibration { dead_zone_share: 0.0, kind: Kind::Trackball, axes: [axis; 6] };
+        let axis = AxisCalibration {
+            source: 0,
+            reversed: false,
+            rest: 0,
+            dead_zone: 0,
+            full: [350; 2],
+        };
+        let ball = Calibration {
+            dead_zone_share: 0.0,
+            kind: Kind::Trackball,
+            axes: [axis; 6],
+        };
         assert_eq!(ball.apply([9, 0, 0, 0, 0, 0])[0], 9);
         assert_eq!(ball.apply([350, 0, 0, 0, 0, 0])[0], FULL_SCALE);
-        let cap = Calibration { kind: Kind::ReturnToCenter, ..ball };
+        let cap = Calibration {
+            kind: Kind::ReturnToCenter,
+            ..ball
+        };
         assert!(cap.apply([9, 0, 0, 0, 0, 0])[0] < 9);
     }
 
     #[test]
     fn the_response_feathers_in_past_the_dead_zone() {
-        let axis = AxisCalibration { source: 0, reversed: false, rest: 0, dead_zone: 20, full: [370; 2] };
-        let calibration = Calibration { dead_zone_share: 0.0, kind: Kind::default(), axes: [axis; 6] };
+        let axis = AxisCalibration {
+            source: 0,
+            reversed: false,
+            rest: 0,
+            dead_zone: 20,
+            full: [370; 2],
+        };
+        let calibration = Calibration {
+            dead_zone_share: 0.0,
+            kind: Kind::default(),
+            axes: [axis; 6],
+        };
         let read = |value: i16| calibration.apply([value, 0, 0, 0, 0, 0])[0];
         // The dead zone's edge is still where motion starts, and it starts small.
         assert_eq!((read(20), read(21)), (0, 1));
@@ -2016,7 +2428,10 @@ mod tests {
         assert!(read(50) < 30 && read(50) > 0);
         // Never steps back or jumps, and still reaches full scale.
         let response: Vec<i16> = (0..=370).map(read).collect();
-        assert!(response.windows(2).all(|w| w[1] >= w[0] && w[1] - w[0] <= 2), "{response:?}");
+        assert!(
+            response.windows(2).all(|w| w[1] >= w[0] && w[1] - w[0] <= 2),
+            "{response:?}"
+        );
         assert_eq!(read(370), FULL_SCALE);
         assert_eq!(read(-370), -FULL_SCALE);
     }
@@ -2034,13 +2449,22 @@ mod tests {
         // A hand leaning: 30 on X, jittering by 2, then held there.
         assert_eq!(frames(&mut settle, [30, 0, 0, 0, 0, 0], 0.1)[0], 30, "fresh, it moves");
         frames(&mut settle, [32, 0, 0, 0, 0, 0], 0.1);
-        assert_eq!(frames(&mut settle, [31, 0, 0, 0, 0, 0], SETTLE_AFTER_SECONDS)[0], 0, "steady: dropped");
+        assert_eq!(
+            frames(&mut settle, [31, 0, 0, 0, 0, 0], SETTLE_AFTER_SECONDS)[0],
+            0,
+            "steady: dropped"
+        );
         // Moving again moves at once.
         assert_eq!(settle.filter([45, 0, 0, 0, 0, 0], 0.02)[0], 45);
         // A held push past the band stays, however steady.
         assert_eq!(frames(&mut settle, [0, 0, 0, 0, 0, 200], 2.0)[5], 200);
         // Each axis on its own, and nothing odd for odd times.
-        assert!(settle.filter([10, -10, 0, 0, 0, 0], f64::NAN).iter().all(|v| v.abs() <= 10));
+        assert!(
+            settle
+                .filter([10, -10, 0, 0, 0, 0], f64::NAN)
+                .iter()
+                .all(|v| v.abs() <= 10)
+        );
     }
 
     #[test]

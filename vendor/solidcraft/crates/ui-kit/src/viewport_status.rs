@@ -40,7 +40,10 @@ pub struct StatusItem {
 /// The close button's hint: its own key when the effect names one, else Escape's.
 fn clear_hint(item: &StatusItem) -> String {
     match &item.clear_key {
-        Some(key) => format!("{} · {key}", solidcraft_ui_text::format("ui.viewport_status_clear", &[("name", &item.name)])),
+        Some(key) => format!(
+            "{} · {key}",
+            solidcraft_ui_text::format("ui.viewport_status_clear", &[("name", &item.name)])
+        ),
         None => solidcraft_ui_text::format("ui.viewport_status_clear_hint", &[("name", &item.name)]),
     }
 }
@@ -87,7 +90,9 @@ impl StatusPresentation {
     pub fn reconcile_summary(&mut self, ctx: &egui::Context, members: Vec<String>) {
         if self.summary_members != members {
             super::dismiss_details_popups(ctx);
-            if self.open_key.is_some() && (super::details_field_owns_focus(ctx) || super::details_control_owns_focus(ctx)) {
+            if self.open_key.is_some()
+                && (super::details_field_owns_focus(ctx) || super::details_control_owns_focus(ctx))
+            {
                 ctx.memory_mut(|memory| {
                     if let Some(id) = memory.focused() {
                         memory.surrender_focus(id);
@@ -119,7 +124,9 @@ impl StatusPresentation {
             if self.live_details {
                 super::dismiss_details_popups(ctx);
             }
-            if self.open_key.is_some() && (super::details_field_owns_focus(ctx) || super::details_control_owns_focus(ctx)) {
+            if self.open_key.is_some()
+                && (super::details_field_owns_focus(ctx) || super::details_control_owns_focus(ctx))
+            {
                 ctx.memory_mut(|memory| {
                     if let Some(id) = memory.focused() {
                         memory.surrender_focus(id);
@@ -172,7 +179,15 @@ fn target(item: &StatusItem, part: &str) -> String {
 /// Diameter of a pill's round chevron and ✕ buttons.
 const ACTION_DIAMETER: f32 = 22.0;
 
-fn icon_action(ui: &mut Ui, item: &StatusItem, part: &str, icon: &str, label: &str, hint: &str, flipped: bool) -> Response {
+fn icon_action(
+    ui: &mut Ui,
+    item: &StatusItem,
+    part: &str,
+    icon: &str,
+    label: &str,
+    hint: &str,
+    flipped: bool,
+) -> Response {
     let t = Tokens::get();
     let height = ui.spacing().interact_size.y.max(t.control_height);
     let (slot, _) = ui.allocate_exact_size(vec2(t.space_24, height), egui::Sense::hover());
@@ -188,12 +203,16 @@ fn icon_action(ui: &mut Ui, item: &StatusItem, part: &str, icon: &str, label: &s
         ui.painter().circle_filled(rect.center(), radius, t.hover);
     }
     if response.has_focus() {
-        ui.painter().circle_stroke(rect.center(), radius + t.space_2, ui.visuals().selection.stroke);
+        ui.painter()
+            .circle_stroke(rect.center(), radius + t.space_2, ui.visuals().selection.stroke);
     }
     if response.enabled() && response.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    let glyph = Rect::from_center_size(response.rect.center(), vec2(t.space_24, t.space_24) - vec2(t.space_4, t.space_4) * 2.0);
+    let glyph = Rect::from_center_size(
+        response.rect.center(),
+        vec2(t.space_24, t.space_24) - vec2(t.space_4, t.space_4) * 2.0,
+    );
     if flipped {
         crate::icons::paint_ink_flipped(ui.painter(), glyph, icon, t.text_dim);
     } else {
@@ -206,7 +225,11 @@ fn icon_action(ui: &mut Ui, item: &StatusItem, part: &str, icon: &str, label: &s
 }
 
 /// One pill, with native keyboard controls and no engine or camera input.
-pub fn viewport_status_item(ui: &mut Ui, item: &StatusItem, state: &mut StatusPresentation) -> (Rect, Option<StatusAction>) {
+pub fn viewport_status_item(
+    ui: &mut Ui,
+    item: &StatusItem,
+    state: &mut StatusPresentation,
+) -> (Rect, Option<StatusAction>) {
     let t = Tokens::get();
     let (outline, disc) = match item.kind {
         StatusKind::Mode => (t.accent, t.accent_soft),
@@ -223,9 +246,21 @@ pub fn viewport_status_item(ui: &mut Ui, item: &StatusItem, state: &mut StatusPr
         .show_frame(ui, frame, ui.max_rect(), |ui| {
             // Bound the cross-axis before laying out any part. Otherwise a later native
             // button can grow the row after its earlier, shorter contents were positioned.
-            let name_height = ui.painter().layout_no_wrap(item.name.clone(), crate::type_face::semibold(t.font_label), t.text).size().y;
-            let setting_height = ui.painter().layout_no_wrap(item.setting.clone(), egui::FontId::monospace(t.font_small), t.text_dim).size().y;
-            let height = t.control_height.max(ui.spacing().interact_size.y).max(name_height).max(setting_height);
+            let name_height = ui
+                .painter()
+                .layout_no_wrap(item.name.clone(), crate::type_face::semibold(t.font_label), t.text)
+                .size()
+                .y;
+            let setting_height = ui
+                .painter()
+                .layout_no_wrap(item.setting.clone(), egui::FontId::monospace(t.font_small), t.text_dim)
+                .size()
+                .y;
+            let height = t
+                .control_height
+                .max(ui.spacing().interact_size.y)
+                .max(name_height)
+                .max(setting_height);
             let size = vec2(ui.available_width(), height);
             ui.allocate_ui_with_layout(size, egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
@@ -233,14 +268,22 @@ pub fn viewport_status_item(ui: &mut Ui, item: &StatusItem, state: &mut StatusPr
                 ui.spacing_mut().interact_size.y = height;
                 let disc_size = t.space_24 - t.space_4;
                 let (disc_rect, _) = ui.allocate_exact_size(vec2(disc_size, disc_size), egui::Sense::hover());
-                ui.painter().circle_filled(disc_rect.center(), disc_rect.width() / 2.0, disc);
+                ui.painter()
+                    .circle_filled(disc_rect.center(), disc_rect.width() / 2.0, disc);
                 crate::icons::paint_icon(ui.painter(), disc_rect.shrink(t.space_3), item.kind.icon(), 1.0);
                 solidcraft_ui_registry::publish_target(&target(item, "icon"), disc_rect);
                 let name = ui.label(RichText::new(&item.name).size(t.font_label).semibold().color(t.text));
                 solidcraft_ui_registry::publish_target(&target(item, "name"), name.rect);
                 if !item.setting.is_empty() {
-                    let text = RichText::new(&item.setting).monospace().size(t.font_small).color(t.text_dim);
-                    let response = if item.editable { super::button(ui, text, Button::Ghost) } else { ui.label(text) };
+                    let text = RichText::new(&item.setting)
+                        .monospace()
+                        .size(t.font_small)
+                        .color(t.text_dim);
+                    let response = if item.editable {
+                        super::button(ui, text, Button::Ghost)
+                    } else {
+                        ui.label(text)
+                    };
                     solidcraft_ui_registry::publish_target(&target(item, "setting"), response.rect);
                     if item.editable {
                         state.focus_ids.push(response.id);
@@ -278,11 +321,26 @@ pub fn viewport_status_item(ui: &mut Ui, item: &StatusItem, state: &mut StatusPr
             });
         })
         .response;
-    let focus = ui.interact(response.rect, Id::unique(target(item, "item")), egui::Sense::focusable_noninteractive());
+    let focus = ui.interact(
+        response.rect,
+        Id::unique(target(item, "item")),
+        egui::Sense::focusable_noninteractive(),
+    );
     state.focus_ids.push(focus.id);
-    focus.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), format!("{} {}", item.name, item.setting)));
+    focus.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::Role::Label,
+            ui.is_enabled(),
+            format!("{} {}", item.name, item.setting),
+        )
+    });
     if focus.has_focus() {
-        ui.painter().rect_stroke(response.rect.expand(t.space_3), frame.corner_radius, ui.visuals().selection.stroke, egui::StrokeKind::Outside);
+        ui.painter().rect_stroke(
+            response.rect.expand(t.space_3),
+            frame.corner_radius,
+            ui.visuals().selection.stroke,
+            egui::StrokeKind::Outside,
+        );
     }
     solidcraft_ui_registry::publish_target(&target(item, "item"), response.rect);
     (response.rect, action)
@@ -290,7 +348,11 @@ pub fn viewport_status_item(ui: &mut Ui, item: &StatusItem, state: &mut StatusPr
 
 /// The width the row, or the folded summary, took when last drawn.
 pub fn viewport_status_width(ctx: &egui::Context, summary: bool) -> Option<f32> {
-    let id = Id::unique(if summary { "viewport_status_summary" } else { "viewport_status_row" });
+    let id = Id::unique(if summary {
+        "viewport_status_summary"
+    } else {
+        "viewport_status_row"
+    });
     ctx.memory(|memory| memory.area_rect(id)).map(|rect| rect.width())
 }
 
@@ -307,7 +369,10 @@ pub fn viewport_status_row(
         state.open_key = None;
         return Vec::new();
     }
-    if !items.iter().any(|item| item.has_key && state.open_key.as_deref() == Some(&item.id)) {
+    if !items
+        .iter()
+        .any(|item| item.has_key && state.open_key.as_deref() == Some(&item.id))
+    {
         state.open_key = None;
     }
     let t = Tokens::get();
@@ -357,9 +422,14 @@ pub fn viewport_status_summary(
     state: &mut StatusPresentation,
     mut key_contents: impl FnMut(&mut Ui, &str),
 ) -> Vec<StatusAction> {
-    let Some(latest) = items.iter().find(|item| item.id == newest) else { return Vec::new() };
+    let Some(latest) = items.iter().find(|item| item.id == newest) else {
+        return Vec::new();
+    };
     state.focus_ids.clear();
-    if !items.iter().any(|item| item.has_key && state.open_key.as_deref() == Some(&item.id)) {
+    if !items
+        .iter()
+        .any(|item| item.has_key && state.open_key.as_deref() == Some(&item.id))
+    {
         state.open_key = None;
     }
     let t = Tokens::get();
@@ -377,37 +447,70 @@ pub fn viewport_status_summary(
                 StatusKind::Result => (t.border, t.text_dim.gamma_multiply(0.1)),
                 StatusKind::Attention => (t.warning, t.warning.gamma_multiply(0.12)),
             };
-            let frame = container.frame(ctx, t.overlay, crate::frame::Side::Left).stroke(t.primary_border(outline)).inner_margin(t.space_4);
+            let frame = container
+                .frame(ctx, t.overlay, crate::frame::Side::Left)
+                .stroke(t.primary_border(outline))
+                .inner_margin(t.space_4);
             container.show_frame(ui, frame, free, |ui| {
                 // The background badge cannot open a foreground popup above a higher owner.
                 if state.summary_suspended {
                     ui.disable();
                 }
                 let response = {
-                    let extra =
-                        solidcraft_ui_text::format("ui.viewport_status_summary_more", &[("count", &items.len().saturating_sub(1).to_string())]);
-                    let name = ui.painter().layout_no_wrap(latest.name.clone(), crate::type_face::semibold(t.font_label), t.text);
-                    let count = ui.painter().layout_no_wrap(extra, egui::FontId::monospace(t.font_small), t.text_dim);
+                    let extra = solidcraft_ui_text::format(
+                        "ui.viewport_status_summary_more",
+                        &[("count", &items.len().saturating_sub(1).to_string())],
+                    );
+                    let name = ui.painter().layout_no_wrap(
+                        latest.name.clone(),
+                        crate::type_face::semibold(t.font_label),
+                        t.text,
+                    );
+                    let count = ui
+                        .painter()
+                        .layout_no_wrap(extra, egui::FontId::monospace(t.font_small), t.text_dim);
                     let attention = items.iter().any(|item| item.kind == StatusKind::Attention);
-                    let width = name.size().x + count.size().x + t.space_24 * 2.0 + t.space_8 * 4.0 + if attention { t.space_12 } else { 0.0 };
-                    let (rect, _) = ui.allocate_exact_size(vec2(width, t.control_height.max(ui.spacing().interact_size.y)), egui::Sense::hover());
+                    let width = name.size().x
+                        + count.size().x
+                        + t.space_24 * 2.0
+                        + t.space_8 * 4.0
+                        + if attention { t.space_12 } else { 0.0 };
+                    let (rect, _) = ui.allocate_exact_size(
+                        vec2(width, t.control_height.max(ui.spacing().interact_size.y)),
+                        egui::Sense::hover(),
+                    );
                     let response = super::button_at(ui, "viewport_status_summary_button", rect, "", Button::Ghost);
                     if response.clicked() {
                         response.request_focus();
                     }
                     let popup_id = response.id.with("shared_menu");
                     if response.has_focus() {
-                        ui.painter().rect_stroke(rect, t.control_radius, ui.visuals().selection.stroke, egui::StrokeKind::Outside);
+                        ui.painter().rect_stroke(
+                            rect,
+                            t.control_radius,
+                            ui.visuals().selection.stroke,
+                            egui::StrokeKind::Outside,
+                        );
                     }
                     let mut x = rect.left() + t.space_8;
-                    let icon =
-                        Rect::from_center_size(egui::pos2(x + t.space_12, rect.center().y), vec2(t.space_24 - t.space_4, t.space_24 - t.space_4));
+                    let icon = Rect::from_center_size(
+                        egui::pos2(x + t.space_12, rect.center().y),
+                        vec2(t.space_24 - t.space_4, t.space_24 - t.space_4),
+                    );
                     ui.painter().circle_filled(icon.center(), icon.width() / 2.0, disc);
                     crate::icons::paint_icon(ui.painter(), icon.shrink(t.space_3), latest.kind.icon(), 1.0);
                     x += t.space_24 + t.space_8;
-                    ui.painter().galley(egui::pos2(x, rect.center().y - name.size().y / 2.0), name.clone(), t.text);
+                    ui.painter().galley(
+                        egui::pos2(x, rect.center().y - name.size().y / 2.0),
+                        name.clone(),
+                        t.text,
+                    );
                     x += name.size().x + t.space_8;
-                    ui.painter().galley(egui::pos2(x, rect.center().y - count.size().y / 2.0), count.clone(), t.text_dim);
+                    ui.painter().galley(
+                        egui::pos2(x, rect.center().y - count.size().y / 2.0),
+                        count.clone(),
+                        t.text_dim,
+                    );
                     x += count.size().x + t.space_8;
                     if attention {
                         let dot = egui::pos2(x + t.space_3, rect.center().y);
@@ -418,7 +521,10 @@ pub fn viewport_status_summary(
                         );
                         x += t.space_12;
                     }
-                    let chevron = Rect::from_center_size(egui::pos2(x + t.space_12, rect.center().y), vec2(t.space_16, t.space_16));
+                    let chevron = Rect::from_center_size(
+                        egui::pos2(x + t.space_12, rect.center().y),
+                        vec2(t.space_16, t.space_16),
+                    );
                     if super::Menu::is_open(ctx, popup_id) {
                         crate::icons::paint_ink_flipped(ui.painter(), chevron, "chevron", t.text_dim);
                     } else {
@@ -426,9 +532,13 @@ pub fn viewport_status_summary(
                     }
                     let label = solidcraft_ui_text::format(
                         "ui.viewport_status_summary_label",
-                        &[("name", &latest.name), ("count", &items.len().saturating_sub(1).to_string())],
+                        &[
+                            ("name", &latest.name),
+                            ("count", &items.len().saturating_sub(1).to_string()),
+                        ],
                     );
-                    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label.as_str()));
+                    response
+                        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label.as_str()));
                     solidcraft_ui_registry::publish_target("viewport_status:summary", rect);
                     solidcraft_ui_registry::publish_target(&target(latest, "summary"), rect);
                     response
@@ -436,7 +546,9 @@ pub fn viewport_status_summary(
                 let button_id = Some(response.id);
                 let summary_popup = Some(response.id.with("shared_menu"));
                 let menu = if response.clicked() || super::Menu::response_is_open(&response) {
-                    let mut entries = vec![super::Item::heading(solidcraft_ui_text::tr_by_id("ui.viewport_status_summary_heading"))];
+                    let mut entries = vec![super::Item::heading(solidcraft_ui_text::tr_by_id(
+                        "ui.viewport_status_summary_heading",
+                    ))];
                     for item in items {
                         let mut children = Vec::new();
                         if item.editable {
@@ -457,26 +569,40 @@ pub fn viewport_status_summary(
                         clear.tip = Some(clear_hint(item));
                         clear.params = Some(serde_json::json!({"status":item.id,"kind":"clear"}));
                         clear.aliases.push(target(item, "close"));
-                        let mut row = super::Item::submenu(&target(item, "item"), &item.name, item.kind.icon(), children);
+                        let mut row =
+                            super::Item::submenu(&target(item, "item"), &item.name, item.kind.icon(), children);
                         row.secondary = Some(Box::new(clear));
                         row.shortcut = item.setting.clone();
-                        row.aliases.extend([target(item, "item"), target(item, "name"), target(item, "icon")]);
+                        row.aliases
+                            .extend([target(item, "item"), target(item, "name"), target(item, "icon")]);
                         entries.push(row);
                     }
                     entries.push(super::Item::sep());
-                    let mut clear =
-                        super::Item::action("viewport_status_clear_all", solidcraft_ui_text::tr_by_id("ui.viewport_status_summary_clear"), "")
-                            .key("Esc");
+                    let mut clear = super::Item::action(
+                        "viewport_status_clear_all",
+                        solidcraft_ui_text::tr_by_id("ui.viewport_status_summary_clear"),
+                        "",
+                    )
+                    .key("Esc");
                     clear.params = Some(serde_json::json!({"kind":"clear_all"}));
                     entries.push(clear);
                     super::Menu::button_items_output(&response, &entries)
                 } else {
                     super::MenuOutput::default()
                 };
-                state.focus_ids.extend(menu.rows.iter().filter(|(_, response)| response.enabled()).map(|(_, response)| response.id));
+                state.focus_ids.extend(
+                    menu.rows
+                        .iter()
+                        .filter(|(_, response)| response.enabled())
+                        .map(|(_, response)| response.id),
+                );
                 if let Some(picked) = menu.picked {
                     let params = picked.params.unwrap_or_default();
-                    let id = params.get("status").and_then(serde_json::Value::as_str).unwrap_or_default().to_owned();
+                    let id = params
+                        .get("status")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
                     match params.get("kind").and_then(serde_json::Value::as_str) {
                         Some("edit") => actions.push(StatusAction::Edit(id)),
                         Some("key") => state.open_key = Some(id),
@@ -490,7 +616,10 @@ pub fn viewport_status_summary(
                 if state.open_key.is_some() {
                     state.return_focus = button_id;
                 }
-                if state.return_pending && state.return_focus == button_id && !(egui::Popup::is_any_open(ctx) || super::Menu::any_open(ctx)) {
+                if state.return_pending
+                    && state.return_focus == button_id
+                    && !(egui::Popup::is_any_open(ctx) || super::Menu::any_open(ctx))
+                {
                     response.request_focus();
                     state.return_pending = false;
                 }
@@ -505,7 +634,15 @@ pub fn viewport_status_summary(
     solidcraft_ui_registry::publish_rect("viewport_status:row", row.response.rect);
     solidcraft_ui_registry::publish_count("viewport_status:count", items.len() as f64);
     if let Some(id) = state.open_key.clone() {
-        show_card(ctx, free, row.response.rect.left_bottom(), row.response.rect, &id, state, &mut key_contents);
+        show_card(
+            ctx,
+            free,
+            row.response.rect.left_bottom(),
+            row.response.rect,
+            &id,
+            state,
+            &mut key_contents,
+        );
     } else {
         state.card_owner = None;
         state.focus_field = None;
@@ -542,20 +679,24 @@ pub fn show_card(
     let popup_was_open = egui::Popup::is_any_open(ctx) || super::Menu::any_open(ctx);
     let t = Tokens::get();
     let card = Container::new(ctx, Surface::Popup);
-    let result =
-        card.area(Id::unique("viewport_status_key")).order(egui::Order::Background).movable(false).fixed_pos(anchor + vec2(0.0, t.space_6)).show(
-            ctx,
-            |ui| {
-                card.show_frame(ui, viewport_status_card_frame(), free, |ui| contents(ui, id));
-            },
-        );
+    let result = card
+        .area(Id::unique("viewport_status_key"))
+        .order(egui::Order::Background)
+        .movable(false)
+        .fixed_pos(anchor + vec2(0.0, t.space_6))
+        .show(ctx, |ui| {
+            card.show_frame(ui, viewport_status_card_frame(), free, |ui| contents(ui, id));
+        });
     solidcraft_ui_registry::publish_target("viewport_status:card", result.response.rect);
     if state.opened_frame != Some(ctx.cumulative_frame_nr())
         && !popup_was_open
         && !(egui::Popup::is_any_open(ctx) || super::Menu::any_open(ctx))
         && ctx.input(|input| {
             input.pointer.any_pressed()
-                && input.pointer.interact_pos().is_some_and(|point| !result.response.rect.contains(point) && !owner.contains(point))
+                && input
+                    .pointer
+                    .interact_pos()
+                    .is_some_and(|point| !result.response.rect.contains(point) && !owner.contains(point))
         })
     {
         state.close_details();

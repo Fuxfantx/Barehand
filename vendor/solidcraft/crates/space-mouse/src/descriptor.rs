@@ -44,7 +44,14 @@ pub struct Field {
 impl Field {
     /// The `index`th signed 16-bit value of a report, ±350: how 3Dconnexion devices report.
     const fn sixteen_bit(report_id: u8, index: u32) -> Self {
-        Self { report_id, bit_offset: index * 16, bits: 16, logical_min: -350, logical_max: 350, relative: true }
+        Self {
+            report_id,
+            bit_offset: index * 16,
+            bits: 16,
+            logical_min: -350,
+            logical_max: 350,
+            relative: true,
+        }
     }
 
     /// The field's raw value in `body` (the report without its id), or None if `body` is too short
@@ -61,7 +68,11 @@ impl Field {
             raw |= i64::from((byte >> (at % 8)) & 1) << bit;
         }
         // Signed fields are two's complement, as the logical minimum says.
-        Some(if self.logical_min < 0 && (raw >> (self.bits - 1)) & 1 == 1 { raw - (1_i64 << self.bits) } else { raw })
+        Some(if self.logical_min < 0 && (raw >> (self.bits - 1)) & 1 == 1 {
+            raw - (1_i64 << self.bits)
+        } else {
+            raw
+        })
     }
 
     /// `raw` scaled from the field's logical range so its middle is 0 and its ends are
@@ -71,8 +82,16 @@ impl Field {
     fn scaled(&self, raw: i64) -> i16 {
         // i128: a hand-built Field can declare any i64 range, and `max - min` of i64::MIN..i64::MAX
         // overflows an i64.
-        let (raw, min, max) = (i128::from(raw), i128::from(self.logical_min), i128::from(self.logical_max));
-        let value = if min < max { (2 * raw - (min + max)) as f64 / (max - min) as f64 * f64::from(FULL_SCALE) } else { raw as f64 };
+        let (raw, min, max) = (
+            i128::from(raw),
+            i128::from(self.logical_min),
+            i128::from(self.logical_max),
+        );
+        let value = if min < max {
+            (2 * raw - (min + max)) as f64 / (max - min) as f64 * f64::from(FULL_SCALE)
+        } else {
+            raw as f64
+        };
         value.round().clamp(-f64::from(i16::MAX), f64::from(i16::MAX)) as i16
     }
 }
@@ -98,7 +117,14 @@ impl Default for Layout {
         let translation = |index| Some(Field::sixteen_bit(1, index));
         let rotation = |index| Some(Field::sixteen_bit(2, index));
         Self {
-            axes: [translation(0), translation(1), translation(2), rotation(0), rotation(1), rotation(2)],
+            axes: [
+                translation(0),
+                translation(1),
+                translation(2),
+                rotation(0),
+                rotation(1),
+                rotation(2),
+            ],
             buttons: [None; MAX_BUTTONS],
             numbered: true,
         }
@@ -123,7 +149,11 @@ impl Layout {
     /// than half read: devices send each report at its full declared size, so a short one is
     /// damaged. Padding after the fields is ignored.
     pub fn decode(&self, report: &[u8]) -> Option<Report> {
-        let (id, body) = if self.numbered { (*report.first()?, report.get(1..)?) } else { (0, report) };
+        let (id, body) = if self.numbered {
+            (*report.first()?, report.get(1..)?)
+        } else {
+            (0, report)
+        };
         let mut decoded = Report::default();
         for (value, field) in decoded.axes.iter_mut().zip(&self.axes) {
             if let Some(field) = field.filter(|field| field.report_id == id) {
@@ -183,8 +213,16 @@ fn items(descriptor: &[u8]) -> impl Iterator<Item = Item> + '_ {
             };
             let data = descriptor.get(pos..pos + size)?;
             pos += size;
-            let value = data.iter().enumerate().fold(0_u32, |value, (index, byte)| value | (u32::from(*byte) << (8 * index)));
-            return Some(Item { kind: (prefix >> 2) & 0b11, tag: prefix >> 4, size: size as u8, value });
+            let value = data
+                .iter()
+                .enumerate()
+                .fold(0_u32, |value, (index, byte)| value | (u32::from(*byte) << (8 * index)));
+            return Some(Item {
+                kind: (prefix >> 2) & 0b11,
+                tag: prefix >> 4,
+                size: size as u8,
+                value,
+            });
         }
     })
 }
@@ -206,7 +244,11 @@ impl Globals {
     fn logical_max(&self) -> i64 {
         let Some(item) = self.logical_max else { return 0 };
         let signed = item.signed();
-        if self.logical_min >= 0 && signed < 0 { i64::from(item.value) } else { signed }
+        if self.logical_min >= 0 && signed < 0 {
+            i64::from(item.value)
+        } else {
+            signed
+        }
     }
 }
 
@@ -221,7 +263,12 @@ pub struct Descriptor {
 
 impl Descriptor {
     pub fn parse(descriptor: &[u8]) -> Self {
-        let mut summary = Self { multi_axis_controller: false, axes: [None; AXIS_COUNT], buttons: [None; MAX_BUTTONS], numbered: false };
+        let mut summary = Self {
+            multi_axis_controller: false,
+            axes: [None; AXIS_COUNT],
+            buttons: [None; MAX_BUTTONS],
+            numbered: false,
+        };
         let mut globals = Globals::default();
         // Every PUSH is kept, so every POP restores what its own PUSH saved. The descriptor is cut
         // at MAX_DESCRIPTOR_BYTES, which bounds the stack at that many entries.
@@ -236,7 +283,11 @@ impl Descriptor {
         let mut declared: Vec<(Item, Item)> = Vec::new();
         let mut usage_min = None;
         for item in items(descriptor) {
-            let usages = if item.kind == 0 { main_item_usages(globals.page, &declared) } else { Vec::new() };
+            let usages = if item.kind == 0 {
+                main_item_usages(globals.page, &declared)
+            } else {
+                Vec::new()
+            };
             match (item.kind, item.tag) {
                 // Global: usage page, logical extent, report size, id and count, push, pop.
                 (1, 0) => globals.page = item.value,
@@ -275,14 +326,19 @@ impl Descriptor {
                     if controller.is_some() && item.value & 0b11 == 0b10 {
                         summary.note_fields(&globals, &usages, start, item.value & 0b100 != 0);
                     }
-                    let end = start.saturating_add(globals.report_size.saturating_mul(globals.report_count)).min(MAX_REPORT_BITS);
+                    let end = start
+                        .saturating_add(globals.report_size.saturating_mul(globals.report_count))
+                        .min(MAX_REPORT_BITS);
                     if let Some((_, bits)) = offsets.iter_mut().find(|(id, _)| *id == globals.report_id) {
                         *bits = end;
                     }
                 }
                 (0, 0xA) => {
                     // An application collection (1) at the top level names the device.
-                    if depth == 0 && item.value == 1 && usages.first() == Some(&((PAGE_GENERIC_DESKTOP << 16) | USAGE_MULTI_AXIS_CONTROLLER)) {
+                    if depth == 0
+                        && item.value == 1
+                        && usages.first() == Some(&((PAGE_GENERIC_DESKTOP << 16) | USAGE_MULTI_AXIS_CONTROLLER))
+                    {
                         summary.multi_axis_controller = true;
                         controller = Some(depth);
                     }
@@ -314,8 +370,12 @@ impl Descriptor {
             return;
         }
         for index in 0..globals.report_count.min(MAX_USAGES_PER_ITEM) {
-            let Some(usage) = usages.get(index as usize).or(usages.last()) else { return };
-            let Some(bit_offset) = index.checked_mul(bits).and_then(|offset| offset.checked_add(start)) else { return };
+            let Some(usage) = usages.get(index as usize).or(usages.last()) else {
+                return;
+            };
+            let Some(bit_offset) = index.checked_mul(bits).and_then(|offset| offset.checked_add(start)) else {
+                return;
+            };
             if bit_offset.saturating_add(bits) > MAX_REPORT_BITS {
                 return;
             }
@@ -357,13 +417,21 @@ impl Descriptor {
     pub fn layout(&self) -> Option<Layout> {
         let keep = |field: &Option<Field>| field.filter(|field| !self.numbered || field.report_id != 0);
         let axes = self.axes.each_ref().map(keep);
-        axes.iter().any(Option::is_some).then(|| Layout { axes, buttons: self.buttons.each_ref().map(keep), numbered: self.numbered })
+        axes.iter().any(Option::is_some).then(|| Layout {
+            axes,
+            buttons: self.buttons.each_ref().map(keep),
+            numbered: self.numbered,
+        })
     }
 }
 
 /// Usage items of up to two bytes name a usage on the current page, four bytes carry the page.
 fn full_usage(page: u32, item: Item) -> u32 {
-    if item.size == 4 { item.value } else { (page << 16) | item.value }
+    if item.size == 4 {
+        item.value
+    } else {
+        (page << 16) | item.value
+    }
 }
 
 /// The usages a main item takes, from its usages and usage ranges as declared. A usage of up to
@@ -456,21 +524,38 @@ mod tests {
     ];
 
     /// A boot keyboard-like interface: usage page 7 usages must not count as axes.
-    const KEYBOARD: &[u8] =
-        &[0x05, 0x01, 0x09, 0x06, 0xA1, 0x01, 0x05, 0x07, 0x19, 0xE0, 0x29, 0xE7, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x08, 0x81, 0x02, 0xC0];
+    const KEYBOARD: &[u8] = &[
+        0x05, 0x01, 0x09, 0x06, 0xA1, 0x01, 0x05, 0x07, 0x19, 0xE0, 0x29, 0xE7, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01,
+        0x95, 0x08, 0x81, 0x02, 0xC0,
+    ];
 
     /// An ordinary mouse: Generic Desktop X, Y but top-level usage is Mouse (2).
     const MOUSE: &[u8] = &[
-        0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x09, 0x01, 0xA1, 0x00, 0x09, 0x30, 0x09, 0x31, 0x15, 0x81, 0x25, 0x7F, 0x75, 0x08, 0x95, 0x02, 0x81,
-        0x06, 0xC0, 0xC0,
+        0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x09, 0x01, 0xA1, 0x00, 0x09, 0x30, 0x09, 0x31, 0x15, 0x81, 0x25, 0x7F,
+        0x75, 0x08, 0x95, 0x02, 0x81, 0x06, 0xC0, 0xC0,
     ];
 
-    fn field(report_id: u8, bit_offset: u32, bits: u32, (logical_min, logical_max): (i64, i64), relative: bool) -> Option<Field> {
-        Some(Field { report_id, bit_offset, bits, logical_min, logical_max, relative })
+    fn field(
+        report_id: u8,
+        bit_offset: u32,
+        bits: u32,
+        (logical_min, logical_max): (i64, i64),
+        relative: bool,
+    ) -> Option<Field> {
+        Some(Field {
+            report_id,
+            bit_offset,
+            bits,
+            logical_min,
+            logical_max,
+            relative,
+        })
     }
 
     fn layout(bytes: &[u8]) -> Layout {
-        Descriptor::parse(bytes).layout().expect("the descriptor declares motion axes")
+        Descriptor::parse(bytes)
+            .layout()
+            .expect("the descriptor declares motion axes")
     }
 
     /// One report's axes, X to Rz, from a list of (axis, value).
@@ -514,7 +599,13 @@ mod tests {
         assert_eq!(layout.buttons[14], field(3, 14, 1, (0, 1), false));
         assert_eq!(layout.buttons[15], None);
         // Buttons 1, 3 and 15 down; then all up, which is a report too.
-        assert_eq!(layout.decode(&[3, 0b101, 0b0100_0000]), Some(Report { axes: [None; 6], buttons: Some(0b101 | 1 << 14) }));
+        assert_eq!(
+            layout.decode(&[3, 0b101, 0b0100_0000]),
+            Some(Report {
+                axes: [None; 6],
+                buttons: Some(0b101 | 1 << 14)
+            })
+        );
         assert_eq!(layout.decode(&[3, 0, 0]).map(|r| r.buttons), Some(Some(0)));
         // A motion report says nothing about the buttons.
         assert_eq!(layout.decode(&[1, 1, 0, 2, 0, 3, 0]).map(|r| r.buttons), Some(None));
@@ -525,7 +616,8 @@ mod tests {
         // X in report 1; buttons 1 to 3, a constant bit, then buttons 5 and 6 in report 3, as
         // 3Dconnexion numbers them.
         let layout = layout(&controller(&[
-            0x85, 0x01, 0x16, 0xA2, 0xFE, 0x26, 0x5E, 0x01, 0x75, 0x10, 0x95, 0x01, 0x09, 0x30, 0x81, 0x02, // report 1: X
+            0x85, 0x01, 0x16, 0xA2, 0xFE, 0x26, 0x5E, 0x01, 0x75, 0x10, 0x95, 0x01, 0x09, 0x30, 0x81,
+            0x02, // report 1: X
             0x85, 0x03, 0x05, 0x09, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, // report 3, 1-bit fields
             0x19, 0x01, 0x29, 0x03, 0x95, 0x03, 0x81, 0x02, // buttons 1 to 3
             0x95, 0x01, 0x81, 0x03, // a constant bit
@@ -543,7 +635,8 @@ mod tests {
         // Buttons only, in report 1. With a guessed 3Dconnexion layout, its report
         // `01 01 00 00 00 00 00` would read as X = 1. It must not be read at all.
         let buttons_only = controller(&[
-            0x85, 0x01, 0x05, 0x09, 0x19, 0x01, 0x29, 0x08, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x08, 0x81, 0x02, //
+            0x85, 0x01, 0x05, 0x09, 0x19, 0x01, 0x29, 0x08, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x08, 0x81,
+            0x02, //
             0x75, 0x08, 0x95, 0x05, 0x81, 0x03, // padding up to 6 bytes
         ]);
         assert!(Descriptor::parse(&buttons_only).is_multi_axis_controller());
@@ -552,7 +645,9 @@ mod tests {
         let wide = controller(&[0x75, 0x40, 0x95, 0x01, 0x09, 0x30, 0x81, 0x02]);
         assert_eq!(Descriptor::parse(&wide).layout(), None);
         // A page-7 usage that happens to be 0x30 isn't an axis.
-        let four_byte = controller(&[0x85, 0x01, 0x75, 0x10, 0x95, 0x01, 0x0B, 0x30, 0x00, 0x07, 0x00, 0x81, 0x06]);
+        let four_byte = controller(&[
+            0x85, 0x01, 0x75, 0x10, 0x95, 0x01, 0x0B, 0x30, 0x00, 0x07, 0x00, 0x81, 0x06,
+        ]);
         assert_eq!(Descriptor::parse(&four_byte).layout(), None);
     }
 
@@ -582,7 +677,9 @@ mod tests {
             &[0x09, 0x30, 0x09, 0x31, 0x05, 0x01],     // usages 0x30 and 0x31, then usage page: generic desktop
             &[0x16, 0xA2, 0xFE, 0x26, 0x5E, 0x01, 0x75, 0x10, 0x95, 0x02, 0x81, 0x02], // 2 x 16 bit: X and Y
             &[0x19, 0x01, 0x29, 0x02, 0x05, 0x09],     // usages 1 to 2, then usage page: button
-            &[0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x02, 0x81, 0x02, 0x95, 0x06, 0x81, 0x03], // buttons 1 and 2, padding
+            &[
+                0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x02, 0x81, 0x02, 0x95, 0x06, 0x81, 0x03,
+            ], // buttons 1 and 2, padding
             &[0xC0],
         ]
         .concat();
@@ -592,7 +689,13 @@ mod tests {
         assert_eq!(layout.axes[1], field(1, 16, 16, (-350, 350), false));
         assert_eq!(layout.buttons[0], field(1, 32, 1, (0, 1), false));
         assert_eq!(layout.buttons[1], field(1, 33, 1, (0, 1), false));
-        assert_eq!(layout.decode(&[1, 100, 0, 200, 0, 0b10]), Some(Report { axes: axes(&[(0, 100), (1, 200)]), buttons: Some(0b10) }));
+        assert_eq!(
+            layout.decode(&[1, 100, 0, 200, 0, 0b10]),
+            Some(Report {
+                axes: axes(&[(0, 100), (1, 200)]),
+                buttons: Some(0b10)
+            })
+        );
     }
 
     #[test]
@@ -600,7 +703,11 @@ mod tests {
         for (bytes, relative) in [(COMBINED, false), (COMBINED_RANGE, true)] {
             assert!(Descriptor::parse(bytes).is_multi_axis_controller());
             for (index, axis) in layout(bytes).axes.iter().enumerate() {
-                assert_eq!(*axis, field(1, 16 * index as u32, 16, (-350, 350), relative), "axis {index}");
+                assert_eq!(
+                    *axis,
+                    field(1, 16 * index as u32, 16, (-350, 350), relative),
+                    "axis {index}"
+                );
             }
         }
     }
@@ -631,7 +738,9 @@ mod tests {
         // PUSH and POP: Rz has its own range, and the size and count it was declared with.
         assert_eq!(layout.axes[5], field(0, 32, 8, (0, 127), false));
         // No id byte: padding, X at its minimum, Y at the top, Z near the middle, Rz at the top.
-        let decoded = layout.decode(&[0xEE, 0, 255, 128, 127]).expect("one report carries everything");
+        let decoded = layout
+            .decode(&[0xEE, 0, 255, 128, 127])
+            .expect("one report carries everything");
         assert_eq!(decoded.axes, axes(&[(0, -350), (1, 350), (2, 1), (5, 350)]));
     }
 
@@ -650,14 +759,16 @@ mod tests {
     fn an_end_collection_closes_the_controller() {
         // X Y Z in the controller; Rx in a top-level Mouse collection after it isn't the
         // controller's.
-        let bytes =
-            [
-                &controller(&[
-                    0x85, 0x01, 0x16, 0xA2, 0xFE, 0x26, 0x5E, 0x01, 0x75, 0x10, 0x95, 0x03, 0x09, 0x30, 0x09, 0x31, 0x09, 0x32, 0x81, 0x02,
-                ])[..],
-                &[0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x85, 0x02, 0x09, 0x33, 0x75, 0x10, 0x95, 0x01, 0x81, 0x02, 0xC0],
-            ]
-            .concat();
+        let bytes = [
+            &controller(&[
+                0x85, 0x01, 0x16, 0xA2, 0xFE, 0x26, 0x5E, 0x01, 0x75, 0x10, 0x95, 0x03, 0x09, 0x30, 0x09, 0x31, 0x09,
+                0x32, 0x81, 0x02,
+            ])[..],
+            &[
+                0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x85, 0x02, 0x09, 0x33, 0x75, 0x10, 0x95, 0x01, 0x81, 0x02, 0xC0,
+            ],
+        ]
+        .concat();
         let layout = layout(&bytes);
         assert!(layout.axes[0].is_some());
         assert_eq!(layout.axes[3], None);
@@ -669,17 +780,38 @@ mod tests {
         assert_eq!(layout.decode(&[1, 1, 2]), None);
         assert_eq!(layout.decode(&[]), None);
         assert_eq!(layout.decode(&[3, 1, 0, 0, 0, 0, 0]), None);
-        assert_eq!(layout.decode(&[1, 0x9c, 0xff, 0x2c, 0x01, 0, 0]), Some(Report { axes: axes(&[(0, -100), (1, 300), (2, 0)]), buttons: None }));
-        assert_eq!(layout.decode(&[2, 0, 0, 1, 0, 0xff, 0xff]), Some(Report { axes: axes(&[(3, 0), (4, 1), (5, -1)]), buttons: None }));
+        assert_eq!(
+            layout.decode(&[1, 0x9c, 0xff, 0x2c, 0x01, 0, 0]),
+            Some(Report {
+                axes: axes(&[(0, -100), (1, 300), (2, 0)]),
+                buttons: None
+            })
+        );
+        assert_eq!(
+            layout.decode(&[2, 0, 0, 1, 0, 0xff, 0xff]),
+            Some(Report {
+                axes: axes(&[(3, 0), (4, 1), (5, -1)]),
+                buttons: None
+            })
+        );
         // A padded translation report: its padding is not rotation.
-        assert_eq!(layout.decode(&[1, 1, 0, 2, 0, 3, 0, 9, 9, 9, 9, 9, 9]), Some(Report { axes: axes(&[(0, 1), (1, 2), (2, 3)]), buttons: None }));
+        assert_eq!(
+            layout.decode(&[1, 1, 0, 2, 0, 3, 0, 9, 9, 9, 9, 9, 9]),
+            Some(Report {
+                axes: axes(&[(0, 1), (1, 2), (2, 3)]),
+                buttons: None
+            })
+        );
     }
 
     #[test]
     fn combined_reports_carry_both_groups() {
         let layout = layout(COMBINED);
         let report = [1, 0x9c, 0xff, 0x2c, 0x01, 0, 0, 1, 0, 0, 0, 0xff, 0xff, 0, 0];
-        assert_eq!(layout.decode(&report).map(|r| r.axes), Some(axes(&[(0, -100), (1, 300), (2, 0), (3, 1), (4, 0), (5, -1)])));
+        assert_eq!(
+            layout.decode(&report).map(|r| r.axes),
+            Some(axes(&[(0, -100), (1, 300), (2, 0), (3, 1), (4, 0), (5, -1)]))
+        );
         // One byte short of Rz: dropped whole rather than half read.
         assert_eq!(layout.decode(&report[..12]), None);
     }
@@ -702,10 +834,17 @@ mod tests {
         // it's damaged, so neither is taken.
         let layout = layout(&controller(&[
             0x85, 0x01, 0x16, 0xA2, 0xFE, 0x26, 0x5E, 0x01, 0x75, 0x10, 0x95, 0x01, 0x09, 0x30, 0x81, 0x02, // X
-            0x05, 0x09, 0x09, 0x01, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x81, 0x02, 0x75, 0x07, 0x81, 0x03, // button 1, padding
+            0x05, 0x09, 0x09, 0x01, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x81, 0x02, 0x75, 0x07, 0x81,
+            0x03, // button 1, padding
         ]));
         assert_eq!(layout.decode(&[1, 100, 0]), None);
-        assert_eq!(layout.decode(&[1, 100, 0, 1]), Some(Report { axes: axes(&[(0, 100)]), buttons: Some(1) }));
+        assert_eq!(
+            layout.decode(&[1, 100, 0, 1]),
+            Some(Report {
+                axes: axes(&[(0, 100)]),
+                buttons: Some(1)
+            })
+        );
     }
 
     #[test]
@@ -725,16 +864,26 @@ mod tests {
     #[test]
     fn unnumbered_fields_do_not_hide_later_numbered_fields() {
         let bytes = controller(&[
-            0x16, 0xA2, 0xFE, 0x26, 0x5E, 0x01, 0x75, 0x10, 0x95, 0x01, 0x09, 0x30, 0x81, 0x02, // X before the first report id
-            0x05, 0x09, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x09, 0x01, 0x81, 0x02, // button 1 before any report id
-            0x85, 0x01, 0x05, 0x01, 0x16, 0xA2, 0xFE, 0x26, 0x5E, 0x01, 0x75, 0x10, 0x09, 0x30, 0x81, 0x02, // report 1: X
+            0x16, 0xA2, 0xFE, 0x26, 0x5E, 0x01, 0x75, 0x10, 0x95, 0x01, 0x09, 0x30, 0x81,
+            0x02, // X before the first report id
+            0x05, 0x09, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x09, 0x01, 0x81,
+            0x02, // button 1 before any report id
+            0x85, 0x01, 0x05, 0x01, 0x16, 0xA2, 0xFE, 0x26, 0x5E, 0x01, 0x75, 0x10, 0x09, 0x30, 0x81,
+            0x02, // report 1: X
             0x05, 0x09, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x09, 0x01, 0x81, 0x02, // report 1: button 1
-            0x85, 0x02, 0x05, 0x01, 0x75, 0x10, 0x09, 0x30, 0x81, 0x02, // another declaration of X: the first valid one wins
+            0x85, 0x02, 0x05, 0x01, 0x75, 0x10, 0x09, 0x30, 0x81,
+            0x02, // another declaration of X: the first valid one wins
         ]);
         let layout = layout(&bytes);
         assert_eq!(layout.axes[0], field(1, 0, 16, (-350, 350), false));
         assert_eq!(layout.buttons[0], field(1, 16, 1, (0, 1), false));
-        assert_eq!(layout.decode(&[1, 100, 0, 1]), Some(Report { axes: axes(&[(0, 100)]), buttons: Some(1) }));
+        assert_eq!(
+            layout.decode(&[1, 100, 0, 1]),
+            Some(Report {
+                axes: axes(&[(0, 100)]),
+                buttons: Some(1)
+            })
+        );
         assert_eq!(layout.decode(&[0, 100, 0, 1]), None);
         assert_eq!(layout.decode(&[2, 100, 0]), None);
     }
@@ -775,18 +924,32 @@ mod tests {
     #[test]
     fn negative_and_one_byte_ranges_keep_their_signs() {
         // -127..127 in one-byte items: 0x81 is -127, the bottom of the range.
-        let one_byte = layout(&controller(&[0x15, 0x81, 0x25, 0x7F, 0x75, 0x08, 0x95, 0x01, 0x09, 0x30, 0x81, 0x02]));
-        assert_eq!(one_byte.axes[0].map(|f| (f.logical_min, f.logical_max)), Some((-127, 127)));
+        let one_byte = layout(&controller(&[
+            0x15, 0x81, 0x25, 0x7F, 0x75, 0x08, 0x95, 0x01, 0x09, 0x30, 0x81, 0x02,
+        ]));
+        assert_eq!(
+            one_byte.axes[0].map(|f| (f.logical_min, f.logical_max)),
+            Some((-127, 127))
+        );
         assert_eq!(one_byte.decode(&[0x81]).map(|r| r.axes), Some(axes(&[(0, -350)])));
         // -128..-1: a negative maximum stays negative, so 0xFF (-1) is the top.
-        let negative = layout(&controller(&[0x15, 0x80, 0x25, 0xFF, 0x75, 0x08, 0x95, 0x01, 0x09, 0x30, 0x81, 0x02]));
+        let negative = layout(&controller(&[
+            0x15, 0x80, 0x25, 0xFF, 0x75, 0x08, 0x95, 0x01, 0x09, 0x30, 0x81, 0x02,
+        ]));
         assert_eq!(negative.axes[0].map(|f| f.logical_max), Some(-1));
         assert_eq!(negative.decode(&[0xFF]).map(|r| r.axes), Some(axes(&[(0, 350)])));
     }
 
     #[test]
     fn ranges_scale_to_full_scale() {
-        let f = |min, max, bits| Field { report_id: 0, bit_offset: 0, bits, logical_min: min, logical_max: max, relative: false };
+        let f = |min, max, bits| Field {
+            report_id: 0,
+            bit_offset: 0,
+            bits,
+            logical_min: min,
+            logical_max: max,
+            relative: false,
+        };
         assert_eq!(f(-350, 350, 16).scaled(-350), -350);
         assert_eq!(f(-350, 350, 16).scaled(123), 123);
         assert_eq!(f(-32768, 32767, 16).scaled(32767), 350);
@@ -802,10 +965,14 @@ mod tests {
         assert_eq!(f(5, 5, 32).scaled(-(1 << 20)), -i16::MAX);
         // Unsigned maxima: with a minimum of 0, 0x26 0xFF 0xFF is 65535 and the 4-byte
         // 0x27 0xFF 0xFF 0xFF 0xFF is 4294967295, so full deflection of a 32-bit field is 350.
-        let two_byte = layout(&controller(&[0x15, 0x00, 0x26, 0xFF, 0xFF, 0x75, 0x10, 0x95, 0x01, 0x09, 0x30, 0x81, 0x02]));
+        let two_byte = layout(&controller(&[
+            0x15, 0x00, 0x26, 0xFF, 0xFF, 0x75, 0x10, 0x95, 0x01, 0x09, 0x30, 0x81, 0x02,
+        ]));
         assert_eq!(two_byte.axes[0].map(|f| f.logical_max), Some(65535));
         assert_eq!(two_byte.decode(&[0xFF, 0xFF]).map(|r| r.axes), Some(axes(&[(0, 350)])));
-        let four_byte = layout(&controller(&[0x15, 0x00, 0x27, 0xFF, 0xFF, 0xFF, 0xFF, 0x75, 0x20, 0x95, 0x01, 0x09, 0x30, 0x81, 0x02]));
+        let four_byte = layout(&controller(&[
+            0x15, 0x00, 0x27, 0xFF, 0xFF, 0xFF, 0xFF, 0x75, 0x20, 0x95, 0x01, 0x09, 0x30, 0x81, 0x02,
+        ]));
         assert_eq!(four_byte.axes[0].map(|f| f.logical_max), Some(4_294_967_295));
         assert_eq!(four_byte.decode(&[0xFF; 4]).map(|r| r.axes), Some(axes(&[(0, 350)])));
     }
@@ -814,8 +981,11 @@ mod tests {
     fn a_field_must_be_1_to_32_bits_wide() {
         // Fields are public, so a hand-built one can be any width; reading it mustn't panic.
         for bits in [0, 33, 64, 65, u32::MAX] {
-            let layout =
-                Layout { axes: [field(0, 0, bits, (-1, 1), false), None, None, None, None, None], buttons: [None; MAX_BUTTONS], numbered: false };
+            let layout = Layout {
+                axes: [field(0, 0, bits, (-1, 1), false), None, None, None, None, None],
+                buttons: [None; MAX_BUTTONS],
+                numbered: false,
+            };
             assert_eq!(layout.decode(&[0; 16]), None, "{bits} bits");
         }
         // Nor can any range: the extremes of i64 don't overflow the scaling.
@@ -834,7 +1004,9 @@ mod tests {
     #[test]
     fn fields_reach_the_end_of_the_biggest_report_and_no_further() {
         // An 8-bit X after 514 bytes of padding is still inside a report.
-        let far = layout(&controller(&[0x15, 0x00, 0x26, 0xFF, 0x00, 0x75, 0x08, 0x96, 0x02, 0x02, 0x81, 0x03, 0x95, 0x01, 0x09, 0x30, 0x81, 0x02]));
+        let far = layout(&controller(&[
+            0x15, 0x00, 0x26, 0xFF, 0x00, 0x75, 0x08, 0x96, 0x02, 0x02, 0x81, 0x03, 0x95, 0x01, 0x09, 0x30, 0x81, 0x02,
+        ]));
         assert_eq!(far.axes[0].map(|f| f.bit_offset), Some(514 * 8));
         let mut report = vec![0; 515];
         if let Some(last) = report.last_mut() {
@@ -844,9 +1016,15 @@ mod tests {
         // A 32-bit X that ends exactly at the last bit is kept; one byte later it's outside.
         let at_end = |padding: u16| {
             let [low, high] = padding.to_le_bytes();
-            Descriptor::parse(&controller(&[0x75, 0x08, 0x96, low, high, 0x81, 0x03, 0x75, 0x20, 0x95, 0x01, 0x09, 0x30, 0x81, 0x02])).layout()
+            Descriptor::parse(&controller(&[
+                0x75, 0x08, 0x96, low, high, 0x81, 0x03, 0x75, 0x20, 0x95, 0x01, 0x09, 0x30, 0x81, 0x02,
+            ]))
+            .layout()
         };
-        assert_eq!(at_end(4092).and_then(|l| l.axes[0]).map(|f| f.bit_offset), Some(4092 * 8));
+        assert_eq!(
+            at_end(4092).and_then(|l| l.axes[0]).map(|f| f.bit_offset),
+            Some(4092 * 8)
+        );
         assert_eq!(at_end(4093), None);
     }
 
@@ -863,8 +1041,12 @@ mod tests {
         // pops without pushes, pushes without pops, 32-bit fields at the end of the biggest report.
         let _ = Descriptor::parse(&[0xFE, 0xFF, 0x00, 0x01]);
         let _ = Descriptor::parse(&[0x05, 0x01, 0x1B, 0, 0, 0, 0, 0x2B, 0xFF, 0xFF, 0xFF, 0xFF, 0x81, 0x06]);
-        let _ = Descriptor::parse(&controller(&[0x77, 0xFF, 0xFF, 0xFF, 0xFF, 0x97, 0xFF, 0xFF, 0xFF, 0xFF, 0x09, 0x30, 0x81, 0x02]));
-        let _ = Descriptor::parse(&controller(&[0x75, 0x20, 0x96, 0xFF, 0x03, 0x09, 0x30, 0x81, 0x02, 0x09, 0x31, 0x81, 0x02]));
+        let _ = Descriptor::parse(&controller(&[
+            0x77, 0xFF, 0xFF, 0xFF, 0xFF, 0x97, 0xFF, 0xFF, 0xFF, 0xFF, 0x09, 0x30, 0x81, 0x02,
+        ]));
+        let _ = Descriptor::parse(&controller(&[
+            0x75, 0x20, 0x96, 0xFF, 0x03, 0x09, 0x30, 0x81, 0x02, 0x09, 0x31, 0x81, 0x02,
+        ]));
         let _ = Descriptor::parse(&[0xC0; 64]);
         let _ = Descriptor::parse(&[0xA1; 64]);
         let _ = Descriptor::parse(&[0xB4; 64]);
@@ -877,7 +1059,10 @@ mod tests {
             state.to_le_bytes()[0]
         };
         for _ in 0..500 {
-            let bytes: Vec<u8> = [0x05, 0x01, 0x09, 0x08, 0xA1, 0x01].into_iter().chain((0..64).map(|_| next())).collect();
+            let bytes: Vec<u8> = [0x05, 0x01, 0x09, 0x08, 0xA1, 0x01]
+                .into_iter()
+                .chain((0..64).map(|_| next()))
+                .collect();
             let report: Vec<u8> = (0..16).map(|_| next()).collect();
             if let Some(layout) = Descriptor::parse(&bytes).layout() {
                 let _ = layout.decode(&report);

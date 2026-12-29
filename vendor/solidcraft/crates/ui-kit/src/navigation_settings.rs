@@ -29,7 +29,10 @@ pub fn navigation_stage(ui: &mut Ui, width: f32) -> Rect {
     let outline = super::preferences::rounded_perimeter(inner, f32::from(NAV_STAGE_RADIUS));
     paint_view_backdrop(ui.painter(), inner, &outline, &view);
     paint_view_grid(ui.painter(), inner, f32::from(NAV_STAGE_RADIUS), &view);
-    ui.painter().add(egui::Shape::closed_line(outline, egui::Stroke::new(NAV_BORDER, t.dialog_border)));
+    ui.painter().add(egui::Shape::closed_line(
+        outline,
+        egui::Stroke::new(NAV_BORDER, t.dialog_border),
+    ));
     rect
 }
 
@@ -39,7 +42,10 @@ fn paint_view_backdrop(painter: &egui::Painter, rect: Rect, outline: &[egui::Pos
         return;
     }
     let mut mesh = egui::Mesh::default();
-    mesh.colored_vertex(rect.center(), view.viewport_top.lerp_to_gamma(view.viewport_bottom, 0.5));
+    mesh.colored_vertex(
+        rect.center(),
+        view.viewport_top.lerp_to_gamma(view.viewport_bottom, 0.5),
+    );
     for point in outline {
         let along = ((point.y - rect.top()) / rect.height()).clamp(0.0, 1.0);
         mesh.colored_vertex(*point, view.viewport_top.lerp_to_gamma(view.viewport_bottom, along));
@@ -66,9 +72,16 @@ fn paint_view_grid(painter: &egui::Painter, rect: Rect, radius: f32, view: &Toke
     let lines = |origin: f32, low: f32, high: f32| -> Vec<(f32, bool)> {
         let first = ((low - origin) / NAV_STAGE_GRID).ceil() as i32;
         let last = ((high - origin) / NAV_STAGE_GRID).floor() as i32;
-        (first..=last).map(|k| (origin + k as f32 * NAV_STAGE_GRID, k % 4 == 0)).collect()
+        (first..=last)
+            .map(|k| (origin + k as f32 * NAV_STAGE_GRID, k % 4 == 0))
+            .collect()
     };
-    let stroke = |major: bool| egui::Stroke::new(if major { 1.0 } else { 0.7 }, if major { view.grid_major } else { view.grid });
+    let stroke = |major: bool| {
+        egui::Stroke::new(
+            if major { 1.0 } else { 0.7 },
+            if major { view.grid_major } else { view.grid },
+        )
+    };
     for (x, major) in lines(centre.x, rect.left() + 1.0, rect.right() - 1.0) {
         let inset = corner_inset((x - rect.left()).min(rect.right() - x), radius);
         painter.vline(x, (rect.top() + inset)..=(rect.bottom() - inset), stroke(major));
@@ -93,7 +106,10 @@ pub fn navigation_anchor_picker(ui: &mut Ui, id: &str, selected: usize, labels: 
     let (rect, _) = ui.allocate_exact_size(navigation_anchor_size(), Sense::hover());
     let outline = super::preferences::rounded_perimeter(rect.shrink(NAV_BORDER), f32::from(t.control_radius));
     paint_view_backdrop(ui.painter(), rect.shrink(NAV_BORDER), &outline, &view);
-    ui.painter().add(egui::Shape::closed_line(outline, egui::Stroke::new(NAV_BORDER, t.control_border)));
+    ui.painter().add(egui::Shape::closed_line(
+        outline,
+        egui::Stroke::new(NAV_BORDER, t.control_border),
+    ));
     let pill_size = vec2(t.space_24 + t.space_6, t.space_10);
     let mut clicked = None;
     for (index, label) in labels.iter().enumerate() {
@@ -103,12 +119,22 @@ pub fn navigation_anchor_picker(ui: &mut Ui, id: &str, selected: usize, labels: 
             1 => rect.center().x,
             _ => rect.right() - NAV_ANCHOR_INSET - pill_size.x / 2.0,
         };
-        let y = if row == 0 { rect.top() + NAV_ANCHOR_INSET + pill_size.y / 2.0 } else { rect.bottom() - NAV_ANCHOR_INSET - pill_size.y / 2.0 };
+        let y = if row == 0 {
+            rect.top() + NAV_ANCHOR_INSET + pill_size.y / 2.0
+        } else {
+            rect.bottom() - NAV_ANCHOR_INSET - pill_size.y / 2.0
+        };
         let pill = Rect::from_center_size(pos2(x, y), pill_size);
         // The hit area is the whole third of the miniature, so the target is easy to reach.
         let cell = Rect::from_min_max(
-            pos2(rect.left() + rect.width() * column as f32 / 3.0, rect.top() + rect.height() * row as f32 / 2.0),
-            pos2(rect.left() + rect.width() * (column + 1) as f32 / 3.0, rect.top() + rect.height() * (row + 1) as f32 / 2.0),
+            pos2(
+                rect.left() + rect.width() * column as f32 / 3.0,
+                rect.top() + rect.height() * row as f32 / 2.0,
+            ),
+            pos2(
+                rect.left() + rect.width() * (column + 1) as f32 / 3.0,
+                rect.top() + rect.height() * (row + 1) as f32 / 2.0,
+            ),
         );
         let response = ui.interact(cell, ui.scope_id().with((id, "anchor", index)), Sense::click());
         let on = index == selected;
@@ -155,13 +181,27 @@ pub fn settings_anchor_field(ui: &mut Ui, label: &str, selected: usize, names: &
 /// The source of separators: a dashed, label-only chip, apart from the tiles of functional buttons.
 pub fn navigation_separator_source(ui: &mut Ui, id: &str, label: &str, dragging: bool) -> (Response, Response) {
     let t = Tokens::get();
-    let text = ui.painter().layout_no_wrap(label.to_owned(), FontId::proportional(NAV_TEXT), t.form_dim);
-    let width = (2.0 * NAV_BORDER + NAV_TILE_INSET + NAV_TILE_ICON + NAV_TILE_GAP + text.size().x + NAV_TILE_GAP + NAV_TILE_ADD + t.space_4)
+    let text = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), FontId::proportional(NAV_TEXT), t.form_dim);
+    let width = (2.0 * NAV_BORDER
+        + NAV_TILE_INSET
+        + NAV_TILE_ICON
+        + NAV_TILE_GAP
+        + text.size().x
+        + NAV_TILE_GAP
+        + NAV_TILE_ADD
+        + t.space_4)
         .min(ui.max_rect().width().max(0.0));
     let (rect, _) = ui.allocate_exact_size(vec2(width, NAV_TILE_HEIGHT), Sense::hover());
     let response = ui.interact(rect, ui.scope_id().with((id, "tile")), Sense::click_and_drag());
-    let add_rect =
-        Rect::from_center_size(pos2(rect.right() - NAV_BORDER - t.space_4 - NAV_TILE_ADD / 2.0, rect.center().y), vec2(NAV_TILE_ADD, NAV_TILE_ADD));
+    let add_rect = Rect::from_center_size(
+        pos2(
+            rect.right() - NAV_BORDER - t.space_4 - NAV_TILE_ADD / 2.0,
+            rect.center().y,
+        ),
+        vec2(NAV_TILE_ADD, NAV_TILE_ADD),
+    );
     let add = ui.interact(add_rect, ui.scope_id().with((id, "add")), Sense::click());
     let mut painter = ui.painter().clone();
     if dragging {
@@ -174,39 +214,88 @@ pub fn navigation_separator_source(ui: &mut Ui, id: &str, label: &str, dragging:
     if let Some(first) = outline.first().copied() {
         outline.push(first);
     }
-    painter.extend(egui::Shape::dashed_line(&outline, egui::Stroke::new(NAV_BORDER, t.control_border), t.space_4, t.space_3));
+    painter.extend(egui::Shape::dashed_line(
+        &outline,
+        egui::Stroke::new(NAV_BORDER, t.control_border),
+        t.space_4,
+        t.space_3,
+    ));
     // The glyph is the bar's own divider, flanked by the buttons it separates.
     let glyph = Rect::from_center_size(
-        pos2(rect.left() + NAV_BORDER + NAV_TILE_INSET + NAV_TILE_ICON / 2.0, rect.center().y),
+        pos2(
+            rect.left() + NAV_BORDER + NAV_TILE_INSET + NAV_TILE_ICON / 2.0,
+            rect.center().y,
+        ),
         vec2(NAV_TILE_ICON, NAV_TILE_ICON),
     );
     for dx in [-5.0, 5.0] {
-        painter.rect_filled(Rect::from_center_size(pos2(glyph.center().x + dx, glyph.center().y), vec2(t.space_3, t.space_3)), 1, t.form_dim);
+        painter.rect_filled(
+            Rect::from_center_size(
+                pos2(glyph.center().x + dx, glyph.center().y),
+                vec2(t.space_3, t.space_3),
+            ),
+            1,
+            t.form_dim,
+        );
     }
-    painter.vline(glyph.center().x, glyph.y_range(), egui::Stroke::new(NAV_BORDER * 1.5, t.form_dim));
+    painter.vline(
+        glyph.center().x,
+        glyph.y_range(),
+        egui::Stroke::new(NAV_BORDER * 1.5, t.form_dim),
+    );
     painter
-        .with_clip_rect(rect.intersect(ui.clip_rect()).intersect(Rect::from_min_max(rect.min, pos2(add_rect.left() - NAV_TILE_GAP, rect.bottom()))))
-        .galley(pos2(glyph.right() + NAV_TILE_GAP, rect.center().y - text.size().y / 2.0), text, t.form_dim);
+        .with_clip_rect(rect.intersect(ui.clip_rect()).intersect(Rect::from_min_max(
+            rect.min,
+            pos2(add_rect.left() - NAV_TILE_GAP, rect.bottom()),
+        )))
+        .galley(
+            pos2(glyph.right() + NAV_TILE_GAP, rect.center().y - text.size().y / 2.0),
+            text,
+            t.form_dim,
+        );
     if add.hovered() {
         painter.rect_filled(add_rect, t.control_radius.saturating_sub(NAV_BORDER as u8), t.nav_hover);
     }
-    icons::paint_ink(&painter, Rect::from_center_size(add_rect.center(), vec2(t.space_14, t.space_14)), "plus", t.form_primary);
+    icons::paint_ink(
+        &painter,
+        Rect::from_center_size(add_rect.center(), vec2(t.space_14, t.space_14)),
+        "plus",
+        t.form_primary,
+    );
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label));
     add.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), solidcraft_ui_text::format("navbar.custom.add_slot", &[("slot", label)]))
+        egui::WidgetInfo::labeled(
+            egui::Role::Button,
+            ui.is_enabled(),
+            solidcraft_ui_text::format("navbar.custom.add_slot", &[("slot", label)]),
+        )
     });
     (response, add)
 }
 
 pub fn navigation_tile(ui: &mut Ui, id: &str, label: &str, icon: &str, dragging: bool) -> (Response, Response) {
     let t = Tokens::get();
-    let text = ui.painter().layout_no_wrap(label.to_owned(), FontId::proportional(NAV_TEXT), t.form_ink);
-    let width = (2.0 * NAV_BORDER + NAV_TILE_INSET + NAV_TILE_ICON + NAV_TILE_GAP + text.size().x + NAV_TILE_GAP + NAV_TILE_ADD + t.space_4)
+    let text = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), FontId::proportional(NAV_TEXT), t.form_ink);
+    let width = (2.0 * NAV_BORDER
+        + NAV_TILE_INSET
+        + NAV_TILE_ICON
+        + NAV_TILE_GAP
+        + text.size().x
+        + NAV_TILE_GAP
+        + NAV_TILE_ADD
+        + t.space_4)
         .min(ui.max_rect().width().max(0.0));
     let (rect, _) = ui.allocate_exact_size(vec2(width, NAV_TILE_HEIGHT), Sense::hover());
     let response = ui.interact(rect, ui.scope_id().with((id, "tile")), Sense::click_and_drag());
-    let add_rect =
-        Rect::from_center_size(pos2(rect.right() - NAV_BORDER - t.space_4 - NAV_TILE_ADD / 2.0, rect.center().y), vec2(NAV_TILE_ADD, NAV_TILE_ADD));
+    let add_rect = Rect::from_center_size(
+        pos2(
+            rect.right() - NAV_BORDER - t.space_4 - NAV_TILE_ADD / 2.0,
+            rect.center().y,
+        ),
+        vec2(NAV_TILE_ADD, NAV_TILE_ADD),
+    );
     let add = ui.interact(add_rect, ui.scope_id().with((id, "add")), Sense::click());
     let mut painter = ui.painter().clone();
     if dragging {
@@ -220,24 +309,47 @@ pub fn navigation_tile(ui: &mut Ui, id: &str, label: &str, icon: &str, dragging:
         egui::StrokeKind::Inside,
     );
     let icon_rect = Rect::from_center_size(
-        pos2(rect.left() + NAV_BORDER + NAV_TILE_INSET + NAV_TILE_ICON / 2.0, rect.center().y),
+        pos2(
+            rect.left() + NAV_BORDER + NAV_TILE_INSET + NAV_TILE_ICON / 2.0,
+            rect.center().y,
+        ),
         vec2(NAV_TILE_ICON, NAV_TILE_ICON),
     );
     if icon.is_empty() {
-        painter.vline(icon_rect.center().x, icon_rect.y_range(), egui::Stroke::new(NAV_BORDER, t.form_dim));
+        painter.vline(
+            icon_rect.center().x,
+            icon_rect.y_range(),
+            egui::Stroke::new(NAV_BORDER, t.form_dim),
+        );
     } else {
         icons::paint_ink(&painter, icon_rect, icon, t.form_dim);
     }
     painter
-        .with_clip_rect(rect.intersect(ui.clip_rect()).intersect(Rect::from_min_max(rect.min, pos2(add_rect.left() - NAV_TILE_GAP, rect.bottom()))))
-        .galley(pos2(icon_rect.right() + NAV_TILE_GAP, rect.center().y - text.size().y / 2.0), text, t.form_ink);
+        .with_clip_rect(rect.intersect(ui.clip_rect()).intersect(Rect::from_min_max(
+            rect.min,
+            pos2(add_rect.left() - NAV_TILE_GAP, rect.bottom()),
+        )))
+        .galley(
+            pos2(icon_rect.right() + NAV_TILE_GAP, rect.center().y - text.size().y / 2.0),
+            text,
+            t.form_ink,
+        );
     if add.hovered() {
         painter.rect_filled(add_rect, t.control_radius.saturating_sub(NAV_BORDER as u8), t.nav_hover);
     }
-    icons::paint_ink(&painter, Rect::from_center_size(add_rect.center(), vec2(t.space_14, t.space_14)), "plus", t.form_primary);
+    icons::paint_ink(
+        &painter,
+        Rect::from_center_size(add_rect.center(), vec2(t.space_14, t.space_14)),
+        "plus",
+        t.form_primary,
+    );
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label));
     add.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), solidcraft_ui_text::format("navbar.custom.add_slot", &[("slot", label)]))
+        egui::WidgetInfo::labeled(
+            egui::Role::Button,
+            ui.is_enabled(),
+            solidcraft_ui_text::format("navbar.custom.add_slot", &[("slot", label)]),
+        )
     });
     (response, add)
 }
@@ -246,8 +358,11 @@ pub fn navigation_drag_ghost(ui: &Ui, at: egui::Pos2, button: NavigationButton<'
     let ctx = ui.ctx();
     let t = Tokens::get();
     let metrics = NavigationMetrics::for_size(size);
-    let width =
-        if button.menu { metrics.icon + NAV_MENU_LEFT + NAV_MENU_RIGHT + NAV_MENU_GAP + NAV_CHEVRON + 2.0 * NAV_BORDER } else { metrics.button };
+    let width = if button.menu {
+        metrics.icon + NAV_MENU_LEFT + NAV_MENU_RIGHT + NAV_MENU_GAP + NAV_CHEVRON + 2.0 * NAV_BORDER
+    } else {
+        metrics.button
+    };
     Container::new(ctx, Surface::Navigation)
         .area(ui.scope_id().with("navigation_drag_ghost"))
         .order(egui::Order::Tooltip)

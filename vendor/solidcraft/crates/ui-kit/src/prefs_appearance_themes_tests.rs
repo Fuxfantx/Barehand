@@ -42,7 +42,8 @@ impl AppearanceHost for Plain {
 }
 
 fn imported(name: &str, base: &str, _accent: bool) -> ThemeFile {
-    crate::theme_files::from_value(&serde_json::json!({"format": "solidcraft-theme/1", "name": name, "base": base})).unwrap()
+    crate::theme_files::from_value(&serde_json::json!({"format": "solidcraft-theme/1", "name": name, "base": base}))
+        .unwrap()
 }
 
 fn frame(ctx: &egui::Context, host: &mut Plain, events: Vec<egui::Event>) {
@@ -73,8 +74,15 @@ fn theme_choices_put_the_modes_first_and_the_files_by_name() {
     let names: Vec<String> = choices[2..].iter().map(|(_, name)| name.to_lowercase()).collect();
     assert!(names.windows(2).all(|w| w[0] <= w[1]), "{names:?}");
     assert!(names.contains(&"aardvark".to_owned()) && names.contains(&"zz last".to_owned()));
-    let host = Plain { custom, ..Default::default() };
-    assert_eq!(host.theme_count(), Some(choices.len()), "the Theme heading counts the browser's themes");
+    let host = Plain {
+        custom,
+        ..Default::default()
+    };
+    assert_eq!(
+        host.theme_count(),
+        Some(choices.len()),
+        "the Theme heading counts the browser's themes"
+    );
 }
 
 /// Following the system puts the theme in use in the slot of its tone; a pick fills the aimed
@@ -82,17 +90,36 @@ fn theme_choices_put_the_modes_first_and_the_files_by_name() {
 /// a theme file.
 #[test]
 fn modes_and_picks_keep_the_theme_in_use() {
-    let mut host = Plain { appearance: AppearanceSettings { theme: "light".into(), ..Default::default() }, ..Default::default() };
+    let mut host = Plain {
+        appearance: AppearanceSettings {
+            theme: "light".into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
     switch_mode(&mut host, true, true);
     let s = &host.appearance;
-    assert_eq!((s.theme.as_str(), s.theme_day.as_str(), s.theme_night.as_str()), (SYSTEM_THEME, "light", "dark"));
+    assert_eq!(
+        (s.theme.as_str(), s.theme_day.as_str(), s.theme_night.as_str()),
+        (SYSTEM_THEME, "light", "dark")
+    );
     choose(&mut host, true, "light");
-    assert_eq!((host.appearance.theme.as_str(), host.appearance.theme_night.as_str()), (SYSTEM_THEME, "light"), "the Night slot takes the pick");
+    assert_eq!(
+        (host.appearance.theme.as_str(), host.appearance.theme_night.as_str()),
+        (SYSTEM_THEME, "light"),
+        "the Night slot takes the pick"
+    );
     switch_mode(&mut host, false, true);
-    assert_eq!(host.appearance.theme, "light", "one theme again: the Night theme, as the system is dark");
+    assert_eq!(
+        host.appearance.theme, "light",
+        "one theme again: the Night theme, as the system is dark"
+    );
     choose(&mut host, false, "dark");
     assert_eq!(host.appearance.theme, "dark");
-    assert_eq!(host.stopped, 3, "leaving and following the system and a pick stop following a theme file");
+    assert_eq!(
+        host.stopped, 3,
+        "leaving and following the system and a pick stop following a theme file"
+    );
     let mut state = ThemePickerState::default();
     state.aim(true);
     assert!(state.night && state.tone == Some(true));
@@ -100,12 +127,30 @@ fn modes_and_picks_keep_the_theme_in_use() {
 
 #[test]
 fn the_theme_in_use_and_its_accent_follow_the_rules() {
-    let custom = vec![imported("Own accent", "dark", false), imported("Takes one", "light", true)];
+    let custom = vec![
+        imported("Own accent", "dark", false),
+        imported("Takes one", "light", true),
+    ];
     let (own, takes) = (custom[0].id.clone(), custom[1].id.clone());
-    let s = AppearanceSettings { theme: SYSTEM_THEME.into(), theme_day: takes.clone(), theme_night: own.clone(), ..Default::default() };
-    assert_eq!(theme_file_in_effect(&s, &custom, None, false).map(|f| f.id.as_str()), Some(takes.as_str()));
-    assert_eq!(theme_file_in_effect(&s, &custom, None, true).map(|f| f.id.as_str()), Some(own.as_str()));
-    assert_eq!(theme_file_in_effect(&s, &custom, custom.get(1), true).map(|f| f.id.as_str()), Some(takes.as_str()), "a followed file wins");
+    let s = AppearanceSettings {
+        theme: SYSTEM_THEME.into(),
+        theme_day: takes.clone(),
+        theme_night: own.clone(),
+        ..Default::default()
+    };
+    assert_eq!(
+        theme_file_in_effect(&s, &custom, None, false).map(|f| f.id.as_str()),
+        Some(takes.as_str())
+    );
+    assert_eq!(
+        theme_file_in_effect(&s, &custom, None, true).map(|f| f.id.as_str()),
+        Some(own.as_str())
+    );
+    assert_eq!(
+        theme_file_in_effect(&s, &custom, custom.get(1), true).map(|f| f.id.as_str()),
+        Some(takes.as_str()),
+        "a followed file wins"
+    );
     assert!(theme_dark("dark", &custom) && !theme_dark("light", &custom) && !theme_dark("removed", &custom));
     assert!(theme_dark(&own, &custom) && !theme_dark(&takes, &custom));
 }
@@ -114,23 +159,49 @@ fn the_theme_in_use_and_its_accent_follow_the_rules() {
 fn apply_appearance_puts_the_theme_the_accent_and_colour_vision_into_effect() {
     let ctx = crate::test_support::context();
     let custom = vec![imported("Night file", "dark", false)];
-    let mut s = AppearanceSettings { theme: "light".into(), color_vision: ColorVision::Deutan, ..Default::default() };
+    let mut s = AppearanceSettings {
+        theme: "light".into(),
+        color_vision: ColorVision::Deutan,
+        ..Default::default()
+    };
     let mut applied = None;
     crate::test_support::raw_frame(&ctx, egui::RawInput::default(), |ui| {
-        applied = Some(apply_appearance(ui.ctx(), &s, &custom, None, false, |_| Default::default()));
+        applied = Some(apply_appearance(ui.ctx(), &s, &custom, None, false, |_| {
+            Default::default()
+        }));
     });
-    assert_eq!(applied, Some(AppliedAppearance { dark: false, restyled: true }));
+    assert_eq!(
+        applied,
+        Some(AppliedAppearance {
+            dark: false,
+            restyled: true
+        })
+    );
     assert!(!solidcraft_theme::is_dark() && solidcraft_theme::custom().is_none());
     assert_eq!(solidcraft_theme::vision(), ColorVision::Deutan);
     crate::test_support::raw_frame(&ctx, egui::RawInput::default(), |ui| {
-        applied = Some(apply_appearance(ui.ctx(), &s, &custom, None, false, |_| Default::default()));
+        applied = Some(apply_appearance(ui.ctx(), &s, &custom, None, false, |_| {
+            Default::default()
+        }));
     });
-    assert_eq!(applied.map(|a| a.restyled), Some(false), "nothing changed: the visuals stay");
+    assert_eq!(
+        applied.map(|a| a.restyled),
+        Some(false),
+        "nothing changed: the visuals stay"
+    );
     s.theme = custom[0].id.clone();
     crate::test_support::raw_frame(&ctx, egui::RawInput::default(), |ui| {
-        applied = Some(apply_appearance(ui.ctx(), &s, &custom, None, false, |_| Default::default()));
+        applied = Some(apply_appearance(ui.ctx(), &s, &custom, None, false, |_| {
+            Default::default()
+        }));
     });
-    assert_eq!(applied, Some(AppliedAppearance { dark: true, restyled: true }));
+    assert_eq!(
+        applied,
+        Some(AppliedAppearance {
+            dark: true,
+            restyled: true
+        })
+    );
     assert!(solidcraft_theme::is_dark() && solidcraft_theme::custom().is_some_and(|c| c.dark));
     solidcraft_theme::set_custom(None);
     solidcraft_theme::set_vision(ColorVision::Off);
@@ -146,15 +217,38 @@ fn apply_appearance_leaves_the_window_to_follow_the_system() {
         let out = crate::test_support::raw_frame(&ctx, egui::RawInput::default(), |ui| {
             apply_appearance(ui.ctx(), s, &[], followed, false, |_| Default::default());
         });
-        let commands = out.viewport_output.get(&egui::ViewportId::ROOT).map(|v| v.commands.clone()).unwrap_or_default();
-        commands.into_iter().filter_map(|c| if let egui::ViewportCommand::SetTheme(t) = c { Some(t) } else { None }).collect::<Vec<_>>()
+        let commands = out
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .map(|v| v.commands.clone())
+            .unwrap_or_default();
+        commands
+            .into_iter()
+            .filter_map(|c| {
+                if let egui::ViewportCommand::SetTheme(t) = c {
+                    Some(t)
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<_>>()
     };
-    let mut s = AppearanceSettings { theme: SYSTEM_THEME.into(), ..Default::default() };
+    let mut s = AppearanceSettings {
+        theme: SYSTEM_THEME.into(),
+        ..Default::default()
+    };
     assert_eq!(asked(&s, None), vec![egui::SystemTheme::SystemDefault]);
-    assert!(!ctx.options(|o| o.sync_window_theme), "egui would tell the window light or dark");
+    assert!(
+        !ctx.options(|o| o.sync_window_theme),
+        "egui would tell the window light or dark"
+    );
     assert_eq!(asked(&s, None), vec![], "the window is told once");
     let followed = imported("Followed", "dark", true);
-    assert_eq!(asked(&s, Some(&followed)), vec![egui::SystemTheme::Dark], "a followed theme file gives the window its tone");
+    assert_eq!(
+        asked(&s, Some(&followed)),
+        vec![egui::SystemTheme::Dark],
+        "a followed theme file gives the window its tone"
+    );
     s.theme = "light".into();
     assert_eq!(asked(&s, None), vec![egui::SystemTheme::Light]);
     assert_eq!(asked(&s, None), vec![]);
@@ -174,12 +268,27 @@ fn only_a_host_that_edits_theme_options_badges_them() {
     }))
     .unwrap();
     let id = file.id.clone();
-    let mut host = Plain { custom: vec![file], ..Default::default() };
-    let badged = |host: &Plain| theme_entries(host).iter().find(|e| e.id() == id).map(ThemeEntry::options_badge);
+    let mut host = Plain {
+        custom: vec![file],
+        ..Default::default()
+    };
+    let badged = |host: &Plain| {
+        theme_entries(host)
+            .iter()
+            .find(|e| e.id() == id)
+            .map(ThemeEntry::options_badge)
+    };
     assert_eq!(badged(&host), Some(false), "no options editor, no badge");
-    assert!(theme_entries(&host).iter().all(|e| !e.options_badge()), "nor on the built-in themes");
+    assert!(
+        theme_entries(&host).iter().all(|e| !e.options_badge()),
+        "nor on the built-in themes"
+    );
     host.options = true;
-    assert_eq!(badged(&host), Some(true), "a host that edits options badges the theme that has some");
+    assert_eq!(
+        badged(&host),
+        Some(true),
+        "a host that edits options badges the theme that has some"
+    );
 }
 
 /// A host that overrides no theme hook gets the kit's browser, without Import, and a click on a
@@ -191,17 +300,34 @@ fn the_default_browser_lists_the_themes_and_a_click_turns_one_on() {
     for _ in 0..3 {
         frame(&ctx, &mut host, Vec::new());
     }
-    assert!(registry::rect_of("prefs:theme_tile:dark").is_some(), "the theme in use is in view");
-    assert!(registry::rect_of("prefs:theme_import").is_none(), "no Import without a host that imports");
-    assert!(registry::rect_of("prefs:section:colour:body").is_some() && registry::rect_of("prefs:section:viewport_logo:body").is_none());
-    assert!(registry::rect_of("prefs:colour_vision_samples").is_some(), "the kit's colour vision figures");
-    let at = registry::rect_of("prefs:theme_tile:light").map(|rect| rect.center()).unwrap_or_else(|| panic!("Light is listed"));
+    assert!(
+        registry::rect_of("prefs:theme_tile:dark").is_some(),
+        "the theme in use is in view"
+    );
+    assert!(
+        registry::rect_of("prefs:theme_import").is_none(),
+        "no Import without a host that imports"
+    );
+    assert!(
+        registry::rect_of("prefs:section:colour:body").is_some()
+            && registry::rect_of("prefs:section:viewport_logo:body").is_none()
+    );
+    assert!(
+        registry::rect_of("prefs:colour_vision_samples").is_some(),
+        "the kit's colour vision figures"
+    );
+    let at = registry::rect_of("prefs:theme_tile:light")
+        .map(|rect| rect.center())
+        .unwrap_or_else(|| panic!("Light is listed"));
     frame(&ctx, &mut host, pointer(at, true));
     frame(&ctx, &mut host, pointer(at, false));
     assert_eq!(host.appearance.theme, "light");
     host.view_rows = true;
     frame(&ctx, &mut host, Vec::new());
-    assert!(registry::rect_of("prefs:section:viewport_logo:body").is_some(), "a host with view rows keeps its heading");
+    assert!(
+        registry::rect_of("prefs:section:viewport_logo:body").is_some(),
+        "a host with view rows keeps its heading"
+    );
 }
 
 /// Every word the browser and the figures read is in the shared catalogue. The ids are the string
@@ -220,7 +346,9 @@ fn the_themes_and_figures_words_are_in_the_shared_catalogue() {
         fn visit_lit_str(&mut self, lit: &'ast syn::LitStr) {
             let value = lit.value();
             if (value.starts_with("prefs.") || value.starts_with("ui."))
-                && value.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '.' || c == '_')
+                && value
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '.' || c == '_')
             {
                 self.0.insert(value);
             }
@@ -236,14 +364,21 @@ fn the_themes_and_figures_words_are_in_the_shared_catalogue() {
         }
     }
 
-    let english: serde_json::Map<String, serde_json::Value> = serde_json::from_str(solidcraft_ui_text::SHARED_ENGLISH).unwrap();
+    let english: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_str(solidcraft_ui_text::SHARED_ENGLISH).unwrap();
     let mut ids = Ids::default();
-    for source in [include_str!("prefs_appearance_themes.rs"), include_str!("prefs_appearance_figures.rs"), include_str!("prefs_appearance_page.rs")]
-    {
+    for source in [
+        include_str!("prefs_appearance_themes.rs"),
+        include_str!("prefs_appearance_figures.rs"),
+        include_str!("prefs_appearance_page.rs"),
+    ] {
         ids.visit_file(&syn::parse_file(source).unwrap());
     }
     let ids = ids.0;
-    assert!(ids.contains("prefs.picker.import") && ids.contains("ui.axes") && ids.contains("prefs.appearance.colour"), "{ids:?}");
+    assert!(
+        ids.contains("prefs.picker.import") && ids.contains("ui.axes") && ids.contains("prefs.appearance.colour"),
+        "{ids:?}"
+    );
     let missing: Vec<&String> = ids.iter().filter(|id| !english.contains_key(id.as_str())).collect();
     assert!(missing.is_empty(), "not in crates/ui-text/locales/en.json: {missing:?}");
 }

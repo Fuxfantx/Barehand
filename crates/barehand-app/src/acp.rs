@@ -1834,7 +1834,7 @@ fn emit_event(
             }
             update(writer, session_id, payload);
         }
-        AgentEvent::ToolOutput { id, text } => {
+        AgentEvent::ToolOutput { id, text, .. } => {
             if call_denied(permissions) {
                 return;
             }
@@ -1892,6 +1892,8 @@ fn emit_event(
             eprintln!("barehand: {text}");
         }
         AgentEvent::InputAccepted
+        | AgentEvent::OutputTokens { .. }
+        | AgentEvent::ToolPreparing { .. }
         | AgentEvent::TurnStarted { .. }
         | AgentEvent::Retrying { .. }
         | AgentEvent::UserSteer { .. }
@@ -3189,6 +3191,7 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
             "s1",
             None,
             AgentEvent::ToolOutput {
+                replace_from: None,
                 id: "call-1".into(),
                 text: "must not appear".into(),
             },

@@ -21,14 +21,20 @@ impl StripHeading {
     }
 
     pub fn paint(&self, painter: &Painter, rect: Rect) -> Rect {
-        let text = Rect::from_min_size(pos2(rect.left(), rect.center().y - self.0.size().y / 2.0), self.0.size());
+        let text = Rect::from_min_size(
+            pos2(rect.left(), rect.center().y - self.0.size().y / 2.0),
+            self.0.size(),
+        );
         painter.galley(text.min, self.0.clone(), Tokens::get().text);
         text
     }
 
     pub fn show(&self, ui: &mut egui::Ui) -> egui::Response {
         let width = self.width() - ui.spacing().item_spacing.x;
-        let (rect, response) = ui.allocate_exact_size(vec2(width.max(self.0.size().x), Tokens::get().control_height), egui::Sense::hover());
+        let (rect, response) = ui.allocate_exact_size(
+            vec2(width.max(self.0.size().x), Tokens::get().control_height),
+            egui::Sense::hover(),
+        );
         self.paint(ui.painter(), rect);
         response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), self.0.text()));
         response
@@ -105,14 +111,26 @@ impl HistoryChip<'_> {
         } else {
             t.border
         };
-        let radius = if style == HistoryStyle::Icons { t.radius_lg } else { t.radius_sm };
+        let radius = if style == HistoryStyle::Icons {
+            t.radius_lg
+        } else {
+            t.radius_sm
+        };
         if style != HistoryStyle::Names || self.error {
-            let weight = if style == HistoryStyle::Icons && (self.selected || self.error) { 1.5 } else { 1.0 };
+            let weight = if style == HistoryStyle::Icons && (self.selected || self.error) {
+                1.5
+            } else {
+                1.0
+            };
             p.rect(
                 rect,
                 radius,
                 fill,
-                if self.error || self.selected || self.hovered { Stroke::new(weight, edge) } else { t.tertiary_border(edge) },
+                if self.error || self.selected || self.hovered {
+                    Stroke::new(weight, edge)
+                } else {
+                    t.tertiary_border(edge)
+                },
                 egui::StrokeKind::Inside,
             );
         } else {
@@ -126,8 +144,14 @@ impl HistoryChip<'_> {
         } else {
             rect.height() - t.space_8
         };
-        let icon =
-            Rect::from_center_size(if names { pos2(rect.left() + t.space_8 + side / 2.0, rect.center().y) } else { rect.center() }, vec2(side, side));
+        let icon = Rect::from_center_size(
+            if names {
+                pos2(rect.left() + t.space_8 + side / 2.0, rect.center().y)
+            } else {
+                rect.center()
+            },
+            vec2(side, side),
+        );
         match self.ink {
             Some(ink) => icons::paint_ink(&p, icon, self.icon, ink),
             None => icons::paint_accented(&p, icon, self.icon, self.icon_accent, 1.0),
@@ -140,21 +164,46 @@ impl HistoryChip<'_> {
             } else {
                 t.text
             };
-            let font = if self.selected { crate::type_face::semibold(t.font_body) } else { egui::FontId::proportional(t.font_body) };
+            let font = if self.selected {
+                crate::type_face::semibold(t.font_body)
+            } else {
+                egui::FontId::proportional(t.font_body)
+            };
             let text_rect = Rect::from_min_max(
                 pos2(Self::name_left(rect), rect.top()),
-                pos2(rect.right() - if self.error || self.warning { t.space_16 } else { t.space_8 }, rect.bottom()),
+                pos2(
+                    rect.right()
+                        - if self.error || self.warning {
+                            t.space_16
+                        } else {
+                            t.space_8
+                        },
+                    rect.bottom(),
+                ),
             );
             let galley = p.layout_no_wrap(self.name.to_owned(), font, ink);
-            p.with_clip_rect(text_rect.intersect(p.clip_rect())).galley(pos2(text_rect.left(), rect.center().y - galley.size().y / 2.0), galley, ink);
+            p.with_clip_rect(text_rect.intersect(p.clip_rect())).galley(
+                pos2(text_rect.left(), rect.center().y - galley.size().y / 2.0),
+                galley,
+                ink,
+            );
         }
         if self.suppressed {
             p.line_segment([icon.left_bottom(), icon.right_top()], Stroke::new(1.5, t.text_dim));
         }
         if self.error || self.warning {
             let side = if names { t.space_12 } else { t.space_10 };
-            let at = if names { pos2(rect.right() - t.space_3 - side, rect.center().y - side / 2.0) } else { rect.right_top() - vec2(side, 0.0) };
-            icons::paint_icon(&p, Rect::from_min_size(at, vec2(side, side)), if self.error { "error" } else { "warning" }, 1.0);
+            let at = if names {
+                pos2(rect.right() - t.space_3 - side, rect.center().y - side / 2.0)
+            } else {
+                rect.right_top() - vec2(side, 0.0)
+            };
+            icons::paint_icon(
+                &p,
+                Rect::from_min_size(at, vec2(side, side)),
+                if self.error { "error" } else { "warning" },
+                1.0,
+            );
         }
     }
 }
@@ -173,14 +222,27 @@ pub fn history_drop_bar(p: &Painter, rect: Rect, vertical: bool, colour: egui::C
 pub fn history_marker(p: &Painter, rect: Rect, vertical: bool, accent: TabAccent) {
     let t = Tokens::get();
     let outer_radius = t.space_10 / 2.0;
-    let centre = if vertical { pos2(rect.right() - outer_radius, rect.center().y) } else { pos2(rect.center().x, rect.bottom() - outer_radius) };
+    let centre = if vertical {
+        pos2(rect.right() - outer_radius, rect.center().y)
+    } else {
+        pos2(rect.center().x, rect.bottom() - outer_radius)
+    };
     let direction = if vertical { vec2(1.0, 0.0) } else { vec2(0.0, 1.0) };
-    let start = if vertical { rect.left_center() } else { rect.center_top() };
+    let start = if vertical {
+        rect.left_center()
+    } else {
+        rect.center_top()
+    };
     // The line reaches one point inside the circle's outer edge, as on the reference board.
     let end = centre - direction * (outer_radius - 1.0);
     p.line_segment([start, end], Stroke::new(t.space_2, accent.color));
     // Circle strokes are centred on their radius: inset by half the stroke for a 10 pt outside diameter.
-    p.circle(centre, outer_radius - t.space_2 / 2.0, if vertical { t.panel } else { t.timeline }, Stroke::new(t.space_2, accent.color));
+    p.circle(
+        centre,
+        outer_radius - t.space_2 / 2.0,
+        if vertical { t.panel } else { t.timeline },
+        Stroke::new(t.space_2, accent.color),
+    );
 }
 
 /// The host's names for the Play control: playing History, and stopping it while it plays.
@@ -239,18 +301,35 @@ impl HistoryTransport {
 
     /// [`HistoryTransport::show`], published in the widget registry as `prefix` followed by its
     /// [`HistoryTransport::id`].
-    pub fn show_as(self, ui: &mut egui::Ui, rect: Rect, playing: bool, prefix: &str, play: PlayLabels<'_>) -> egui::Response {
+    pub fn show_as(
+        self,
+        ui: &mut egui::Ui,
+        rect: Rect,
+        playing: bool,
+        prefix: &str,
+        play: PlayLabels<'_>,
+    ) -> egui::Response {
         let t = Tokens::get();
-        let response = ui.interact(rect, ui.scope_id().with(("history_transport", self.id())), egui::Sense::click());
+        let response = ui.interact(
+            rect,
+            ui.scope_id().with(("history_transport", self.id())),
+            egui::Sense::click(),
+        );
         solidcraft_ui_registry::publish_target(&format!("{prefix}{}", self.id()), rect);
         if response.hovered() {
             ui.painter().rect_filled(rect, t.radius_sm, t.hover);
         }
-        let glyph = if self == Self::Play && playing { "pause" } else { self.id() };
+        let glyph = if self == Self::Play && playing {
+            "pause"
+        } else {
+            self.id()
+        };
         crate::icons::glyphs::transport_glyph(ui.painter(), rect.center(), glyph, t.icon);
         let label = self.label(playing, play);
         response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label));
-        response.on_hover_cursor(egui::CursorIcon::PointingHand).backing_on_hover_text(label)
+        response
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .backing_on_hover_text(label)
     }
 }
 
@@ -268,7 +347,11 @@ pub fn history_controls_width(count: usize) -> f32 {
 /// Thin and minimum named widths; wider named panels retain their measured width.
 pub fn history_width(names: bool) -> f32 {
     let t = Tokens::get();
-    if names { history_transport_width() + t.space_10 * 2.0 + t.space_8 } else { t.control_height * 2.0 }
+    if names {
+        history_transport_width() + t.space_10 * 2.0 + t.space_8
+    } else {
+        t.control_height * 2.0
+    }
 }
 
 /// Drag handle for shared panel headers.
@@ -277,7 +360,11 @@ pub fn panel_grip(ui: &mut egui::Ui) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(vec2(t.space_10, t.space_16 + t.space_2), egui::Sense::hover());
     for row in 0..3 {
         for col in 0..2 {
-            ui.painter().circle_filled(rect.left_top() + vec2(2.5 + col as f32 * 5.0, 4.0 + row as f32 * 5.0), 1.1, t.text_dim);
+            ui.painter().circle_filled(
+                rect.left_top() + vec2(2.5 + col as f32 * 5.0, 4.0 + row as f32 * 5.0),
+                1.1,
+                t.text_dim,
+            );
         }
     }
     response
@@ -325,9 +412,15 @@ mod tests {
                         })
                         .unwrap();
                     let opacity = if dim { 0.42 } else { 1.0 };
-                    assert_eq!(background.fill, if error { t.form_error_fill } else { accent.soft }.gamma_multiply(opacity));
+                    assert_eq!(
+                        background.fill,
+                        if error { t.form_error_fill } else { accent.soft }.gamma_multiply(opacity)
+                    );
                     if style == HistoryStyle::Icons || error {
-                        assert_eq!(background.stroke.color, if error { t.form_error } else { accent.color }.gamma_multiply(opacity));
+                        assert_eq!(
+                            background.stroke.color,
+                            if error { t.form_error } else { accent.color }.gamma_multiply(opacity)
+                        );
                     }
                     if style == HistoryStyle::Names {
                         let text = out
@@ -339,7 +432,10 @@ mod tests {
                             })
                             .unwrap();
                         assert_eq!(text.galley.text(), "Offset1");
-                        assert_eq!(text.fallback_color, if selected { accent.ink } else { t.text }.gamma_multiply(opacity));
+                        assert_eq!(
+                            text.fallback_color,
+                            if selected { accent.ink } else { t.text }.gamma_multiply(opacity)
+                        );
                     }
                 }
             }
@@ -359,7 +455,14 @@ mod tests {
                     for index in 0..3 {
                         let rect = Rect::from_min_size(
                             pos2(20.0, 20.0 + index as f32 * (style.height() + t.space_4)),
-                            vec2(if style == HistoryStyle::Names { 158.0 } else { style.height() }, style.height()),
+                            vec2(
+                                if style == HistoryStyle::Names {
+                                    158.0
+                                } else {
+                                    style.height()
+                                },
+                                style.height(),
+                            ),
                         );
                         HistoryChip {
                             icon: "box",
@@ -398,18 +501,36 @@ mod tests {
         let t = Tokens::get();
         let accent = TabAccent::for_ramp(&t, solidcraft_theme::AccentRamp::Surface);
         for vertical in [false, true] {
-            let rect = Rect::from_min_size(pos2(20.0, 20.0), if vertical { vec2(160.0, 12.0) } else { vec2(12.0, 28.0) });
+            let rect = Rect::from_min_size(
+                pos2(20.0, 20.0),
+                if vertical { vec2(160.0, 12.0) } else { vec2(12.0, 28.0) },
+            );
             let ctx = crate::test_support::context();
-            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| history_drop_bar(ui.painter(), rect, vertical, accent.color));
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                history_drop_bar(ui.painter(), rect, vertical, accent.color)
+            });
             out.textures_delta.clear();
             let lines: Vec<_> = out
                 .shapes
                 .iter()
-                .filter_map(|s| if let egui::Shape::LineSegment { points, stroke } = s.shape { Some((points, stroke)) } else { None })
+                .filter_map(|s| {
+                    if let egui::Shape::LineSegment { points, stroke } = s.shape {
+                        Some((points, stroke))
+                    } else {
+                        None
+                    }
+                })
                 .collect();
             assert_eq!(lines.len(), 1);
             assert_eq!(lines[0].1, Stroke::new(t.space_2, accent.color));
-            assert_eq!(lines[0].0, if vertical { [rect.left_center(), rect.right_center()] } else { [rect.center_top(), rect.center_bottom()] });
+            assert_eq!(
+                lines[0].0,
+                if vertical {
+                    [rect.left_center(), rect.right_center()]
+                } else {
+                    [rect.center_top(), rect.center_bottom()]
+                }
+            );
         }
         let previous = solidcraft_theme::is_dark();
         for dark in [false, true] {
@@ -417,10 +538,16 @@ mod tests {
             let t = Tokens::get();
             let accent = TabAccent::for_ramp(&t, solidcraft_theme::AccentRamp::Surface);
             // Both vertical widths retain the 12 pt marker row; the bottom strip rotates it.
-            for (vertical, size) in [(true, vec2(46.0, 12.0)), (true, vec2(158.0, 12.0)), (false, vec2(12.0, 28.0))] {
+            for (vertical, size) in [
+                (true, vec2(46.0, 12.0)),
+                (true, vec2(158.0, 12.0)),
+                (false, vec2(12.0, 28.0)),
+            ] {
                 let rect = Rect::from_min_size(pos2(20.0, 20.0), size);
                 let ctx = crate::test_support::context();
-                let mut out = ctx.run_ui(egui::RawInput::default(), |ui| history_marker(ui.painter(), rect, vertical, accent));
+                let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    history_marker(ui.painter(), rect, vertical, accent)
+                });
                 out.textures_delta.clear();
                 let lines: Vec<_> = out
                     .shapes
@@ -449,7 +576,14 @@ mod tests {
                 assert_eq!(outer * 2.0, 10.0);
                 let bounds = Rect::from_center_size(circle.center, vec2(outer * 2.0, outer * 2.0));
                 assert!(rect.contains_rect(bounds));
-                assert_eq!(lines[0].0[0], if vertical { rect.left_center() } else { rect.center_top() });
+                assert_eq!(
+                    lines[0].0[0],
+                    if vertical {
+                        rect.left_center()
+                    } else {
+                        rect.center_top()
+                    }
+                );
                 if vertical {
                     assert_eq!(rect.height(), 12.0);
                     assert_eq!(bounds.right(), rect.right());
@@ -458,7 +592,10 @@ mod tests {
                     assert_eq!(bounds.bottom(), rect.bottom());
                     assert_eq!(lines[0].0[1], pos2(circle.center.x, bounds.top() + 1.0));
                 }
-                assert!(!out.shapes.iter().any(|s| matches!(s.shape, egui::Shape::Path(_))), "no arrowheads");
+                assert!(
+                    !out.shapes.iter().any(|s| matches!(s.shape, egui::Shape::Path(_))),
+                    "no arrowheads"
+                );
             }
         }
         solidcraft_theme::set_dark(previous);

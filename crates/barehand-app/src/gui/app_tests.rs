@@ -86,6 +86,77 @@ fn label_drag_distinguishes_cross_paragraph_selection_from_dragging_existing_tex
     );
 }
 
+#[test]
+fn secondary_drag_in_a_text_edit_preserves_both_selection_ends() {
+    use egui::{Event, Modifiers, PointerButton};
+    let ctx = Context::default();
+    fonts::install(&ctx);
+    let id = Id::unique("context-test");
+    let mut text = String::from("alpha beta gamma");
+    let mut frame = |events| {
+        let mut center = Pos2::ZERO;
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                let edit = egui::TextEdit::singleline(&mut text).id(id).show(ui);
+                center = edit.galley_pos + edit.galley.size() * 0.5;
+            },
+        );
+        output.textures_delta.clear();
+        center
+    };
+    let pos = frame(vec![]);
+    ctx.memory_mut(|m| m.request_focus(id));
+    frame(vec![]); // Install the initial caret before extending it.
+    frame(vec![Event::Key {
+        key: egui::Key::A,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::COMMAND,
+    }]);
+    let range = egui::text_edit::TextEditState::load(&ctx, id)
+        .unwrap()
+        .cursor
+        .char_range()
+        .unwrap();
+    assert!(!range.is_empty());
+    let button = |pos, pressed| Event::PointerButton {
+        pos,
+        pressed,
+        button: PointerButton::Secondary,
+        modifiers: Modifiers::NONE,
+    };
+    frame(vec![Event::PointerMoved(pos), button(pos, true)]);
+    let moved = pos + Vec2::new(10., 0.);
+    frame(vec![Event::PointerMoved(moved)]);
+    frame(vec![button(moved, false)]);
+    assert_eq!(
+        egui::text_edit::TextEditState::load(&ctx, id)
+            .unwrap()
+            .cursor
+            .char_range(),
+        Some(range)
+    );
+}
+
+#[test]
+fn cite_appends_an_undoable_quote_without_overwriting_the_draft() {
+    let (mut app, root) = test_app("cite");
+    let ctx = Context::default();
+    app.composer = "草稿".into();
+    app.composer_select_all(&ctx);
+    app.handle_context_action(&ctx, ContextAction::CiteInComposer("地\r\n\r\nb".into()));
+    assert_eq!(app.composer, "草稿\n> 地\n> \n> b\n\n");
+    assert!(app.focus_composer);
+    app.composer_history_step(&ctx, false);
+    assert_eq!(app.composer, "草稿");
+    let _ = std::fs::remove_dir_all(root);
+}
+
 fn history_note(text: &str) -> ConvItem {
     ConvItem::Note {
         text: text.to_owned(),
@@ -215,7 +286,7 @@ fn foreground_composer_receives_wheel_before_the_log_behind_it() {
                 let mut log = ui.new_child(egui::UiBuilder::new().max_rect(screen));
                 let history = egui::ScrollArea::vertical()
                     .id_salt("wheel-log")
-                    .scroll_source(conversation_scroll_source(dock, Some(pointer)))
+                    .scroll_source(conversation_scroll_source(dock.contains(pointer)))
                     .auto_shrink([false, false])
                     .scroll_bar_visibility(barehand_ui::widgets::scroll_bar_visibility(ui.ctx()))
                     .show(&mut log, |ui| {
@@ -258,6 +329,14 @@ fn compact_welcome_keeps_complete_artwork_above_the_project_picker() {
         assert!(chip >= body.top());
         assert!(chip + 34.5 <= body.bottom());
     }
+}
+
+#[test]
+fn image_thumbnails_preserve_aspect_with_bounded_click_targets() {
+    assert_eq!(thumbnail_size(Vec2::new(440.0, 100.0), 500.0), Vec2::new(226.0, 56.0));
+    assert_eq!(thumbnail_size(Vec2::new(10.0, 200.0), 500.0), Vec2::new(36.0, 76.0));
+    assert_eq!(thumbnail_size(Vec2::splat(2.0), 500.0), Vec2::splat(36.0));
+    assert_eq!(thumbnail_size(Vec2::splat(200.0), 50.0), Vec2::splat(50.0));
 }
 
 #[test]
@@ -1181,7 +1260,7 @@ fn incremental_apply_invalidates_find_and_timeline_without_cloning_20k_payloads(
     };
     let mut source = Arc::downgrade(&items);
     let mut timeline = TimelineCache::default();
-    timeline.prepare(&items, 500.0);
+    timeline.prepare(&items);
     let mut find = find::State {
         query: "needle".into(),
         include_work: true,
@@ -1260,7 +1339,7 @@ fn optimistic_append_moves_the_vec_without_cloning_its_history() {
     };
     cache.insert("session", 100, Arc::clone(&items));
     let mut timeline = TimelineCache::default();
-    timeline.prepare(&items, 500.0);
+    timeline.prepare(&items);
     cache.remove("session");
     Arc::make_mut(&mut items).push(history_note("new"));
     let after = match &items[0] {
@@ -1275,7 +1354,7 @@ fn optimistic_append_moves_the_vec_without_cloning_its_history() {
         timeline.source.upgrade().is_none(),
         "make_mut disassociates the old weak identity"
     );
-    timeline.prepare(&items, 500.0);
+    timeline.prepare(&items);
     assert!(timeline.source.upgrade().is_some());
 }
 
@@ -1299,16 +1378,15 @@ fn twenty_thousand_turn_timeline_is_cached_and_pixel_bounded() {
     }
     let mut items = Arc::new(source);
     let mut cache = TimelineCache::default();
-    let ticks = cache.prepare(&items, 620.0);
-    assert_eq!(ticks.len(), 51);
+    let ticks = cache.prepare(&items);
+    assert_eq!(ticks.len(), 40_000);
     assert_eq!(ticks.first().unwrap().index, 0);
     assert_eq!(ticks.first().unwrap().ordinal, 1);
     assert_eq!(ticks.last().unwrap().index, 39_999);
     assert_eq!(ticks.last().unwrap().ordinal, 20_000, "the last final output is #20000");
     assert!(ticks.windows(2).all(|pair| pair[0].index < pair[1].index));
     let tick_allocation = ticks.as_ptr();
-    assert_eq!(cache.prepare(&items, 620.0).as_ptr(), tick_allocation);
-    assert_eq!(cache.all.len(), 40_000);
+    assert_eq!(cache.prepare(&items).as_ptr(), tick_allocation);
     Arc::make_mut(&mut items).push(ConvItem::User {
         text: String::new(),
         images: Vec::new(),
@@ -1317,16 +1395,17 @@ fn twenty_thousand_turn_timeline_is_cached_and_pixel_bounded() {
         ts: 0.0,
         user_index: 20_000,
     });
-    let last = cache.prepare(&items, 620.0).last().unwrap();
+    let last = cache.prepare(&items).last().unwrap();
     assert_eq!(last.index, 40_000);
     assert_eq!(last.ordinal, 20_001, "user messages have their own one-based ordinal");
-    assert!(cache.prepare(&items, f32::INFINITY).len() <= 2048);
+    let viewport = Rect::from_min_size(Pos2::ZERO, Vec2::splat(2000.0));
+    assert!(timeline::viewport(viewport, viewport.bottom(), items.len()).height() < 300.0);
     let empty = Arc::default();
-    assert!(cache.prepare(&empty, 620.0).is_empty());
+    assert!(cache.prepare(&empty).is_empty());
 }
 
 #[test]
-fn sidebar_cache_reuses_titles_but_refreshes_status_order_and_project_grouping() {
+fn sidebar_cache_refreshes_badges_in_place_and_reuses_titles() {
     let projects = vec![Project {
         name: "Project".into(),
         path: "C:/work".into(),
@@ -1370,13 +1449,13 @@ fn sidebar_cache_reuses_titles_but_refreshes_status_order_and_project_grouping()
         },
     );
     rows.prepare(&sessions, &projects, true);
-    assert_eq!(rows.loose[0].id, "older");
+    assert_eq!(rows.loose[1].id, "older");
     assert_eq!(
-        rows.loose[0].title.as_ptr(),
+        rows.loose[1].title.as_ptr(),
         title,
         "badges must not rebuild title copies"
     );
-    assert!(rows.loose[0].failed && rows.loose[0].busy && !rows.loose[1].busy);
+    assert!(rows.loose[1].failed && rows.loose[1].busy && !rows.loose[0].busy);
     sessions[0].title = "Renamed".into();
     rows.update_one(&sessions[0]);
     rows.status.clear();
@@ -1625,6 +1704,21 @@ fn sidebar_navigation_aligns_visible_ink_and_session_hover_reuses_the_age_slot()
                 );
             }
             let hovered = draw(button.center());
+            let surface = |frame: &egui::FullOutput| {
+                frame.shapes.iter().find_map(|shape| match &shape.shape {
+                    egui::Shape::Rect(r)
+                        if r.rect == row.shrink2(Vec2::new(0.0, 1.0)) && r.fill != Color32::TRANSPARENT =>
+                    {
+                        Some(r.corner_radius)
+                    }
+                    _ => None,
+                })
+            };
+            let radius = Some(egui::CornerRadius::from(barehand_ui::theme::ROW_RADIUS));
+            assert_eq!(surface(&hovered), radius, "hover {id} at {scale}x");
+            if id == examples[0].0 {
+                assert_eq!(surface(&frame), radius, "selected at {scale}x");
+            }
             assert!(hovered.shapes.iter().filter_map(texts).eq([title]));
             assert!(hovered.shapes.iter().any(|shape| matches!(&shape.shape,
                 egui::Shape::Mesh(m) if m.calc_bounds().center() == button.center()
@@ -1702,6 +1796,177 @@ fn sidebar_navigation_aligns_visible_ink_and_session_hover_reuses_the_age_slot()
 }
 
 #[test]
+fn sidebar_drags_move_only_siblings_and_leave_history_ranked() {
+    use egui::{Event, Modifiers, PointerButton};
+    let (mut app, root) = test_app("sidebar-reorder");
+    let ctx = Context::default();
+    barehand_ui::install(&ctx, false);
+    fonts::install(&ctx);
+    motion::set_enabled(&ctx, false);
+    for name in ["One", "Two"] {
+        app.cfg.projects.push(Project {
+            name: name.into(),
+            path: format!(r"C:\{name}"),
+        });
+    }
+    app.folded_projects.insert(r"C:\Two".into());
+    for (i, id) in ["a", "b", "c", "d", "e", "f", "g"].into_iter().enumerate() {
+        app.sessions.push(SessionMeta {
+            id: id.into(),
+            title: id.into(),
+            updated: 100.0 - i as f64,
+            cwd: if i < 5 { r"C:\Loose" } else { r"C:\One" }.into(),
+            pinned: i < 2,
+            ..Default::default()
+        });
+    }
+    app.invalidate_session_index();
+    let area = Rect::from_min_size(Pos2::ZERO, Vec2::new(300.0, 800.0));
+    let frame = |app: &mut App, events| {
+        ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(area),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                app.draw_sidebar_layer(ui, sidebar_docked_layer(), area, 1.0, true);
+            },
+        )
+        .drop_without_applying_deltas();
+    };
+    let center = |id| ctx.read_response(id).expect("visible sibling").rect.center();
+    let drag = |app: &mut App, source, target, cancel| {
+        frame(app, vec![]);
+        let (a, b) = (center(source), center(target));
+        let button = |pos, pressed| Event::PointerButton {
+            pos,
+            pressed,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::NONE,
+        };
+        frame(app, vec![Event::PointerMoved(a), button(a, true)]);
+        frame(app, vec![Event::PointerMoved(b)]);
+        assert!(app.sidebar_drag.is_some(), "expected drag from {a:?} to {b:?}");
+        if cancel {
+            frame(
+                app,
+                vec![Event::Key {
+                    key: egui::Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                }],
+            );
+        }
+        frame(app, vec![button(b, false)]);
+        frame(app, vec![]);
+        if !cancel && !motion::enabled(&ctx) {
+            assert_eq!(center(source).y < center(target).y, b.y < a.y);
+        }
+    };
+    let row = sidebar_session_row_id;
+    drag(&mut app, row("a"), row("b"), true);
+    assert!(app.ui_state.sidebar_order.is_empty());
+    drag(&mut app, row("a"), row("b"), false);
+    drag(&mut app, row("e"), row("c"), false);
+    drag(&mut app, row("f"), row("g"), false);
+    drag(
+        &mut app,
+        sidebar_project_head_id(r"C:\One"),
+        sidebar_project_head_id(r"C:\Two"),
+        false,
+    );
+    assert_eq!(app.cfg.projects[0].name, "Two");
+    assert_eq!(app.folded_projects.len(), 1);
+    assert_eq!(app.ui_state.sidebar_order["pinned"], ["b", "a"]);
+    assert_eq!(app.ui_state.sidebar_order["conversations"], ["e", "c", "d"]);
+    assert_eq!(app.ui_state.sidebar_order[r"C:\One"], ["g", "f"]);
+    assert_eq!(app.sidebar_rows.loose[0].id, "c");
+    assert!(app.view_session.is_none());
+    motion::set_enabled(&ctx, true);
+    drag(&mut app, row("e"), row("d"), false);
+    for _ in 0..24 {
+        frame(&mut app, vec![]);
+    }
+    assert!(app.sidebar_drag.is_none());
+    assert!(center(row("e")).y > center(row("d")).y);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[cfg(windows)]
+#[test]
+fn sidebar_history_transfers_focus_only_for_keyboard_navigation() {
+    use egui::{Event, Key, Modifiers};
+    let (mut app, root) = test_app("sidebar-history-focus");
+    let path = root.to_string_lossy().into_owned();
+    app.cfg.projects.push(Project {
+        name: "Demo".into(),
+        path: path.clone(),
+    });
+    app.cfg.sidebar_limits.sessions = 1;
+    for id in ["a", "b"] {
+        app.sessions.push(SessionMeta {
+            id: id.into(),
+            title: id.into(),
+            cwd: path.clone(),
+            ..Default::default()
+        });
+    }
+    app.invalidate_session_index();
+    let ctx = Context::default();
+    barehand_ui::install(&ctx, false);
+    fonts::install(&ctx);
+    motion::set_enabled(&ctx, false);
+    let area = Rect::from_min_size(Pos2::ZERO, Vec2::new(300.0, 800.0));
+    let frame = |app: &mut App, events| {
+        let input = egui::RawInput {
+            screen_rect: Some(area),
+            events,
+            ..Default::default()
+        };
+        ctx.run_ui(input, |ui| {
+            app.draw_sidebar_layer(ui, sidebar_docked_layer(), area, 1.0, true)
+        })
+        .drop_without_applying_deltas();
+    };
+    let activate = |app: &mut App, id, key: Option<Key>| {
+        let row = ctx.read_response(id).expect("visible history control");
+        let events = if let Some(key) = key {
+            if key != Key::Escape {
+                row.request_focus();
+            }
+            vec![Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }]
+        } else {
+            click_at(row.rect.center())
+        };
+        frame(app, events);
+        assert!(app.sidebar_history.has_pending());
+        frame(app, vec![]);
+        ctx.memory(|memory| memory.focused())
+    };
+    let all = sidebar_view_all_id(PageKind::Sessions, Some(&path));
+    let back = sidebar_history::history_back_id;
+    frame(&mut app, vec![]);
+    assert_eq!(activate(&mut app, all, None), None);
+    assert_eq!(activate(&mut app, back(0), None), None);
+    assert_eq!(activate(&mut app, all, Some(Key::Enter)), Some(back(1)));
+    assert_eq!(activate(&mut app, back(1), None), None);
+    assert_eq!(activate(&mut app, all, None), None);
+    assert_eq!(activate(&mut app, back(2), Some(Key::Escape)), Some(all));
+    assert_eq!(activate(&mut app, all, Some(Key::Space)), Some(back(3)));
+    assert_eq!(activate(&mut app, back(3), Some(Key::Enter)), Some(all));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
 fn project_tools_keep_hover_and_tooltips_while_the_pointer_stays_on_either_button() {
     let (mut app, root) = test_app("project-button-hover");
     let path = root.to_string_lossy().into_owned();
@@ -1771,10 +2036,12 @@ fn sidebar_frame_cost_at_twenty_thousand_conversations() {
     app.view_new = false;
     app.view_session = Some("s_19999".into());
     app.invalidate_session_index();
-    assert!(
-        app.sidebar_history
-            .request_push(PageKind::Conversations, None, FocusToken::Back(0), 0.0)
-    );
+    assert!(app.sidebar_history.request_push(
+        PageKind::Conversations,
+        None,
+        NavSource::keyboard(sidebar_view_all_id(PageKind::Conversations, None)),
+        0.0
+    ));
     app.sidebar_history.apply_pending().unwrap();
     let mut extent = 0.0_f32;
     for mode in ["compact", "deep"] {
@@ -1853,8 +2120,9 @@ fn sidebar_point_updates_match_a_fresh_index_and_leave_stable_badges_alone() {
     app.view_session = Some("row_5".into());
     app.composer = "in progress".into();
     app.sidebar_rows = app.sidebar_rows_snapshot();
-    assert!(app.sidebar_rows.loose[0].failed && app.sidebar_rows.loose[0].unread);
-    assert!(app.sidebar_rows.loose[1].draft);
+    let row = |id: &str| app.sidebar_rows.loose.iter().find(|row| row.id == id).unwrap();
+    assert!(row("row_3").failed && row("row_3").unread);
+    assert!(row("row_5").draft);
     let generation = app.sidebar_rows.generation;
     let title = app.sidebar_rows.loose[0].title.as_ptr();
     app.sidebar_rows = app.sidebar_rows_snapshot();
@@ -1890,7 +2158,11 @@ fn sidebar_point_updates_match_a_fresh_index_and_leave_stable_badges_alone() {
     app.failed_sessions.clear();
     let rows = app.sidebar_rows_snapshot();
     assert!(rows.status.is_empty());
-    assert!(rows.loose.iter().all(|row| row.rank() == 3 && !row.failed));
+    assert!(
+        rows.loose
+            .iter()
+            .all(|row| !row.busy && !row.unread && !row.draft && !row.failed)
+    );
     let _ = std::fs::remove_dir_all(root);
 }
 
@@ -2000,6 +2272,13 @@ fn single_session_index_refresh_orders_replaces_and_removes_archived_rows() {
     );
     assert_eq!(sessions.len(), 3);
     assert_eq!(sessions[1].title, "Changed");
+    let mut completed = sessions[2].clone();
+    completed.touch(100.0);
+    update_session_index(&mut sessions, completed);
+    assert_eq!(
+        sessions[1].title, "Changed",
+        "late completion must not reorder sessions"
+    );
     update_session_index(
         &mut sessions,
         SessionMeta {
@@ -2171,7 +2450,7 @@ fn tray_file_chips_bottom_align_inside_their_row() {
             preview: None,
         },
     ];
-    align_tray_file_chips(&mut files, &[]);
+    align_tray_rows(&mut files, &mut []);
     assert_eq!(files[0].rect.top(), 126.0);
     assert_eq!(files[0].rect.bottom(), 158.0);
     assert_eq!(files[1].rect.top(), 0.0);
@@ -2714,6 +2993,49 @@ fn unsent_followups_preserve_existing_text_order_and_files() {
 }
 
 #[test]
+fn unacknowledged_attachments_stay_in_recovery_without_overwriting_new_input() {
+    let (mut app, root) = test_app("draft-receipt");
+    let ctx = Context::default();
+    let session = app.store.create("work").unwrap();
+    app.view_session = Some(session.id.clone());
+    app.view_new = false;
+    app.composer = "later".into();
+    let original = ComposerDraft {
+        text: "first".into(),
+        attachments: vec![attachments::PendingAttachment {
+            id: 1,
+            kind: attachments::PendingKind::ReturnedImage {
+                name: "shot.png".into(),
+                stored: "1.png".into(),
+                missing: false,
+            },
+        }],
+    };
+    app.workers.insert(
+        session.id.clone(),
+        WorkerHandle {
+            cancel: CancelToken::new(),
+            steer: mpsc::channel().0,
+            model_updates: Arc::default(),
+            unconfirmed: Some(Submitted::Draft(original)),
+        },
+    );
+    let before = app.stored_drafts();
+    assert_eq!(before[&session.id].text, "first\nlater");
+    assert_eq!(before[&session.id].files.len(), 1);
+    assert!(app.worker_tx.send(WorkerMessage::Event {
+        session_id: session.id.as_str().into(),
+        event: AgentEvent::InputAccepted
+    }));
+    app.drain_worker(&ctx);
+    let after = app.stored_drafts();
+    assert_eq!(after[&session.id].text, "later");
+    assert!(after[&session.id].files.is_empty());
+    assert_eq!(app.composer, "later");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
 fn confirmed_close_keeps_only_unacknowledged_input_and_does_not_start_followups() {
     let (mut app, root) = test_app("close-receipts");
     let ctx = Context::default();
@@ -3030,7 +3352,7 @@ fn draft_snapshots_keep_text_and_files_only() {
 }
 
 #[test]
-fn sidebar_ranks_drafts_between_unread_and_the_rest() {
+fn sidebar_uses_recency_then_id_regardless_of_badges() {
     let row = |id: &str, busy, unread, draft, updated| SidebarSession {
         id: id.to_owned(),
         title: id.to_owned(),
@@ -3049,7 +3371,7 @@ fn sidebar_ranks_drafts_between_unread_and_the_rest() {
     ];
     rows.sort_unstable_by(SidebarSession::order);
     let order: Vec<&str> = rows.iter().map(|row| row.id.as_str()).collect();
-    assert_eq!(order, ["busy", "unread", "draft", "rest"]);
+    assert_eq!(order, ["rest", "busy", "draft", "unread"]);
 }
 
 #[test]
@@ -3356,13 +3678,38 @@ fn finish_project_check(app: &mut App, ctx: &Context) {
 }
 
 #[test]
+fn local_program_menu_action_preserves_the_path() {
+    use crate::gui::context_menu::ContextRow;
+    use crate::gui::markdown::LinkMenuRequest;
+    let (mut app, root) = test_app("exe-link");
+    let ctx = Context::default();
+    app.cfg.language = Language::English;
+    let path = root.join("folder with spaces").join("程序.ExE");
+    let target = LinkTarget::Local { path, explicit: true };
+    app.open_link_menu(
+        &ctx,
+        LinkMenuRequest {
+            target: target.clone(),
+            anchor: Pos2::ZERO,
+        },
+    );
+    let menu = app.context_menu.take().unwrap();
+    let action = menu.rows.into_iter().find_map(|row| match row {
+        ContextRow::Item(item) if item.label == "Open in default app" => item.action,
+        _ => None,
+    });
+    assert!(matches!(action, Some(ContextAction::OpenLinkExternal(ref link)) if *link == target));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
 fn explorer_capacity_is_checked_before_another_resolver_starts() {
     let (mut app, root) = test_app("reveal-cap");
     let ctx = Context::default();
     let (started, rx) = mpsc::channel();
     for i in 0..9 {
         let started = started.clone();
-        app.start_reveal(&ctx, move || {
+        app.start_shell_action(&ctx, barehand_platform::system::reveal_path, move || {
             started.send(i).unwrap();
             Err("test only".to_owned())
         });
@@ -3372,8 +3719,8 @@ fn explorer_capacity_is_checked_before_another_resolver_starts() {
     calls.sort_unstable();
     assert_eq!(calls, (0..8).collect::<Vec<_>>());
     let deadline = Instant::now() + Duration::from_secs(5);
-    while !app.link_reveals.is_empty() {
-        app.poll_link_reveals();
+    while !app.shell_actions.is_empty() {
+        app.poll_shell_actions();
         assert!(Instant::now() < deadline);
         thread::yield_now();
     }
@@ -5012,12 +5359,12 @@ fn workbench_slide_answers_on_the_click_and_leaves_nothing_to_snap_at_rest() {
                 assert!(
                     *right <= opening[index - 1].0 + 1.0,
                     "the page moved back while opening at frame {index}: {:?}",
-                    &opening[index - 3..=index]
+                    &opening[index.saturating_sub(3)..=index]
                 );
                 assert!(
                     *left <= opening[index - 1].2 + 0.5,
                     "the column moved away from its resting place while opening at frame {index}: {:?}",
-                    &opening[index - 3..=index]
+                    &opening[index.saturating_sub(3)..=index]
                 );
             }
             // One rewrap, on the click. Nothing is left for the settle frame to change.
@@ -5069,12 +5416,12 @@ fn workbench_slide_answers_on_the_click_and_leaves_nothing_to_snap_at_rest() {
                 assert!(
                     *right >= closing[index - 1].0 - 1.0,
                     "the page moved forward while closing at frame {index}: {:?}",
-                    &closing[index - 3..=index]
+                    &closing[index.saturating_sub(3)..=index]
                 );
                 assert!(
                     *left >= closing[index - 1].2 - 0.5,
                     "the column moved away from its resting place while closing at frame {index}: {:?}",
-                    &closing[index - 3..=index]
+                    &closing[index.saturating_sub(3)..=index]
                 );
             }
             assert!(
@@ -5439,19 +5786,91 @@ fn a_timeline_jump_travels_once_and_never_past_an_edge() {
         max_offset > 1000.0,
         "the fixture is long enough to travel: {max_offset}"
     );
-    // The tick positions the axis draws: centred on the log viewport's midline, evenly spaced.
-    let tick = |ordinal: f32, count: f32| {
-        let gutter_top = inner.top();
-        let gutter_bottom = (composer_top - 10.0).min(inner.bottom());
-        let center = (gutter_top + gutter_bottom) * 0.5;
-        let tick_step = ((gutter_bottom - gutter_top - 20.0) / (count - 1.0)).min(18.0);
-        Pos2::new(
-            264.0 + timeline::GUTTER * 0.5,
-            center - tick_step * (count - 1.0) * 0.5 + tick_step * ordinal,
-        )
+    let rail = timeline::viewport(inner, composer_top, 80);
+    // Drag from the last page toward older ticks. A tap after settling must
+    // select an older item, without scrolling or clicking the log underneath.
+    let touch = |pos, phase| egui::Event::Touch {
+        device_id: egui::TouchDeviceId(1),
+        id: egui::TouchId(1),
+        phase,
+        pos,
+        force: None,
     };
-    // Travel to a tick and return the offset of every frame until the jump has ended.
-    let mut travel = |app: &mut App, pos: Pos2| {
+    let button = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        pressed,
+        button: egui::PointerButton::Primary,
+        modifiers: Default::default(),
+    };
+    let mut p = rail.center() - Vec2::new(0.0, 60.0);
+    step(
+        &mut app,
+        vec![
+            touch(p, egui::TouchPhase::Start),
+            egui::Event::PointerMoved(p),
+            button(p, true),
+        ],
+    );
+    for _ in 0..6 {
+        p.y += 18.0;
+        step(
+            &mut app,
+            vec![touch(p, egui::TouchPhase::Move), egui::Event::PointerMoved(p)],
+        );
+    }
+    step(
+        &mut app,
+        vec![
+            touch(p, egui::TouchPhase::End),
+            button(p, false),
+            egui::Event::PointerGone,
+        ],
+    );
+    for _ in 0..100 {
+        step(&mut app, Vec::new());
+    }
+    assert!(app.reading_jump.is_none());
+    assert!((app.conversation_scroll_offset - max_offset).abs() < 2.0);
+    step(&mut app, click_at(rail.center_bottom() - Vec2::new(0.0, 9.0)));
+    for _ in 0..120 {
+        step(&mut app, Vec::new());
+    }
+    assert!(
+        app.conversation_scroll_offset < max_offset - 10.0,
+        "a touch drag must expose earlier ticks"
+    );
+
+    let mut travel = |app: &mut App, pos: Pos2, scroll: Option<(egui::MouseWheelSource, f32)>| {
+        if let Some((source, delta)) = scroll {
+            let before = app.conversation_scroll_offset;
+            let wheel = |phase, dy| egui::Event::MouseWheel {
+                time: None,
+                unit: if source == egui::MouseWheelSource::Wheel {
+                    egui::MouseWheelUnit::Line
+                } else {
+                    egui::MouseWheelUnit::Point
+                },
+                delta: Vec2::new(0.0, dy),
+                phase,
+                source,
+                modifiers: egui::Modifiers::NONE,
+            };
+            step(app, vec![egui::Event::PointerMoved(rail.center())]);
+            if source == egui::MouseWheelSource::Wheel {
+                step(app, vec![wheel(egui::TouchPhase::Move, delta)]);
+            } else {
+                step(app, vec![wheel(egui::TouchPhase::Start, 0.0)]);
+                step(app, vec![wheel(egui::TouchPhase::Move, delta)]);
+                step(app, vec![wheel(egui::TouchPhase::End, 0.0)]);
+            }
+            for _ in 0..90 {
+                step(app, Vec::new());
+            }
+            assert!(
+                (app.conversation_scroll_offset - before).abs() < 1.0,
+                "{source:?} scrolled the log behind the rail"
+            );
+        }
         step(app, click_at(pos));
         let mut offsets = vec![app.conversation_scroll_offset];
         for _ in 0..120 {
@@ -5467,7 +5886,11 @@ fn a_timeline_jump_travels_once_and_never_past_an_edge() {
     // The first tick sits at the very top: centring it would ask for a negative offset. The
     // jump must land on the edge instead of bouncing in rubber-band overscroll, and it must
     // end; the scroll area's own target animation neither clamped nor settled.
-    let to_top = travel(&mut app, tick(0.0, 80.0));
+    let to_top = travel(
+        &mut app,
+        rail.center_top() + Vec2::new(0.0, 9.0),
+        Some((egui::MouseWheelSource::Wheel, 120.0)),
+    );
     assert!(app.reading_jump.is_none(), "the jump to the top never ended");
     assert_eq!(
         to_top.last().copied().unwrap_or(-1.0).round(),
@@ -5493,7 +5916,11 @@ fn a_timeline_jump_travels_once_and_never_past_an_edge() {
     );
 
     // The last tick sits at the very bottom: the same clamp on the other edge.
-    let to_bottom = travel(&mut app, tick(79.0, 80.0));
+    let to_bottom = travel(
+        &mut app,
+        rail.center_bottom() - Vec2::new(0.0, 9.0),
+        Some((egui::MouseWheelSource::NativeTrackpad, -1400.0)),
+    );
     assert!(app.reading_jump.is_none(), "the jump to the bottom never ended");
     assert!(
         (to_bottom.last().copied().unwrap_or(0.0) - max_offset).abs() < 2.0,
@@ -5512,7 +5939,7 @@ fn a_timeline_jump_travels_once_and_never_past_an_edge() {
     }
 
     // A middle tick is centred: neither edge is involved.
-    let to_middle = travel(&mut app, tick(40.0, 80.0));
+    let to_middle = travel(&mut app, rail.center() + Vec2::new(0.0, 9.0), None);
     assert!(app.reading_jump.is_none(), "the jump to the middle never ended");
     let middle = to_middle.last().copied().unwrap_or(0.0);
     assert!(
@@ -5642,6 +6069,53 @@ fn archive_refuses_while_a_worker_runs_or_an_import_is_pending() {
     app.archive_session(&meta.id);
     assert!(!app.store.load(&meta.id).unwrap().archived);
     assert!(app.sessions.iter().any(|session| session.id == meta.id));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn catalogue_edits_reach_background_turns_without_losing_a_pending_switch() {
+    use barehand_core::models::InputType;
+    let (mut app, root) = test_app("running-editor");
+    let meta = test_meta("ollama", "local", None);
+    app.cfg.connections.entry("ollama".into()).or_default().models = vec![test_model("local", Some(128_000), &[])];
+    app.refresh_runtime();
+    app.index_session(meta.clone());
+    let slot = Arc::new(Mutex::new(None));
+    app.workers.insert(
+        meta.id.clone(),
+        WorkerHandle {
+            cancel: CancelToken::new(),
+            steer: mpsc::channel().0,
+            model_updates: Arc::clone(&slot),
+            unconfirmed: None,
+        },
+    );
+    app.cfg.connections.get_mut("ollama").unwrap().models[0].delegate_allowed = false;
+    app.refresh_connection("ollama");
+    assert!(slot.lock().unwrap().is_none());
+    app.deliver_running_model_change(&meta, None);
+    app.toasts.clear();
+    let model = &mut app.cfg.connections.get_mut("ollama").unwrap().models[0];
+    model.context_window = Some(64_000);
+    model.set_input_type(InputType::Full);
+    model.max_output = Some(2048);
+    app.refresh_connection("ollama");
+    app.cfg.connections.get_mut("ollama").unwrap().models[0].context_window = Some(8192);
+    app.refresh_connection("ollama");
+    let pending = slot.lock().unwrap().take().unwrap();
+    assert_eq!(pending.context_window, 8192);
+    assert_eq!(pending.input_type, InputType::Full);
+    assert_eq!(pending.max_output_tokens, Some(2048));
+    assert!(
+        pending
+            .notice
+            .as_deref()
+            .is_some_and(|note| note.starts_with("New Model · "))
+    );
+    app.cfg.connections.get_mut("ollama").unwrap().models[0].context_window = None;
+    app.refresh_connection("ollama");
+    assert!(slot.lock().unwrap().is_none());
+    assert!(!app.toasts.is_empty());
     let _ = std::fs::remove_dir_all(root);
 }
 
@@ -6088,35 +6562,38 @@ fn media_completion_consumes_only_the_submitted_parts_and_preflight_returns_them
 
 #[cfg(windows)]
 #[test]
-fn retrying_with_media_restores_the_editor_and_recovers_once_if_the_profile_changes() {
+fn retry_keeps_the_editor_and_does_not_prepare_media_or_rewind_even_on_local_failure() {
     let (ctx, root, mut app, mut session, clip) = audio_send_app("retry-media-draft");
     let model = test_audio_model(0);
     app.connections = vec![test_connection("p", "deepseek", true, vec![model.model])];
-    session.cwd = root.to_string_lossy().into_owned();
+    session.cwd = root.join("unavailable").to_string_lossy().into_owned();
     session.provider = Some("p".into());
     session.model = Some("audio-model".into());
     app.view_new = false;
     app.view_session = Some(session.id.clone());
     app.index_session(session.clone());
     app.composer = "keep this draft".into();
-    let retry = ComposerDraft {
-        text: "retry the clip".into(),
-        attachments: vec![attachments::PendingAttachment {
-            id: 9,
-            kind: attachments::PendingKind::Audio(test_audio_source(&clip)),
-        }],
-    };
-    app.retry_draft(&ctx, &session.id, retry);
-    assert!(app.current_preparing());
+    app.composer_attachments.push(attachments::PendingAttachment {
+        id: 9,
+        kind: attachments::PendingKind::Audio(test_audio_source(&clip)),
+    });
+    let files = app.store.files(&session.id).unwrap();
+    std::fs::write(files.journal(), b"original journal").unwrap();
+    std::fs::write(files.transcript(), b"original transcript").unwrap();
+    app.retry_turn(3.0);
+    assert!(!app.current_preparing() && app.rewinding.is_none());
+    assert!(app.workers.contains_key(&session.id));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !app.workers.is_empty() && Instant::now() < deadline {
+        app.drain_worker(&ctx);
+        std::thread::yield_now();
+    }
+    assert!(app.workers.is_empty());
     assert_eq!(app.composer, "keep this draft");
-    assert!(app.composer_attachments.is_empty());
-    app.composer.push('!');
-    app.connections[0].id = "unrelated".into();
-    drain_send_preps(&mut app, &ctx);
-    assert_eq!(app.composer, "retry the clip\nkeep this draft!");
     assert_eq!(app.composer_attachments.len(), 1);
     assert_eq!(app.composer_attachments[0].id, 9);
-    assert!(app.workers.is_empty());
+    assert_eq!(std::fs::read(files.journal()).unwrap(), b"original journal");
+    assert_eq!(std::fs::read(files.transcript()).unwrap(), b"original transcript");
     let _ = std::fs::remove_dir_all(root);
 }
 

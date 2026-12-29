@@ -3,7 +3,14 @@
 //! Rendering and plugin validation parse exactly the same paths, paints, groups, masks and clips.
 //! Hosts supply their colour roles; this crate contains no artwork, palette or UI state.
 
-#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
+#![deny(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::unimplemented,
+    clippy::todo,
+    clippy::unreachable
+)]
 // Display only: drawing, colour and interaction maths that never reaches a design, so the
 // platform's libm is fine here (the workspace bans it elsewhere, #13866).
 #![allow(clippy::disallowed_methods)]
@@ -43,7 +50,11 @@ pub struct Node {
 #[derive(Debug)]
 pub enum Item {
     Node(Node),
-    Group { clip: Option<usize>, opacity: f32, items: Vec<Item> },
+    Group {
+        clip: Option<usize>,
+        opacity: f32,
+        items: Vec<Item>,
+    },
 }
 
 /// An icon master parsed without any UI toolkit or theme.
@@ -57,7 +68,11 @@ pub struct Doc {
 /// Parse an icon master in a host's colour roles and corresponding source hex colours.
 /// Role indices in the result refer to `role_names` and are reused directly by the renderer.
 pub fn parse(src: &str, role_names: &[&str], role_source_hex: &[&str]) -> Result<Doc, String> {
-    Roles { role_names, role_source_hex }.parse(src)
+    Roles {
+        role_names,
+        role_source_hex,
+    }
+    .parse(src)
 }
 
 struct Roles<'a> {
@@ -82,7 +97,13 @@ impl Roles<'_> {
                 self.role_source_hex
                     .iter()
                     .position(|h| *h == lower)
-                    .map(|role| if self.role_names.get(role) == Some(&"gap") { Paint::Knockout } else { Paint::Role(role) })
+                    .map(|role| {
+                        if self.role_names.get(role) == Some(&"gap") {
+                            Paint::Knockout
+                        } else {
+                            Paint::Role(role)
+                        }
+                    })
                     .ok_or_else(|| format!("colour {v} is not a palette colour"))
             }
         }
@@ -90,8 +111,13 @@ impl Roles<'_> {
 
     /// Parse one master in these colour roles.
     fn parse(&self, src: &str) -> Result<Doc, String> {
-        let mut doc = Doc { items: Vec::new(), masks: Vec::new(), clips: Vec::new() };
-        let (mut mask_ids, mut clip_ids): (HashMap<String, usize>, HashMap<String, usize>) = (HashMap::new(), HashMap::new());
+        let mut doc = Doc {
+            items: Vec::new(),
+            masks: Vec::new(),
+            clips: Vec::new(),
+        };
+        let (mut mask_ids, mut clip_ids): (HashMap<String, usize>, HashMap<String, usize>) =
+            (HashMap::new(), HashMap::new());
         let mut stack: Vec<Frame> = Vec::new();
         for t in tags(src)? {
             if stack.len() >= MAX_DEPTH {
@@ -107,7 +133,10 @@ impl Roles<'_> {
                 }
                 ("clipPath", false) => {
                     doc.clips.push(Vec::new());
-                    clip_ids.insert(t.get("id").ok_or("clipPath without id")?.to_string(), doc.clips.len() - 1);
+                    clip_ids.insert(
+                        t.get("id").ok_or("clipPath without id")?.to_string(),
+                        doc.clips.len() - 1,
+                    );
                     stack.push(Frame::Clip(doc.clips.len() - 1));
                 }
                 ("g", false) => {
@@ -119,7 +148,11 @@ impl Roles<'_> {
                         None => None,
                     };
                     let opacity = t.get("opacity").and_then(|o| o.parse().ok()).unwrap_or(1.0);
-                    stack.push(Frame::Group { clip, opacity, items: Vec::new() });
+                    stack.push(Frame::Group {
+                        clip,
+                        opacity,
+                        items: Vec::new(),
+                    });
                 }
                 ("defs" | "mask" | "clipPath" | "g", true) => {
                     if !matches!(
@@ -161,7 +194,10 @@ impl Roles<'_> {
                     let mut stroke = self.parse_paint(t.get("stroke"), in_mask)?;
                     let visible_stroke = match stroke {
                         Paint::Line => true,
-                        Paint::Role(role) => !matches!(self.role_names.get(role).copied(), Some("gap" | "active-1" | "active-2" | "active-3")),
+                        Paint::Role(role) => !matches!(
+                            self.role_names.get(role).copied(),
+                            Some("gap" | "active-1" | "active-2" | "active-3")
+                        ),
                         _ => false,
                     };
                     // Non-blue dotted/dashed references share the guide colour.
@@ -177,7 +213,11 @@ impl Roles<'_> {
                         } else {
                             self.parse_paint(t.get("fill").or(Some("none")), in_mask)?
                         },
-                        rule: if t.get("fill-rule") == Some("evenodd") { sk::FillRule::EvenOdd } else { sk::FillRule::Winding },
+                        rule: if t.get("fill-rule") == Some("evenodd") {
+                            sk::FillRule::EvenOdd
+                        } else {
+                            sk::FillRule::Winding
+                        },
                         stroke,
                         width: t.get("stroke-width").and_then(|w| w.parse().ok()).unwrap_or(1.0),
                         dash,
@@ -247,7 +287,12 @@ fn validate_render_work(doc: &Doc) -> Result<(), String> {
         costs.insert(id, (cost, height));
         Ok((cost, height))
     }
-    fn items(doc: &Doc, list: &[Item], costs: &HashMap<usize, (usize, usize)>, total: &mut usize) -> Result<(), String> {
+    fn items(
+        doc: &Doc,
+        list: &[Item],
+        costs: &HashMap<usize, (usize, usize)>,
+        total: &mut usize,
+    ) -> Result<(), String> {
         for item in list {
             add(total, 1)?;
             match item {
@@ -256,7 +301,9 @@ fn validate_render_work(doc: &Doc) -> Result<(), String> {
                         add(total, costs.get(&id).ok_or("unknown mask")?.0)?;
                     }
                 }
-                Item::Group { clip, items: children, .. } => {
+                Item::Group {
+                    clip, items: children, ..
+                } => {
                     if let Some(id) = clip {
                         add(total, doc.clips.get(*id).ok_or("unknown clip")?.len())?;
                     }
@@ -286,7 +333,11 @@ impl Tag<'_> {
         self.attrs.iter().find(|(n, _)| *n == k).map(|(_, v)| *v)
     }
     fn num(&self, k: &str) -> Result<f32, String> {
-        self.get(k).ok_or_else(|| format!("missing {k}"))?.trim().parse::<f32>().map_err(|e| format!("{k}: {e}"))
+        self.get(k)
+            .ok_or_else(|| format!("missing {k}"))?
+            .trim()
+            .parse::<f32>()
+            .map_err(|e| format!("{k}: {e}"))
     }
 }
 
@@ -322,20 +373,40 @@ fn tags(src: &str) -> Result<Vec<Tag<'_>>, String> {
         while let Some(eq) = a.find('=') {
             let key = a.get(..eq).ok_or("bad attribute")?.trim();
             let v = a.get(eq + 1..).ok_or("bad attribute")?.trim_start();
-            let q = v.chars().next().filter(|c| *c == '"' || *c == '\'').ok_or("unquoted attribute")?;
+            let q = v
+                .chars()
+                .next()
+                .filter(|c| *c == '"' || *c == '\'')
+                .ok_or("unquoted attribute")?;
             let v = v.get(1..).ok_or("bad attribute")?;
             let end = v.find(q).ok_or("unterminated attribute")?;
             attrs.push((key, v.get(..end).ok_or("bad attribute")?));
             a = v.get(end + 1..).unwrap_or("");
         }
-        out.push(Tag { name, attrs, close, selfclose });
+        out.push(Tag {
+            name,
+            attrs,
+            close,
+            selfclose,
+        });
     }
     Ok(out)
 }
 
 /// An SVG elliptical arc as cubic Béziers appended to `pb`.
 #[allow(clippy::too_many_arguments)]
-fn arc(pb: &mut sk::PathBuilder, x1: f32, y1: f32, rx: f32, ry: f32, rot_deg: f32, large: bool, sweep: bool, x2: f32, y2: f32) {
+fn arc(
+    pb: &mut sk::PathBuilder,
+    x1: f32,
+    y1: f32,
+    rx: f32,
+    ry: f32,
+    rot_deg: f32,
+    large: bool,
+    sweep: bool,
+    x2: f32,
+    y2: f32,
+) {
     let (mut rx, mut ry) = (rx.abs(), ry.abs());
     if rx < 1e-6 || ry < 1e-6 || ((x1 - x2).abs() < 1e-6 && (y1 - y2).abs() < 1e-6) {
         pb.line_to(x2, y2);
@@ -356,7 +427,10 @@ fn arc(pb: &mut sk::PathBuilder, x1: f32, y1: f32, rx: f32, ry: f32, rot_deg: f3
     let sign = if large == sweep { -1.0 } else { 1.0 };
     let coef = sign * (num / den).max(0.0).sqrt();
     let (cxp, cyp) = (coef * rx * y1p / ry, -coef * ry * x1p / rx);
-    let (cx, cy) = (cp * cxp - sp * cyp + (x1 + x2) / 2.0, sp * cxp + cp * cyp + (y1 + y2) / 2.0);
+    let (cx, cy) = (
+        cp * cxp - sp * cyp + (x1 + x2) / 2.0,
+        sp * cxp + cp * cyp + (y1 + y2) / 2.0,
+    );
     let ang = |ux: f32, uy: f32, vx: f32, vy: f32| (ux * vy - uy * vx).atan2(ux * vx + uy * vy);
     let (ux, uy) = ((x1p - cxp) / rx, (y1p - cyp) / ry);
     let (vx, vy) = ((-x1p - cxp) / rx, (-y1p - cyp) / ry);
@@ -439,7 +513,14 @@ fn parse_path(d: &str) -> Result<sk::Path, String> {
                 pb.line_to(x, y);
             }
             'C' => {
-                let v = [num(&mut k)?, num(&mut k)?, num(&mut k)?, num(&mut k)?, num(&mut k)?, num(&mut k)?];
+                let v = [
+                    num(&mut k)?,
+                    num(&mut k)?,
+                    num(&mut k)?,
+                    num(&mut k)?,
+                    num(&mut k)?,
+                    num(&mut k)?,
+                ];
                 pb.cubic_to(v[0], v[1], v[2], v[3], v[4], v[5]);
                 (x, y) = (v[4], v[5]);
             }
@@ -468,7 +549,9 @@ fn parse_path(d: &str) -> Result<sk::Path, String> {
 }
 
 fn parse_dash(v: Option<&str>) -> Vec<f32> {
-    let mut d: Vec<f32> = v.map(|s| s.split([' ', ',']).filter_map(|n| n.parse().ok()).collect()).unwrap_or_default();
+    let mut d: Vec<f32> = v
+        .map(|s| s.split([' ', ',']).filter_map(|n| n.parse().ok()).collect())
+        .unwrap_or_default();
     if d.len() % 2 == 1 {
         d.extend(d.clone());
     }
@@ -480,7 +563,11 @@ fn url_ref(v: &str) -> Option<&str> {
 }
 
 enum Frame {
-    Group { clip: Option<usize>, opacity: f32, items: Vec<Item> },
+    Group {
+        clip: Option<usize>,
+        opacity: f32,
+        items: Vec<Item>,
+    },
     Mask(usize),
     Clip(usize),
     Defs,

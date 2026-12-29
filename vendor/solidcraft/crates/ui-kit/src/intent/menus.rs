@@ -26,9 +26,12 @@ impl<'a> Entries<'a> {
                 item.tip = a.help.as_ref().map(resolve);
                 item
             }
-            NodeKind::Menu { children, icon, .. } => {
-                Item::submenu(id, &title, icon.as_ref().map_or("", |i| &i.0), children.iter().filter_map(|n| self.item(n)).collect())
-            }
+            NodeKind::Menu { children, icon, .. } => Item::submenu(
+                id,
+                &title,
+                icon.as_ref().map_or("", |i| &i.0),
+                children.iter().filter_map(|n| self.item(n)).collect(),
+            ),
             NodeKind::Group { children, .. } | NodeKind::ActionSet { children, .. } => {
                 Item::submenu(id, &title, "", children.iter().filter_map(|n| self.item(n)).collect())
             }
@@ -46,7 +49,10 @@ impl<'a> Entries<'a> {
         };
         item.widget_id = Some(widget_id(self.instance, &node.id));
         self.nodes.insert(id.to_owned(), node);
-        Some(item.off_because(reason(availability(node))).alias(&format!("intent:{id}")))
+        Some(
+            item.off_because(reason(availability(node)))
+                .alias(&format!("intent:{id}")),
+        )
     }
 }
 
@@ -60,7 +66,11 @@ impl Presenter<'_> {
         icon: Option<&IconRef>,
         grid: bool,
     ) {
-        let title = if title.is_empty() { solidcraft_ui_text::tr_by_id("ui.app_bar_more") } else { title };
+        let title = if title.is_empty() {
+            solidcraft_ui_text::tr_by_id("ui.app_bar_more")
+        } else {
+            title
+        };
         let trigger = crate::icon_label_button(ui, title, icon.map_or("chevron", |i| &i.0), ui.is_enabled(), false);
         self.control(&owner.id, &trigger);
         if !trigger.enabled() {
@@ -77,22 +87,51 @@ impl Presenter<'_> {
         if !self.state.open_menus.contains(&owner.id) {
             return;
         }
-        let mut entries = Entries { instance: self.instance, nodes: Default::default() };
+        let mut entries = Entries {
+            instance: self.instance,
+            nodes: Default::default(),
+        };
         let items: Vec<_> = children.filter_map(|node| entries.item(node)).collect();
         let anchor = MenuAnchor::Rect(trigger.rect);
         // Mixed galleries need the popup row editors for their value children.
-        let needs_editor = entries.nodes.values().any(|node| matches!(&node.kind, NodeKind::Value(v) if !matches!(v.value, ValueData::Bool(_))));
-        let deep_submenu = items.iter().flat_map(|item| &item.children).any(|child| !child.children.is_empty());
+        let needs_editor = entries
+            .nodes
+            .values()
+            .any(|node| matches!(&node.kind, NodeKind::Value(v) if !matches!(v.value, ValueData::Bool(_))));
+        let deep_submenu = items
+            .iter()
+            .flat_map(|item| &item.children)
+            .any(|child| !child.children.is_empty());
         let output = if grid && !needs_editor && !deep_submenu {
-            Menu::grid_popup(ui.ctx(), popup, anchor, &items, opening, &GridPin { pin: "", unpin: "", handle: "" })
+            Menu::grid_popup(
+                ui.ctx(),
+                popup,
+                anchor,
+                &items,
+                opening,
+                &GridPin {
+                    pin: "",
+                    unpin: "",
+                    handle: "",
+                },
+            )
         } else {
             Menu::popup_controls(ui.ctx(), popup, anchor, &items, opening, &mut |ui, item| {
                 let node = *entries.nodes.get(&item.id)?;
-                if matches!(node.kind, NodeKind::Action(_) | NodeKind::Menu { .. } | NodeKind::Group { .. } | NodeKind::ActionSet { .. }) {
+                if matches!(
+                    node.kind,
+                    NodeKind::Action(_) | NodeKind::Menu { .. } | NodeKind::Group { .. } | NodeKind::ActionSet { .. }
+                ) {
                     return None;
                 }
                 let scope = ui.scope(|ui| self.node(ui, node));
-                Some(self.state.widgets.get(&node.id).and_then(|id| ui.ctx().read_response(*id)).unwrap_or(scope.response))
+                Some(
+                    self.state
+                        .widgets
+                        .get(&node.id)
+                        .and_then(|id| ui.ctx().read_response(*id))
+                        .unwrap_or(scope.response),
+                )
             })
         };
         for (item, r) in &output.rows {
@@ -107,7 +146,10 @@ impl Presenter<'_> {
         if let Some(node) = output.picked.and_then(|item| entries.nodes.get(&item.id).copied()) {
             match &node.kind {
                 NodeKind::Action(_) => self.post(&node.id, Act::Activate, Phase::Commit),
-                NodeKind::Value(ValueNode { value: ValueData::Bool(on), .. }) => self.post(&node.id, Act::Set(ValueData::Bool(!on)), Phase::Commit),
+                NodeKind::Value(ValueNode {
+                    value: ValueData::Bool(on),
+                    ..
+                }) => self.post(&node.id, Act::Set(ValueData::Bool(!on)), Phase::Commit),
                 _ => {}
             }
         }

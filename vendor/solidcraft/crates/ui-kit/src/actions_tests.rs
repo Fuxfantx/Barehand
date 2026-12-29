@@ -13,16 +13,24 @@ fn footer_left_icon_label_truncates_without_overlapping_the_normal_pair() {
         let clicked = std::cell::Cell::new(false);
         let action = std::cell::Cell::new(Action::None);
         let run = |events| {
-            raw_frame(&ctx, egui::RawInput { events, focused: true, ..Default::default() }, |ui| {
-                ui.set_width(width);
-                scope(ui, |ui| {
-                    action.set(footer_with_left(ui, "OK", "Cancel", true, Footer::default(), |ui| {
-                        let response = icon_label_button(ui, label, "plus", true, false);
-                        registry::publish_target("test:left", response.rect);
-                        clicked.set(response.clicked());
-                    }));
-                });
-            })
+            raw_frame(
+                &ctx,
+                egui::RawInput {
+                    events,
+                    focused: true,
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.set_width(width);
+                    scope(ui, |ui| {
+                        action.set(footer_with_left(ui, "OK", "Cancel", true, Footer::default(), |ui| {
+                            let response = icon_label_button(ui, label, "plus", true, false);
+                            registry::publish_target("test:left", response.rect);
+                            clicked.set(response.clicked());
+                        }));
+                    });
+                },
+            )
         };
         run(vec![]);
         let output = run(vec![]);
@@ -30,12 +38,25 @@ fn footer_left_icon_label_truncates_without_overlapping_the_normal_pair() {
         let left = registry::rect_of("test:left").unwrap();
         let cancel = registry::rect_of("dialog:cancel").unwrap();
         let ok = registry::rect_of("dialog:ok").unwrap();
-        assert!(band.contains_rect(left) && band.contains_rect(cancel) && band.contains_rect(ok), "width {width}");
+        assert!(
+            band.contains_rect(left) && band.contains_rect(cancel) && band.contains_rect(ok),
+            "width {width}"
+        );
         assert_eq!(left.left(), band.left() + solidcraft_theme::Tokens::get().space_12);
-        assert!(left.right() <= cancel.left() && cancel.right() <= ok.left(), "width {width}: {left:?}, {cancel:?}, {ok:?}");
-        assert!(output.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Rect(rect) if rect.rect == left && rect.stroke.width > 0.0)));
+        assert!(
+            left.right() <= cancel.left() && cancel.right() <= ok.left(),
+            "width {width}: {left:?}, {cancel:?}, {ok:?}"
+        );
+        assert!(output.shapes.iter().any(
+            |shape| matches!(&shape.shape, egui::Shape::Rect(rect) if rect.rect == left && rect.stroke.width > 0.0)
+        ));
         let update = output.platform_output.accesskit_update.as_ref().unwrap();
-        assert!(update.nodes.iter().any(|(_, node)| node.label() == Some(label) && node.role() == egui::accesskit::Role::Button));
+        assert!(
+            update
+                .nodes
+                .iter()
+                .any(|(_, node)| node.label() == Some(label) && node.role() == egui::accesskit::Role::Button)
+        );
         if width == 480.0 {
             assert!(text_shapes(&output).any(|text| text.galley.job.text == label && !text.galley.elided));
         } else if width == 240.0 {
@@ -73,16 +94,24 @@ fn footer_clicks_and_keyboard_respect_validation_and_editor_focus() {
                 m.surrender_focus(id);
             }
         });
-        frame(&ctx, key(egui::Key::Enter), |ui| action = footer(ui, "OK", "Cancel", enabled, Footer::default()));
+        frame(&ctx, key(egui::Key::Enter), |ui| {
+            action = footer(ui, "OK", "Cancel", enabled, Footer::default())
+        });
         assert_eq!(action, if enabled { Action::Ok } else { Action::None });
-        frame(&ctx, key(egui::Key::Escape), |ui| action = footer(ui, "OK", "Cancel", enabled, Footer::default()));
+        frame(&ctx, key(egui::Key::Escape), |ui| {
+            action = footer(ui, "OK", "Cancel", enabled, Footer::default())
+        });
         assert_eq!(action, Action::Cancel);
         frame(&ctx, vec![], |ui| {
             footer(ui, "OK", "Cancel", enabled, Footer::default());
         });
         let cancel = registry::handle_at("dialog:cancel").unwrap();
-        frame(&ctx, pointer(cancel, true), |ui| action = footer(ui, "OK", "Cancel", enabled, Footer::default()));
-        frame(&ctx, pointer(cancel, false), |ui| action = footer(ui, "OK", "Cancel", enabled, Footer::default()));
+        frame(&ctx, pointer(cancel, true), |ui| {
+            action = footer(ui, "OK", "Cancel", enabled, Footer::default())
+        });
+        frame(&ctx, pointer(cancel, false), |ui| {
+            action = footer(ui, "OK", "Cancel", enabled, Footer::default())
+        });
         assert_eq!(action, Action::Cancel);
     }
     let ctx = crate::test_support::context();
@@ -103,10 +132,22 @@ fn footer_clicks_and_keyboard_respect_validation_and_editor_focus() {
 
 #[test]
 fn enabled_buttons_show_the_pointing_hand_and_disabled_ones_do_not() {
-    for (enabled, expected) in [(true, egui::CursorIcon::PointingHand), (false, egui::CursorIcon::Default)] {
+    for (enabled, expected) in [
+        (true, egui::CursorIcon::PointingHand),
+        (false, egui::CursorIcon::Default),
+    ] {
         let ctx = crate::test_support::context();
         let mut draw = |ui: &mut Ui| {
-            footer(ui, "OK", "Cancel", enabled, Footer { apply: Some("Apply"), ..Default::default() });
+            footer(
+                ui,
+                "OK",
+                "Cancel",
+                enabled,
+                Footer {
+                    apply: Some("Apply"),
+                    ..Default::default()
+                },
+            );
         };
         frame(&ctx, vec![], &mut draw);
         let ok = registry::handle_at("dialog:ok").unwrap();
@@ -116,10 +157,18 @@ fn enabled_buttons_show_the_pointing_hand_and_disabled_ones_do_not() {
         // Apply is a button too, and Cancel is always enabled.
         let apply = registry::handle_at("dialog:apply").unwrap();
         frame_cursor(&ctx, apply, &mut draw);
-        assert_eq!(frame_cursor(&ctx, apply, &mut draw), expected, "Apply, enabled {enabled}");
+        assert_eq!(
+            frame_cursor(&ctx, apply, &mut draw),
+            expected,
+            "Apply, enabled {enabled}"
+        );
         let cancel = registry::handle_at("dialog:cancel").unwrap();
         frame_cursor(&ctx, cancel, &mut draw);
-        assert_eq!(frame_cursor(&ctx, cancel, &mut draw), egui::CursorIcon::PointingHand, "Cancel is always enabled");
+        assert_eq!(
+            frame_cursor(&ctx, cancel, &mut draw),
+            egui::CursorIcon::PointingHand,
+            "Cancel is always enabled"
+        );
     }
 }
 
@@ -146,15 +195,28 @@ fn apply_with_nothing_to_apply_is_disabled_for_pointer_keyboard_and_accessibilit
                 crate::test_support::raw_frame(&ctx, input, |ui| {
                     ui.set_width(280.0);
                     scope(ui, |ui| {
-                        let options = Footer { apply: Some("Apply"), confirm, nothing_to_apply, ..Default::default() };
+                        let options = Footer {
+                            apply: Some("Apply"),
+                            confirm,
+                            nothing_to_apply,
+                            ..Default::default()
+                        };
                         action.set(footer(ui, "OK", "Cancel", true, options));
                     });
                 })
             };
             let case = format!("confirm {confirm}, nothing to apply {nothing_to_apply}");
             let output = run(vec![]);
-            assert_eq!(registry::count_of("dialog:apply:enabled"), Some(f64::from(live)), "{case}");
-            assert_eq!(registry::count_of("dialog:ok:enabled"), Some(1.0), "{case}: OK keeps its own state");
+            assert_eq!(
+                registry::count_of("dialog:apply:enabled"),
+                Some(f64::from(live)),
+                "{case}"
+            );
+            assert_eq!(
+                registry::count_of("dialog:ok:enabled"),
+                Some(1.0),
+                "{case}: OK keeps its own state"
+            );
             let node = output
                 .platform_output
                 .accesskit_update
@@ -163,24 +225,44 @@ fn apply_with_nothing_to_apply_is_disabled_for_pointer_keyboard_and_accessibilit
                 .map(|(_, node)| node.clone())
                 .unwrap_or_else(|| panic!("{case}: Apply is an accessible button"));
             assert_eq!(node.role(), egui::accesskit::Role::Button, "{case}");
-            assert_eq!(node.is_disabled(), nothing_to_apply, "{case}: accessibility reports the state");
+            assert_eq!(
+                node.is_disabled(),
+                nothing_to_apply,
+                "{case}: accessibility reports the state"
+            );
             if !confirm {
                 let ink = crate::test_support::text_shapes(&output)
                     .find(|text| text.galley.job.text == "Apply")
                     .and_then(|text| text.galley.job.sections.first().map(|section| section.format.color))
                     .unwrap_or_else(|| panic!("{case}: Apply's label is painted"));
                 let t = Tokens::get();
-                assert_eq!(ink, if live { t.form_ink } else { t.form_dim }, "{case}: a disabled Apply looks disabled");
+                assert_eq!(
+                    ink,
+                    if live { t.form_ink } else { t.form_dim },
+                    "{case}: a disabled Apply looks disabled"
+                );
             }
 
             // The pointer: no hand and no click without something to apply.
             let apply = registry::handle_at("dialog:apply").unwrap_or_else(|| panic!("{case}: Apply has a handle"));
             run(vec![egui::Event::PointerMoved(apply)]);
             let cursor = run(vec![egui::Event::PointerMoved(apply)]).platform_output.cursor_icon;
-            assert_eq!(cursor, if live { egui::CursorIcon::PointingHand } else { egui::CursorIcon::Default }, "{case}");
+            assert_eq!(
+                cursor,
+                if live {
+                    egui::CursorIcon::PointingHand
+                } else {
+                    egui::CursorIcon::Default
+                },
+                "{case}"
+            );
             run(pointer(apply, true));
             run(pointer(apply, false));
-            assert_eq!(action.get(), if live { Action::Apply } else { Action::None }, "{case}: click");
+            assert_eq!(
+                action.get(),
+                if live { Action::Apply } else { Action::None },
+                "{case}: click"
+            );
 
             // The keyboard: Tab never lands on a disabled Apply, so Space/Enter can't press it.
             ctx.memory_mut(|m| {
@@ -196,8 +278,15 @@ fn apply_with_nothing_to_apply_is_disabled_for_pointer_keyboard_and_accessibilit
                     }
                 }
             }
-            assert!(focused.iter().any(|label| label == "Cancel"), "{case}: Tab reaches the footer: {focused:?}");
-            assert_eq!(focused.iter().any(|label| label == "Apply"), live, "{case}: Tab and Apply: {focused:?}");
+            assert!(
+                focused.iter().any(|label| label == "Cancel"),
+                "{case}: Tab reaches the footer: {focused:?}"
+            );
+            assert_eq!(
+                focused.iter().any(|label| label == "Apply"),
+                live,
+                "{case}: Tab and Apply: {focused:?}"
+            );
         }
     }
 }
@@ -212,15 +301,25 @@ fn positioned_shared_buttons_center_text_and_respect_disabled_clicks_in_both_the
         for enabled in [false, true] {
             let ctx = crate::test_support::context();
             solidcraft_theme::apply(&ctx);
-            let rects =
-                [Rect::from_min_size(egui::pos2(20.0, 30.0), vec2(108.0, 32.0)), Rect::from_min_size(egui::pos2(140.0, 30.0), vec2(108.0, 32.0))];
+            let rects = [
+                Rect::from_min_size(egui::pos2(20.0, 30.0), vec2(108.0, 32.0)),
+                Rect::from_min_size(egui::pos2(140.0, 30.0), vec2(108.0, 32.0)),
+            ];
             let mut clicks = [0_usize; 2];
             let mut draw = |events| {
                 let mut output = ctx.run_ui(
-                    RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(320.0, 200.0))), events, focused: true, ..Default::default() },
+                    RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(320.0, 200.0))),
+                        events,
+                        focused: true,
+                        ..Default::default()
+                    },
                     |ui| {
                         ui.add_enabled_ui(enabled, |ui| {
-                            for (index, (label, variant)) in [("Recover", Button::Primary), ("Discard", Button::Normal)].into_iter().enumerate() {
+                            for (index, (label, variant)) in [("Recover", Button::Primary), ("Discard", Button::Normal)]
+                                .into_iter()
+                                .enumerate()
+                            {
                                 let response = button_at(
                                     ui,
                                     label,
@@ -251,12 +350,28 @@ fn positioned_shared_buttons_center_text_and_respect_disabled_clicks_in_both_the
                     })
                     .expect("native button label is painted");
                 if enabled && index == 0 {
-                    let ink = text.galley.job.sections.first().expect("primary text format").format.color;
-                    assert!(solidcraft_theme::contrast_ratio(ink, Tokens::get().form_primary) >= 4.5, "primary label remains legible in both themes");
+                    let ink = text
+                        .galley
+                        .job
+                        .sections
+                        .first()
+                        .expect("primary text format")
+                        .format
+                        .color;
+                    assert!(
+                        solidcraft_theme::contrast_ratio(ink, Tokens::get().form_primary) >= 4.5,
+                        "primary label remains legible in both themes"
+                    );
                 }
                 let center = text.pos + text.galley.size() / 2.0;
-                assert!((center.x - rects[index].center().x).abs() <= 1.0, "{label} horizontal center: {center:?}");
-                assert!((center.y - rects[index].center().y).abs() <= 1.0, "{label} vertical center: {center:?}");
+                assert!(
+                    (center.x - rects[index].center().x).abs() <= 1.0,
+                    "{label} horizontal center: {center:?}"
+                );
+                assert!(
+                    (center.y - rects[index].center().y).abs() <= 1.0,
+                    "{label} vertical center: {center:?}"
+                );
             }
             for rect in rects {
                 draw(pointer(rect.center(), true));

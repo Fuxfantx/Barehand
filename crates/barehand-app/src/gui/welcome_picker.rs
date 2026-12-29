@@ -11,8 +11,7 @@ use barehand_ui::theme::Palette;
 use barehand_ui::widgets::{self, paint_galley_text_band_centered, truncated_line};
 use barehand_ui::{motion, theme};
 use egui::{
-    Context, CursorIcon, FontId, Frame, Id, Key, Margin, Modifiers, Order, Pos2, Rect, ScrollArea, Sense, Stroke,
-    TextEdit, Vec2,
+    Context, CursorIcon, FontId, Frame, Id, Key, Margin, Modifiers, Order, Pos2, Rect, ScrollArea, Sense, Stroke, Vec2,
 };
 
 const PANEL_WIDTH: f32 = 300.0;
@@ -173,22 +172,12 @@ pub fn show(
                         ui.memory_mut(|memory| memory.request_focus(search_id));
                         state.focus = false;
                     }
-                    let search = ui.add_sized(
-                        [ui.available_width(), 36.0],
-                        TextEdit::singleline(&mut state.search)
-                            .id(search_id)
-                            .hint_text(t(language, "Search projects", "搜索项目"))
-                            .font(FontId::new(13.0, fonts::regular()))
-                            .text_color(palette.ink)
-                            .frame(
-                                Frame::new()
-                                    .fill(palette.fill)
-                                    .corner_radius(theme::INPUT_RADIUS)
-                                    .inner_margin(Margin::symmetric(10, 0)),
-                            )
-                            .align(egui::Align2::LEFT_CENTER)
-                            .min_size(Vec2::new(0.0, 36.0))
-                            .desired_width(f32::INFINITY),
+                    let search = widgets::picker_search(
+                        ui,
+                        &mut state.search,
+                        search_id,
+                        t(language, "Search projects", "搜索项目"),
+                        palette,
                     );
                     // Text input and Enter may arrive in the same frame. Confirm the freshly
                     // filtered result, never a project from the preceding keystroke.

@@ -35,11 +35,23 @@ fn disclosure_button_with_hover(ui: &mut Ui, rect: Rect, open: bool, label: &str
             ui.painter().rect_filled(rect, t.control_radius, t.hover);
         }
     }
-    disclosure(ui.painter(), rect.center(), open, if response.hovered() || response.has_focus() { t.form_ink } else { t.form_dim });
+    disclosure(
+        ui.painter(),
+        rect.center(),
+        open,
+        if response.hovered() || response.has_focus() {
+            t.form_ink
+        } else {
+            t.form_dim
+        },
+    );
     response.widget_info(|| egui::WidgetInfo::selected(egui::Role::DisclosureTriangle, ui.is_enabled(), open, label));
     // A disclosure says whether it is open as expanded, as egui's own collapsing header does.
-    ui.ctx().accesskit_node_builder(response.id, |node| node.set_expanded(open));
-    response.on_hover_cursor(egui::CursorIcon::PointingHand).backing_on_hover_text(label)
+    ui.ctx()
+        .accesskit_node_builder(response.id, |node| node.set_expanded(open));
+    response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .backing_on_hover_text(label)
 }
 
 /// Dropdowns always point down, independently of popup state. Preserve their existing size.
@@ -50,13 +62,20 @@ pub fn dropdown_indicator(painter: &Painter, rect: Rect, ink: Color32) {
 /// Bottom-strip fold action: down to hide, matching up chevron and title to restore.
 pub fn strip_toggle(ui: &mut Ui, expanded: bool, label: &str) -> Response {
     let t = Tokens::get();
-    let title = (!expanded).then(|| ui.painter().layout_no_wrap(label.to_owned(), egui::FontId::proportional(t.font_label), t.form_ink));
+    let title = (!expanded).then(|| {
+        ui.painter()
+            .layout_no_wrap(label.to_owned(), egui::FontId::proportional(t.font_label), t.form_ink)
+    });
     let width = t.control_height + title.as_ref().map_or(0.0, |title| title.size().x + t.space_6);
     let (rect, response) = ui.allocate_exact_size(vec2(width, t.control_height), egui::Sense::click());
     if response.hovered() {
         ui.painter().rect_filled(rect, t.control_radius, t.hover);
     }
-    let ink = if response.hovered() || response.has_focus() { t.form_ink } else { t.form_dim };
+    let ink = if response.hovered() || response.has_focus() {
+        t.form_ink
+    } else {
+        t.form_dim
+    };
     let icon = Rect::from_min_size(rect.min, vec2(t.control_height, t.control_height)).shrink(t.form_icon_inset);
     if expanded {
         crate::icons::paint_ink(ui.painter(), icon, "chevron", ink);
@@ -64,8 +83,17 @@ pub fn strip_toggle(ui: &mut Ui, expanded: bool, label: &str) -> Response {
         crate::icons::paint_ink_flipped(ui.painter(), icon, "chevron", ink);
     }
     if let Some(title) = title {
-        ui.painter().galley(pos2(rect.left() + t.control_height + t.space_6, rect.center().y - title.size().y / 2.0), title, t.form_ink);
+        ui.painter().galley(
+            pos2(
+                rect.left() + t.control_height + t.space_6,
+                rect.center().y - title.size().y / 2.0,
+            ),
+            title,
+            t.form_ink,
+        );
     }
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label));
-    response.on_hover_cursor(egui::CursorIcon::PointingHand).backing_on_hover_text(label)
+    response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .backing_on_hover_text(label)
 }

@@ -13,16 +13,35 @@ fn text_pair_stacks_named_endpoints_and_keeps_keyboard_focus_across_resize() {
         let names = std::cell::Cell::new(["Segment 2 start", "Segment 2 end"]);
         let mut draw = |width: f32, events| {
             let mut bounds = egui::Rect::NOTHING;
-            let output = raw_frame(&ctx, egui::RawInput { events, ..Default::default() }, |ui| {
-                scope(ui, |ui| {
-                    ui.set_width(width);
-                    bounds = ui.max_rect();
-                    text_pair(ui, "Range", [&mut start, &mut end], ["From", "To"], names.get(), ["0", "1"]);
-                })
-            });
-            let rects = names.get().map(|name| registry::rect_of(&format!("dialog:widget:{name}")).unwrap());
+            let output = raw_frame(
+                &ctx,
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    scope(ui, |ui| {
+                        ui.set_width(width);
+                        bounds = ui.max_rect();
+                        text_pair(
+                            ui,
+                            "Range",
+                            [&mut start, &mut end],
+                            ["From", "To"],
+                            names.get(),
+                            ["0", "1"],
+                        );
+                    })
+                },
+            );
+            let rects = names
+                .get()
+                .map(|name| registry::rect_of(&format!("dialog:widget:{name}")).unwrap());
             for rect in rects {
-                assert!(rect.is_positive() && bounds.contains_rect(rect), "{rect:?} outside {bounds:?}");
+                assert!(
+                    rect.is_positive() && bounds.contains_rect(rect),
+                    "{rect:?} outside {bounds:?}"
+                );
             }
             (rects, output)
         };
@@ -44,7 +63,9 @@ fn text_pair_stacks_named_endpoints_and_keeps_keyboard_focus_across_resize() {
                     if let egui::Shape::Text(t) = shape
                         && t.galley.text() == solidcraft_ui_text::tr_label(caption)
                     {
-                        shown |= clipped.clip_rect.contains_rect(t.galley.rect.translate(t.pos.to_vec2()));
+                        shown |= clipped
+                            .clip_rect
+                            .contains_rect(t.galley.rect.translate(t.pos.to_vec2()));
                     }
                 });
             }
@@ -80,8 +101,14 @@ fn table_cell_borders_are_single_inside_rings_for_hover_focus_and_errors() {
             if focused {
                 ctx.memory_mut(|m| m.request_focus(id));
             }
-            let output =
-                raw_frame(&ctx, egui::RawInput { events: vec![egui::Event::PointerMoved(rect.get().center())], ..Default::default() }, &mut draw);
+            let output = raw_frame(
+                &ctx,
+                egui::RawInput {
+                    events: vec![egui::Event::PointerMoved(rect.get().center())],
+                    ..Default::default()
+                },
+                &mut draw,
+            );
             let mut rings = Vec::new();
             for s in &output.shapes {
                 each_shape(&s.shape, &mut |shape| {
@@ -92,7 +119,11 @@ fn table_cell_borders_are_single_inside_rings_for_hover_focus_and_errors() {
                     }
                 });
             }
-            assert_eq!(rings.len(), 1, "dark {dark}, focus {focused}, invalid {invalid}: {rings:?}");
+            assert_eq!(
+                rings.len(),
+                1,
+                "dark {dark}, focus {focused}, invalid {invalid}: {rings:?}"
+            );
             assert_eq!(rings[0].rect, rect.get());
             assert_eq!(rings[0].stroke_kind, egui::StrokeKind::Inside);
             assert_eq!(rings[0].corner_radius, egui::CornerRadius::same(t.control_radius));
@@ -144,7 +175,9 @@ fn wide_cell_editor_has_one_inside_ring_around_the_editor_and_note() {
         assert_eq!(rings[0].corner_radius, egui::CornerRadius::same(t.control_radius));
         assert_eq!(rings[0].stroke.width, if invalid { 1.0 } else { 1.5 });
         assert!(rings[0].rect.width() > 300.0);
-        assert!(text_shapes(&last).any(|text| text.galley.job.text == "Live value" && rings[0].rect.contains(text.pos)));
+        assert!(
+            text_shapes(&last).any(|text| text.galley.job.text == "Live value" && rings[0].rect.contains(text.pos))
+        );
     }
 }
 
@@ -165,9 +198,16 @@ fn combo_backing_zero_preserves_stock_shapes_and_semantics() {
                 let combo = egui::ComboBox::from_id_salt("stock combo").selected_text("One");
                 let mut body = |ui: &mut Ui| {
                     let response = ui.button("Two");
-                    semantics = format!("{:?}", (ui.scope_id(), ui.max_rect(), ui.clip_rect(), response.id, response.rect));
+                    semantics = format!(
+                        "{:?}",
+                        (ui.scope_id(), ui.max_rect(), ui.clip_rect(), response.id, response.rect)
+                    );
                 };
-                let response = if stock { combo.show_ui(ui, &mut body) } else { container::show_combo(ui, widget, combo, &mut body) };
+                let response = if stock {
+                    combo.show_ui(ui, &mut body)
+                } else {
+                    container::show_combo(ui, widget, combo, &mut body)
+                };
                 id = response.response.id;
                 assert_eq!(widget, id);
                 semantics.push_str(&format!("{:?}", (id, response.response.rect, response.inner)));
@@ -175,16 +215,34 @@ fn combo_backing_zero_preserves_stock_shapes_and_semantics() {
         }
         let mut shapes = Vec::new();
         for clipped in &output.shapes {
-            crate::test_support::each_shape(&clipped.shape, &mut |shape| shapes.push(format!("{:?} {shape:?}", clipped.clip_rect)));
+            crate::test_support::each_shape(&clipped.shape, &mut |shape| {
+                shapes.push(format!("{:?} {shape:?}", clipped.clip_rect))
+            });
         }
         (semantics, shapes)
     };
-    assert_eq!(fixture(true), fixture(false), "zero adds no shapes or slots and keeps native IDs, geometry and clip");
+    assert_eq!(
+        fixture(true),
+        fixture(false),
+        "zero adds no shapes or slots and keeps native IDs, geometry and clip"
+    );
 }
 
 #[test]
 fn every_text_input_centres_its_galley_for_mono_and_proportional_fonts() {
-    for case in ["expression", "plain", "cell", "invalid", "library", "placement", "password", "multiline", "area", "message", "search"] {
+    for case in [
+        "expression",
+        "plain",
+        "cell",
+        "invalid",
+        "library",
+        "placement",
+        "password",
+        "multiline",
+        "area",
+        "message",
+        "search",
+    ] {
         let ctx = crate::test_support::context();
         let mut value = "Centred".to_owned();
         let mut rect = egui::Rect::NOTHING;
@@ -210,7 +268,11 @@ fn every_text_input_centres_its_galley_for_mono_and_proportional_fonts() {
             .shapes
             .iter()
             .find_map(|shape| match &shape.shape {
-                egui::Shape::Text(text) if text.galley.job.text == value || (case == "password" && !text.galley.is_empty()) => Some(text),
+                egui::Shape::Text(text)
+                    if text.galley.job.text == value || (case == "password" && !text.galley.is_empty()) =>
+                {
+                    Some(text)
+                }
                 _ => None,
             })
             .unwrap_or_else(|| panic!("{case}: missing text"));
@@ -229,10 +291,16 @@ fn every_text_input_centres_its_galley_for_mono_and_proportional_fonts() {
             );
         } else {
             let center = galley.pos.y + galley.galley.rect.center().y;
-            assert!((center - rect.center().y).abs() < 0.01, "{case}: galley centre {center} differs from field {rect:?}");
+            assert!(
+                (center - rect.center().y).abs() < 0.01,
+                "{case}: galley centre {center} differs from field {rect:?}"
+            );
         }
         if case == "search" {
-            assert!(galley.pos.x >= rect.left() + solidcraft_theme::Tokens::get().space_24, "search text leaves room for its icon");
+            assert!(
+                galley.pos.x >= rect.left() + solidcraft_theme::Tokens::get().space_24,
+                "search text leaves room for its icon"
+            );
         }
         if case == "placement" {
             let font = egui::FontId::proportional(solidcraft_theme::Tokens::get().font_body);
@@ -282,7 +350,10 @@ impl Expressions for UnitExpressions {
 
     fn unit_is_prefix(&self, unit: &str) -> bool {
         let unit = if unit == "μ" { "µ" } else { unit };
-        !unit.is_empty() && ["m", "mm", "mil", "in", "inch", "rad", "µm"].iter().any(|name| *name != unit && name.starts_with(unit))
+        !unit.is_empty()
+            && ["m", "mm", "mil", "in", "inch", "rad", "µm"]
+                .iter()
+                .any(|name| *name != unit && name.starts_with(unit))
     }
 
     fn complete(&self, _: &mut Ui, _: &egui::Response, _: &mut String) -> bool {
@@ -318,26 +389,56 @@ fn numeric_fields_publish_ambiguous_units_after_pause_or_commit() {
             let mut number = 1.0;
             let mut draw = |time, events| {
                 let mut result = None;
-                let output = raw_frame(&ctx, egui::RawInput { time: Some(time), events, ..Default::default() }, |ui| {
-                    let (enter, response) = match kind {
-                        "expression" => checked_field(ui, &mut text, "", false),
-                        "length" => (false, length_field(ui, &mut number, "mm", 2)),
-                        _ => (false, bounded_length_field(ui, &mut number, "mm", 2, 0.0..=5000.0, 0.5)),
-                    };
-                    result = Some((response.id, enter, numeric_preview_ready(ui.ctx())));
-                });
-                (if kind == "expression" { text.clone() } else { number.to_string() }, result.unwrap(), output)
+                let output = raw_frame(
+                    &ctx,
+                    egui::RawInput {
+                        time: Some(time),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        let (enter, response) = match kind {
+                            "expression" => checked_field(ui, &mut text, "", false),
+                            "length" => (false, length_field(ui, &mut number, "mm", 2)),
+                            _ => (false, bounded_length_field(ui, &mut number, "mm", 2, 0.0..=5000.0, 0.5)),
+                        };
+                        result = Some((response.id, enter, numeric_preview_ready(ui.ctx())));
+                    },
+                );
+                (
+                    if kind == "expression" {
+                        text.clone()
+                    } else {
+                        number.to_string()
+                    },
+                    result.unwrap(),
+                    output,
+                )
             };
             let (_, (id, _, _), _) = draw(0.0, vec![]);
             ctx.memory_mut(|m| m.request_focus(id));
             draw(0.01, vec![]);
             select(&ctx, id, 0, usize::from(kind != "expression"));
-            assert_eq!(draw(0.02, vec![egui::Event::Text("2".into())]).0, "2", "{kind}: a bare number is immediate");
+            assert_eq!(
+                draw(0.02, vec![egui::Event::Text("2".into())]).0,
+                "2",
+                "{kind}: a bare number is immediate"
+            );
             let (draft, (_, _, ready), output) = draw(0.03, vec![egui::Event::Text("m".into())]);
-            assert_eq!(draft, if kind == "expression" { "2m" } else { "2000" }, "{kind}: keep the editing contract");
+            assert_eq!(
+                draft,
+                if kind == "expression" { "2m" } else { "2000" },
+                "{kind}: keep the editing contract"
+            );
             assert!(!ready, "{kind}/{finish}: do not preview a unit prefix");
-            assert!(text_shapes(&output).any(|s| s.galley.text() == "2m"), "{kind}: preserve the visible draft");
-            assert!(!draw(0.1, vec![]).1.2, "{kind}: do not preview before the pause expires");
+            assert!(
+                text_shapes(&output).any(|s| s.galley.text() == "2m"),
+                "{kind}: preserve the visible draft"
+            );
+            assert!(
+                !draw(0.1, vec![]).1.2,
+                "{kind}: do not preview before the pause expires"
+            );
             let (time, events) = match finish {
                 "completion" => (0.11, vec![egui::Event::Text("m".into())]),
                 "pause" => (0.5, vec![]),
@@ -364,10 +465,14 @@ fn numeric_fields_publish_ambiguous_units_after_pause_or_commit() {
 
 #[test]
 fn numeric_unit_prefix_parsing_preserves_complete_values_and_identifiers() {
-    for text in ["2m", "2 m", "2mi", "2in", "2 i", "2r", "2 r", "2µ", "2 μ", "2e3m", "-2,5m", "pi m", "(2) m"] {
+    for text in [
+        "2m", "2 m", "2mi", "2in", "2 i", "2r", "2 r", "2µ", "2 μ", "2e3m", "-2,5m", "pi m", "(2) m",
+    ] {
         assert!(crate::value_focus::pending_unit(&UnitExpressions, text), "{text}");
     }
-    for text in ["", "2", "2mm", "2 mm", "2m ", "2inch", "2 rad", "width2m", "width_m", "r", "2 m + 1", "2 m)"] {
+    for text in [
+        "", "2", "2mm", "2 mm", "2m ", "2inch", "2 rad", "width2m", "width_m", "r", "2 m + 1", "2 m)",
+    ] {
         assert!(!crate::value_focus::pending_unit(&UnitExpressions, text), "{text}");
     }
 }
@@ -379,24 +484,45 @@ fn numeric_preview_pause_restarts_after_each_edit() {
     let mut value = "2m".to_owned();
     let mut draw = |time, typed: &str| {
         let mut result = None;
-        let events = if typed.is_empty() { vec![] } else { vec![egui::Event::Text(typed.into())] };
-        raw_frame(&ctx, egui::RawInput { time: Some(time), events, ..Default::default() }, |ui| {
-            let ready_before = numeric_preview_ready(ui.ctx());
-            let response = checked_field(ui, &mut value, "", false).1;
-            result = Some((response.id, numeric_preview_ready(ui.ctx()), ready_before));
-        });
+        let events = if typed.is_empty() {
+            vec![]
+        } else {
+            vec![egui::Event::Text(typed.into())]
+        };
+        raw_frame(
+            &ctx,
+            egui::RawInput {
+                time: Some(time),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                let ready_before = numeric_preview_ready(ui.ctx());
+                let response = checked_field(ui, &mut value, "", false).1;
+                result = Some((response.id, numeric_preview_ready(ui.ctx()), ready_before));
+            },
+        );
         result.unwrap()
     };
     let (id, _, _) = draw(0.0, "");
     ctx.memory_mut(|m| m.request_focus(id));
-    assert!(draw(0.005, "").1, "focusing an existing value does not delay its preview");
+    assert!(
+        draw(0.005, "").1,
+        "focusing an existing value does not delay its preview"
+    );
     select(&ctx, id, 0, 2);
     assert!(draw(0.01, "2").1, "a complete value is immediate");
     assert!(!draw(0.1, "m").1);
     let (_, after, before) = draw(0.45, "i");
-    assert!(!before && !after, "a queued keystroke reaches the field before an expired timer previews its old text");
+    assert!(
+        !before && !after,
+        "a queued keystroke reaches the field before an expired timer previews its old text"
+    );
     let (_, after, before) = draw(0.6, "");
-    assert!(!before && !after, "the second keystroke restarted the pause, including when preview runs before the fields draw");
+    assert!(
+        !before && !after,
+        "the second keystroke restarted the pause, including when preview runs before the fields draw"
+    );
     let (_, after, before) = draw(0.76, "");
     assert!(before && after);
 }
@@ -408,11 +534,19 @@ fn numeric_preview_enter_waits_for_a_queued_edit_in_the_same_frame() {
     let mut value = "2m".to_owned();
     let mut draw = |time, events: Vec<egui::Event>| {
         let mut result = None;
-        raw_frame(&ctx, egui::RawInput { time: Some(time), events, ..Default::default() }, |ui| {
-            let ready_before = numeric_preview_ready(ui.ctx());
-            let response = checked_field(ui, &mut value, "", false).1;
-            result = Some((response.id, ready_before));
-        });
+        raw_frame(
+            &ctx,
+            egui::RawInput {
+                time: Some(time),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                let ready_before = numeric_preview_ready(ui.ctx());
+                let response = checked_field(ui, &mut value, "", false).1;
+                result = Some((response.id, ready_before));
+            },
+        );
         result.unwrap()
     };
     let enter = || egui::Event::Key {
@@ -429,8 +563,14 @@ fn numeric_preview_enter_waits_for_a_queued_edit_in_the_same_frame() {
     draw(0.01, vec![egui::Event::Text("2".into())]);
     draw(0.1, vec![egui::Event::Text("m".into())]);
     let (_, before) = draw(0.12, vec![egui::Event::Text("m".into()), enter()]);
-    assert!(!before, "Enter in the frame of the completing keystroke must not release the earlier `2m`");
-    assert!(draw(0.13, vec![]).1, "after the Enter the finished value previews immediately");
+    assert!(
+        !before,
+        "Enter in the frame of the completing keystroke must not release the earlier `2m`"
+    );
+    assert!(
+        draw(0.13, vec![]).1,
+        "after the Enter the finished value previews immediately"
+    );
 }
 
 #[test]
@@ -470,28 +610,38 @@ fn text_overflow_scrolls_without_moving_the_form_or_losing_keyboard_focus() {
             time += 1.0 / 30.0;
             let mut field = Rect::NOTHING;
             let mut next = Rect::NOTHING;
-            let output = raw_frame(&ctx, RawInput { time: Some(time), events, ..Default::default() }, |ui| {
-                let at = Rect::from_min_size(ui.cursor().min + vec2(600.0, 0.0), vec2(280.0, 300.0));
-                ui.scope_builder(egui::UiBuilder::new().max_rect(at), |ui| {
-                    scope(ui, |ui| {
-                        if multiline {
-                            field = multiline_text_field(ui, "Text", id, &mut value).rect;
-                        } else {
-                            row(ui, "Text", |ui| {
-                                // Finish is drawn right-to-left to leave space for its picker.
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    ui.add_space(row_height());
-                                    scrollable_text_field(ui, &mut value, "");
+            let output = raw_frame(
+                &ctx,
+                RawInput {
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let at = Rect::from_min_size(ui.cursor().min + vec2(600.0, 0.0), vec2(280.0, 300.0));
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(at), |ui| {
+                        scope(ui, |ui| {
+                            if multiline {
+                                field = multiline_text_field(ui, "Text", id, &mut value).rect;
+                            } else {
+                                row(ui, "Text", |ui| {
+                                    // Finish is drawn right-to-left to leave space for its picker.
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        ui.add_space(row_height());
+                                        scrollable_text_field(ui, &mut value, "");
+                                    });
                                 });
-                            });
-                            field = registry::rect_of("dialog:widget:Text").unwrap();
-                        }
-                        row(ui, "Next", |_| {});
-                        next = registry::rect_of("dialog:row:Next").unwrap();
-                    })
-                });
-            });
-            let text = text_shapes(&output).find(|text| text.galley.text() == original).unwrap();
+                                field = registry::rect_of("dialog:widget:Text").unwrap();
+                            }
+                            row(ui, "Next", |_| {});
+                            next = registry::rect_of("dialog:row:Next").unwrap();
+                        })
+                    });
+                },
+            );
+            let text = text_shapes(&output)
+                .find(|text| text.galley.text() == original)
+                .unwrap();
             (field, next, text.pos, text.galley.rect.size())
         };
         let wheel = |delta| Event::MouseWheel {
@@ -502,32 +652,63 @@ fn text_overflow_scrolls_without_moving_the_form_or_losing_keyboard_focus() {
             source: MouseWheelSource::Unknown,
         };
         let (field, _, first, _) = draw(vec![]);
-        assert!(first.x >= field.left() && first.x - field.left() < row_height(), "the first text starts at the left of the field");
+        assert!(
+            first.x >= field.left() && first.x - field.left() < row_height(),
+            "the first text starts at the left of the field"
+        );
         let at = field.center();
         draw(pointer(at, true));
         draw(pointer(at, false));
         let (field, next, start, _) = draw(vec![]);
         let axis = usize::from(multiline);
         assert_eq!(field.height(), row_height() * if multiline { 3.0 } else { 1.0 });
-        assert!(next.top() >= field.bottom() && next.top() - field.bottom() < row_height(), "the next row follows the viewport, not the text");
-        let (along, across) = if multiline { (vec2(0.0, -60.0), vec2(-60.0, 0.0)) } else { (vec2(-60.0, 0.0), vec2(0.0, -60.0)) };
+        assert!(
+            next.top() >= field.bottom() && next.top() - field.bottom() < row_height(),
+            "the next row follows the viewport, not the text"
+        );
+        let (along, across) = if multiline {
+            (vec2(0.0, -60.0), vec2(-60.0, 0.0))
+        } else {
+            (vec2(-60.0, 0.0), vec2(0.0, -60.0))
+        };
         draw(vec![wheel(across)]);
         assert_eq!(draw(vec![]).2, start, "the other axis must not scroll the field");
         draw(vec![wheel(along)]);
         let (scrolled_field, scrolled_next, scrolled, _) = draw(vec![]);
         assert_eq!((scrolled_field, scrolled_next), (field, next));
-        assert!(scrolled[axis] < start[axis], "wheel moves the text inside its fixed viewport, multiline={multiline}");
+        assert!(
+            scrolled[axis] < start[axis],
+            "wheel moves the text inside its fixed viewport, multiline={multiline}"
+        );
 
-        let modifiers = if multiline { Modifiers::CTRL | Modifiers::COMMAND } else { Modifiers::NONE };
-        let boundary = |key| vec![Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }];
+        let modifiers = if multiline {
+            Modifiers::CTRL | Modifiers::COMMAND
+        } else {
+            Modifiers::NONE
+        };
+        let boundary = |key| {
+            vec![Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            }]
+        };
         draw(boundary(Key::End));
         for _ in 0..15 {
             draw(vec![]);
         }
         let (_, _, end, text_size) = draw(vec![]);
-        assert!(end[axis] < scrolled[axis], "End scrolls to the caret, multiline={multiline}");
+        assert!(
+            end[axis] < scrolled[axis],
+            "End scrolls to the caret, multiline={multiline}"
+        );
         let last = end[axis] + text_size[axis];
-        assert!(last > field.min[axis] && last <= field.max[axis] + 1.0, "the end of the text is visible, multiline={multiline}");
+        assert!(
+            last > field.min[axis] && last <= field.max[axis] + 1.0,
+            "the end of the text is visible, multiline={multiline}"
+        );
 
         for (key, away, wanted) in [(Key::End, -along, end), (Key::Home, along, start)] {
             draw(boundary(key));
@@ -539,7 +720,10 @@ fn text_overflow_scrolls_without_moving_the_form_or_losing_keyboard_focus() {
             assert!((hidden[axis] - wanted[axis]).abs() > field.size()[axis]);
             draw(boundary(key));
             let revealed = draw(vec![]).2;
-            assert!((revealed[axis] - wanted[axis]).abs() < row_height(), "{key:?} reveals the unchanged caret, multiline={multiline}");
+            assert!(
+                (revealed[axis] - wanted[axis]).abs() < row_height(),
+                "{key:?} reveals the unchanged caret, multiline={multiline}"
+            );
         }
         assert_eq!(value, original, "scrolling and caret motion do not edit the text");
     }
@@ -552,14 +736,28 @@ fn searchable_dropdown_filters_selects_and_accepts_custom_values() {
         let mut filter = if custom { "/fonts/face.ttf".into() } else { "tw".into() };
         let mut chosen = None;
         let options = [
-            SearchOption { value: "one", label: "One", handle: Some("search:one") },
-            SearchOption { value: "two", label: "Two", handle: Some("search:two") },
+            SearchOption {
+                value: "one",
+                label: "One",
+                handle: Some("search:one"),
+            },
+            SearchOption {
+                value: "two",
+                label: "Two",
+                handle: Some("search:two"),
+            },
         ];
         let mut draw = |ui: &mut Ui| {
             row(ui, "Font", |ui| {
-                if let Some(value) =
-                    searchable_dropdown(ui, "search_test", "One", &mut filter, &options, custom.then_some("Use this font file"), None)
-                {
+                if let Some(value) = searchable_dropdown(
+                    ui,
+                    "search_test",
+                    "One",
+                    &mut filter,
+                    &options,
+                    custom.then_some("Use this font file"),
+                    None,
+                ) {
                     chosen = Some(value);
                 }
             });
@@ -570,7 +768,10 @@ fn searchable_dropdown_filters_selects_and_accepts_custom_values() {
         frame(&ctx, pointer(at, false), &mut draw);
         frame(&ctx, vec![], &mut draw);
         assert!(registry::handle_at("dialog:Font search").is_some());
-        assert!(registry::handle_at("search:one").is_none(), "filter hides unmatched entries");
+        assert!(
+            registry::handle_at("search:one").is_none(),
+            "filter hides unmatched entries"
+        );
         let pick = registry::handle_at(if custom { "dialog:Font file" } else { "search:two" }).unwrap();
         frame(&ctx, pointer(pick, true), &mut draw);
         frame(&ctx, pointer(pick, false), &mut draw);
@@ -587,15 +788,31 @@ fn searchable_dropdown_default_keys_keep_enter_and_close_on_escape_without_focus
             let picked = std::cell::RefCell::new(None);
             let widget = std::cell::Cell::new(egui::Id::NULL);
             let enter_reaches_host = std::cell::Cell::new(false);
-            let options = [SearchOption { value: "two", label: "Two", handle: None }];
+            let options = [SearchOption {
+                value: "two",
+                label: "Two",
+                handle: None,
+            }];
             let mut draw = |ui: &mut Ui| {
                 row(ui, "Font", |ui| {
-                    let id = if kind == "icon" { "icon_search_menu" } else { "default_keys" };
+                    let id = if kind == "icon" {
+                        "icon_search_menu"
+                    } else {
+                        "default_keys"
+                    };
                     widget.set(ui.make_persistent_id(egui::IdSalt::new(id)));
                     let value = match kind {
                         "icon" => searchable_icon_dropdown(ui, "settings", "Two", &mut filter, &options),
                         "fitting" => searchable_dropdown_fitting(ui, id, "Two", &mut filter, &options, None, false),
-                        _ => searchable_dropdown(ui, id, "Two", &mut filter, &options, (kind == "custom").then_some("Use typed value"), None),
+                        _ => searchable_dropdown(
+                            ui,
+                            id,
+                            "Two",
+                            &mut filter,
+                            &options,
+                            (kind == "custom").then_some("Use typed value"),
+                            None,
+                        ),
                     };
                     if value.is_some() {
                         *picked.borrow_mut() = value;
@@ -610,13 +827,29 @@ fn searchable_dropdown_default_keys_keep_enter_and_close_on_escape_without_focus
             frame(&ctx, vec![], &mut draw);
             frame(&ctx, key(egui::Key::ArrowDown), &mut draw);
             frame(&ctx, key(egui::Key::Enter), &mut draw);
-            assert!(picked.borrow().is_none(), "{kind}: Enter must not choose a value without opting in");
-            assert!(enter_reaches_host.get(), "{kind}: Enter remains available to the enclosing dialog");
-            assert!(egui::ComboBox::is_open(&ctx, widget.get()), "{kind}: Enter leaves the popup open");
-            let focus = if focused { widget.get().with("search_keyboard").with("editor") } else { egui::Id::unique("elsewhere") };
+            assert!(
+                picked.borrow().is_none(),
+                "{kind}: Enter must not choose a value without opting in"
+            );
+            assert!(
+                enter_reaches_host.get(),
+                "{kind}: Enter remains available to the enclosing dialog"
+            );
+            assert!(
+                egui::ComboBox::is_open(&ctx, widget.get()),
+                "{kind}: Enter leaves the popup open"
+            );
+            let focus = if focused {
+                widget.get().with("search_keyboard").with("editor")
+            } else {
+                egui::Id::unique("elsewhere")
+            };
             ctx.memory_mut(|memory| memory.request_focus(focus));
             frame(&ctx, key(egui::Key::Escape), &mut draw);
-            assert!(!egui::ComboBox::is_open(&ctx, widget.get()), "{kind}: Escape closes the popup with editor focus={focused}");
+            assert!(
+                !egui::ComboBox::is_open(&ctx, widget.get()),
+                "{kind}: Escape closes the popup with editor focus={focused}"
+            );
         }
     }
 }
@@ -633,7 +866,15 @@ fn searchable_dropdown_fits_rows_and_keeps_loading_status_inside_popup() {
         ui.set_width(300.0);
         row(ui, "Font", |ui| {
             widget.set(ui.make_persistent_id(egui::IdSalt::new("fitting_fonts")));
-            let options: Vec<_> = names.iter().take(count.get()).map(|name| SearchOption { value: name, label: name, handle: None }).collect();
+            let options: Vec<_> = names
+                .iter()
+                .take(count.get())
+                .map(|name| SearchOption {
+                    value: name,
+                    label: name,
+                    handle: None,
+                })
+                .collect();
             searchable_dropdown_fitting(
                 ui,
                 "fitting_fonts",
@@ -677,7 +918,10 @@ fn searchable_dropdown_fits_rows_and_keeps_loading_status_inside_popup() {
                     painted_text.push(text.galley.job.text.clone());
                     if text.galley.job.text == "Looking for installed fonts…" {
                         let rect = text.galley.rect.translate(text.pos.to_vec2());
-                        assert!(popup.expand(1.0).contains_rect(rect), "status {rect:?} outside popup {popup:?}");
+                        assert!(
+                            popup.expand(1.0).contains_rect(rect),
+                            "status {rect:?} outside popup {popup:?}"
+                        );
                         assert!(clipped.clip_rect.contains_rect(rect), "status must not be clipped");
                         status = Some(rect);
                     }
@@ -690,12 +934,18 @@ fn searchable_dropdown_fits_rows_and_keeps_loading_status_inside_popup() {
     let three = measure(3, true);
     let one = measure(1, true);
     assert!(one < three - 20.0, "one row ({one}) must shrink from three ({three})");
-    assert!(one < 140.0, "one match and status must not reserve an empty list: {one}");
+    assert!(
+        one < 140.0,
+        "one match and status must not reserve an empty list: {one}"
+    );
     let loaded = measure(1, false);
     assert!(loaded < one - 5.0, "loaded list drops the status row");
     let many = measure(40, true);
     assert!(many > three + 20.0, "more rows grow the popup again");
-    assert!(many < solidcraft_theme::Tokens::get().space_24 * 15.0, "long lists stay bounded and scroll: {many}");
+    assert!(
+        many < solidcraft_theme::Tokens::get().space_24 * 15.0,
+        "long lists stay bounded and scroll: {many}"
+    );
 }
 
 #[test]
@@ -704,13 +954,27 @@ fn searchable_dropdown_keyboard_picks_the_filtered_full_value() {
     let mut filter = String::new();
     let mut picked = None;
     let options = [
-        SearchOption { value: "Celtic Gaelige", label: "Celtic Gaelige", handle: Some("font:gaelige") },
-        SearchOption { value: "CelticHand", label: "CelticHand", handle: Some("font:hand") },
-        SearchOption { value: "Liberation Sans", label: "Liberation Sans", handle: Some("font:liberation") },
+        SearchOption {
+            value: "Celtic Gaelige",
+            label: "Celtic Gaelige",
+            handle: Some("font:gaelige"),
+        },
+        SearchOption {
+            value: "CelticHand",
+            label: "CelticHand",
+            handle: Some("font:hand"),
+        },
+        SearchOption {
+            value: "Liberation Sans",
+            label: "Liberation Sans",
+            handle: Some("font:liberation"),
+        },
     ];
     let mut draw = |ui: &mut Ui| {
         row(ui, "Font", |ui| {
-            if let Some(value) = searchable_dropdown_fitting(ui, "keyboard_fonts", "", &mut filter, &options, None, true) {
+            if let Some(value) =
+                searchable_dropdown_fitting(ui, "keyboard_fonts", "", &mut filter, &options, None, true)
+            {
                 picked = Some(value);
             }
         });
@@ -723,8 +987,24 @@ fn searchable_dropdown_keyboard_picks_the_filtered_full_value() {
     frame(&ctx, vec![egui::Event::Text("cElTiC".into())], &mut draw);
     frame(&ctx, vec![], &mut draw);
     assert!(registry::handle_at("font:liberation").is_none());
-    for key in [egui::Key::ArrowDown, egui::Key::ArrowDown, egui::Key::ArrowUp, egui::Key::ArrowDown, egui::Key::Enter] {
-        frame(&ctx, vec![egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }], &mut draw);
+    for key in [
+        egui::Key::ArrowDown,
+        egui::Key::ArrowDown,
+        egui::Key::ArrowUp,
+        egui::Key::ArrowDown,
+        egui::Key::Enter,
+    ] {
+        frame(
+            &ctx,
+            vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            &mut draw,
+        );
         frame(&ctx, vec![], &mut draw);
     }
     assert_eq!(picked.as_deref(), Some("CelticHand"));
@@ -735,10 +1015,23 @@ fn searchable_dropdown_keyboard_starts_at_the_current_family() {
     let ctx = crate::test_support::context();
     let mut filter = String::new();
     let picked = std::cell::RefCell::new(Vec::new());
-    let options = [SearchOption { value: "one", label: "One", handle: None }, SearchOption { value: "two", label: "Two", handle: None }];
+    let options = [
+        SearchOption {
+            value: "one",
+            label: "One",
+            handle: None,
+        },
+        SearchOption {
+            value: "two",
+            label: "Two",
+            handle: None,
+        },
+    ];
     let mut draw = |ui: &mut Ui| {
         row(ui, "Font", |ui| {
-            if let Some(value) = searchable_dropdown_fitting(ui, "current_font", "Two", &mut filter, &options, None, true) {
+            if let Some(value) =
+                searchable_dropdown_fitting(ui, "current_font", "Two", &mut filter, &options, None, true)
+            {
                 picked.borrow_mut().push(value);
             }
         });
@@ -754,7 +1047,11 @@ fn searchable_dropdown_keyboard_starts_at_the_current_family() {
             frame(&ctx, vec![], &mut draw);
         }
     }
-    assert_eq!(*picked.borrow(), ["two", "one"], "Enter picks the highlighted current family; Up moves from that family");
+    assert_eq!(
+        *picked.borrow(),
+        ["two", "one"],
+        "Enter picks the highlighted current family; Up moves from that family"
+    );
 }
 
 #[test]
@@ -773,8 +1070,17 @@ fn searchable_dropdown_discovery_refreshes_current_family_until_arrow_navigation
                 } else {
                     vec!["Liberation Sans", "Arial"]
                 };
-                let options: Vec<_> = names.iter().map(|name| SearchOption { value: name, label: name, handle: None }).collect();
-                if let Some(value) = searchable_dropdown_fitting(ui, "discovered_fonts", "Arial", &mut filter, &options, None, true) {
+                let options: Vec<_> = names
+                    .iter()
+                    .map(|name| SearchOption {
+                        value: name,
+                        label: name,
+                        handle: None,
+                    })
+                    .collect();
+                if let Some(value) =
+                    searchable_dropdown_fitting(ui, "discovered_fonts", "Arial", &mut filter, &options, None, true)
+                {
                     *picked.borrow_mut() = Some(value);
                 }
             });
@@ -806,7 +1112,11 @@ fn searchable_dropdown_empty_match_keeps_enter_and_escape_in_the_popup() {
     let ctx = crate::test_support::context();
     let mut filter = String::new();
     let mut picked = None;
-    let options = [SearchOption { value: "Liberation Sans", label: "Liberation Sans", handle: None }];
+    let options = [SearchOption {
+        value: "Liberation Sans",
+        label: "Liberation Sans",
+        handle: None,
+    }];
     let escaped = std::cell::Cell::new(false);
     let mut draw = |ui: &mut Ui| {
         row(ui, "Font", |ui| {
@@ -840,9 +1150,27 @@ fn search_picker_filters_focuses_picks_and_takes_custom_values() {
     let custom = std::cell::Cell::new(true);
     let enabled = std::cell::Cell::new(true);
     let choices = [
-        SearchChoice { value: "a/one", label: "One", tip: "The first model", group: None, ..Default::default() },
-        SearchChoice { value: "b/two", label: "Two", tip: "The second model", group: Some("Group"), ..Default::default() },
-        SearchChoice { value: "b/three", label: "Three", tip: "", group: Some("Group"), ..Default::default() },
+        SearchChoice {
+            value: "a/one",
+            label: "One",
+            tip: "The first model",
+            group: None,
+            ..Default::default()
+        },
+        SearchChoice {
+            value: "b/two",
+            label: "Two",
+            tip: "The second model",
+            group: Some("Group"),
+            ..Default::default()
+        },
+        SearchChoice {
+            value: "b/three",
+            label: "Three",
+            tip: "",
+            group: Some("Group"),
+            ..Default::default()
+        },
     ];
     let draw = |ui: &mut Ui| {
         row(ui, "Model", |ui| {
@@ -883,27 +1211,45 @@ fn search_picker_filters_focuses_picks_and_takes_custom_values() {
     };
     let is_open = || registry::handle_at("test:model:search").is_some();
     frame(&ctx, vec![], draw);
-    assert!(!is_open() && registry::handle_at("test:model:a/one").is_none(), "closed: only the control");
+    assert!(
+        !is_open() && registry::handle_at("test:model:a/one").is_none(),
+        "closed: only the control"
+    );
 
     // Opening focuses the box: what is typed filters over labels, tips and values.
     open();
     assert!(is_open());
-    assert!(ctx.memory(|m| m.has_focus(egui::Id::unique("search_picker_test").with("search"))), "the box has the focus");
+    assert!(
+        ctx.memory(|m| m.has_focus(egui::Id::unique("search_picker_test").with("search"))),
+        "the box has the focus"
+    );
     for row in ["a/one", "b/two", "b/three"] {
         assert!(registry::handle_at(&format!("test:model:{row}")).is_some(), "{row}");
     }
-    assert!(registry::handle_at("test:model:custom").is_none(), "nothing typed, nothing to use");
+    assert!(
+        registry::handle_at("test:model:custom").is_none(),
+        "nothing typed, nothing to use"
+    );
     typing("SECOND");
-    assert!(registry::handle_at("test:model:b/two").is_some(), "a tip is searched, whatever the case");
+    assert!(
+        registry::handle_at("test:model:b/two").is_some(),
+        "a tip is searched, whatever the case"
+    );
     assert!(registry::handle_at("test:model:a/one").is_none() && registry::handle_at("test:model:b/three").is_none());
-    assert!(registry::handle_at("test:model:custom").is_some(), "a substring is no listed value");
+    assert!(
+        registry::handle_at("test:model:custom").is_some(),
+        "a substring is no listed value"
+    );
 
     // A click picks the row, closes the popup and forgets the text.
     click("test:model:b/two");
     assert_eq!(picked.take(), [Picked::Listed("b/two".into())]);
     assert!(!is_open());
     open();
-    assert!(registry::handle_at("test:model:a/one").is_some(), "the next opening starts unfiltered");
+    assert!(
+        registry::handle_at("test:model:a/one").is_some(),
+        "the next opening starts unfiltered"
+    );
 
     // A value exactly as listed needs no custom row; a text nothing matches gets one.
     typing("b/three");
@@ -924,7 +1270,11 @@ fn search_picker_filters_focuses_picks_and_takes_custom_values() {
     typing("t");
     frame(&ctx, key(egui::Key::Enter), draw);
     frame(&ctx, vec![], draw);
-    assert_eq!(picked.take(), [Picked::Listed("a/one".into())], "the first row with a t");
+    assert_eq!(
+        picked.take(),
+        [Picked::Listed("a/one".into())],
+        "the first row with a t"
+    );
     assert!(!is_open());
     open();
     typing("b/");
@@ -976,7 +1326,13 @@ fn search_picker_finds_aliases_greys_rows_and_draws_symbols() {
         painter.circle_stroke(rect.center(), rect.width() / 2.0, egui::Stroke::new(1.0, ink));
     };
     let choices = [
-        SearchChoice { value: "position", label: "Position", aliases: &["pos", "true position"], icon: Some(&mark), ..Default::default() },
+        SearchChoice {
+            value: "position",
+            label: "Position",
+            aliases: &["pos", "true position"],
+            icon: Some(&mark),
+            ..Default::default()
+        },
         SearchChoice {
             value: "flatness",
             label: "Flatness",
@@ -985,7 +1341,13 @@ fn search_picker_finds_aliases_greys_rows_and_draws_symbols() {
             disabled: Some("Needs a surface"),
             ..Default::default()
         },
-        SearchChoice { value: "profile", label: "Profile of a Surface", aliases: &["flat profile"], icon: Some(&mark), ..Default::default() },
+        SearchChoice {
+            value: "profile",
+            label: "Profile of a Surface",
+            aliases: &["flat profile"],
+            icon: Some(&mark),
+            ..Default::default()
+        },
     ];
     let draw = |ui: &mut Ui| {
         row(ui, "Type", |ui| {
@@ -1018,16 +1380,31 @@ fn search_picker_finds_aliases_greys_rows_and_draws_symbols() {
     let has = |name: &str| registry::handle_at(name).is_some();
     frame(&ctx, vec![], draw);
     let control = registry::rect_of("sym").unwrap();
-    assert!(painted.borrow().iter().any(|square| control.contains_rect(*square)), "the closed control draws the current symbol");
+    assert!(
+        painted.borrow().iter().any(|square| control.contains_rect(*square)),
+        "the closed control draws the current symbol"
+    );
 
     click("sym");
     let output = frame_output(&ctx, vec![], draw);
-    assert!(text_shapes(&output).any(|text| text.galley.text() == "Characteristics"), "the caller's heading");
-    assert!(!text_shapes(&output).any(|text| text.galley.text() == solidcraft_ui_text::tr_by_id("ui.agent_chat_models_heading")));
+    assert!(
+        text_shapes(&output).any(|text| text.galley.text() == "Characteristics"),
+        "the caller's heading"
+    );
+    assert!(
+        !text_shapes(&output)
+            .any(|text| text.galley.text() == solidcraft_ui_text::tr_by_id("ui.agent_chat_models_heading"))
+    );
     let row = registry::rect_of("sym:position").unwrap();
     painted.borrow_mut().clear();
     frame(&ctx, vec![], draw);
-    assert!(painted.borrow().iter().any(|square| row.contains_rect(*square) && square.left() < row.left() + row.height()), "a row's symbol leads it");
+    assert!(
+        painted
+            .borrow()
+            .iter()
+            .any(|square| row.contains_rect(*square) && square.left() < row.left() + row.height()),
+        "a row's symbol leads it"
+    );
 
     // An alias finds a row its label doesn't name.
     typing("pos");
@@ -1040,10 +1417,17 @@ fn search_picker_finds_aliases_greys_rows_and_draws_symbols() {
     typing("flat");
     assert!(has("sym:flatness") && has("sym:profile"), "the greyed row stays listed");
     click("sym:flatness");
-    assert!(picked.borrow().is_empty() && has("sym:search"), "a click on a greyed row picks nothing and keeps the list");
+    assert!(
+        picked.borrow().is_empty() && has("sym:search"),
+        "a click on a greyed row picks nothing and keeps the list"
+    );
     frame(&ctx, key(egui::Key::Enter), draw);
     frame(&ctx, vec![], draw);
-    assert_eq!(picked.take(), [Picked::Listed("profile".into())], "Enter skips the greyed row");
+    assert_eq!(
+        picked.take(),
+        [Picked::Listed("profile".into())],
+        "Enter skips the greyed row"
+    );
 
     // Its exact value doesn't make Enter take it either.
     click("sym");
@@ -1067,14 +1451,25 @@ fn search_picker_keeps_every_row_reachable_as_its_contents_change() {
     let picked = RefCell::new(Vec::new());
     let frame = |events: Vec<egui::Event>| {
         registry::clear_handles();
-        let raw =
-            egui::RawInput { events, screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 700.0))), ..Default::default() };
+        let raw = egui::RawInput {
+            events,
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 700.0))),
+            ..Default::default()
+        };
         ctx.run_ui(raw, |ui| {
             ui.allocate_ui(egui::vec2(160.0, 40.0), |ui| {
                 crate::scope(ui, |ui| {
                     let values = values.borrow();
-                    let choices: Vec<SearchChoice<'_>> =
-                        values.iter().map(|value| SearchChoice { value, label: value, tip: "", group: None, ..Default::default() }).collect();
+                    let choices: Vec<SearchChoice<'_>> = values
+                        .iter()
+                        .map(|value| SearchChoice {
+                            value,
+                            label: value,
+                            tip: "",
+                            group: None,
+                            ..Default::default()
+                        })
+                        .collect();
                     let result = search_picker(
                         ui,
                         SearchPicker {
@@ -1103,7 +1498,12 @@ fn search_picker_keeps_every_row_reachable_as_its_contents_change() {
     let pointer = |at: egui::Pos2, pressed: bool| {
         vec![
             egui::Event::PointerMoved(at),
-            egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE },
+            egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            },
         ]
     };
     let click = |name: &str| {
@@ -1173,9 +1573,19 @@ fn search_picker_keeps_every_row_reachable_as_its_contents_change() {
 #[test]
 fn search_picker_lays_out_the_rows_in_view_inside_a_narrow_window() {
     let ctx = crate::test_support::context();
-    let values: Vec<String> = (0..2000).map(|n| format!("vendor/a-model-with-a-rather-long-name-{n:04}-and-then-some-more-of-it-and-more")).collect();
-    let choices: Vec<SearchChoice<'_>> =
-        values.iter().map(|v| SearchChoice { value: v, label: v, tip: "", group: None, ..Default::default() }).collect();
+    let values: Vec<String> = (0..2000)
+        .map(|n| format!("vendor/a-model-with-a-rather-long-name-{n:04}-and-then-some-more-of-it-and-more"))
+        .collect();
+    let choices: Vec<SearchChoice<'_>> = values
+        .iter()
+        .map(|v| SearchChoice {
+            value: v,
+            label: v,
+            tip: "",
+            group: None,
+            ..Default::default()
+        })
+        .collect();
     let draw = |ui: &mut Ui| {
         ui.allocate_ui(egui::vec2(120.0, 28.0), |ui| {
             search_picker(
@@ -1204,10 +1614,18 @@ fn search_picker_lays_out_the_rows_in_view_inside_a_narrow_window() {
     frame(&ctx, vec![], draw);
     let rows = registry::handles("test:long:vendor/");
     assert!(!rows.is_empty() && rows.len() < 30, "{} rows laid out", rows.len());
-    let row = registry::rect_of("test:long:vendor/a-model-with-a-rather-long-name-0000-and-then-some-more-of-it-and-more").unwrap();
-    assert!(row.left() >= 0.0 && row.right() <= 320.0, "{row:?} reaches past the window");
+    let row =
+        registry::rect_of("test:long:vendor/a-model-with-a-rather-long-name-0000-and-then-some-more-of-it-and-more")
+            .unwrap();
+    assert!(
+        row.left() >= 0.0 && row.right() <= 320.0,
+        "{row:?} reaches past the window"
+    );
     let search = registry::rect_of("test:long:search").unwrap();
-    assert!(search.left() >= 0.0 && search.right() <= 320.0, "{search:?} reaches past the window");
+    assert!(
+        search.left() >= 0.0 && search.right() <= 320.0,
+        "{search:?} reaches past the window"
+    );
 }
 
 /// Several groups fold under their headers: at first only the current value's group and the one
@@ -1220,10 +1638,34 @@ fn search_picker_folds_groups_under_their_headers() {
     let open_group = std::cell::Cell::new(None::<&'static str>);
     let current = std::cell::Cell::new("b1");
     let choices = [
-        SearchChoice { value: "a1", label: "Alpha one", tip: "", group: Some("A"), ..Default::default() },
-        SearchChoice { value: "b1", label: "Beta one", tip: "", group: Some("B"), ..Default::default() },
-        SearchChoice { value: "a2", label: "Alpha two", tip: "", group: Some("A"), ..Default::default() },
-        SearchChoice { value: "c1", label: "Gamma one", tip: "", group: Some("C"), ..Default::default() },
+        SearchChoice {
+            value: "a1",
+            label: "Alpha one",
+            tip: "",
+            group: Some("A"),
+            ..Default::default()
+        },
+        SearchChoice {
+            value: "b1",
+            label: "Beta one",
+            tip: "",
+            group: Some("B"),
+            ..Default::default()
+        },
+        SearchChoice {
+            value: "a2",
+            label: "Alpha two",
+            tip: "",
+            group: Some("A"),
+            ..Default::default()
+        },
+        SearchChoice {
+            value: "c1",
+            label: "Gamma one",
+            tip: "",
+            group: Some("C"),
+            ..Default::default()
+        },
     ];
     let draw = |ui: &mut Ui| {
         row(ui, "Model", |ui| {
@@ -1259,8 +1701,14 @@ fn search_picker_folds_groups_under_their_headers() {
     let has = |name: &str| registry::handle_at(name).is_some();
     frame(&ctx, vec![], draw);
     click("grp");
-    assert!(has("grp:group:A") && has("grp:group:B") && has("grp:group:C"), "a header per group");
-    assert!(has("grp:b1") && !has("grp:a1") && !has("grp:c1"), "only the current value's group is open");
+    assert!(
+        has("grp:group:A") && has("grp:group:B") && has("grp:group:C"),
+        "a header per group"
+    );
+    assert!(
+        has("grp:b1") && !has("grp:a1") && !has("grp:c1"),
+        "only the current value's group is open"
+    );
     click("grp:group:A");
     assert!(has("grp:a1") && has("grp:a2"), "a header opens its group");
     click("grp:group:A");
@@ -1270,19 +1718,29 @@ fn search_picker_folds_groups_under_their_headers() {
     assert!(has("grp:b1") && has("grp:c1"), "groups with a match open");
     frame(&ctx, key(egui::Key::Enter), draw);
     frame(&ctx, vec![], draw);
-    assert_eq!(picked.take(), [Picked::Listed("b1".into())], "Enter takes the first row shown, not one folded away");
+    assert_eq!(
+        picked.take(),
+        [Picked::Listed("b1".into())],
+        "Enter takes the first row shown, not one folded away"
+    );
     assert!(!has("grp:search"));
 
     open_group.set(Some("C"));
     click("grp");
-    assert!(!has("grp:a1") && has("grp:b1") && has("grp:c1"), "C opens as asked, B as the current value's, A folds");
+    assert!(
+        !has("grp:a1") && has("grp:b1") && has("grp:c1"),
+        "C opens as asked, B as the current value's, A folds"
+    );
     frame(&ctx, key(egui::Key::Escape), draw);
     frame(&ctx, vec![], draw);
 
     open_group.set(None);
     current.set("");
     click("grp");
-    assert!(has("grp:a1") && has("grp:b1") && has("grp:c1"), "nothing to prefer: every group starts open");
+    assert!(
+        has("grp:a1") && has("grp:b1") && has("grp:c1"),
+        "nothing to prefer: every group starts open"
+    );
     frame(&ctx, key(egui::Key::Escape), draw);
     frame(&ctx, vec![], draw);
 }
@@ -1295,8 +1753,11 @@ fn preference_dropdown_keeps_disabled_choices_inert_and_closes_after_selection()
         row(ui, "Samples", |ui| {
             dropdown_menu(ui, "samples", &picked.get().to_string(), |ui| {
                 for (value, enabled) in [(1, true), (4, false), (8, true)] {
-                    let response =
-                        ui.add_enabled_ui(enabled, |ui| list_picker(ui, &value.to_string(), &format!("{value}×"), picked.get() == value)).inner;
+                    let response = ui
+                        .add_enabled_ui(enabled, |ui| {
+                            list_picker(ui, &value.to_string(), &format!("{value}×"), picked.get() == value)
+                        })
+                        .inner;
                     if response.clicked() {
                         picked.set(value);
                     }
@@ -1340,10 +1801,14 @@ fn secret_field_retains_focus_and_masks_paint_and_accessibility_events() {
     };
     frame(&ctx, vec![], &mut draw);
     assert!(ctx.memory(|m| m.has_focus(id)));
-    let mut output = ctx
-        .run_ui(egui::RawInput { events: vec![egui::Event::Text("opaque-secret".into())], focused: true, ..Default::default() }, |ui| {
-            scope(ui, &mut draw)
-        });
+    let mut output = ctx.run_ui(
+        egui::RawInput {
+            events: vec![egui::Event::Text("opaque-secret".into())],
+            focused: true,
+            ..Default::default()
+        },
+        |ui| scope(ui, &mut draw),
+    );
     assert!(!format!("{:?}", output.platform_output.events).contains("opaque-secret"));
     assert!(!format!("{:?}", output.shapes).contains("opaque-secret"));
     output.textures_delta.clear();
@@ -1379,26 +1844,40 @@ fn canvas_value_fields_grow_with_an_expression_up_to_three_times_their_width() {
             let mut value = value.to_owned();
             let mut rect = egui::Rect::NOTHING;
             let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-                egui::Area::new(egui::Id::unique("grow")).fixed_pos(egui::pos2(10.0, 10.0)).show(ui.ctx(), |ui| {
-                    ui.horizontal(|ui| {
-                        let id = ui.scope_id().with(case);
-                        rect = match case {
-                            "canvas" => canvas_value_field(ui, id, &mut value, false, "").rect,
-                            _ => placement_field(ui, id, &mut value, "").rect,
-                        };
+                egui::Area::new(egui::Id::unique("grow"))
+                    .fixed_pos(egui::pos2(10.0, 10.0))
+                    .show(ui.ctx(), |ui| {
+                        ui.horizontal(|ui| {
+                            let id = ui.scope_id().with(case);
+                            rect = match case {
+                                "canvas" => canvas_value_field(ui, id, &mut value, false, "").rect,
+                                _ => placement_field(ui, id, &mut value, "").rect,
+                            };
+                        });
                     });
-                });
             });
             output.textures_delta.clear();
             rect.width()
         };
         let number = width("12.5 mm");
-        assert!((width("4") - number).abs() < 0.5, "{case}: a number keeps the field's width");
+        assert!(
+            (width("4") - number).abs() < 0.5,
+            "{case}: a number keeps the field's width"
+        );
         let formula = width("CellWidth * X + 2 * Wall");
-        assert!(formula > number * 1.5, "{case}: {formula} for a formula, {number} for a number");
+        assert!(
+            formula > number * 1.5,
+            "{case}: {formula} for a formula, {number} for a number"
+        );
         let long = width("CellWidth * X + 2 * WallThickness - Clearance / 2 + LipHeight * Y");
-        assert!(long > formula && long <= number * 3.0 + 1.0, "{case}: {long} capped at three times {number}");
-        assert!((width("4") - number).abs() < 0.5, "{case}: and back to a number's width");
+        assert!(
+            long > formula && long <= number * 3.0 + 1.0,
+            "{case}: {long} capped at three times {number}"
+        );
+        assert!(
+            (width("4") - number).abs() < 0.5,
+            "{case}: and back to a number's width"
+        );
     }
 }
 
@@ -1416,12 +1895,14 @@ fn a_canvas_value_being_edited_is_not_cut_off_at_its_left_edge() {
             let id = egui::Id::unique(("cut_off", case));
             let mut text = value.to_owned();
             let mut draw = |ui: &mut Ui| {
-                egui::Area::new(egui::Id::unique("cut_off_area")).fixed_pos(egui::pos2(10.0, 10.0)).show(ui.ctx(), |ui| {
-                    match case {
-                        "canvas" => canvas_value_field(ui, id, &mut text, false, ""),
-                        _ => placement_field(ui, id, &mut text, ""),
-                    };
-                });
+                egui::Area::new(egui::Id::unique("cut_off_area"))
+                    .fixed_pos(egui::pos2(10.0, 10.0))
+                    .show(ui.ctx(), |ui| {
+                        match case {
+                            "canvas" => canvas_value_field(ui, id, &mut text, false, ""),
+                            _ => placement_field(ui, id, &mut text, ""),
+                        };
+                    });
             };
             let text_x = |output: &egui::FullOutput| {
                 let mut x = None;
@@ -1442,12 +1923,20 @@ fn a_canvas_value_being_edited_is_not_cut_off_at_its_left_edge() {
             ctx.memory_mut(|m| m.request_focus(id));
             let end = value.chars().count();
             let mut state = egui::TextEdit::load_state(&ctx, id).unwrap_or_default();
-            state.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(end))));
+            state
+                .cursor
+                .set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(end))));
             state.store(&ctx, id);
             raw_frame(&ctx, egui::RawInput::default(), &mut draw);
             let editing = text_x(&raw_frame(&ctx, egui::RawInput::default(), &mut draw));
-            assert!(ctx.memory(|m| m.has_focus(id)), "{case} {value:?}: the field is being edited");
-            assert!((editing - resting).abs() < 0.5, "{case} {value:?}: the text slid from x {resting} to {editing} while edited");
+            assert!(
+                ctx.memory(|m| m.has_focus(id)),
+                "{case} {value:?}: the field is being edited"
+            );
+            assert!(
+                (editing - resting).abs() < 0.5,
+                "{case} {value:?}: the text slid from x {resting} to {editing} while edited"
+            );
         }
     }
 }
@@ -1469,9 +1958,11 @@ fn a_canvas_value_field_shows_its_hint_only_while_it_is_empty() {
         // An area paints nothing in the frame it is first sized in.
         for _ in 0..2 {
             let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-                egui::Area::new(egui::Id::unique("hinted")).fixed_pos(egui::pos2(10.0, 10.0)).show(ui.ctx(), |ui| {
-                    canvas_value_field(ui, ui.scope_id().with("canvas"), &mut value, false, hint);
-                });
+                egui::Area::new(egui::Id::unique("hinted"))
+                    .fixed_pos(egui::pos2(10.0, 10.0))
+                    .show(ui.ctx(), |ui| {
+                        canvas_value_field(ui, ui.scope_id().with("canvas"), &mut value, false, hint);
+                    });
             });
             output.textures_delta.clear();
             texts.clear();
@@ -1479,8 +1970,14 @@ fn a_canvas_value_field_shows_its_hint_only_while_it_is_empty() {
         }
         texts
     };
-    assert!(painted("", "All").iter().any(|t| t == "All"), "an empty field shows its hint");
-    assert!(!painted("12 mm", "All").iter().any(|t| t == "All"), "a value takes the hint's place");
+    assert!(
+        painted("", "All").iter().any(|t| t == "All"),
+        "an empty field shows its hint"
+    );
+    assert!(
+        !painted("12 mm", "All").iter().any(|t| t == "All"),
+        "a value takes the hint's place"
+    );
     assert!(!painted("", "").iter().any(|t| t == "All"), "no hint, no text");
 }
 
@@ -1499,7 +1996,10 @@ fn placement_field_keeps_focus_for_owner_validation_on_enter() {
     frame(&ctx, pointer(at, true), &mut draw);
     frame(&ctx, pointer(at, false), &mut draw);
     frame(&ctx, key(egui::Key::Enter), &mut draw);
-    assert!(ctx.memory(|m| m.has_focus(id)), "owner can reject Enter without losing the editor");
+    assert!(
+        ctx.memory(|m| m.has_focus(id)),
+        "owner can reject Enter without losing the editor"
+    );
     frame(&ctx, vec![egui::Event::Text("x".into())], &mut draw);
     assert!(value.contains('x'));
 }
@@ -1519,13 +2019,19 @@ fn an_angle_kept_in_radians_takes_a_typed_decimal_point() {
         });
     };
     frame(&ctx, vec![], &mut draw);
-    let at = registry::rect_of("dialog:angle:Angle").expect("the angle field").center();
+    let at = registry::rect_of("dialog:angle:Angle")
+        .expect("the angle field")
+        .center();
     frame(&ctx, pointer(at, true), &mut draw);
     frame(&ctx, pointer(at, false), &mut draw);
     for typed in ["-", "3", ".", "7"] {
         frame(&ctx, vec![egui::Event::Text(typed.into())], &mut draw);
     }
-    assert!((radians.to_degrees() + 3.7).abs() < 1e-9, "typed -3.7, the angle is {}", radians.to_degrees());
+    assert!(
+        (radians.to_degrees() + 3.7).abs() < 1e-9,
+        "typed -3.7, the angle is {}",
+        radians.to_degrees()
+    );
 }
 
 #[test]
@@ -1560,28 +2066,59 @@ fn count_steps_stay_within_limits_and_keep_expressions() {
             _ => text.parse().ok(),
         }
     };
-    let limits = Count { min: 2, max: 10, eval: &eval };
+    let limits = Count {
+        min: 2,
+        max: 10,
+        eval: &eval,
+    };
     let step = |text: &str, delta| super::step_count(text, delta, &limits);
     assert_eq!(step("6", 1).as_deref(), Some("7"));
     assert_eq!(step(" 6 ", -1).as_deref(), Some("5"));
     assert_eq!(step("2", -1), None, "the minimum holds");
     assert_eq!(step("10", 1), None, "the maximum holds");
-    assert_eq!(step("40", -1).as_deref(), Some("10"), "a typed count past the limit steps back inside it");
+    assert_eq!(
+        step("40", -1).as_deref(),
+        Some("10"),
+        "a typed count past the limit steps back inside it"
+    );
     assert_eq!(step("0", 1).as_deref(), Some("2"));
-    assert_eq!(step("3.5", 1).as_deref(), Some("4"), "between whole numbers: the next one up");
+    assert_eq!(
+        step("3.5", 1).as_deref(),
+        Some("4"),
+        "between whole numbers: the next one up"
+    );
     assert_eq!(step("3.5", -1).as_deref(), Some("3"));
     assert_eq!(step("n", 1).as_deref(), Some("n + 1"));
     assert_eq!(step("n", -1).as_deref(), Some("n - 1"));
     assert_eq!(step("n + 2", 1).as_deref(), Some("n + 3"));
     assert_eq!(step("n + 1", -1).as_deref(), Some("n"));
-    assert_eq!(step("half", 1), None, "an expression between whole numbers is left alone");
+    assert_eq!(
+        step("half", 1),
+        None,
+        "an expression between whole numbers is left alone"
+    );
     for junk in ["", "abc", "1e400", "-1e300", "NaN"] {
         assert_eq!(step(junk, 1), None, "{junk}");
     }
-    let wide = Count { min: i64::MIN, max: i64::MAX, eval: &eval };
-    assert_eq!(super::step_count("1e16", 1, &wide), None, "values past what counts can be are refused");
-    assert_eq!(super::step_count("5", i64::MAX, &wide).as_deref(), Some("9223372036854775807"), "steps saturate rather than overflow");
-    assert_eq!(super::step_count("5", i64::MIN, &wide).as_deref(), Some("-9223372036854775803"));
+    let wide = Count {
+        min: i64::MIN,
+        max: i64::MAX,
+        eval: &eval,
+    };
+    assert_eq!(
+        super::step_count("1e16", 1, &wide),
+        None,
+        "values past what counts can be are refused"
+    );
+    assert_eq!(
+        super::step_count("5", i64::MAX, &wide).as_deref(),
+        Some("9223372036854775807"),
+        "steps saturate rather than overflow"
+    );
+    assert_eq!(
+        super::step_count("5", i64::MIN, &wide).as_deref(),
+        Some("-9223372036854775803")
+    );
 }
 
 /// The same quantity editor is used by solid and sketch pattern dialogs. Up/Down steps
@@ -1603,7 +2140,16 @@ fn count_keyboard_arrows_step_only_a_focused_count_within_limits() {
         };
         let mut count = initial.to_string();
         let mut draw = |ui: &mut Ui| {
-            count_row(ui, "Instances", &mut count, &Count { min: 1, max: 10, eval: &eval });
+            count_row(
+                ui,
+                "Instances",
+                &mut count,
+                &Count {
+                    min: 1,
+                    max: 10,
+                    eval: &eval,
+                },
+            );
         };
         frame(&ctx, vec![], &mut draw);
         // A key outside the field does nothing, even with the dialog visible.
@@ -1628,21 +2174,40 @@ fn count_step_arrows_do_not_take_the_text_cursor() {
         let eval = |text: &str| text.trim().parse::<f64>().ok();
         let mut count = value.to_string();
         let mut draw = |ui: &mut Ui| {
-            count_row(ui, "Instances", &mut count, &Count { min: 1, max: 10, eval: &eval });
+            count_row(
+                ui,
+                "Instances",
+                &mut count,
+                &Count {
+                    min: 1,
+                    max: 10,
+                    eval: &eval,
+                },
+            );
         };
         frame(&ctx, vec![], &mut draw);
-        let at = |name: &str| registry::handle_at(&format!("dialog:Instances {name}")).unwrap_or_else(|| panic!("{name} has a handle"));
+        let at = |name: &str| {
+            registry::handle_at(&format!("dialog:Instances {name}")).unwrap_or_else(|| panic!("{name} has a handle"))
+        };
         let (above, below) = (at("up"), at("down"));
         let field = registry::rect_of("dialog:widget:Instances").expect("the field has a rect");
         // The first frame registers the rects; the second reads the cursor they ask for. At 1 the
         // down arrow is dimmed and the up arrow can still step: neither is text either way.
         for (pos, which) in [(above, "up"), (below, "down")] {
             frame_cursor(&ctx, pos, &mut draw);
-            assert_eq!(frame_cursor(&ctx, pos, &mut draw), egui::CursorIcon::Default, "{value}: the {which} arrow");
+            assert_eq!(
+                frame_cursor(&ctx, pos, &mut draw),
+                egui::CursorIcon::Default,
+                "{value}: the {which} arrow"
+            );
         }
         let text = egui::pos2(field.left() + 2.0, field.center().y);
         frame_cursor(&ctx, text, &mut draw);
-        assert_eq!(frame_cursor(&ctx, text, &mut draw), egui::CursorIcon::Text, "{value}: the number is still typed");
+        assert_eq!(
+            frame_cursor(&ctx, text, &mut draw),
+            egui::CursorIcon::Text,
+            "{value}: the number is still typed"
+        );
         // The enabled arrow still steps when it is clicked.
         frame(&ctx, pointer(above, true), &mut draw);
         frame(&ctx, pointer(above, false), &mut draw);
@@ -1673,7 +2238,12 @@ fn menu_frame(ctx: &egui::Context, events: Vec<egui::Event>, mut add: impl FnMut
 fn right(pos: egui::Pos2, pressed: bool) -> Vec<egui::Event> {
     vec![
         egui::Event::PointerMoved(pos),
-        egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed, modifiers: Default::default() },
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Secondary,
+            pressed,
+            modifiers: Default::default(),
+        },
     ]
 }
 
@@ -1693,7 +2263,13 @@ fn pick(ctx: &egui::Context, row: &str, add: &mut impl FnMut(&mut Ui)) -> Vec<St
         .platform_output
         .commands
         .iter()
-        .filter_map(|c| if let egui::OutputCommand::CopyText(t) = c { Some(t.clone()) } else { None })
+        .filter_map(|c| {
+            if let egui::OutputCommand::CopyText(t) = c {
+                Some(t.clone())
+            } else {
+                None
+            }
+        })
         .collect();
     // One more frame: the field shows the focus the menu gave back.
     menu_frame(ctx, vec![], &mut *add);
@@ -1702,7 +2278,10 @@ fn pick(ctx: &egui::Context, row: &str, add: &mut impl FnMut(&mut Ui)) -> Vec<St
 
 fn select(ctx: &egui::Context, id: egui::Id, from: usize, to: usize) {
     let mut state = egui::text_edit::TextEditState::load(ctx, id).unwrap_or_default();
-    state.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(from), egui::text::CCursor::new(to))));
+    state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+        egui::text::CCursor::new(from),
+        egui::text::CCursor::new(to),
+    )));
     state.store(ctx, id);
 }
 
@@ -1719,7 +2298,19 @@ fn set_clipboard(text: Option<&str>) {
 #[test]
 fn a_right_click_on_every_kind_of_text_field_opens_its_menu() {
     set_clipboard(None);
-    for case in ["expression", "plain", "cell", "placement", "canvas", "password", "multiline", "area", "message", "read-only", "inline"] {
+    for case in [
+        "expression",
+        "plain",
+        "cell",
+        "placement",
+        "canvas",
+        "password",
+        "multiline",
+        "area",
+        "message",
+        "read-only",
+        "inline",
+    ] {
         let ctx = crate::test_support::context();
         let value = RefCell::new("12 mm".to_owned());
         let rect = Cell::new(egui::Rect::NOTHING);
@@ -1736,14 +2327,28 @@ fn a_right_click_on_every_kind_of_text_field_opens_its_menu() {
                 "area" => text_area(ui, "Text", id, value, 3, 100).rect,
                 "message" => message_field(ui, id, value, "").rect,
                 "read-only" => read_only_text(ui, "12 mm").rect,
-                _ => inline_name(ui, egui::Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(200.0, 22.0)), id, value).rect,
+                _ => {
+                    inline_name(
+                        ui,
+                        egui::Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(200.0, 22.0)),
+                        id,
+                        value,
+                    )
+                    .rect
+                }
             });
         };
         menu_frame(&ctx, vec![], &mut draw);
-        assert!(registry::handle_at("menu:text_paste").is_none(), "{case}: no menu before the click");
+        assert!(
+            registry::handle_at("menu:text_paste").is_none(),
+            "{case}: no menu before the click"
+        );
         right_click(&ctx, rect.get().center(), &mut draw);
         for row in ["text_cut", "text_copy", "text_paste", "text_select_all"] {
-            assert!(registry::handle_at(&format!("menu:{row}")).is_some(), "{case}: the menu shows {row}");
+            assert!(
+                registry::handle_at(&format!("menu:{row}")).is_some(),
+                "{case}: the menu shows {row}"
+            );
         }
         assert_eq!(*value.borrow(), "12 mm", "{case}: opening the menu changes nothing");
     }
@@ -1802,10 +2407,17 @@ fn paste_inserts_at_the_cursor_and_replaces_the_selection() {
     assert_eq!(selection(&ctx, id), Some((5, 5)));
     select(&ctx, id, 2, 2);
     assert!(pick(&ctx, "text_paste", &mut draw).is_empty(), "Paste copies nothing");
-    assert_eq!(*value.borrow(), "123 mm", "Paste inserts the clipboard's text at the caret");
+    assert_eq!(
+        *value.borrow(),
+        "123 mm",
+        "Paste inserts the clipboard's text at the caret"
+    );
     assert!(changed.get(), "the caller sees the paste as a change");
     assert_eq!(selection(&ctx, id), Some((3, 3)), "the caret follows the pasted text");
-    assert!(ctx.memory(|m| m.has_focus(id)), "the field keeps the focus, so it neither commits nor closes");
+    assert!(
+        ctx.memory(|m| m.has_focus(id)),
+        "the field keeps the focus, so it neither commits nor closes"
+    );
 
     // Select all, then right-click inside the selection: it stays, and Paste replaces it.
     right_click(&ctx, rect.get().center(), &mut draw);
@@ -1813,9 +2425,17 @@ fn paste_inserts_at_the_cursor_and_replaces_the_selection() {
     assert_eq!(selection(&ctx, id), Some((0, 6)));
     set_clipboard(Some("4 mm\r\n"));
     right_click(&ctx, rect.get().center(), &mut draw);
-    assert_eq!(selection(&ctx, id), Some((0, 6)), "a right press inside the selection keeps it");
+    assert_eq!(
+        selection(&ctx, id),
+        Some((0, 6)),
+        "a right press inside the selection keeps it"
+    );
     pick(&ctx, "text_paste", &mut draw);
-    assert_eq!(*value.borrow(), "4 mm ", "Paste replaces the selection; each line ending becomes one space");
+    assert_eq!(
+        *value.borrow(),
+        "4 mm ",
+        "Paste replaces the selection; each line ending becomes one space"
+    );
     set_clipboard(None);
 }
 
@@ -1824,7 +2444,8 @@ fn single_line_paste_normalizes_each_line_ending_to_one_space() {
     for ending in ["\r\n", "\n", "\r"] {
         let clip = format!("尺寸{ending}🙂");
         let mut text = String::new();
-        let inserted = egui::TextBuffer::insert_text(&mut super::SingleLineBuffer(&mut text), &clip, egui::text::CharIndex(0));
+        let inserted =
+            egui::TextBuffer::insert_text(&mut super::SingleLineBuffer(&mut text), &clip, egui::text::CharIndex(0));
         assert_eq!(text, "尺寸 🙂", "keyboard paste with {ending:?}");
         assert_eq!(inserted, 4);
 
@@ -1855,7 +2476,11 @@ fn copy_and_cut_put_the_selection_on_the_clipboard() {
     select(&ctx, id, 0, 5);
     menu_frame(&ctx, vec![], &mut draw);
     // The press lands inside "width", the first characters at the field's left.
-    right_click(&ctx, egui::pos2(rect.get().left() + 12.0, rect.get().center().y), &mut draw);
+    right_click(
+        &ctx,
+        egui::pos2(rect.get().left() + 12.0, rect.get().center().y),
+        &mut draw,
+    );
     assert_eq!(pick(&ctx, "text_cut", &mut draw), ["width"]);
     assert_eq!(*value.borrow(), " + 2 mm", "Cut removes the selection");
     assert_eq!(selection(&ctx, id), Some((0, 0)));
@@ -1891,25 +2516,72 @@ fn the_menu_offers_only_what_the_field_and_its_selection_allow() {
     set_clipboard(None);
 
     let on = |state: State| Edit::ALL.map(|e| text_menu::enabled(e, state));
-    let all = State { editable: true, selected: true, secret: false, pastable: true, text: true };
+    let all = State {
+        editable: true,
+        selected: true,
+        secret: false,
+        pastable: true,
+        text: true,
+    };
     assert_eq!(on(all), [true; 4]);
-    assert_eq!(on(State { selected: false, ..all }), [false, false, true, true], "nothing selected");
-    assert_eq!(on(State { editable: false, ..all }), [false, true, false, true], "read-only or disabled");
-    assert_eq!(on(State { secret: true, ..all }), [false, false, true, true], "a password is never copied");
-    assert_eq!(on(State { pastable: false, ..all }), [true, true, false, true], "an empty clipboard");
+    assert_eq!(
+        on(State { selected: false, ..all }),
+        [false, false, true, true],
+        "nothing selected"
+    );
+    assert_eq!(
+        on(State { editable: false, ..all }),
+        [false, true, false, true],
+        "read-only or disabled"
+    );
+    assert_eq!(
+        on(State { secret: true, ..all }),
+        [false, false, true, true],
+        "a password is never copied"
+    );
+    assert_eq!(
+        on(State { pastable: false, ..all }),
+        [true, true, false, true],
+        "an empty clipboard"
+    );
     assert_eq!(on(State::default()), [false; 4], "an empty read-only field");
 
     // The edits themselves, on the buffer.
     let mut text = "abcdef".to_owned();
-    let range = |a: usize, b: usize| Some(egui::text::CCursorRange::two(egui::text::CCursor::new(a), egui::text::CCursor::new(b)));
+    let range = |a: usize, b: usize| {
+        Some(egui::text::CCursorRange::two(
+            egui::text::CCursor::new(a),
+            egui::text::CCursor::new(b),
+        ))
+    };
     let done = text_menu::apply(&mut text, range(1, 3), Edit::Paste, Some("XYZ"), Field::LINE.limited(6));
-    assert_eq!((text.as_str(), done.changed), ("aXYdef", true), "Paste replaces the selection within the character limit");
+    assert_eq!(
+        (text.as_str(), done.changed),
+        ("aXYdef", true),
+        "Paste replaces the selection within the character limit"
+    );
     let done = text_menu::apply(&mut text, range(40, 90), Edit::Cut, None, Field::LINE);
-    assert_eq!((text.as_str(), done.copied), ("aXYdef", None), "a stale selection past the end selects nothing");
-    let done = text_menu::apply(&mut text, range(0, 2), Edit::Copy, None, Field { secret: true, ..Field::LINE });
+    assert_eq!(
+        (text.as_str(), done.copied),
+        ("aXYdef", None),
+        "a stale selection past the end selects nothing"
+    );
+    let done = text_menu::apply(
+        &mut text,
+        range(0, 2),
+        Edit::Copy,
+        None,
+        Field {
+            secret: true,
+            ..Field::LINE
+        },
+    );
     assert_eq!(done.copied, None, "a password is never copied");
     let done = text_menu::apply(&mut text, None, Edit::Paste, Some("a\nb"), Field::LINES);
-    assert_eq!(text, "aXYdefa\nb", "without a caret Paste appends; a multiline field keeps line breaks");
+    assert_eq!(
+        text, "aXYdefa\nb",
+        "without a caret Paste appends; a multiline field keeps line breaks"
+    );
     assert!(done.changed);
 }
 
@@ -1926,20 +2598,31 @@ fn a_right_click_on_a_value_box_over_the_canvas_does_not_reach_the_canvas() {
         canvas_menu.set(canvas_menu.get() | canvas.secondary_clicked());
         let ctx = ui.ctx().clone();
         let area = Container::new(&ctx, Surface::Canvas).area(egui::Id::unique("canvas_box_area"));
-        area.fixed_pos(egui::pos2(60.0, 60.0)).order(egui::Order::Foreground).show(&ctx, |ui| {
-            field.set(canvas_value_field(ui, id, &mut value.borrow_mut(), false, "").rect);
-        });
+        area.fixed_pos(egui::pos2(60.0, 60.0))
+            .order(egui::Order::Foreground)
+            .show(&ctx, |ui| {
+                field.set(canvas_value_field(ui, id, &mut value.borrow_mut(), false, "").rect);
+            });
     };
     menu_frame(&ctx, vec![], &mut draw);
     menu_frame(&ctx, vec![], &mut draw);
     right_click(&ctx, field.get().center(), &mut draw);
-    assert!(registry::handle_at("menu:text_paste").is_some(), "the value box's menu opens");
+    assert!(
+        registry::handle_at("menu:text_paste").is_some(),
+        "the value box's menu opens"
+    );
     assert!(!canvas_menu.get(), "the canvas does not see the right-click");
     menu_frame(&ctx, key(egui::Key::Escape), &mut draw);
     menu_frame(&ctx, vec![], &mut draw);
     right_click(&ctx, egui::pos2(250.0, 300.0), &mut draw);
-    assert!(canvas_menu.get(), "a right-click beside the box still reaches the canvas");
-    assert!(registry::handle_at("menu:text_paste").is_none(), "and opens no text menu");
+    assert!(
+        canvas_menu.get(),
+        "a right-click beside the box still reaches the canvas"
+    );
+    assert!(
+        registry::handle_at("menu:text_paste").is_none(),
+        "and opens no text menu"
+    );
 }
 
 #[test]
@@ -1958,8 +2641,20 @@ fn keyboard_text_menu_refreshes_clipboard_once_per_opening() {
         let modifiers = egui::Modifiers::SHIFT;
         let events = vec![
             egui::Event::ModifiersChanged(modifiers),
-            egui::Event::Key { key: egui::Key::F10, physical_key: None, pressed: true, repeat: false, modifiers },
-            egui::Event::Key { key: egui::Key::F10, physical_key: None, pressed: false, repeat: false, modifiers },
+            egui::Event::Key {
+                key: egui::Key::F10,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            },
+            egui::Event::Key {
+                key: egui::Key::F10,
+                physical_key: None,
+                pressed: false,
+                repeat: false,
+                modifiers,
+            },
         ];
         registry::clear_handles();
         crate::test_support::raw_frame(
@@ -1977,7 +2672,11 @@ fn keyboard_text_menu_refreshes_clipboard_once_per_opening() {
         );
         // The open menu uses its snapshot, even if another app changes the clipboard.
         set_clipboard(Some("changed while open"));
-        menu_frame(&ctx, vec![egui::Event::ModifiersChanged(egui::Modifiers::NONE)], &mut draw);
+        menu_frame(
+            &ctx,
+            vec![egui::Event::ModifiersChanged(egui::Modifiers::NONE)],
+            &mut draw,
+        );
         pick(&ctx, "text_paste", &mut draw);
         assert_eq!(*value.borrow(), text, "each keyboard opening refreshes the snapshot");
     }
@@ -2001,12 +2700,18 @@ fn esc_closes_the_text_menu_alone() {
     menu_frame(&ctx, pointer(rect.get().center(), true), &mut draw);
     menu_frame(&ctx, pointer(rect.get().center(), false), &mut draw);
     right_click(&ctx, rect.get().center(), &mut draw);
-    assert!(open.get(), "an expression field's suggestions wait while the menu is open");
+    assert!(
+        open.get(),
+        "an expression field's suggestions wait while the menu is open"
+    );
     menu_frame(&ctx, key(egui::Key::Escape), &mut draw);
     menu_frame(&ctx, vec![], &mut draw);
     assert!(registry::handle_at("menu:text_paste").is_none(), "Esc closes the menu");
     assert!(!open.get(), "and the suggestions may show again");
-    assert!(!owner_saw_esc.get(), "the field's owner doesn't see the Esc that closed the menu");
+    assert!(
+        !owner_saw_esc.get(),
+        "the field's owner doesn't see the Esc that closed the menu"
+    );
     assert!(ctx.memory(|m| m.has_focus(id)), "and the field keeps the focus");
     menu_frame(&ctx, key(egui::Key::Escape), &mut draw);
     assert!(owner_saw_esc.get(), "with the menu closed, Esc reaches the owner again");
@@ -2037,7 +2742,9 @@ fn bounded_dropdown_focus_announces_full_selected_source_with_a_nonempty_accessi
                     if focus.get() {
                         // Give the real widget focus during this frame, before its
                         // native and kit metadata are emitted. No synthetic event.
-                        ui.memory_mut(|memory| memory.request_focus(id.get().expect("the first frame captures the picker ID")));
+                        ui.memory_mut(|memory| {
+                            memory.request_focus(id.get().expect("the first frame captures the picker ID"))
+                        });
                     }
                     let choices = |ui: &mut Ui| {
                         if list_picker(ui, "source", current, true).clicked() {
@@ -2071,12 +2778,23 @@ fn bounded_dropdown_focus_announces_full_selected_source_with_a_nonempty_accessi
             focus.set(true);
             let output = menu_frame(&ctx, vec![], &mut draw);
             assert!(ctx.memory(|memory| memory.has_focus(id.get().unwrap())));
-            let event = output.platform_output.events.last().expect("focusing the actual picker must announce its value");
-            assert!(matches!(event, egui::output::OutputEvent::FocusGained(_)), "the final announcement must describe actual focus: {event:?}");
+            let event = output
+                .platform_output
+                .events
+                .last()
+                .expect("focusing the actual picker must announce its value");
+            assert!(
+                matches!(event, egui::output::OutputEvent::FocusGained(_)),
+                "the final announcement must describe actual focus: {event:?}"
+            );
             let info = event.widget_info();
             assert_eq!(info.role, egui::Role::ComboBox);
             assert!(info.enabled);
-            let expected = if labelled { solidcraft_ui_text::tr_label("Retained source") } else { current };
+            let expected = if labelled {
+                solidcraft_ui_text::tr_label("Retained source")
+            } else {
+                current
+            };
             assert_eq!(info.label.as_deref(), Some(expected));
             assert!(!info.label.as_deref().unwrap().trim().is_empty());
             assert_eq!(
@@ -2084,20 +2802,39 @@ fn bounded_dropdown_focus_announces_full_selected_source_with_a_nonempty_accessi
                 Some(current),
                 "the visual ellipsis cannot replace the full selected source in focus metadata"
             );
-            let update = output.platform_output.accesskit_update.as_ref().expect("the native accessibility tree must describe the focused picker");
-            let pickers: Vec<_> = update.nodes.iter().filter(|(_, node)| node.role() == egui::accesskit::Role::ComboBox).collect();
+            let update = output
+                .platform_output
+                .accesskit_update
+                .as_ref()
+                .expect("the native accessibility tree must describe the focused picker");
+            let pickers: Vec<_> = update
+                .nodes
+                .iter()
+                .filter(|(_, node)| node.role() == egui::accesskit::Role::ComboBox)
+                .collect();
             assert_eq!(pickers.len(), 1, "the real picker has one native accessibility node");
             let node = &pickers[0].1;
             assert_eq!(node.label(), Some(expected));
-            assert_eq!(node.value(), Some(current), "the native screen reader receives the complete selected source");
+            assert_eq!(
+                node.value(),
+                Some(current),
+                "the native screen reader receives the complete selected source"
+            );
             assert!(!node.is_disabled());
             if variant != "bounded" {
                 assert!(
-                    output.shapes.iter().any(|shape| visible_text(&shape.shape, shape.clip_rect, current)),
+                    output
+                        .shapes
+                        .iter()
+                        .any(|shape| visible_text(&shape.shape, shape.clip_rect, current)),
                     "the accessible bare/row picker value is also the actual visible control text"
                 );
             }
-            assert_eq!(rect.get(), initial_rect, "accessibility focus leaves the actual dropdown layout unchanged");
+            assert_eq!(
+                rect.get(),
+                initial_rect,
+                "accessibility focus leaves the actual dropdown layout unchanged"
+            );
             assert!(!chosen.get(), "focus cannot select an action");
             if !labelled {
                 // egui's simple TTS description reads ComboBox labels; its native
@@ -2110,14 +2847,24 @@ fn bounded_dropdown_focus_announces_full_selected_source_with_a_nonempty_accessi
             menu_frame(&ctx, pointer(rect.get().center(), true), &mut draw);
             menu_frame(&ctx, pointer(rect.get().center(), false), &mut draw);
             menu_frame(&ctx, vec![], &mut draw);
-            assert!(egui::ComboBox::is_open(&ctx, id.get().unwrap()), "{variant}: actual dropdown opens");
+            assert!(
+                egui::ComboBox::is_open(&ctx, id.get().unwrap()),
+                "{variant}: actual dropdown opens"
+            );
             let choice = registry::handle_at("dialog:list:source").expect("the actual popup choice is visible");
             menu_frame(&ctx, pointer(choice, true), &mut draw);
             menu_frame(&ctx, pointer(choice, false), &mut draw);
             menu_frame(&ctx, vec![], &mut draw);
             assert!(chosen.get(), "{variant}: actual pointer activates the chosen action");
-            assert!(!egui::ComboBox::is_open(&ctx, id.get().unwrap()), "{variant}: accepted action closes its popup");
-            assert_eq!(rect.get(), initial_rect, "choice activation keeps the actual control geometry");
+            assert!(
+                !egui::ComboBox::is_open(&ctx, id.get().unwrap()),
+                "{variant}: accepted action closes its popup"
+            );
+            assert_eq!(
+                rect.get(),
+                initial_rect,
+                "choice activation keeps the actual control geometry"
+            );
         }
     }
 }
@@ -2200,8 +2947,12 @@ fn dropdown_marks_response_changed_only_when_selection_changes() {
             let mut value = selected.get();
             let response = match variant {
                 "choice_row" => crate::choice_row(ui, "Kind", "kind", &mut value, &["A", "B"]),
-                "dropdown_icons" => row(ui, "Kind", |ui| super::dropdown_icons(ui, "kind_icons", &mut value, &[("A", "a"), ("B", "b")])),
-                _ => row(ui, "Kind", |ui| super::dropdown_previews(ui, "kind_previews", &mut value, &["A", "B"], |_, _| {})),
+                "dropdown_icons" => row(ui, "Kind", |ui| {
+                    super::dropdown_icons(ui, "kind_icons", &mut value, &[("A", "a"), ("B", "b")])
+                }),
+                _ => row(ui, "Kind", |ui| {
+                    super::dropdown_previews(ui, "kind_previews", &mut value, &["A", "B"], |_, _| {})
+                }),
             };
             selected.set(value);
             changed.set(response.changed());
@@ -2214,11 +2965,17 @@ fn dropdown_marks_response_changed_only_when_selection_changes() {
         frame(&ctx, pointer(trigger, true), &mut draw);
         frame(&ctx, pointer(trigger, false), &mut draw);
         frame(&ctx, vec![], &mut draw);
-        assert!(!changed.get(), "{variant}: opening the dropdown must not report changed");
+        assert!(
+            !changed.get(),
+            "{variant}: opening the dropdown must not report changed"
+        );
         let option_a = registry::handle_at("dialog:Kind:A").unwrap();
         frame(&ctx, pointer(option_a, true), &mut draw);
         frame(&ctx, pointer(option_a, false), &mut draw);
-        assert!(!changed.get(), "{variant}: re-picking the active option must not report changed");
+        assert!(
+            !changed.get(),
+            "{variant}: re-picking the active option must not report changed"
+        );
         assert_eq!(selected.get(), 0, "{variant}: active option stays selected");
         frame(&ctx, vec![], &mut draw);
 
@@ -2232,7 +2989,10 @@ fn dropdown_marks_response_changed_only_when_selection_changes() {
         let option_b = registry::handle_at("dialog:Kind:B").unwrap();
         frame(&ctx, pointer(option_b, true), &mut draw);
         frame(&ctx, pointer(option_b, false), &mut draw);
-        assert!(changed.get(), "{variant}: picking a different option must mark response changed");
+        assert!(
+            changed.get(),
+            "{variant}: picking a different option must mark response changed"
+        );
         assert_eq!(selected.get(), 1, "{variant}: picked option updates selected index");
 
         frame(&ctx, vec![], &mut draw);
@@ -2248,7 +3008,11 @@ fn a_typed_fraction_or_mixed_number_is_its_value() {
     assert_eq!(parse_number("1 1/2"), Some(1.5));
     assert_eq!(parse_number("-1 1/2"), Some(-1.5));
     assert_eq!(parse_number("\u{2212}3/8"), Some(-0.375));
-    assert_eq!(parse_number("0,5/2"), Some(0.25), "a decimal comma still works in a part");
+    assert_eq!(
+        parse_number("0,5/2"),
+        Some(0.25),
+        "a decimal comma still works in a part"
+    );
     for bad in ["3/0", "3/", "/4", "1/2/3", "1 1 1/2", "1/2 1", "1 -1/2", "a/b"] {
         assert_eq!(parse_number(bad), None, "{bad}");
     }
@@ -2292,11 +3056,22 @@ impl Expressions for DisplayUnits {
 
 /// Click a number field, do `edit` to it (text, `<end>`, `<back>`, `<up>` or `<down>`), then leave it with Enter. Returns the value after
 /// and whether any frame reported it changed.
-fn edit_number(value: f64, add: impl Fn(&mut Ui, &mut f64) -> egui::Response, handle: &str, edit: &[&str]) -> (f64, bool) {
+fn edit_number(
+    value: f64,
+    add: impl Fn(&mut Ui, &mut f64) -> egui::Response,
+    handle: &str,
+    edit: &[&str],
+) -> (f64, bool) {
     edit_number_in(crate::test_support::context(), value, add, handle, edit)
 }
 
-fn edit_number_in(ctx: egui::Context, value: f64, add: impl Fn(&mut Ui, &mut f64) -> egui::Response, handle: &str, edit: &[&str]) -> (f64, bool) {
+fn edit_number_in(
+    ctx: egui::Context,
+    value: f64,
+    add: impl Fn(&mut Ui, &mut f64) -> egui::Response,
+    handle: &str,
+    edit: &[&str],
+) -> (f64, bool) {
     let mut value = value;
     let mut changed = false;
     let mut draw = |ui: &mut Ui| {
@@ -2309,7 +3084,10 @@ fn edit_number_in(ctx: egui::Context, value: f64, add: impl Fn(&mut Ui, &mut f64
     frame(&ctx, pointer(at, true), &mut draw);
     frame(&ctx, pointer(at, false), &mut draw);
     frame(&ctx, vec![], &mut draw);
-    assert!(ctx.memory(|m| m.focused().is_some()), "{handle}: the click puts the keyboard in the field");
+    assert!(
+        ctx.memory(|m| m.focused().is_some()),
+        "{handle}: the click puts the keyboard in the field"
+    );
     for text in edit {
         let events = match *text {
             "<end>" => key(egui::Key::End),
@@ -2323,7 +3101,10 @@ fn edit_number_in(ctx: egui::Context, value: f64, add: impl Fn(&mut Ui, &mut f64
     for events in [key(egui::Key::Enter), vec![], vec![], vec![]] {
         frame(&ctx, events, &mut draw);
     }
-    assert!(ctx.memory(|m| m.focused().is_none()), "{handle}: Enter leaves the field");
+    assert!(
+        ctx.memory(|m| m.focused().is_none()),
+        "{handle}: Enter leaves the field"
+    );
     (value, changed)
 }
 
@@ -2341,13 +3122,27 @@ fn selecting_a_length_shown_rounded_keeps_its_exact_value_and_reports_no_change(
     let inches = 1.0 / 25.4;
     let length = |ui: &mut Ui, value: &mut f64| length_field(ui, value, "in", 4);
     let bounded = |ui: &mut Ui, value: &mut f64| bounded_length_field(ui, value, "in", 4, 0.0..=1000.0, 0.1);
-    for (name, add) in [("length", &length as &dyn Fn(&mut Ui, &mut f64) -> egui::Response), ("bounded", &bounded)] {
+    for (name, add) in [
+        ("length", &length as &dyn Fn(&mut Ui, &mut f64) -> egui::Response),
+        ("bounded", &bounded),
+    ] {
         let run = |edit: &[&str]| edit_number_in(units_context(inches, "in"), 10.0, add, "dialog:length:Value", edit);
         assert_eq!(run(&[]), (10.0, false), "{name}: select and leave");
-        assert_eq!(run(&["0.3937"]), (10.0, false), "{name}: the shown text typed over itself");
-        assert_eq!(run(&["<end>", "<back>", "7"]).0, 10.0, "{name}: an edit undone by hand gives the exact value back");
+        assert_eq!(
+            run(&["0.3937"]),
+            (10.0, false),
+            "{name}: the shown text typed over itself"
+        );
+        assert_eq!(
+            run(&["<end>", "<back>", "7"]).0,
+            10.0,
+            "{name}: an edit undone by hand gives the exact value back"
+        );
         let (typed, changed) = run(&["0.5"]);
-        assert!((typed - 12.7).abs() < 1e-9 && changed, "{name}: a typed length is read in inches: {typed}");
+        assert!(
+            (typed - 12.7).abs() < 1e-9 && changed,
+            "{name}: a typed length is read in inches: {typed}"
+        );
     }
 }
 
@@ -2369,10 +3164,16 @@ fn selecting_a_metric_length_shown_rounded_keeps_its_exact_value() {
 fn selecting_any_number_field_keeps_a_value_its_display_rounds() {
     let exact = 0.123456789;
     let cases: [(&str, &str, &dyn Fn(&mut Ui, &mut f64) -> egui::Response); 4] = [
-        ("scalar", "dialog:scalar:Value", &|ui, value| scalar_field(ui, value, 0.0..=1.0)),
+        ("scalar", "dialog:scalar:Value", &|ui, value| {
+            scalar_field(ui, value, 0.0..=1.0)
+        }),
         ("angle", "dialog:angle:Value", &|ui, value| angle_field(ui, value)),
-        ("fraction", "dialog:fraction:Value", &|ui, value| fraction_field(ui, value)),
-        ("number", "dialog:widget:Value", &|ui, value| number_field(ui, value, 0.0..=1.0, 0.01, "")),
+        ("fraction", "dialog:fraction:Value", &|ui, value| {
+            fraction_field(ui, value)
+        }),
+        ("number", "dialog:widget:Value", &|ui, value| {
+            number_field(ui, value, 0.0..=1.0, 0.01, "")
+        }),
     ];
     for (name, handle, add) in cases {
         assert_eq!(edit_number(exact, add, handle, &[]), (exact, false), "{name}");
@@ -2396,12 +3197,28 @@ fn number_pad_keys_edit_at_the_caret_like_typing() {
     // The whole value selected, as the dimension box opens: a digit replaces it.
     assert_eq!(key("25", (0, 2), PadKey::Insert("7")), Some(("7".into(), 1)));
     assert_eq!(key("10", (2, 2), PadKey::Insert(" mm")), Some(("10 mm".into(), 5)));
-    assert_eq!(key("2*", (2, 0), PadKey::Insert("3")), Some(("3".into(), 1)), "either order");
+    assert_eq!(
+        key("2*", (2, 0), PadKey::Insert("3")),
+        Some(("3".into(), 1)),
+        "either order"
+    );
     assert_eq!(key("12", (1, 1), PadKey::Backspace), Some(("2".into(), 0)));
-    assert_eq!(key("12", (0, 0), PadKey::Backspace), Some(("12".into(), 0)), "nothing before the caret");
+    assert_eq!(
+        key("12", (0, 0), PadKey::Backspace),
+        Some(("12".into(), 0)),
+        "nothing before the caret"
+    );
     assert_eq!(key("123", (0, 2), PadKey::Backspace), Some(("3".into(), 0)));
-    assert_eq!(key("45°", (3, 3), PadKey::Backspace), Some(("45".into(), 2)), "characters, not bytes");
-    assert_eq!(key("5", (9, 9), PadKey::Insert("0")), Some(("50".into(), 2)), "a stale caret stays in the text");
+    assert_eq!(
+        key("45°", (3, 3), PadKey::Backspace),
+        Some(("45".into(), 2)),
+        "characters, not bytes"
+    );
+    assert_eq!(
+        key("5", (9, 9), PadKey::Insert("0")),
+        Some(("50".into(), 2)),
+        "a stale caret stays in the text"
+    );
     assert_eq!(key("12 mm", (1, 1), PadKey::Clear), Some((String::new(), 0)));
     for k in [PadKey::Enter, PadKey::Cancel, PadKey::Keyboard] {
         assert_eq!(key("1", (1, 1), k), None);
@@ -2415,10 +3232,17 @@ fn number_pad_keys_are_finger_sized_and_report_their_key() {
     let ctx = context();
     let frame = |events: Vec<egui::Event>| {
         let mut out = (None, egui::Rect::NOTHING);
-        let _ = raw_frame(&ctx, egui::RawInput { events, ..Default::default() }, |ui| {
-            ui.set_max_width(212.0);
-            out = number_pad(ui);
-        });
+        let _ = raw_frame(
+            &ctx,
+            egui::RawInput {
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                ui.set_max_width(212.0);
+                out = number_pad(ui);
+            },
+        );
         out
     };
     let pad = frame(vec![]).1;

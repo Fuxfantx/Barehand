@@ -9,20 +9,20 @@ use solidcraft_panel_layout::*;
 use super::drag_paint::WindowCard;
 use super::drag_paint::{CardPaint, DragPaint, shape_count};
 use super::host::{
-    ContentSlot, FramePanelContent, LocalRequest, LocalScope, Motion, NativeHostAdapter, PanelContext, PanelHost, PanelLocalServices,
-    PanelPresentation,
+    ContentSlot, FramePanelContent, LocalRequest, LocalScope, Motion, NativeHostAdapter, PanelContext, PanelHost,
+    PanelLocalServices, PanelPresentation,
 };
 use super::interaction::{
-    HostDragOut, HostDropTargetId, HostInteraction, HostPointerEvent, HostPointerTarget, HostPreview, HostResizeEdge, PreparedHostLayout,
-    prepare_host_layout,
+    HostDragOut, HostDropTargetId, HostInteraction, HostPointerEvent, HostPointerTarget, HostPreview, HostResizeEdge,
+    PreparedHostLayout, prepare_host_layout,
 };
 use super::layout::{
-    HostGeometryPolicy, HostIdentityReservations, HostLayout, HostMetrics, HostSection, HostSurfaceAlpha, host_identity_reservations,
-    next_host_section_id, resolve_host_layout_in_domain, resolve_usable_region,
+    HostGeometryPolicy, HostIdentityReservations, HostLayout, HostMetrics, HostSection, HostSurfaceAlpha,
+    host_identity_reservations, next_host_section_id, resolve_host_layout_in_domain, resolve_usable_region,
 };
 use super::runtime::{
-    ContentOwner, ContentServices, ControllerKey, PanelController, PanelModels, PanelRuntime, RuntimeActionSink, RuntimeHostProposal,
-    standalone_header_action,
+    ContentOwner, ContentServices, ControllerKey, PanelController, PanelModels, PanelRuntime, RuntimeActionSink,
+    RuntimeHostProposal, standalone_header_action,
 };
 use super::surfaces::HostSurfaceStyle;
 
@@ -52,7 +52,12 @@ pub trait PanelLayoutStore {
     /// Commit `action` through `sink`. Hosts with a layout catalogue stage and
     /// publish it around `sink.dispatch_in_context`; direct hosts validate the
     /// live envelope's preparation context and dispatch directly.
-    fn execute_action(&mut self, action: LayoutAction, sink: &mut dyn ActionSink, registry: &PanelRegistry) -> PanelResult<LayoutReply> {
+    fn execute_action(
+        &mut self,
+        action: LayoutAction,
+        sink: &mut dyn ActionSink,
+        registry: &PanelRegistry,
+    ) -> PanelResult<LayoutReply> {
         if standalone_header_action(&action) {
             return sink.dispatch(action);
         }
@@ -79,7 +84,12 @@ fn commit_catalogued_proposal(
 ) -> PanelResult<LayoutReply> {
     let action = proposal.action().clone();
     let registry = runtime.layout().registry().clone();
-    let mut sink = RetainedCandidateSink { runtime, native, services, proposal: Some(proposal) };
+    let mut sink = RetainedCandidateSink {
+        runtime,
+        native,
+        services,
+        proposal: Some(proposal),
+    };
     store.execute_action(action, &mut sink, &registry)
 }
 fn commit_registered_action(
@@ -90,7 +100,11 @@ fn commit_registered_action(
     store: &mut dyn PanelLayoutStore,
 ) -> PanelResult<LayoutReply> {
     let registry = runtime.layout().registry().clone();
-    let mut sink = RuntimeActionSink { runtime, native, services };
+    let mut sink = RuntimeActionSink {
+        runtime,
+        native,
+        services,
+    };
     // The layout store dispatches this standalone owner action before any
     // storage access. Its runtime sink still validates the owning binding.
     store.execute_action(action, &mut sink, &registry)
@@ -103,10 +117,17 @@ struct RetainedCandidateSink<'a, 'services> {
 }
 impl ActionSink for RetainedCandidateSink<'_, '_> {
     fn project_in_context(&self, action: LayoutAction, context: &LayoutPreparationContext) -> PanelResult<Layout> {
-        self.proposal.as_ref().ok_or_else(|| error(Rule::Revision, "host proposal already consumed"))?.validate_preparation_context(context)?;
+        self.proposal
+            .as_ref()
+            .ok_or_else(|| error(Rule::Revision, "host proposal already consumed"))?
+            .validate_preparation_context(context)?;
         self.project(action)
     }
-    fn dispatch_in_context(&mut self, action: LayoutAction, context: &LayoutPreparationContext) -> PanelResult<LayoutReply> {
+    fn dispatch_in_context(
+        &mut self,
+        action: LayoutAction,
+        context: &LayoutPreparationContext,
+    ) -> PanelResult<LayoutReply> {
         self.project_in_context(action.clone(), context)?;
         self.dispatch(action)
     }
@@ -114,7 +135,10 @@ impl ActionSink for RetainedCandidateSink<'_, '_> {
         super::runtime::normalize_native_reply(self.runtime.layout().inspect(), &self.native.capabilities())
     }
     fn project(&self, action: LayoutAction) -> PanelResult<Layout> {
-        let proposal = self.proposal.as_ref().ok_or_else(|| error(Rule::Revision, "host proposal already consumed"))?;
+        let proposal = self
+            .proposal
+            .as_ref()
+            .ok_or_else(|| error(Rule::Revision, "host proposal already consumed"))?;
         if proposal.action() != &action {
             return Err(error(Rule::Revision, "host proposal intent changed"));
         }
@@ -123,9 +147,17 @@ impl ActionSink for RetainedCandidateSink<'_, '_> {
     }
     fn dispatch(&mut self, action: LayoutAction) -> PanelResult<LayoutReply> {
         self.project(action)?;
-        let proposal = self.proposal.take().ok_or_else(|| error(Rule::Revision, "host proposal already consumed"))?;
-        let reply = self.runtime.commit_host_proposal(proposal, self.native, self.services)?;
-        Ok(super::runtime::normalize_native_reply(reply, &self.native.capabilities()))
+        let proposal = self
+            .proposal
+            .take()
+            .ok_or_else(|| error(Rule::Revision, "host proposal already consumed"))?;
+        let reply = self
+            .runtime
+            .commit_host_proposal(proposal, self.native, self.services)?;
+        Ok(super::runtime::normalize_native_reply(
+            reply,
+            &self.native.capabilities(),
+        ))
     }
 }
 
@@ -143,7 +175,10 @@ pub struct HostOptions {
 impl Default for HostOptions {
     fn default() -> Self {
         Self {
-            metrics: HostMetrics { inline_max_height: solidcraft_theme::PANEL_INLINE_MAX_HEIGHT, ..HostMetrics::default() },
+            metrics: HostMetrics {
+                inline_max_height: solidcraft_theme::PANEL_INLINE_MAX_HEIGHT,
+                ..HostMetrics::default()
+            },
             geometry: HostGeometryPolicy::default(),
             content_header_height: solidcraft_theme::Tokens::get().control_height,
             float_in_place: Vec::new(),
@@ -175,10 +210,20 @@ impl std::hash::Hash for HostSharedAction {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum HostControlTarget {
     Pointer(HostPointerTarget),
-    Shared { instance: InstanceId, action: HostSharedAction },
-    Content { instance: InstanceId, action: ControlId },
-    PanelMenu { instance: InstanceId },
-    Scroll { horizontal: bool },
+    Shared {
+        instance: InstanceId,
+        action: HostSharedAction,
+    },
+    Content {
+        instance: InstanceId,
+        action: ControlId,
+    },
+    PanelMenu {
+        instance: InstanceId,
+    },
+    Scroll {
+        horizontal: bool,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -249,10 +294,19 @@ enum HostCommand {
     Contextual(ContextualPanelAction, egui::Id),
     Layout(LayoutAction),
     Prepared(Box<PreparedHostLayout>),
-    Scroll { horizontal: bool, offset: f32, source: egui::Id },
+    Scroll {
+        horizontal: bool,
+        offset: f32,
+        source: egui::Id,
+    },
     WidgetLayout(LayoutAction, egui::Id),
     Content(InstanceId, ControlId, egui::Id),
-    OpenMenu { menu: HostMenu, anchor: LogicalRect, source: egui::Id, secondary: bool },
+    OpenMenu {
+        menu: HostMenu,
+        anchor: LogicalRect,
+        source: egui::Id,
+        secondary: bool,
+    },
 }
 
 #[derive(Default)]
@@ -294,11 +348,20 @@ impl ContentFocus {
     fn logically_presented(&self, runtime: &PanelRuntime) -> bool {
         let service = runtime.layout();
         self.scope == runtime_scope(runtime)
-            && runtime.instance_owner(&self.key.instance).is_ok_and(|owner| owner == self.key.owner)
+            && runtime
+                .instance_owner(&self.key.instance)
+                .is_ok_and(|owner| owner == self.key.owner)
             && service.availability(&self.key.instance) == Availability::Available
-            && service.layout().instance(&self.key.instance).is_ok_and(|instance| instance.requested_open)
+            && service
+                .layout()
+                .instance(&self.key.instance)
+                .is_ok_and(|instance| instance.requested_open)
             && service.layout().containing(&self.key.instance).is_ok_and(|section| {
-                let availability: AvailabilityMap = section.tabs.iter().map(|instance| (instance.clone(), service.availability(instance))).collect();
+                let availability: AvailabilityMap = section
+                    .tabs
+                    .iter()
+                    .map(|instance| (instance.clone(), service.availability(instance)))
+                    .collect();
                 !section.collapsed && presented_tab(section, &availability) == Some(&self.key.instance)
             })
     }
@@ -399,7 +462,10 @@ impl WorkspacePanelHost {
     fn float_from(&self, runtime: &PanelRuntime, instance: &InstanceId, layout: &HostLayout) -> Option<FloatFrom> {
         let section = runtime.layout().layout().containing(instance).ok()?;
         let card = layout.sections.iter().find(|card| card.section == section.id)?;
-        Some(FloatFrom { shown: card.outer, keep_size: !card.collapsed && self.options.float_in_place.contains(instance) })
+        Some(FloatFrom {
+            shown: card.outer,
+            keep_size: !card.collapsed && self.options.float_in_place.contains(instance),
+        })
     }
 
     /// Override host paint opacity for this runtime only, without changing saved layout.
@@ -417,7 +483,14 @@ impl WorkspacePanelHost {
     /// Puts the panel's `action` at the right end of its header, next to the menu, also when
     /// the header is one row with the content (the bottom History).
     pub fn set_header_action_trailing(&mut self, instance: InstanceId, action: ControlId) {
-        if self.options.geometry.trailing_header_actions.entry(instance).or_default().insert(action) {
+        if self
+            .options
+            .geometry
+            .trailing_header_actions
+            .entry(instance)
+            .or_default()
+            .insert(action)
+        {
             self.invalidate_geometry();
         }
     }
@@ -452,7 +525,9 @@ impl WorkspacePanelHost {
     /// axis navigator's places. `navigator`: its own place, the only one a drop covers.
     pub fn set_keep_clear(&mut self, keep_clear: Option<LogicalRect>, navigator: Option<LogicalRect>) {
         let keep_clear = keep_clear.filter(|bounds| bounds.validate().is_ok());
-        let navigator = navigator.filter(|bounds| bounds.validate().is_ok()).filter(|_| keep_clear.is_some());
+        let navigator = navigator
+            .filter(|bounds| bounds.validate().is_ok())
+            .filter(|_| keep_clear.is_some());
         if self.options.geometry.keep_clear != keep_clear || self.options.geometry.navigator != navigator {
             self.invalidate_geometry();
             self.options.geometry.keep_clear = keep_clear;
@@ -482,7 +557,9 @@ impl WorkspacePanelHost {
     /// The panel and screen point where a drag would open its desktop window.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn window_landing_preview(&self) -> Option<(InstanceId, Point)> {
-        self.interaction.window_landing().map(|(instance, origin)| (instance.clone(), origin))
+        self.interaction
+            .window_landing()
+            .map(|(instance, origin)| (instance.clone(), origin))
     }
 
     /// How the panel being dragged out looks this frame.
@@ -502,11 +579,18 @@ impl WorkspacePanelHost {
     /// once as the side card the app's left edge would dock it as, as a dock
     /// target's preview is. The projection is kept while its inputs stay.
     fn update_side_card(&mut self, runtime: &PanelRuntime, frame: &HostFrame) {
-        let key = self
-            .side_card_source(frame)
-            .map(|source| (source, frame.layout.revision, frame.layout.capacity, frame.layout.geometry_policy.content_revision));
+        let key = self.side_card_source(frame).map(|source| {
+            (
+                source,
+                frame.layout.revision,
+                frame.layout.capacity,
+                frame.layout.geometry_policy.content_revision,
+            )
+        });
         if key.is_none() || key != self.side_card_key {
-            self.leaving_side_card = key.as_ref().and_then(|(source, ..)| Self::side_card_for_window(runtime, frame, source));
+            self.leaving_side_card = key
+                .as_ref()
+                .and_then(|(source, ..)| Self::side_card_for_window(runtime, frame, source));
             self.side_card_key = key;
         }
     }
@@ -516,9 +600,16 @@ impl WorkspacePanelHost {
         if !self.live_drag || cfg!(target_arch = "wasm32") {
             return None;
         }
-        frame.preview.as_ref().filter(|preview| preview.rejection.is_none() && preview.window.is_some())?;
+        frame
+            .preview
+            .as_ref()
+            .filter(|preview| preview.rejection.is_none() && preview.window.is_some())?;
         let source = self.interaction.move_source()?;
-        frame.layout.sections.iter().find(|card| &card.instance == source && card.zone == Zone::Bottom && !card.collapsed)?;
+        frame
+            .layout
+            .sections
+            .iter()
+            .find(|card| &card.instance == source && card.zone == Zone::Bottom && !card.collapsed)?;
         Some(source.clone())
     }
 
@@ -528,11 +619,27 @@ impl WorkspacePanelHost {
         let edge = super::interaction::host_drop_targets(runtime.layout(), &frame.layout, source)
             .ok()?
             .into_iter()
-            .find(|target| target.id == HostDropTargetId::Dock { zone: Zone::Left, before: None })?;
-        let action =
-            apply_action(runtime.layout().inspect().revision, vec![Mutation::Move { instance: source.clone(), destination: edge.destination }]);
+            .find(|target| {
+                target.id
+                    == HostDropTargetId::Dock {
+                        zone: Zone::Left,
+                        before: None,
+                    }
+            })?;
+        let action = apply_action(
+            runtime.layout().inspect().revision,
+            vec![Mutation::Move {
+                instance: source.clone(),
+                destination: edge.destination,
+            }],
+        );
         let prepared = prepare_host_layout(runtime.layout(), &runtime_scope(runtime), &frame.layout, action).ok()?;
-        prepared.layout().sections.iter().find(|card| &card.instance == source && !card.inline).cloned()
+        prepared
+            .layout()
+            .sections
+            .iter()
+            .find(|card| &card.instance == source && !card.inline)
+            .cloned()
     }
 
     /// The host showed the window for the landing at `requested` at `shown` this frame.
@@ -548,7 +655,10 @@ impl WorkspacePanelHost {
     }
 
     pub fn set_gap(&mut self, gap: f32) -> PanelResult<()> {
-        let metrics = HostMetrics { gap, ..self.options.metrics };
+        let metrics = HostMetrics {
+            gap,
+            ..self.options.metrics
+        };
         metrics.validate()?;
         if metrics != self.options.metrics {
             self.invalidate_geometry();
@@ -558,9 +668,17 @@ impl WorkspacePanelHost {
     }
 
     pub fn set_wide_grab(&mut self, wide: bool) {
-        let (docked_grab_width, floating_grab_reach) =
-            if wide { (super::layout::DOCKED_GRAB_WIDTH, super::layout::FLOATING_GRAB_REACH) } else { (0.0, 0.0) };
-        if (docked_grab_width, floating_grab_reach) != (self.options.metrics.docked_grab_width, self.options.metrics.floating_grab_reach) {
+        let (docked_grab_width, floating_grab_reach) = if wide {
+            (super::layout::DOCKED_GRAB_WIDTH, super::layout::FLOATING_GRAB_REACH)
+        } else {
+            (0.0, 0.0)
+        };
+        if (docked_grab_width, floating_grab_reach)
+            != (
+                self.options.metrics.docked_grab_width,
+                self.options.metrics.floating_grab_reach,
+            )
+        {
             self.invalidate_geometry();
             self.options.metrics.docked_grab_width = docked_grab_width;
             self.options.metrics.floating_grab_reach = floating_grab_reach;
@@ -569,7 +687,10 @@ impl WorkspacePanelHost {
 
     pub fn new(options: HostOptions) -> PanelResult<Self> {
         options.metrics.validate()?;
-        if !options.content_header_height.is_finite() || options.content_header_height < 0.0 || options.content_header_height > 256.0 {
+        if !options.content_header_height.is_finite()
+            || options.content_header_height < 0.0
+            || options.content_header_height > 256.0
+        {
             return Err(error(Rule::Bounds, "invalid content header extent"));
         }
         if options.geometry.effective_surfaces.len() > MAX_SECTIONS {
@@ -633,11 +754,21 @@ impl WorkspacePanelHost {
         })
     }
     pub fn set_keyboard_shortcuts(&mut self, shortcuts: Vec<(ContextualPanelAction, egui::KeyboardShortcut)>) {
-        self.keyboard_shortcuts = shortcuts.into_iter().take(ContextualPanelAction::ALL.len() * 8).collect();
+        self.keyboard_shortcuts = shortcuts
+            .into_iter()
+            .take(ContextualPanelAction::ALL.len() * 8)
+            .collect();
     }
 
-    pub fn contextual_action(&self, runtime: &PanelRuntime, action: ContextualPanelAction) -> PanelResult<LayoutAction> {
-        let frame = self.frame.as_ref().ok_or_else(|| error(Rule::Availability, "panel host is not presented"))?;
+    pub fn contextual_action(
+        &self,
+        runtime: &PanelRuntime,
+        action: ContextualPanelAction,
+    ) -> PanelResult<LayoutAction> {
+        let frame = self
+            .frame
+            .as_ref()
+            .ok_or_else(|| error(Rule::Availability, "panel host is not presented"))?;
         let reference = self.command_reference(runtime)?;
         if reference != frame.layout {
             return Err(error(Rule::Revision, "presented panel geometry is stale"));
@@ -645,8 +776,16 @@ impl WorkspacePanelHost {
         self.contextual_in_frame(runtime, frame, action)
     }
 
-    fn contextual_in_frame(&self, runtime: &PanelRuntime, frame: &HostFrame, action: ContextualPanelAction) -> PanelResult<LayoutAction> {
-        let ctx = self.egui_context.as_ref().ok_or_else(|| error(Rule::Availability, "panel UI context unavailable"))?;
+    fn contextual_in_frame(
+        &self,
+        runtime: &PanelRuntime,
+        frame: &HostFrame,
+        action: ContextualPanelAction,
+    ) -> PanelResult<LayoutAction> {
+        let ctx = self
+            .egui_context
+            .as_ref()
+            .ok_or_else(|| error(Rule::Availability, "panel UI context unavailable"))?;
         if self.scope.as_ref() != Some(&(runtime_scope(runtime), runtime.environment().window.clone()))
             || frame.layout.revision != runtime.layout().inspect().revision
             || ui_kit::Container::modal_input_blocked(ctx)
@@ -654,16 +793,24 @@ impl WorkspacePanelHost {
         {
             return Err(error(Rule::Availability, "panel focus context is interrupted"));
         }
-        let focused = ctx.memory(|memory| memory.focused()).ok_or_else(|| error(Rule::Availability, "no panel control focused"))?;
+        let focused = ctx
+            .memory(|memory| memory.focused())
+            .ok_or_else(|| error(Rule::Availability, "no panel control focused"))?;
         let response = ctx
             .read_response(focused)
             .filter(|response| response.enabled() && response.interact_rect.is_positive())
             .ok_or_else(|| error(Rule::Availability, "focused panel control unavailable"))?;
-        let focus_at = self.content_reports.get(&focused).map_or(response.interact_rect.center(), |report| report.visible.center());
+        let focus_at = self
+            .content_reports
+            .get(&focused)
+            .map_or(response.interact_rect.center(), |report| report.visible.center());
         if !owns_current_layer_at(ctx, response.layer_id, focus_at) {
             return Err(error(Rule::Availability, "panel focus layer changed"));
         }
-        let control = frame.controls.iter().find(|control| control.id == focused && control.enabled);
+        let control = frame
+            .controls
+            .iter()
+            .find(|control| control.id == focused && control.enabled);
         let instance = control
             .and_then(|control| match &control.target {
                 HostControlTarget::Pointer(target) => pointer_instance(target).cloned(),
@@ -677,20 +824,35 @@ impl WorkspacePanelHost {
                     .get(&focused)
                     .filter(|report| {
                         report.scope == runtime_scope(runtime)
-                            && runtime.instance_owner(&report.key.instance).is_ok_and(|owner| owner == report.key.owner)
+                            && runtime
+                                .instance_owner(&report.key.instance)
+                                .is_ok_and(|owner| owner == report.key.owner)
                     })
                     .map(|report| report.key.instance.clone())
             });
         use ContextualPanelAction::*;
         if matches!(action, ResizeLeft | ResizeRight | ResizeUp | ResizeDown | ResetSash) {
             let target = control
-                .and_then(|control| if let HostControlTarget::Pointer(target) = &control.target { Some(target) } else { None })
+                .and_then(|control| {
+                    if let HostControlTarget::Pointer(target) = &control.target {
+                        Some(target)
+                    } else {
+                        None
+                    }
+                })
                 .ok_or_else(|| error(Rule::Availability, "focused control is not a sash"))?;
-            let candidate = super::interaction::keyboard_resize_action(runtime.layout(), &frame.layout, target, action)?;
-            prepare_host_layout(runtime.layout(), &runtime_scope(runtime), &frame.layout, candidate.clone())?;
+            let candidate =
+                super::interaction::keyboard_resize_action(runtime.layout(), &frame.layout, target, action)?;
+            prepare_host_layout(
+                runtime.layout(),
+                &runtime_scope(runtime),
+                &frame.layout,
+                candidate.clone(),
+            )?;
             return Ok(candidate);
         }
-        let instance = instance.ok_or_else(|| error(Rule::Availability, "focus does not belong to panel content or chrome"))?;
+        let instance =
+            instance.ok_or_else(|| error(Rule::Availability, "focus does not belong to panel content or chrome"))?;
         runtime.layout().availability(&instance).require()?;
 
         match action {
@@ -699,13 +861,31 @@ impl WorkspacePanelHost {
                     .layout
                     .sections
                     .iter()
-                    .flat_map(|card| runtime.layout().layout().section(&card.section).into_iter().flat_map(|section| section.tabs.iter()))
+                    .flat_map(|card| {
+                        runtime
+                            .layout()
+                            .layout()
+                            .section(&card.section)
+                            .into_iter()
+                            .flat_map(|section| section.tabs.iter())
+                    })
                     .filter(|id| runtime.layout().availability(id) == Availability::Available)
                     .collect();
-                let index =
-                    eligible.iter().position(|id| **id == instance).ok_or_else(|| error(Rule::Availability, "focused panel is not presented"))?;
-                let next = if action == FocusNext { (index + 1) % eligible.len() } else { (index + eligible.len() - 1) % eligible.len() };
-                Ok(apply_action(frame.layout.revision, vec![Mutation::Focus { instance: eligible[next].clone() }]))
+                let index = eligible
+                    .iter()
+                    .position(|id| **id == instance)
+                    .ok_or_else(|| error(Rule::Availability, "focused panel is not presented"))?;
+                let next = if action == FocusNext {
+                    (index + 1) % eligible.len()
+                } else {
+                    (index + eligible.len() - 1) % eligible.len()
+                };
+                Ok(apply_action(
+                    frame.layout.revision,
+                    vec![Mutation::Focus {
+                        instance: eligible[next].clone(),
+                    }],
+                ))
             }
             Toggle => {
                 let candidate = shared_action(
@@ -717,7 +897,12 @@ impl WorkspacePanelHost {
                     None,
                     &frame.layout.geometry_policy.identity_reservations,
                 )?;
-                prepare_host_layout(runtime.layout(), &runtime_scope(runtime), &frame.layout, candidate.clone())?;
+                prepare_host_layout(
+                    runtime.layout(),
+                    &runtime_scope(runtime),
+                    &frame.layout,
+                    candidate.clone(),
+                )?;
                 Ok(candidate)
             }
             MoveNextZone => {
@@ -737,7 +922,13 @@ impl WorkspacePanelHost {
                         frame.layout.capacity,
                         self.float_from(runtime, &instance, &frame.layout),
                         &frame.layout.geometry_policy.identity_reservations,
-                    ) && prepare_host_layout(runtime.layout(), &runtime_scope(runtime), &frame.layout, candidate.clone()).is_ok()
+                    ) && prepare_host_layout(
+                        runtime.layout(),
+                        &runtime_scope(runtime),
+                        &frame.layout,
+                        candidate.clone(),
+                    )
+                    .is_ok()
                     {
                         return Ok(candidate);
                     }
@@ -764,10 +955,22 @@ impl WorkspacePanelHost {
     }
     pub fn capture_metrics(&mut self, runtime: &PanelRuntime, models: &dyn PanelModels) -> PanelResult<()> {
         let metrics = runtime.capture_metrics(models)?;
-        if self.options.geometry.measure.as_ref().is_some_and(|old| old.revision() == metrics.revision()) {
+        if self
+            .options
+            .geometry
+            .measure
+            .as_ref()
+            .is_some_and(|old| old.revision() == metrics.revision())
+        {
             return Ok(());
         }
-        if self.options.geometry.measure.as_ref().is_some_and(|old| old.revision() != metrics.revision()) {
+        if self
+            .options
+            .geometry
+            .measure
+            .as_ref()
+            .is_some_and(|old| old.revision() != metrics.revision())
+        {
             self.invalidate_geometry();
         }
         self.options.geometry.content_revision = metrics.revision();
@@ -779,11 +982,17 @@ impl WorkspacePanelHost {
     /// No host or captured environment means no structural admission.
     pub fn command_reference(&self, runtime: &PanelRuntime) -> PanelResult<HostLayout> {
         let (domain, capacity, chrome) = if let Some(frame) = &self.frame {
-            (frame.layout.render_domain, frame.layout.capacity, frame.layout.chrome_obstacles.as_slice())
+            (
+                frame.layout.render_domain,
+                frame.layout.capacity,
+                frame.layout.chrome_obstacles.as_slice(),
+            )
         } else {
             (
-                self.last_domain.ok_or_else(|| error(Rule::Availability, "panel host environment is not prepared"))?,
-                self.last_capacity.ok_or_else(|| error(Rule::Availability, "panel host environment is not prepared"))?,
+                self.last_domain
+                    .ok_or_else(|| error(Rule::Availability, "panel host environment is not prepared"))?,
+                self.last_capacity
+                    .ok_or_else(|| error(Rule::Availability, "panel host environment is not prepared"))?,
                 self.last_chrome.as_slice(),
             )
         };
@@ -797,7 +1006,9 @@ impl WorkspacePanelHost {
         let workspace = &state.layout.workspace;
         let remembered = store.remembered_key(workspace);
         let made = self.remembered_reservations.as_ref().filter(|made| {
-            remembered.is_some_and(|bytes| *made.bytes == *bytes) && made.workspace == *workspace && made.registry == *service.registry()
+            remembered.is_some_and(|bytes| *made.bytes == *bytes)
+                && made.workspace == *workspace
+                && made.registry == *service.registry()
         });
         let mut reservations = match made {
             Some(made) => made.reservations.clone(),
@@ -841,7 +1052,9 @@ impl WorkspacePanelHost {
     /// The shared menu's proven keyboard activation, before deferred admission.
     #[cfg(any(test, feature = "test-support"))]
     pub fn pending_menu_keyboard_source(&self) -> Option<egui::Id> {
-        self.pending.as_ref().and_then(|pending| pending.menu_pick.keyboard_source)
+        self.pending
+            .as_ref()
+            .and_then(|pending| pending.menu_pick.keyboard_source)
     }
     pub fn prepared_geometry(&self) -> Option<(LogicalRect, LogicalRect, Vec<LogicalRect>)> {
         Some((self.last_domain?, self.last_capacity?, self.last_chrome.clone()))
@@ -923,10 +1136,16 @@ impl WorkspacePanelHost {
         services: &mut ContentServices<'_>,
         use_services: impl FnOnce(&mut ContentServices<'_>) -> R,
     ) -> R {
-        let capacity = self
-            .frame
-            .as_ref()
-            .map_or(LogicalRect { origin: Point { x: 0.0, y: 0.0 }, size: Size { width: 0.0, height: 0.0 } }, |frame| frame.layout.capacity);
+        let capacity = self.frame.as_ref().map_or(
+            LogicalRect {
+                origin: Point { x: 0.0, y: 0.0 },
+                size: Size {
+                    width: 0.0,
+                    height: 0.0,
+                },
+            },
+            |frame| frame.layout.capacity,
+        );
         with_local_tracking(services, scope, capacity, &mut self.overlays, use_services)
     }
     pub fn with_command_services<R>(
@@ -935,12 +1154,20 @@ impl WorkspacePanelHost {
         services: &mut ContentServices<'_>,
         use_services: impl FnOnce(&mut Self, &mut ContentServices<'_>) -> R,
     ) -> R {
-        let capacity = self
-            .frame
-            .as_ref()
-            .map_or(LogicalRect { origin: Point { x: 0.0, y: 0.0 }, size: Size { width: 0.0, height: 0.0 } }, |frame| frame.layout.capacity);
+        let capacity = self.frame.as_ref().map_or(
+            LogicalRect {
+                origin: Point { x: 0.0, y: 0.0 },
+                size: Size {
+                    width: 0.0,
+                    height: 0.0,
+                },
+            },
+            |frame| frame.layout.capacity,
+        );
         let mut overlays = std::mem::take(&mut self.overlays);
-        let result = with_local_tracking(services, scope, capacity, &mut overlays, |services| use_services(self, services));
+        let result = with_local_tracking(services, scope, capacity, &mut overlays, |services| {
+            use_services(self, services)
+        });
         self.overlays = overlays;
         result
     }
@@ -950,12 +1177,19 @@ impl WorkspacePanelHost {
 
     pub fn note_egui_context(&mut self, ctx: &egui::Context, force_opaque: bool) {
         self.egui_context = Some(ctx.clone());
-        let surfaces = HostSurfaceStyle::capture(ctx, force_opaque, self.options.geometry.requested_opacity, self.options.geometry.surfaces.as_ref());
+        let surfaces = HostSurfaceStyle::capture(
+            ctx,
+            force_opaque,
+            self.options.geometry.requested_opacity,
+            self.options.geometry.surfaces.as_ref(),
+        );
         let surface_alpha = Some(HostSurfaceAlpha {
             docked: surfaces.appearance(PanelSurface::FollowZone, false).fill.a(),
             floating: surfaces.appearance(PanelSurface::FollowZone, true).fill.a(),
         });
-        if self.options.geometry.surfaces.as_ref() != Some(&surfaces) || self.options.geometry.surface_alpha != surface_alpha {
+        if self.options.geometry.surfaces.as_ref() != Some(&surfaces)
+            || self.options.geometry.surface_alpha != surface_alpha
+        {
             self.invalidate_geometry();
             self.options.geometry.surfaces = Some(surfaces);
             self.options.geometry.surface_alpha = surface_alpha;
@@ -998,9 +1232,11 @@ impl WorkspacePanelHost {
             if !(section.peek || section.zone == Zone::Floating) {
                 continue;
             }
-            let area = section_surface_id(&runtime_scope(runtime), &runtime.environment().window, &section.section).with("area");
-            let measured =
-                self.egui_context.as_ref().is_some_and(|ctx| egui::containers::AreaState::load(ctx, area).is_some_and(|state| state.size.is_some()));
+            let area = section_surface_id(&runtime_scope(runtime), &runtime.environment().window, &section.section)
+                .with("area");
+            let measured = self.egui_context.as_ref().is_some_and(|ctx| {
+                egui::containers::AreaState::load(ctx, area).is_some_and(|state| state.size.is_some())
+            });
             if !measured {
                 unmeasured_instances.push(section.instance.clone());
                 let grabs: Vec<_> = layout
@@ -1020,7 +1256,9 @@ impl WorkspacePanelHost {
                     | HostPointerTarget::Close { instance }
                     | HostPointerTarget::HeaderAction { instance, .. } => *instance != section.instance,
                     HostPointerTarget::Tab { instance } => !section.tabs.iter().any(|tab| tab.instance == *instance),
-                    HostPointerTarget::Resize { section: id, .. } | HostPointerTarget::TabOverflow { section: id } => *id != section.section,
+                    HostPointerTarget::Resize { section: id, .. } | HostPointerTarget::TabOverflow { section: id } => {
+                        *id != section.section
+                    }
                     _ => true,
                 });
                 let clipped = logical_rect(egui_rect(section.outer).intersect(egui_rect(capacity)));
@@ -1034,7 +1272,8 @@ impl WorkspacePanelHost {
         layout.reservations = layout.painted.clone();
         let obstacles: Vec<_> = layout.chrome_obstacles.iter().chain(&layout.painted).copied().collect();
         layout.usable = resolve_usable_region(layout.render_domain, &obstacles)?;
-        self.overlays.retain(|instance, _| layout.resolved.panels.iter().any(|panel| panel.instance == *instance));
+        self.overlays
+            .retain(|instance, _| layout.resolved.panels.iter().any(|panel| panel.instance == *instance));
         self.last_capacity = Some(capacity);
         self.last_domain = Some(render_domain);
         self.last_chrome = chrome.to_vec();
@@ -1137,7 +1376,10 @@ impl WorkspacePanelHost {
             metadata
                 .iter()
                 .map(|(instance, presentation)| {
-                    let text = fonts.layout_no_wrap(presentation.title.clone(), heading_font.clone(), t.form_ink).size().x;
+                    let text = fonts
+                        .layout_no_wrap(presentation.title.clone(), heading_font.clone(), t.form_ink)
+                        .size()
+                        .x;
                     let title = text.ceil() + 2.0 * t.space_12 + t.space_10 + t.space_8;
                     (instance.clone(), title)
                 })
@@ -1149,36 +1391,65 @@ impl WorkspacePanelHost {
             metadata
                 .iter()
                 .map(|(instance, presentation)| {
-                    let mut width = |font| fonts.layout_no_wrap(presentation.title.clone(), font, t.app_bar_text).size().x;
+                    let mut width = |font| {
+                        fonts
+                            .layout_no_wrap(presentation.title.clone(), font, t.app_bar_text)
+                            .size()
+                            .x
+                    };
                     let width = width(regular.clone()).max(width(active.clone())).ceil() + 2.0 * t.space_8 + t.space_2;
                     (instance.clone(), width.min(MAX_LOGICAL))
                 })
                 .collect()
         });
-        frame.layout =
-            resolve_frame_layout(runtime, frame.layout.render_domain, frame.layout.capacity, &frame.layout.chrome_obstacles, &self.options)?;
+        frame.layout = resolve_frame_layout(
+            runtime,
+            frame.layout.render_domain,
+            frame.layout.capacity,
+            &frame.layout.chrome_obstacles,
+            &self.options,
+        )?;
         let requested = self.focus_request.clone().or_else(|| {
             let focused = runtime.layout().interaction().focused.clone();
             (focused != self.observed_focus).then_some(focused).flatten()
         });
         if let Some(instance) = requested.as_ref()
-            && let Some(card) = frame
-                .layout
-                .sections
-                .iter()
-                .find(|card| runtime.layout().layout().section(&card.section).is_ok_and(|section| section.tabs.contains(instance)))
+            && let Some(card) = frame.layout.sections.iter().find(|card| {
+                runtime
+                    .layout()
+                    .layout()
+                    .section(&card.section)
+                    .is_ok_and(|section| section.tabs.contains(instance))
+            })
         {
             let target = egui_rect(card.header);
             let visible = egui_rect(frame.layout.capacity);
-            let delta_x = if target.left() < visible.left() { target.left() - visible.left() } else { (target.right() - visible.right()).max(0.0) };
-            let delta_y = if target.top() < visible.top() { target.top() - visible.top() } else { (target.bottom() - visible.bottom()).max(0.0) };
+            let delta_x = if target.left() < visible.left() {
+                target.left() - visible.left()
+            } else {
+                (target.right() - visible.right()).max(0.0)
+            };
+            let delta_y = if target.top() < visible.top() {
+                target.top() - visible.top()
+            } else {
+                (target.bottom() - visible.bottom()).max(0.0)
+            };
             if delta_x != 0.0 || delta_y != 0.0 {
-                self.options.geometry.scroll.x =
-                    (self.options.geometry.scroll.x + delta_x).clamp(0.0, (frame.layout.extent.width - frame.layout.capacity.size.width).max(0.0));
-                self.options.geometry.scroll.y =
-                    (self.options.geometry.scroll.y + delta_y).clamp(0.0, (frame.layout.extent.height - frame.layout.capacity.size.height).max(0.0));
-                frame.layout =
-                    resolve_frame_layout(runtime, frame.layout.render_domain, frame.layout.capacity, &frame.layout.chrome_obstacles, &self.options)?;
+                self.options.geometry.scroll.x = (self.options.geometry.scroll.x + delta_x).clamp(
+                    0.0,
+                    (frame.layout.extent.width - frame.layout.capacity.size.width).max(0.0),
+                );
+                self.options.geometry.scroll.y = (self.options.geometry.scroll.y + delta_y).clamp(
+                    0.0,
+                    (frame.layout.extent.height - frame.layout.capacity.size.height).max(0.0),
+                );
+                frame.layout = resolve_frame_layout(
+                    runtime,
+                    frame.layout.render_domain,
+                    frame.layout.capacity,
+                    &frame.layout.chrome_obstacles,
+                    &self.options,
+                )?;
             }
         }
         for control in &frame.layout.controls {
@@ -1192,25 +1463,32 @@ impl WorkspacePanelHost {
                 chrome_label(&control.target, &control.accessible_name, &metadata, locale)
             };
             let binding_enabled = match &control.target {
-                HostPointerTarget::HeaderAction { instance, action } => metadata
-                    .get(instance)
-                    .is_some_and(|presentation| presentation.actions.iter().any(|binding| binding.id == *action && binding.enabled)),
+                HostPointerTarget::HeaderAction { instance, action } => {
+                    metadata.get(instance).is_some_and(|presentation| {
+                        presentation
+                            .actions
+                            .iter()
+                            .any(|binding| binding.id == *action && binding.enabled)
+                    })
+                }
                 HostPointerTarget::Close { instance } => runtime
                     .layout()
                     .layout()
                     .instance(instance)
                     .and_then(|panel| runtime.layout().registry().get(&panel.kind))
                     .is_ok_and(|spec| spec.features.closable),
-                HostPointerTarget::Collapse { instance } => runtime.layout().layout().containing(instance).is_ok_and(|section| {
-                    section.tabs.iter().all(|id| {
-                        runtime
-                            .layout()
-                            .layout()
-                            .instance(id)
-                            .and_then(|panel| runtime.layout().registry().get(&panel.kind))
-                            .is_ok_and(|spec| spec.collapsible_in(section.location.zone()))
+                HostPointerTarget::Collapse { instance } => {
+                    runtime.layout().layout().containing(instance).is_ok_and(|section| {
+                        section.tabs.iter().all(|id| {
+                            runtime
+                                .layout()
+                                .layout()
+                                .instance(id)
+                                .and_then(|panel| runtime.layout().registry().get(&panel.kind))
+                                .is_ok_and(|spec| spec.collapsible_in(section.location.zone()))
+                        })
                     })
-                }),
+                }
                 _ => true,
             };
             let enabled = ui.is_enabled()
@@ -1239,7 +1517,9 @@ impl WorkspacePanelHost {
         let mut drag_cards = Vec::new();
         self.update_side_card(runtime, &frame);
         let capture_drag = (self.live_drag || self.drags_out())
-            && (self.interaction.is_captured() || self.drag_paint.active() || ui.input(|input| input.pointer.primary_down()));
+            && (self.interaction.is_captured()
+                || self.drag_paint.active()
+                || ui.input(|input| input.pointer.primary_down()));
         let drag_layout = self
             .live_drag
             .then(|| {
@@ -1263,7 +1543,9 @@ impl WorkspacePanelHost {
                 .live_drag
                 .then(|| {
                     let preview = frame.preview.as_ref().filter(|preview| preview.rejection.is_none())?;
-                    let Destination::JoinTab { section, index } = preview.destination.as_ref()? else { return None };
+                    let Destination::JoinTab { section, index } = preview.destination.as_ref()? else {
+                        return None;
+                    };
                     Some((section, self.interaction.move_source()?, *index))
                 })
                 .flatten(),
@@ -1283,7 +1565,8 @@ impl WorkspacePanelHost {
             unpainted: &mut unpainted,
         };
         let mut overlays = std::mem::take(&mut self.overlays);
-        let reconcile = self.last_mount_frame != Some(frame_number) || self.last_mount_revision != Some(frame.layout.revision);
+        let reconcile =
+            self.last_mount_frame != Some(frame_number) || self.last_mount_revision != Some(frame.layout.revision);
         if reconcile {
             self.last_mount_frame = Some(frame_number);
             self.last_mount_revision = Some(frame.layout.revision);
@@ -1311,22 +1594,35 @@ impl WorkspacePanelHost {
                 .collect();
             let hidden_instances: Vec<_> = hidden_sections
                 .iter()
-                .flat_map(|section| std::iter::once(section.instance.clone()).chain(section.tabs.iter().map(|tab| tab.instance.clone())))
+                .flat_map(|section| {
+                    std::iter::once(section.instance.clone()).chain(section.tabs.iter().map(|tab| tab.instance.clone()))
+                })
                 .collect();
             // A new Area measures before it paints. Preserve only the editor
             // that still owns focus; restore it after a fresh response returns.
-            if *sizing && ui.is_enabled() && ui.is_visible() && ui.input(|input| input.focused) && !ui_kit::Container::modal_input_blocked(ui.ctx()) {
+            if *sizing
+                && ui.is_enabled()
+                && ui.is_visible()
+                && ui.input(|input| input.focused)
+                && !ui_kit::Container::modal_input_blocked(ui.ctx())
+            {
                 self.restore_content_focus |= self.content_focus.as_ref().is_some_and(|bookmark| {
                     self.owned_focus == Some(bookmark.id)
                         && ui.memory(|memory| memory.focused()) == Some(bookmark.id)
                         && bookmark.logically_presented(runtime)
-                        && hidden_sections.iter().any(|section| section.instance == bookmark.key.instance && !section.collapsed)
+                        && hidden_sections
+                            .iter()
+                            .any(|section| section.instance == bookmark.key.instance && !section.collapsed)
                 });
             }
             unpainted_instances.extend(hidden_instances.iter().cloned());
             let clipped = logical_rect(egui_rect(*bounds).intersect(egui_rect(frame.layout.capacity)));
             // Remove one occurrence: a visible card can occupy the same rect.
-            for regions in [&mut frame.layout.painted, &mut frame.layout.input, &mut frame.layout.occlusion] {
+            for regions in [
+                &mut frame.layout.painted,
+                &mut frame.layout.input,
+                &mut frame.layout.occlusion,
+            ] {
                 if let Some(index) = regions.iter().position(|rect| *rect == clipped) {
                     regions.remove(index);
                 }
@@ -1354,15 +1650,25 @@ impl WorkspacePanelHost {
             }
             for target in &hidden {
                 if let HostControlTarget::Pointer(pointer) = target {
-                    super::layout::release_grab(&frame.layout.controls, pointer, &mut frame.layout.input, &mut frame.layout.occlusion);
+                    super::layout::release_grab(
+                        &frame.layout.controls,
+                        pointer,
+                        &mut frame.layout.input,
+                        &mut frame.layout.occlusion,
+                    );
                 }
             }
-            frame.layout.controls.retain(|control| !hidden.contains(&HostControlTarget::Pointer(control.target.clone())));
+            frame
+                .layout
+                .controls
+                .retain(|control| !hidden.contains(&HostControlTarget::Pointer(control.target.clone())));
             frame.controls.retain(|control| !hidden.contains(&control.target));
         }
         if !unpainted_instances.is_empty() {
             let mut actual = frame.layout.resolved.clone();
-            actual.panels.retain(|panel| !unpainted_instances.contains(&panel.instance));
+            actual
+                .panels
+                .retain(|panel| !unpainted_instances.contains(&panel.instance));
             with_local_tracking(services, &scope, frame.layout.capacity, &mut overlays, |services| {
                 runtime.reconcile_in_app_presentation(&actual, services.local);
             });
@@ -1371,32 +1677,67 @@ impl WorkspacePanelHost {
         self.paint_scrollbars(ui, &scope, &window, &mut frame, &mut commands, allow_actions);
         // Usable space follows this pass's actual card/chrome footprints. Popup
         // input remains separate and never becomes a camera framing target.
-        let obstacles: Vec<_> = frame.layout.chrome_obstacles.iter().chain(&frame.layout.painted).copied().collect();
+        let obstacles: Vec<_> = frame
+            .layout
+            .chrome_obstacles
+            .iter()
+            .chain(&frame.layout.painted)
+            .copied()
+            .collect();
         frame.layout.reservations = frame.layout.painted.clone();
         frame.layout.usable = resolve_usable_region(frame.layout.render_domain, &obstacles)?;
         // Rails, dock sashes and overflow exist even with no mounted content.
         // Section resize widgets are painted on their card's own layer.
-        self.paint_remaining(ui, runtime, &metadata, &mut frame, &mut commands, &mut pointer_events, allow_actions, locale);
-        if let Some(instance) = self.focus_request.as_ref().filter(|_| ui.is_enabled() && !ui_kit::Container::modal_input_blocked(ui.ctx())) {
-            if runtime.layout().layout().containing(instance).is_ok_and(|section| section.location.zone() == Zone::Window) {
+        self.paint_remaining(
+            ui,
+            runtime,
+            &metadata,
+            &mut frame,
+            &mut commands,
+            &mut pointer_events,
+            allow_actions,
+            locale,
+        );
+        if let Some(instance) = self
+            .focus_request
+            .as_ref()
+            .filter(|_| ui.is_enabled() && !ui_kit::Container::modal_input_blocked(ui.ctx()))
+        {
+            if runtime
+                .layout()
+                .layout()
+                .containing(instance)
+                .is_ok_and(|section| section.location.zone() == Zone::Window)
+            {
                 self.focus_request = None;
             } else {
                 // A first Area sizing pass has no actual enabled Header. Keep
                 // the typed request until its visible widget exists; animation
                 // opacity never delays this focus transfer.
-                let actual =
-                    |control: &&HostFrameControl| control.enabled && ui.ctx().read_response(control.id).is_some_and(|response| response.enabled());
+                let actual = |control: &&HostFrameControl| {
+                    control.enabled
+                        && ui
+                            .ctx()
+                            .read_response(control.id)
+                            .is_some_and(|response| response.enabled())
+                };
                 let target = frame.controls.iter().filter(actual).find(|control| matches!(&control.target, HostControlTarget::Pointer(HostPointerTarget::Header { instance: id }) if id == instance))
                     .or_else(|| frame.controls.iter().filter(actual).find(|control| matches!(&control.target, HostControlTarget::Pointer(HostPointerTarget::Tab { instance: id }) if id == instance)))
                     .or_else(|| frame.controls.iter().filter(actual).find(|control| control.target == HostControlTarget::Pointer(HostPointerTarget::OverflowAll)));
                 if let Some(control) = target {
-                    let bookmark = runtime
-                        .instance_owner(instance)
-                        .ok()
-                        .and_then(|owner| self.content_bookmarks.get(&ControllerKey { instance: instance.clone(), owner }));
+                    let bookmark = runtime.instance_owner(instance).ok().and_then(|owner| {
+                        self.content_bookmarks.get(&ControllerKey {
+                            instance: instance.clone(),
+                            owner,
+                        })
+                    });
                     let eligible = bookmark.filter(|bookmark| {
                         bookmark.scope == scope
-                            && frame.layout.sections.iter().any(|section| section.instance == *instance && !section.collapsed)
+                            && frame
+                                .layout
+                                .sections
+                                .iter()
+                                .any(|section| section.instance == *instance && !section.collapsed)
                             && self
                                 .content_reports
                                 .get(&bookmark.id)
@@ -1416,20 +1757,29 @@ impl WorkspacePanelHost {
         }
         let logical_focus_eligible = self.restore_content_focus
             && ui.input(|input| input.focused)
-            && self.content_focus.as_ref().is_some_and(|bookmark| bookmark.logically_presented(runtime));
+            && self
+                .content_focus
+                .as_ref()
+                .is_some_and(|bookmark| bookmark.logically_presented(runtime));
         // A passive return cannot outlive deliberate hiding or owner/focus loss.
         // A modal may still wait while that logical presentation remains valid.
         self.restore_content_focus &= logical_focus_eligible;
         if self.restore_content_focus && !ui_kit::Container::modal_input_blocked(ui.ctx()) {
             let current = ui.memory(|memory| memory.focused());
-            let deliberate = current.is_some_and(|id| ui.ctx().read_response(id).is_some_and(|response| response.gained_focus()));
+            let deliberate = current.is_some_and(|id| {
+                ui.ctx()
+                    .read_response(id)
+                    .is_some_and(|response| response.gained_focus())
+            });
             if deliberate {
                 self.restore_content_focus = false;
             } else if current.is_none()
                 && let Some(bookmark) = &self.content_focus
             {
-                let eligible =
-                    self.content_reports.get(&bookmark.id).is_some_and(|report| report.key == bookmark.key && report.scope == bookmark.scope);
+                let eligible = self
+                    .content_reports
+                    .get(&bookmark.id)
+                    .is_some_and(|report| report.key == bookmark.key && report.scope == bookmark.scope);
                 if eligible {
                     bookmark.restore_selection(ui.ctx());
                     ui.memory_mut(|memory| memory.request_focus(bookmark.id));
@@ -1439,7 +1789,18 @@ impl WorkspacePanelHost {
             }
         }
         let mut menu_pick = MenuPick::default();
-        self.paint_menu(ui, runtime, native.capabilities(), &metadata, &owners, &mut frame, &mut commands, &mut menu_pick, allow_actions, locale);
+        self.paint_menu(
+            ui,
+            runtime,
+            native.capabilities(),
+            &metadata,
+            &owners,
+            &mut frame,
+            &mut commands,
+            &mut menu_pick,
+            allow_actions,
+            locale,
+        );
         self.pending = Some(PendingHostCommands {
             scope,
             window,
@@ -1481,7 +1842,17 @@ impl WorkspacePanelHost {
         }
         self.capture_metrics(runtime, services.models)?;
         self.capture_reservations(runtime, store)?;
-        let PendingHostCommands { scope, frame_number, allow_actions, mut commands, menu_pick, mut pointer_events, mount, drag_cards, .. } = pending;
+        let PendingHostCommands {
+            scope,
+            frame_number,
+            allow_actions,
+            mut commands,
+            menu_pick,
+            mut pointer_events,
+            mount,
+            drag_cards,
+            ..
+        } = pending;
         let Some(mut frame) = self.frame.take() else {
             ui.ctx().request_repaint();
             return Ok(());
@@ -1496,11 +1867,24 @@ impl WorkspacePanelHost {
             pointer_events.clear();
             frame.preview = None;
             frame.reply = super::runtime::normalize_native_reply(runtime.layout().inspect(), &self.native_capabilities);
-            frame.next_layout =
-                resolve_frame_layout(runtime, frame.layout.render_domain, frame.layout.capacity, &frame.layout.chrome_obstacles, &self.options).ok();
+            frame.next_layout = resolve_frame_layout(
+                runtime,
+                frame.layout.render_domain,
+                frame.layout.capacity,
+                &frame.layout.chrome_obstacles,
+                &self.options,
+            )
+            .ok();
             let reason = error(Rule::Revision, "host layout changed after paint");
-            if !frame.events.iter().any(|event| matches!(event, HostEvent::Rejected { action: None, error } if error == &reason)) {
-                frame.events.push(HostEvent::Rejected { action: None, error: reason });
+            if !frame
+                .events
+                .iter()
+                .any(|event| matches!(event, HostEvent::Rejected { action: None, error } if error == &reason))
+            {
+                frame.events.push(HostEvent::Rejected {
+                    action: None,
+                    error: reason,
+                });
             }
             ui.ctx().request_repaint();
         }
@@ -1520,7 +1904,8 @@ impl WorkspacePanelHost {
             self.focus_request = None;
             self.last_input_frame = Some(frame_number);
             self.restore_content_focus |= self.content_focus.as_ref().is_some_and(|bookmark| {
-                ui.memory(|memory| memory.focused()) == Some(bookmark.id) || ui.memory(|memory| memory.had_focus_last_frame(bookmark.id))
+                ui.memory(|memory| memory.focused()) == Some(bookmark.id)
+                    || ui.memory(|memory| memory.had_focus_last_frame(bookmark.id))
             });
             let owned = self.owned_focus.take();
             ui.memory_mut(|memory| {
@@ -1536,12 +1921,21 @@ impl WorkspacePanelHost {
         }
         if !hard_modal
             && self.restore_content_focus
-            && ui.memory(|memory| memory.focused()).is_some_and(|id| ui.ctx().read_response(id).is_some_and(|response| response.gained_focus()))
+            && ui.memory(|memory| memory.focused()).is_some_and(|id| {
+                ui.ctx()
+                    .read_response(id)
+                    .is_some_and(|response| response.gained_focus())
+            })
         {
             self.restore_content_focus = false;
         }
-        let allow_actions =
-            allow_actions && !stale && mount.is_ok() && ui.is_enabled() && ui.is_visible() && ui.input(|input| input.focused) && !hard_modal;
+        let allow_actions = allow_actions
+            && !stale
+            && mount.is_ok()
+            && ui.is_enabled()
+            && ui.is_visible()
+            && ui.input(|input| input.focused)
+            && !hard_modal;
         let dismiss_menu = self.pending_escape || ui.input(|input| input.key_pressed(egui::Key::Escape));
         if mount.is_err() {
             commands.clear();
@@ -1560,7 +1954,10 @@ impl WorkspacePanelHost {
             if commands.iter().any(|command| {
                 matches!(
                     command,
-                    HostCommand::Layout(_) | HostCommand::WidgetLayout(_, _) | HostCommand::Content(_, _, _) | HostCommand::Scroll { .. }
+                    HostCommand::Layout(_)
+                        | HostCommand::WidgetLayout(_, _)
+                        | HostCommand::Content(_, _, _)
+                        | HostCommand::Scroll { .. }
                 )
             }) {
                 self.interaction.cancel();
@@ -1587,7 +1984,10 @@ impl WorkspacePanelHost {
                 let available = self.contextual_in_frame(runtime, &frame, *action);
                 // Editors have already had first refusal. A bounded/no-op split
                 // still owns its axis key; an unrelated context never consumes it.
-                let owned_bound = available.as_ref().err().is_some_and(|reason| reason.rule == Rule::Bounds);
+                let owned_bound = available
+                    .as_ref()
+                    .err()
+                    .is_some_and(|reason| reason.rule == Rule::Bounds);
                 if (available.is_ok() || owned_bound)
                     && ui.input_mut(|input| input.consume_shortcut(shortcut))
                     && let Some(source) = ui.memory(|memory| memory.focused())
@@ -1597,9 +1997,15 @@ impl WorkspacePanelHost {
             }
             self.pointer_input(ui, runtime, &scope, &mut frame, &mut commands, pointer_events);
             for control in &frame.controls {
-                if ui.ctx().read_response(control.id).is_some_and(|response| response.has_focus() && response.gained_focus()) {
+                if ui
+                    .ctx()
+                    .read_response(control.id)
+                    .is_some_and(|response| response.has_focus() && response.gained_focus())
+                {
                     self.owned_focus = Some(control.id);
-                    frame.events.push(HostEvent::Focus { target: control.target.clone() });
+                    frame.events.push(HostEvent::Focus {
+                        target: control.target.clone(),
+                    });
                 }
             }
         } else if ui.is_enabled() && ui.ctx().will_discard() && ui.input(|input| input.focused) {
@@ -1626,8 +2032,13 @@ impl WorkspacePanelHost {
         {
             let now = ui.input(|input| input.time);
             let started = *self.preview_started.get_or_insert(now);
-            let duration = solidcraft_theme::panel_motion_duration(ui.ctx(), runtime.environment().motion == Motion::Reduced);
-            let progress = if duration <= 0.0 { 1.0 } else { ((now - started) as f32 / duration).clamp(0.0, 1.0) };
+            let duration =
+                solidcraft_theme::panel_motion_duration(ui.ctx(), runtime.environment().motion == Motion::Reduced);
+            let progress = if duration <= 0.0 {
+                1.0
+            } else {
+                ((now - started) as f32 / duration).clamp(0.0, 1.0)
+            };
             let opacity = solidcraft_theme::panel_motion_ease(progress);
             if let Some(projected) = &preview.projected {
                 for section in &projected.sections {
@@ -1662,9 +2073,15 @@ impl WorkspacePanelHost {
             self.preview_started = None;
         }
         if let Err(reason) = &mount
-            && !frame.events.iter().any(|event| matches!(event, HostEvent::Rejected { action: None, error } if error == reason))
+            && !frame
+                .events
+                .iter()
+                .any(|event| matches!(event, HostEvent::Rejected { action: None, error } if error == reason))
         {
-            frame.events.push(HostEvent::Rejected { action: None, error: reason.clone() });
+            frame.events.push(HostEvent::Rejected {
+                action: None,
+                error: reason.clone(),
+            });
         }
         // Dispatch AFTER painting, with the same provider/native adapter that
         // created the retained runtime. No content is recreated for this borrow.
@@ -1674,7 +2091,8 @@ impl WorkspacePanelHost {
         let mut close_picked_menu = false;
         // Only this frame's shared menu pick can use focus as keyboard proof.
         // Mouse commands retain their click and pointer-layer admission.
-        let keyboard_menu_action = |source| menu_pick.keyboard_source == Some(source) && owns_focused_action(ui.ctx(), source);
+        let keyboard_menu_action =
+            |source| menu_pick.keyboard_source == Some(source) && owns_focused_action(ui.ctx(), source);
         for command in commands {
             let (command, source) = match command {
                 HostCommand::Contextual(action, source) => {
@@ -1684,7 +2102,10 @@ impl WorkspacePanelHost {
                     match self.contextual_in_frame(runtime, &frame, action) {
                         Ok(action) => (HostCommand::Layout(action), Some(source)),
                         Err(reason) => {
-                            frame.events.push(HostEvent::Rejected { action: None, error: reason });
+                            frame.events.push(HostEvent::Rejected {
+                                action: None,
+                                error: reason,
+                            });
                             continue;
                         }
                     }
@@ -1701,24 +2122,55 @@ impl WorkspacePanelHost {
                     }
                     (HostCommand::Content(instance, action, source), Some(source))
                 }
-                HostCommand::Scroll { horizontal, offset, source } => {
+                HostCommand::Scroll {
+                    horizontal,
+                    offset,
+                    source,
+                } => {
                     if !owns_widget_action(ui.ctx(), source)
-                        && !ui.ctx().read_response(source).is_some_and(|response| response.enabled() && response.dragged())
+                        && !ui
+                            .ctx()
+                            .read_response(source)
+                            .is_some_and(|response| response.enabled() && response.dragged())
                         && !owns_focused_action(ui.ctx(), source)
                     {
                         continue;
                     }
-                    (HostCommand::Scroll { horizontal, offset, source }, Some(source))
+                    (
+                        HostCommand::Scroll {
+                            horizontal,
+                            offset,
+                            source,
+                        },
+                        Some(source),
+                    )
                 }
-                HostCommand::OpenMenu { menu, anchor, source, secondary } => {
-                    if !allow_actions || dismiss_menu || !(owns_menu_action(ui.ctx(), source, secondary) || keyboard_menu_action(source)) {
+                HostCommand::OpenMenu {
+                    menu,
+                    anchor,
+                    source,
+                    secondary,
+                } => {
+                    if !allow_actions
+                        || dismiss_menu
+                        || !(owns_menu_action(ui.ctx(), source, secondary) || keyboard_menu_action(source))
+                    {
                         continue;
                     }
-                    (HostCommand::OpenMenu { menu, anchor, source, secondary }, Some(source))
+                    (
+                        HostCommand::OpenMenu {
+                            menu,
+                            anchor,
+                            source,
+                            secondary,
+                        },
+                        Some(source),
+                    )
                 }
                 other => (other, None),
             };
-            dismiss_popup_peek |= source.is_some_and(|source| self.popup_action_dismisses_peek(runtime, &frame, ui.ctx(), source));
+            dismiss_popup_peek |=
+                source.is_some_and(|source| self.popup_action_dismisses_peek(runtime, &frame, ui.ctx(), source));
             close_picked_menu |= menu_pick.close && source.is_some() && source == menu_pick.source;
             accepted.push(command);
         }
@@ -1743,7 +2195,10 @@ impl WorkspacePanelHost {
                     mutations.insert(0, Mutation::DismissPeek);
                 }
             } else {
-                accepted.insert(0, HostCommand::Layout(apply_action(frame.layout.revision, vec![Mutation::DismissPeek])));
+                accepted.insert(
+                    0,
+                    HostCommand::Layout(apply_action(frame.layout.revision, vec![Mutation::DismissPeek])),
+                );
             }
         }
         let mut sent_layout = false;
@@ -1762,10 +2217,12 @@ impl WorkspacePanelHost {
                 HostCommand::Prepared(candidate) if !sent_layout => {
                     sent_layout = true;
                     let landing = candidate.window_landing().cloned();
-                    let result = with_local_tracking(services, &scope, frame.layout.capacity, &mut overlays, |services| {
-                        let proposal = runtime.retain_host_candidate(*candidate, frame.layout.clone(), services.models)?;
-                        commit_catalogued_proposal(runtime, proposal, native, services, store)
-                    });
+                    let result =
+                        with_local_tracking(services, &scope, frame.layout.capacity, &mut overlays, |services| {
+                            let proposal =
+                                runtime.retain_host_candidate(*candidate, frame.layout.clone(), services.models)?;
+                            commit_catalogued_proposal(runtime, proposal, native, services, store)
+                        });
                     match result {
                         Ok(reply) => {
                             let reply = super::runtime::normalize_native_reply(reply, &self.native_capabilities);
@@ -1787,7 +2244,10 @@ impl WorkspacePanelHost {
                         }
                         Err(reason) => {
                             self.last_rejection = Some(reason.clone());
-                            frame.events.push(HostEvent::Rejected { action: None, error: reason });
+                            frame.events.push(HostEvent::Rejected {
+                                action: None,
+                                error: reason,
+                            });
                         }
                     }
                     self.interaction.cancel();
@@ -1795,15 +2255,20 @@ impl WorkspacePanelHost {
                 }
                 HostCommand::Layout(action) if !sent_layout => {
                     sent_layout = true;
-                    let result: PanelResult<LayoutReply> = with_local_tracking(services, &scope, frame.layout.capacity, &mut overlays, |services| {
-                        let reply = if standalone_header_action(&action) {
-                            commit_registered_action(runtime, action.clone(), native, services, store)?
-                        } else {
-                            let proposal = runtime.prepare_host_proposal(frame.layout.clone(), action.clone(), services.models)?;
-                            commit_catalogued_proposal(runtime, proposal, native, services, store)?
-                        };
-                        Ok(super::runtime::normalize_native_reply(reply, &self.native_capabilities))
-                    });
+                    let result: PanelResult<LayoutReply> =
+                        with_local_tracking(services, &scope, frame.layout.capacity, &mut overlays, |services| {
+                            let reply = if standalone_header_action(&action) {
+                                commit_registered_action(runtime, action.clone(), native, services, store)?
+                            } else {
+                                let proposal = runtime.prepare_host_proposal(
+                                    frame.layout.clone(),
+                                    action.clone(),
+                                    services.models,
+                                )?;
+                                commit_catalogued_proposal(runtime, proposal, native, services, store)?
+                            };
+                            Ok(super::runtime::normalize_native_reply(reply, &self.native_capabilities))
+                        });
                     match result {
                         Ok(reply) => {
                             self.last_rejection = None;
@@ -1812,7 +2277,10 @@ impl WorkspacePanelHost {
                                     self.focus_request = Some(instance.clone());
                                 }
                             }
-                            frame.events.push(HostEvent::Committed { action, reply: reply.clone() });
+                            frame.events.push(HostEvent::Committed {
+                                action,
+                                reply: reply.clone(),
+                            });
                             frame.reply = reply;
                             self.clear_menu();
                             self.interaction.cancel();
@@ -1833,23 +2301,42 @@ impl WorkspacePanelHost {
                                 preview.rejection = Some(reason.clone());
                                 preview.action = None;
                             }
-                            frame.events.push(HostEvent::Rejected { action: Some(action), error: reason });
-                            frame.reply = super::runtime::normalize_native_reply(runtime.layout().inspect(), &self.native_capabilities);
+                            frame.events.push(HostEvent::Rejected {
+                                action: Some(action),
+                                error: reason,
+                            });
+                            frame.reply = super::runtime::normalize_native_reply(
+                                runtime.layout().inspect(),
+                                &self.native_capabilities,
+                            );
                             self.interaction.cancel();
                         }
                     }
                 }
                 HostCommand::Content(instance, action, _) => {
-                    let result = with_local_tracking(services, &scope, frame.layout.capacity, &mut overlays, |services| {
-                        runtime.content_action(&instance, &action, services)
-                    });
+                    let result =
+                        with_local_tracking(services, &scope, frame.layout.capacity, &mut overlays, |services| {
+                            runtime.content_action(&instance, &action, services)
+                        });
                     if let Err(reason) = &result {
                         self.last_rejection = Some(reason.clone());
                     }
-                    frame.events.push(HostEvent::ContentAction { instance, action, result });
+                    frame.events.push(HostEvent::ContentAction {
+                        instance,
+                        action,
+                        result,
+                    });
                 }
-                HostCommand::OpenMenu { menu, anchor, source, secondary } => {
-                    if allow_actions && !dismiss_menu && (owns_menu_action(ui.ctx(), source, secondary) || keyboard_menu_action(source)) {
+                HostCommand::OpenMenu {
+                    menu,
+                    anchor,
+                    source,
+                    secondary,
+                } => {
+                    if allow_actions
+                        && !dismiss_menu
+                        && (owns_menu_action(ui.ctx(), source, secondary) || keyboard_menu_action(source))
+                    {
                         // A submenu row replaces its parent menu, so retain the
                         // live root launcher for Escape while tracking the row
                         // separately for the next menu's keyboard entry.
@@ -1864,19 +2351,28 @@ impl WorkspacePanelHost {
                         ui.ctx().request_repaint();
                     }
                 }
-                HostCommand::Layout(_) | HostCommand::WidgetLayout(_, _) | HostCommand::Prepared(_) | HostCommand::Contextual(_, _) => {}
+                HostCommand::Layout(_)
+                | HostCommand::WidgetLayout(_, _)
+                | HostCommand::Prepared(_)
+                | HostCommand::Contextual(_, _) => {}
             }
         }
         if painted_move_source.as_ref() != self.interaction.move_source() {
             ui.ctx().request_repaint();
         }
         let source = self.interaction.move_source();
-        if self.live_drag && painted_landing.as_ref() != frame.preview.as_ref().and_then(|preview| preview.target.as_ref()) {
+        if self.live_drag
+            && painted_landing.as_ref() != frame.preview.as_ref().and_then(|preview| preview.target.as_ref())
+        {
             ui.ctx().request_repaint();
         }
         // A panel leaving the app has no landing in it: live paint shows the app without it.
         let leaving = frame.preview.as_ref().is_some_and(|preview| preview.window.is_some());
-        let landing = frame.preview.as_ref().filter(|preview| preview.rejection.is_none() && !leaving).and_then(|preview| preview.projected.as_ref());
+        let landing = frame
+            .preview
+            .as_ref()
+            .filter(|preview| preview.rejection.is_none() && !leaving)
+            .and_then(|preview| preview.projected.as_ref());
         // Copied before live paint hides it: the window preview shows the panel.
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -1891,7 +2387,8 @@ impl WorkspacePanelHost {
                 }))
                 .map(|(card, section)| {
                     // The window's title bar takes the header's place: copy the body only.
-                    let header = (section.header.origin.y + section.header.size.height - section.outer.origin.y).max(0.0);
+                    let header =
+                        (section.header.origin.y + section.header.size.height - section.outer.origin.y).max(0.0);
                     let body = egui::Rect::from_min_max(card.bounds.min + egui::vec2(0.0, header), card.bounds.max);
                     WindowCard::copy(ui.ctx(), card, body)
                 });
@@ -1900,7 +2397,10 @@ impl WorkspacePanelHost {
             self.drag_paint.clear();
         }
         if self.live_drag && !drag_cards.is_empty() && (source.is_some() || self.drag_paint.active()) {
-            let visual = landing.or(self.interaction.detached_layout()).or(frame.next_layout.as_ref()).unwrap_or(&frame.layout);
+            let visual = landing
+                .or(self.interaction.detached_layout())
+                .or(frame.next_layout.as_ref())
+                .unwrap_or(&frame.layout);
             let landing_preview = frame.preview.as_ref().filter(|_| landing.is_some() && source.is_some());
             let carried = (self.float_on_empty_drop && !leaving)
                 .then(|| {
@@ -1908,11 +2408,21 @@ impl WorkspacePanelHost {
                     // The pointer itself, so the panel follows it even where the host suspends the drag.
                     let at = ui.input(|input| input.pointer.latest_pos())?;
                     let start = self.interaction.move_start()?;
-                    Some(card.committed_bounds.translate(egui::vec2(at.x - start.x, at.y - start.y)))
+                    Some(
+                        card.committed_bounds
+                            .translate(egui::vec2(at.x - start.x, at.y - start.y)),
+                    )
                 })
                 .flatten();
-            let preview_bounds =
-                self.drag_paint.show(ui, &drag_cards, visual, source, landing_preview, carried, runtime.environment().motion == Motion::Reduced);
+            let preview_bounds = self.drag_paint.show(
+                ui,
+                &drag_cards,
+                visual,
+                source,
+                landing_preview,
+                carried,
+                runtime.environment().motion == Motion::Reduced,
+            );
             if let Some(shown) = self.drag_paint.shown {
                 solidcraft_ui_registry::publish_rect("panel_drag:card", shown);
             }
@@ -1923,7 +2433,13 @@ impl WorkspacePanelHost {
                     {
                         // A tab activated only by a proposal has no body paint
                         // in this pass. Keep its projected card and title visible.
-                        super::drag_paint::paint_unmounted(ui, visual, section, &presentation.title, source == Some(&section.instance));
+                        super::drag_paint::paint_unmounted(
+                            ui,
+                            visual,
+                            section,
+                            &presentation.title,
+                            source == Some(&section.instance),
+                        );
                     }
                 }
             }
@@ -1985,10 +2501,23 @@ impl WorkspacePanelHost {
     }
 
     fn input_rects(&self, frame: &HostFrame) -> Vec<LogicalRect> {
-        frame.layout.input.iter().copied().chain(frame.menu_bounds).chain(frame.owned_overlays.iter().map(|region| region.bounds)).collect()
+        frame
+            .layout
+            .input
+            .iter()
+            .copied()
+            .chain(frame.menu_bounds)
+            .chain(frame.owned_overlays.iter().map(|region| region.bounds))
+            .collect()
     }
 
-    fn popup_action_dismisses_peek(&self, runtime: &PanelRuntime, frame: &HostFrame, ctx: &egui::Context, source: egui::Id) -> bool {
+    fn popup_action_dismisses_peek(
+        &self,
+        runtime: &PanelRuntime,
+        frame: &HostFrame,
+        ctx: &egui::Context,
+        source: egui::Id,
+    ) -> bool {
         let Some(peek) = runtime.layout().interaction().peek.as_ref() else {
             return false;
         };
@@ -1996,7 +2525,11 @@ impl WorkspacePanelHost {
             return false;
         };
         let protects = match self.menu.as_ref() {
-            Some(HostMenu::Panel(instance)) => runtime.layout().layout().containing(instance).is_ok_and(|section| section.id == peek_section.id),
+            Some(HostMenu::Panel(instance)) => runtime
+                .layout()
+                .layout()
+                .containing(instance)
+                .is_ok_and(|section| section.id == peek_section.id),
             Some(HostMenu::Tabs(section)) => *section == peek_section.id,
             None => return false,
         };
@@ -2006,20 +2539,36 @@ impl WorkspacePanelHost {
         let Some(control) = frame.controls.iter().find(|control| control.id == source) else {
             return false;
         };
-        if !frame.menu_bounds.is_some_and(|bounds| bounds.contains_rect(control.bounds)) {
+        if !frame
+            .menu_bounds
+            .is_some_and(|bounds| bounds.contains_rect(control.bounds))
+        {
             return false;
         }
         let at = ctx
             .read_response(source)
             .and_then(|response| {
-                (response.clicked_by(egui::PointerButton::Primary) || response.secondary_clicked()).then(|| response.interact_pointer_pos()).flatten()
+                (response.clicked_by(egui::PointerButton::Primary) || response.secondary_clicked())
+                    .then(|| response.interact_pointer_pos())
+                    .flatten()
             })
             .map_or_else(|| center(control.bounds), point);
-        !frame.layout.sections.iter().any(|section| section.peek && section.instance == *peek && section.outer.contains(at))
+        !frame
+            .layout
+            .sections
+            .iter()
+            .any(|section| section.peek && section.instance == *peek && section.outer.contains(at))
             && !frame.layout.rails.iter().any(|rail| rail.bounds.contains(at))
     }
     fn occlusion_rects(&self, frame: &HostFrame) -> Vec<LogicalRect> {
-        frame.layout.occlusion.iter().copied().chain(frame.menu_bounds).chain(frame.owned_overlays.iter().map(|region| region.bounds)).collect()
+        frame
+            .layout
+            .occlusion
+            .iter()
+            .copied()
+            .chain(frame.menu_bounds)
+            .chain(frame.owned_overlays.iter().map(|region| region.bounds))
+            .collect()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2035,8 +2584,16 @@ impl WorkspacePanelHost {
             return false;
         }
         let hovered = ui.input(|input| input.pointer.hover_pos()).is_some_and(|position| {
-            frame.controls.iter().filter(|control| matches!(&control.target, HostControlTarget::Pointer(HostPointerTarget::Surface { .. }))).any(
-                |control| {
+            frame
+                .controls
+                .iter()
+                .filter(|control| {
+                    matches!(
+                        &control.target,
+                        HostControlTarget::Pointer(HostPointerTarget::Surface { .. })
+                    )
+                })
+                .any(|control| {
                     control.enabled
                         && egui_rect(control.bounds).contains(position)
                         && ui.ctx().read_response(control.id).is_some_and(|response| {
@@ -2044,8 +2601,7 @@ impl WorkspacePanelHost {
                                 && response.interact_rect.contains(position)
                                 && owns_current_layer_at(ui.ctx(), response.layer_id, position)
                         })
-                },
-            )
+                })
         });
         if !hovered {
             return false;
@@ -2068,16 +2624,33 @@ impl WorkspacePanelHost {
         for (horizontal, bounds) in scroll_tracks(&frame.layout) {
             let target = HostControlTarget::Scroll { horizontal };
             let id = scoped_id(scope, window, None, &target);
-            let label = solidcraft_ui_text::tr_by_id(if horizontal { "ui.panel_host.scroll_horizontal" } else { "ui.panel_host.scroll_vertical" });
-            let (visible, total, offset) = if horizontal {
-                (frame.layout.capacity.size.width, frame.layout.extent.width, frame.layout.allocation_environment.scroll.x)
+            let label = solidcraft_ui_text::tr_by_id(if horizontal {
+                "ui.panel_host.scroll_horizontal"
             } else {
-                (frame.layout.capacity.size.height, frame.layout.extent.height, frame.layout.allocation_environment.scroll.y)
+                "ui.panel_host.scroll_vertical"
+            });
+            let (visible, total, offset) = if horizontal {
+                (
+                    frame.layout.capacity.size.width,
+                    frame.layout.extent.width,
+                    frame.layout.allocation_environment.scroll.x,
+                )
+            } else {
+                (
+                    frame.layout.capacity.size.height,
+                    frame.layout.extent.height,
+                    frame.layout.allocation_environment.scroll.y,
+                )
             };
-            let (response, next) = ui_kit::panel_host_scrollbar(ui, id, egui_rect(bounds), horizontal, visible, total, offset, label);
+            let (response, next) =
+                ui_kit::panel_host_scrollbar(ui, id, egui_rect(bounds), horizontal, visible, total, offset, label);
             record_control(frame, &response, target, label, true, ui.clip_rect());
             if allow_actions && let Some(offset) = next {
-                commands.push(HostCommand::Scroll { horizontal, offset, source: response.id });
+                commands.push(HostCommand::Scroll {
+                    horizontal,
+                    offset,
+                    source: response.id,
+                });
             }
         }
     }
@@ -2101,8 +2674,16 @@ impl WorkspacePanelHost {
                 continue;
             };
             let horizontal = panel.zone != Zone::Bottom;
-            let extent = if horizontal { panel.outer.size.height } else { panel.outer.size.width };
-            let axis = if horizontal { ui_kit::SashAxis::Horizontal } else { ui_kit::SashAxis::Vertical };
+            let extent = if horizontal {
+                panel.outer.size.height
+            } else {
+                panel.outer.size.width
+            };
+            let axis = if horizontal {
+                ui_kit::SashAxis::Horizontal
+            } else {
+                ui_kit::SashAxis::Vertical
+            };
             let response = ui_kit::panel_host_sash(
                 ui,
                 control.id,
@@ -2126,7 +2707,13 @@ impl WorkspacePanelHost {
         }
         let (inner, content) = ui.input(|input| (input.viewport().inner_rect, input.content_rect()));
         let inner = inner.filter(|rect| rect.is_finite())?;
-        Some(HostDragOut { window: logical_rect(content), screen_origin: Point { x: inner.min.x, y: inner.min.y } })
+        Some(HostDragOut {
+            window: logical_rect(content),
+            screen_origin: Point {
+                x: inner.min.x,
+                y: inner.min.y,
+            },
+        })
     }
 
     fn pointer_input(
@@ -2146,7 +2733,10 @@ impl WorkspacePanelHost {
             self.interaction.cancel();
             frame.preview = None;
             commands.clear();
-            frame.events.push(HostEvent::Rejected { action: None, error: error(Rule::CollectionLimit, "host input event limit") });
+            frame.events.push(HostEvent::Rejected {
+                action: None,
+                error: error(Rule::CollectionLimit, "host input event limit"),
+            });
             return;
         }
         let mut events = Vec::new();
@@ -2156,7 +2746,11 @@ impl WorkspacePanelHost {
         let mut primary_down = raw
             .iter()
             .find_map(|event| match event {
-                egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed, .. } => Some(!*pressed),
+                egui::Event::PointerButton {
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    ..
+                } => Some(!*pressed),
                 _ => None,
             })
             .unwrap_or_else(|| ui.input(|input| input.pointer.primary_down()));
@@ -2173,7 +2767,11 @@ impl WorkspacePanelHost {
         }
         for event in raw.into_iter().take(4096) {
             match event {
-                egui::Event::Key { key: egui::Key::Escape, pressed: true, .. } => {
+                egui::Event::Key {
+                    key: egui::Key::Escape,
+                    pressed: true,
+                    ..
+                } => {
                     if reserved_escape {
                         continue;
                     }
@@ -2183,14 +2781,26 @@ impl WorkspacePanelHost {
                         events.push(HostPointerEvent::Escape);
                     }
                 }
-                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, .. } => {
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    ..
+                } => {
                     primary_down = pressed;
                     let at = point(pos);
                     if pressed {
                         let in_menu = frame.menu_bounds.is_some_and(|bounds| bounds.contains(at));
-                        let in_owned_overlay =
-                            runtime.layout().interaction().peek.as_ref().and_then(|peek| self.overlays.get(peek)).is_some_and(|regions| {
-                                regions.iter().any(|entry| frame.owned_overlays.contains(&entry.region) && entry.region.bounds.contains(at))
+                        let in_owned_overlay = runtime
+                            .layout()
+                            .interaction()
+                            .peek
+                            .as_ref()
+                            .and_then(|peek| self.overlays.get(peek))
+                            .is_some_and(|regions| {
+                                regions.iter().any(|entry| {
+                                    frame.owned_overlays.contains(&entry.region) && entry.region.bounds.contains(at)
+                                })
                             });
                         let other_overlay_press = !ui_kit::Container::modal_input_blocked(ui.ctx())
                             && self.overlays.iter().any(|(instance, entries)| {
@@ -2199,7 +2809,8 @@ impl WorkspacePanelHost {
                                         entry.region.bounds.contains(at)
                                             && frame.owned_overlays.contains(&entry.region)
                                             && entry.layer.is_some_and(|layer| {
-                                                current_area_contains(ui.ctx(), layer, pos) && owns_current_layer_at(ui.ctx(), layer, pos)
+                                                current_area_contains(ui.ctx(), layer, pos)
+                                                    && owns_current_layer_at(ui.ctx(), layer, pos)
                                             })
                                     })
                             });
@@ -2208,7 +2819,9 @@ impl WorkspacePanelHost {
                             frame
                                 .controls
                                 .iter()
-                                .find(|control| control.enabled && control.target == HostControlTarget::Pointer(target.clone()))
+                                .find(|control| {
+                                    control.enabled && control.target == HostControlTarget::Pointer(target.clone())
+                                })
                                 .filter(|control| owns_primary_press(ui.ctx(), control.id, pos))
                                 .map(|_| target.clone())
                         });
@@ -2235,11 +2848,19 @@ impl WorkspacePanelHost {
                                 && owns_primary_press(ui.ctx(), control.id, pos)
                         });
                         if in_owned_overlay {
-                            events.push(HostPointerEvent::OutsidePress { at, inside_owned_overlay: true });
+                            events.push(HostPointerEvent::OutsidePress {
+                                at,
+                                inside_owned_overlay: true,
+                            });
                         } else if !in_menu || other_overlay_press {
                             // A foreign widget/window owns covered geometry. It
                             // must not begin a drag or dismiss peek underneath.
-                            if geometric_target.is_some() && target.is_none() && !content_control && !body_press && !other_overlay_press {
+                            if geometric_target.is_some()
+                                && target.is_none()
+                                && !content_control
+                                && !body_press
+                                && !other_overlay_press
+                            {
                                 continue;
                             }
                             if target.is_none()
@@ -2254,11 +2875,17 @@ impl WorkspacePanelHost {
                                 self.clear_menu();
                             }
                             if body_press || content_control || other_overlay_press {
-                                events.push(HostPointerEvent::OutsidePress { at, inside_owned_overlay: false });
+                                events.push(HostPointerEvent::OutsidePress {
+                                    at,
+                                    inside_owned_overlay: false,
+                                });
                             } else if target.is_some() {
                                 events.push(HostPointerEvent::Press { at, target });
                             } else {
-                                events.push(HostPointerEvent::OutsidePress { at, inside_owned_overlay: false });
+                                events.push(HostPointerEvent::OutsidePress {
+                                    at,
+                                    inside_owned_overlay: false,
+                                });
                             }
                         }
                     } else {
@@ -2266,7 +2893,11 @@ impl WorkspacePanelHost {
                     }
                 }
                 egui::Event::PointerMoved(pos) => events.push(HostPointerEvent::Move { at: point(pos) }),
-                egui::Event::PointerGone => events.push(if primary_down { HostPointerEvent::Leave } else { HostPointerEvent::Cancel }),
+                egui::Event::PointerGone => events.push(if primary_down {
+                    HostPointerEvent::Leave
+                } else {
+                    HostPointerEvent::Cancel
+                }),
                 egui::Event::WindowFocused(false) => events.push(HostPointerEvent::Cancel),
                 _ => {}
             }
@@ -2300,10 +2931,18 @@ impl WorkspacePanelHost {
 
 pub fn runtime_scope(runtime: &PanelRuntime) -> LocalScope {
     let environment = runtime.environment();
-    LocalScope { workspace: environment.workspace.clone(), document: environment.document.clone(), viewport: environment.viewport.clone() }
+    LocalScope {
+        workspace: environment.workspace.clone(),
+        document: environment.document.clone(),
+        viewport: environment.viewport.clone(),
+    }
 }
 
-fn overlay_regions(overlays: &BTreeMap<InstanceId, Vec<RegisteredOverlay>>, ctx: Option<&egui::Context>, hidden: &[InstanceId]) -> Vec<InputRegion> {
+fn overlay_regions(
+    overlays: &BTreeMap<InstanceId, Vec<RegisteredOverlay>>,
+    ctx: Option<&egui::Context>,
+    hidden: &[InstanceId],
+) -> Vec<InputRegion> {
     overlays
         .iter()
         .filter(|(instance, _)| !hidden.contains(instance))
@@ -2314,7 +2953,9 @@ fn overlay_regions(overlays: &BTreeMap<InstanceId, Vec<RegisteredOverlay>>, ctx:
                     let bounds = egui_rect(entry.region.bounds);
                     current_area_contains(ctx, layer, bounds.center())
                         && egui::containers::AreaState::load(ctx, layer.id).is_some_and(|state| {
-                            ctx.layer_transform_to_global(layer).map_or(state.rect(), |transform| transform * state.rect()).contains_rect(bounds)
+                            ctx.layer_transform_to_global(layer)
+                                .map_or(state.rect(), |transform| transform * state.rect())
+                                .contains_rect(bounds)
                         })
                 })
             })
@@ -2341,7 +2982,11 @@ impl HostLocalBridge<'_> {
         region: &InputRegion,
         layer: Option<egui::LayerId>,
     ) -> PanelResult<Option<RegisteredOverlay>> {
-        LocalRequest::Overlay { instance: instance.clone(), region: region.clone() }.validate()?;
+        LocalRequest::Overlay {
+            instance: instance.clone(),
+            region: region.clone(),
+        }
+        .validate()?;
         if scope != self.scope {
             return Ok(None);
         }
@@ -2352,15 +2997,23 @@ impl HostLocalBridge<'_> {
         if entries.is_none() && self.overlays.len() >= MAX_INSTANCES {
             return Err(error(Rule::CollectionLimit, "panel overlay owner limit"));
         }
-        if entries.is_some_and(|entries| entries.len() >= MAX_TABS && !entries.iter().any(|entry| entry.region.control == region.control)) {
+        if entries.is_some_and(|entries| {
+            entries.len() >= MAX_TABS && !entries.iter().any(|entry| entry.region.control == region.control)
+        }) {
             return Err(error(Rule::CollectionLimit, "panel overlay limit"));
         }
-        Ok(Some(RegisteredOverlay { region: region.clone(), layer }))
+        Ok(Some(RegisteredOverlay {
+            region: region.clone(),
+            layer,
+        }))
     }
 
     fn record_overlay(&mut self, instance: &InstanceId, overlay: RegisteredOverlay) {
         let entries = self.overlays.entry(instance.clone()).or_default();
-        if let Some(entry) = entries.iter_mut().find(|entry| entry.region.control == overlay.region.control) {
+        if let Some(entry) = entries
+            .iter_mut()
+            .find(|entry| entry.region.control == overlay.region.control)
+        {
             *entry = overlay;
         } else {
             entries.push(overlay);
@@ -2372,11 +3025,16 @@ impl PanelLocalServices for HostLocalBridge<'_> {
     fn request(&mut self, scope: &LocalScope, request: LocalRequest) -> PanelResult<()> {
         request.validate()?;
         let overlay = if let LocalRequest::Overlay { instance, region } = &request {
-            self.prepare_overlay(scope, instance, region, None)?.map(|overlay| (instance.clone(), overlay))
+            self.prepare_overlay(scope, instance, region, None)?
+                .map(|overlay| (instance.clone(), overlay))
         } else {
             None
         };
-        let clear = if let LocalRequest::ClearOverlays { instance } = &request { Some(instance.clone()) } else { None };
+        let clear = if let LocalRequest::ClearOverlays { instance } = &request {
+            Some(instance.clone())
+        } else {
+            None
+        };
         self.inner.request(scope, request)?;
         if scope == self.scope {
             if let Some(instance) = clear {
@@ -2388,7 +3046,13 @@ impl PanelLocalServices for HostLocalBridge<'_> {
         }
         Ok(())
     }
-    fn request_overlay_layer(&mut self, scope: &LocalScope, instance: &InstanceId, region: InputRegion, layer: egui::LayerId) -> PanelResult<()> {
+    fn request_overlay_layer(
+        &mut self,
+        scope: &LocalScope,
+        instance: &InstanceId,
+        region: InputRegion,
+        layer: egui::LayerId,
+    ) -> PanelResult<()> {
         let overlay = self.prepare_overlay(scope, instance, &region, Some(layer))?;
         self.inner.request_overlay_layer(scope, instance, region, layer)?;
         if let Some(overlay) = overlay {
@@ -2396,7 +3060,12 @@ impl PanelLocalServices for HostLocalBridge<'_> {
         }
         Ok(())
     }
-    fn register_focus_response(&mut self, scope: &LocalScope, instance: &InstanceId, response: &egui::Response) -> PanelResult<()> {
+    fn register_focus_response(
+        &mut self,
+        scope: &LocalScope,
+        instance: &InstanceId,
+        response: &egui::Response,
+    ) -> PanelResult<()> {
         self.inner.register_focus_response(scope, instance, response)
     }
     fn release(&mut self, scope: &LocalScope, instance: &InstanceId) {
@@ -2414,8 +3083,17 @@ fn with_local_tracking<R>(
     overlays: &mut BTreeMap<InstanceId, Vec<RegisteredOverlay>>,
     use_services: impl FnOnce(&mut ContentServices<'_>) -> R,
 ) -> R {
-    let mut local = HostLocalBridge { inner: &mut *services.local, scope, capacity, overlays };
-    let mut adapted = ContentServices { models: services.models, commands: &mut *services.commands, local: &mut local };
+    let mut local = HostLocalBridge {
+        inner: &mut *services.local,
+        scope,
+        capacity,
+        overlays,
+    };
+    let mut adapted = ContentServices {
+        models: services.models,
+        commands: &mut *services.commands,
+        local: &mut local,
+    };
     use_services(&mut adapted)
 }
 
@@ -2450,7 +3128,10 @@ fn chrome_label(
         HostPointerTarget::TabOverflow { .. } => locale.text("ui.panel_host.tabs").to_owned(),
         _ => pointer_instance(target)
             .and_then(|instance| metadata.get(instance))
-            .map_or_else(|| locale.text(fallback).to_owned(), |presentation| presentation.title.clone()),
+            .map_or_else(
+                || locale.text(fallback).to_owned(),
+                |presentation| presentation.title.clone(),
+            ),
     }
 }
 
@@ -2472,7 +3153,11 @@ fn owns_current_layer_at(ctx: &egui::Context, source: egui::LayerId, at: egui::P
                 .layer_ids()
                 .enumerate()
                 .filter_map(|(rank, layer)| {
-                    (layer != source && layer.order >= source.order).then_some((layer, rank, !memory.areas().visible_last_frame(&layer)))
+                    (layer != source && layer.order >= source.order).then_some((
+                        layer,
+                        rank,
+                        !memory.areas().visible_last_frame(&layer),
+                    ))
                 })
                 .collect::<Vec<_>>(),
         )
@@ -2503,7 +3188,8 @@ fn current_area_contains(ctx: &egui::Context, layer: egui::LayerId, at: egui::Po
         graphics.get(layer).is_some_and(|paint| {
             paint.all_entries().any(|entry| {
                 // Native backing reserves a Noop before deciding whether its Area is shown.
-                let bounds = (entry.transform_after_tessellation * entry.shape.visual_bounding_rect()).intersect(entry.clip_rect);
+                let bounds = (entry.transform_after_tessellation * entry.shape.visual_bounding_rect())
+                    .intersect(entry.clip_rect);
                 bounds.is_positive() && bounds.is_finite()
             })
         })
@@ -2511,7 +3197,9 @@ fn current_area_contains(ctx: &egui::Context, layer: egui::LayerId, at: egui::Po
         return false;
     }
     egui::containers::AreaState::load(ctx, layer.id).is_some_and(|state| {
-        let bounds = ctx.layer_transform_to_global(layer).map_or(state.rect(), |transform| transform * state.rect());
+        let bounds = ctx
+            .layer_transform_to_global(layer)
+            .map_or(state.rect(), |transform| transform * state.rect());
         state.interactable && bounds.contains(at)
     })
 }
@@ -2546,7 +3234,9 @@ fn owns_widget_action(ctx: &egui::Context, id: egui::Id) -> bool {
 
 fn owns_focused_action(ctx: &egui::Context, id: egui::Id) -> bool {
     ctx.memory(|memory| memory.focused()) == Some(id)
-        && ctx.read_response(id).is_some_and(|response| response.enabled() && response.interact_rect.is_positive())
+        && ctx
+            .read_response(id)
+            .is_some_and(|response| response.enabled() && response.interact_rect.is_positive())
 }
 
 fn owns_menu_action(ctx: &egui::Context, id: egui::Id, secondary: bool) -> bool {
@@ -2559,38 +3249,81 @@ fn owns_menu_action(ctx: &egui::Context, id: egui::Id, secondary: bool) -> bool 
             && response
                 .interact_pointer_pos()
                 .or_else(|| ctx.input(|input| input.pointer.interact_pos()))
-                .is_some_and(|at| response.interact_rect.contains(at) && owns_current_layer_at(ctx, response.layer_id, at))
+                .is_some_and(|at| {
+                    response.interact_rect.contains(at) && owns_current_layer_at(ctx, response.layer_id, at)
+                })
     })
 }
 
 fn section_surface_id(scope: &LocalScope, window: &HostId, section: &SectionId) -> egui::Id {
-    egui::Id::unique(("universal_panel_section", &scope.workspace, &scope.document, &scope.viewport, window, section))
+    egui::Id::unique((
+        "universal_panel_section",
+        &scope.workspace,
+        &scope.document,
+        &scope.viewport,
+        window,
+        section,
+    ))
 }
 
-fn scoped_id(scope: &LocalScope, window: &HostId, owner: Option<&ContentOwner>, target: &HostControlTarget) -> egui::Id {
-    egui::Id::unique(("universal_panel_host", &scope.workspace, &scope.document, &scope.viewport, window, owner, target))
+fn scoped_id(
+    scope: &LocalScope,
+    window: &HostId,
+    owner: Option<&ContentOwner>,
+    target: &HostControlTarget,
+) -> egui::Id {
+    egui::Id::unique((
+        "universal_panel_host",
+        &scope.workspace,
+        &scope.document,
+        &scope.viewport,
+        window,
+        owner,
+        target,
+    ))
 }
-fn control_id(runtime: &PanelRuntime, owners: &BTreeMap<InstanceId, ContentOwner>, target: &HostControlTarget) -> egui::Id {
+fn control_id(
+    runtime: &PanelRuntime,
+    owners: &BTreeMap<InstanceId, ContentOwner>,
+    target: &HostControlTarget,
+) -> egui::Id {
     let instance = match target {
         HostControlTarget::Pointer(pointer) => pointer_instance(pointer),
-        HostControlTarget::Shared { instance, .. } | HostControlTarget::Content { instance, .. } | HostControlTarget::PanelMenu { instance } => {
-            Some(instance)
-        }
+        HostControlTarget::Shared { instance, .. }
+        | HostControlTarget::Content { instance, .. }
+        | HostControlTarget::PanelMenu { instance } => Some(instance),
         HostControlTarget::Scroll { .. } => None,
     };
-    scoped_id(&runtime_scope(runtime), &runtime.environment().window, instance.and_then(|id| owners.get(id)), target)
+    scoped_id(
+        &runtime_scope(runtime),
+        &runtime.environment().window,
+        instance.and_then(|id| owners.get(id)),
+        target,
+    )
 }
 pub fn egui_rect(rect: LogicalRect) -> egui::Rect {
-    egui::Rect::from_min_size(egui::pos2(rect.origin.x, rect.origin.y), egui::vec2(rect.size.width, rect.size.height))
+    egui::Rect::from_min_size(
+        egui::pos2(rect.origin.x, rect.origin.y),
+        egui::vec2(rect.size.width, rect.size.height),
+    )
 }
 pub fn logical_rect(rect: egui::Rect) -> LogicalRect {
-    LogicalRect { origin: point(rect.min), size: Size { width: rect.width(), height: rect.height() } }
+    LogicalRect {
+        origin: point(rect.min),
+        size: Size {
+            width: rect.width(),
+            height: rect.height(),
+        },
+    }
 }
 fn point(at: egui::Pos2) -> Point {
     Point { x: at.x, y: at.y }
 }
 fn center(rect: LogicalRect) -> Point {
-    Point { x: rect.origin.x + rect.size.width / 2.0, y: rect.origin.y + rect.size.height / 2.0 }
+    Point {
+        x: rect.origin.x + rect.size.width / 2.0,
+        y: rect.origin.y + rect.size.height / 2.0,
+    }
 }
 
 pub struct EmptyPanelHost;
@@ -2668,7 +3401,10 @@ impl PanelHost for WorkspaceContentHost<'_> {
         geometry.validate()?;
         presentation.validate()?;
         context.validate()?;
-        if geometry.instance != context.instance || geometry.outer != context.outer || geometry.body != context.usable_body {
+        if geometry.instance != context.instance
+            || geometry.outer != context.outer
+            || geometry.body != context.usable_body
+        {
             return Err(error(Rule::Placement, "content context differs from resolved host"));
         }
         if geometry.painted.is_empty() {
@@ -2680,18 +3416,28 @@ impl PanelHost for WorkspaceContentHost<'_> {
             .iter()
             .find(|section| section.instance == geometry.instance)
             .ok_or_else(|| error(Rule::MissingTarget, "resolved section metadata missing"))?;
-        let surface_target = HostControlTarget::Pointer(HostPointerTarget::Surface { instance: geometry.instance.clone() });
+        let surface_target = HostControlTarget::Pointer(HostPointerTarget::Surface {
+            instance: geometry.instance.clone(),
+        });
         let surface_id = scoped_id(self.scope, self.window, Some(&context.owner), &surface_target);
         let mut failure = None;
         let wanted_focus = self
             .content_bookmarks
-            .get(&ControllerKey { instance: context.instance.clone(), owner: context.owner.clone() })
+            .get(&ControllerKey {
+                instance: context.instance.clone(),
+                owner: context.owner.clone(),
+            })
             .map(|bookmark| bookmark.id);
         let fallback;
         let style = if let Some(style) = self.layout.geometry_policy.surfaces.as_ref() {
             style
         } else {
-            fallback = HostSurfaceStyle::capture(self.ui.ctx(), false, self.layout.geometry_policy.requested_opacity, None);
+            fallback = HostSurfaceStyle::capture(
+                self.ui.ctx(),
+                false,
+                self.layout.geometry_policy.requested_opacity,
+                None,
+            );
             &fallback
         };
         let appearance = style.appearance(section.surface, section.peek || section.zone == Zone::Floating);
@@ -2717,20 +3463,28 @@ impl PanelHost for WorkspaceContentHost<'_> {
             })
         });
         let paint_section = projected.unwrap_or(section);
-        let tab_drop = self.tab_drop.filter(|(receiver, _, _)| *receiver == &section.section && paint_section.tab_strip.is_some());
+        let tab_drop = self
+            .tab_drop
+            .filter(|(receiver, _, _)| *receiver == &section.section && paint_section.tab_strip.is_some());
         let paint_bounds = egui_rect(paint_section.outer);
         let chrome_offset = paint_bounds.min - committed_bounds.min;
-        let paint_context = projected.filter(|target| target.outer != section.outer || target.body != section.body).map(|target| PanelContext {
-            outer: target.outer,
-            usable_body: target.body.or(target.inline_content),
-            preview_geometry: true,
-            // A side card lays its content out tall, as docked at a side.
-            flow: if side_card.is_some() { Flow::Tall } else { context.flow },
-            ..context.clone()
-        });
+        let paint_context = projected
+            .filter(|target| target.outer != section.outer || target.body != section.body)
+            .map(|target| PanelContext {
+                outer: target.outer,
+                usable_body: target.body.or(target.inline_content),
+                preview_geometry: true,
+                // A side card lays its content out tall, as docked at a side.
+                flow: if side_card.is_some() { Flow::Tall } else { context.flow },
+                ..context.clone()
+            });
         let content_context = paint_context.as_ref().unwrap_or(context);
         let start = self.drag_cards.as_ref().map(|_| shape_count(self.ui.ctx(), layer));
-        let reach = if section.zone == Zone::Floating && !section.collapsed { self.layout.metrics.floating_grab_reach } else { 0.0 };
+        let reach = if section.zone == Zone::Floating && !section.collapsed {
+            self.layout.metrics.floating_grab_reach
+        } else {
+            0.0
+        };
         ui_kit::panel_host_surface_reaching(
             self.ui,
             panel_id,
@@ -2747,7 +3501,9 @@ impl PanelHost for WorkspaceContentHost<'_> {
                 // A surface response provides semantic focus and owns only the actual
                 // painted card; child controls retain their own accessible responses.
                 let response = ui.interact(paint_bounds, surface_id, egui::Sense::click());
-                response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Unknown, ui.is_enabled(), &presentation.title));
+                response.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::Role::Unknown, ui.is_enabled(), &presentation.title)
+                });
                 if section.tabs.len() + section.hidden_tabs.len() > 1 {
                     let mut tablist = ui.new_child(
                         egui::UiBuilder::new()
@@ -2760,12 +3516,30 @@ impl PanelHost for WorkspaceContentHost<'_> {
                     tablist.set_clip_rect(ui.clip_rect());
                 }
                 if let Some((_, dragged, index)) = tab_drop {
-                    let order =
-                        self.layout.source_state.layout.section(&section.section).ok().map(|section| section.tabs.as_slice()).unwrap_or_default();
-                    paint_drop_tabs(ui, paint_section, dragged, index, order, self.metadata, self.layout.direction);
+                    let order = self
+                        .layout
+                        .source_state
+                        .layout
+                        .section(&section.section)
+                        .ok()
+                        .map(|section| section.tabs.as_slice())
+                        .unwrap_or_default();
+                    paint_drop_tabs(
+                        ui,
+                        paint_section,
+                        dragged,
+                        index,
+                        order,
+                        self.metadata,
+                        self.layout.direction,
+                    );
                 }
                 let floating = section.zone == Zone::Floating;
-                let floating_reach = if floating { self.layout.metrics.floating_grab_reach } else { 0.0 };
+                let floating_reach = if floating {
+                    self.layout.metrics.floating_grab_reach
+                } else {
+                    0.0
+                };
                 let mut top_handles_done = false;
                 for control in self.controls.iter() {
                     let HostControlTarget::Pointer(target) = &control.target else {
@@ -2798,7 +3572,12 @@ impl PanelHost for WorkspaceContentHost<'_> {
                             floating_reach,
                         );
                     }
-                    if tab_drop.is_some() && matches!(target, HostPointerTarget::Tab { .. } | HostPointerTarget::TabOverflow { .. }) {
+                    if tab_drop.is_some()
+                        && matches!(
+                            target,
+                            HostPointerTarget::Tab { .. } | HostPointerTarget::TabOverflow { .. }
+                        )
+                    {
                         continue;
                     }
                     // Painted as a side card for its window, whose title bar replaces the
@@ -2814,15 +3593,21 @@ impl PanelHost for WorkspaceContentHost<'_> {
                             egui_rect(bounds)
                         }
                         HostPointerTarget::HeaderAction { action, .. } if projected.is_some() => {
-                            let Some((_, bounds)) = paint_section.actions.iter().find(|(id, _)| id == action) else { continue };
+                            let Some((_, bounds)) = paint_section.actions.iter().find(|(id, _)| id == action) else {
+                                continue;
+                            };
                             egui_rect(*bounds)
                         }
                         _ => egui_rect(control.bounds).translate(chrome_offset),
                     };
                     let mut tab_ui;
                     let target_ui = if matches!(target, HostPointerTarget::Tab { .. }) {
-                        tab_ui = ui
-                            .new_child(egui::UiBuilder::new().id_salt(control.id).max_rect(bounds).accessibility_parent(surface_id.with("tablist")));
+                        tab_ui = ui.new_child(
+                            egui::UiBuilder::new()
+                                .id_salt(control.id)
+                                .max_rect(bounds)
+                                .accessibility_parent(surface_id.with("tablist")),
+                        );
                         &mut tab_ui
                     } else {
                         &mut *ui
@@ -2855,12 +3640,17 @@ impl PanelHost for WorkspaceContentHost<'_> {
                             bounds,
                             HostChrome {
                                 label,
-                                icon: if matches!(target, HostPointerTarget::Menu { .. } | HostPointerTarget::TabOverflow { .. }) {
+                                icon: if matches!(
+                                    target,
+                                    HostPointerTarget::Menu { .. } | HostPointerTarget::TabOverflow { .. }
+                                ) {
                                     Some("dots")
                                 } else if matches!(target, HostPointerTarget::Close { .. }) {
                                     Some("close")
                                 } else if let HostPointerTarget::HeaderAction { instance, action } = target {
-                                    self.header_icons.get(&(instance.clone(), action.clone())).map(String::as_str)
+                                    self.header_icons
+                                        .get(&(instance.clone(), action.clone()))
+                                        .map(String::as_str)
                                 } else {
                                     None
                                 },
@@ -2875,13 +3665,18 @@ impl PanelHost for WorkspaceContentHost<'_> {
                                 selected: match target {
                                     HostPointerTarget::Tab { instance } => *instance == section.instance,
                                     HostPointerTarget::HeaderAction { action, .. } => data
-                                        .and_then(|presentation| presentation.actions.iter().find(|entry| entry.id == *action))
+                                        .and_then(|presentation| {
+                                            presentation.actions.iter().find(|entry| entry.id == *action)
+                                        })
                                         .and_then(|entry| entry.pressed)
                                         .unwrap_or(false),
                                     _ => false,
                                 },
                                 enabled: control.enabled,
-                                drag: matches!(target, HostPointerTarget::Header { .. } | HostPointerTarget::Tab { .. }),
+                                drag: matches!(
+                                    target,
+                                    HostPointerTarget::Header { .. } | HostPointerTarget::Tab { .. }
+                                ),
                                 title: matches!(target, HostPointerTarget::Header { .. }),
                                 grip_only: matches!(target, HostPointerTarget::Header { .. })
                                     && (paint_section.side_strip
@@ -2904,7 +3699,9 @@ impl PanelHost for WorkspaceContentHost<'_> {
                             node.set_role(egui::accesskit::Role::Tab);
                             node.set_selected(*instance == section.instance);
                         }
-                        HostPointerTarget::Header { .. } | HostPointerTarget::Collapse { .. } => node.set_expanded(!section.collapsed),
+                        HostPointerTarget::Header { .. } | HostPointerTarget::Collapse { .. } => {
+                            node.set_expanded(!section.collapsed)
+                        }
                         HostPointerTarget::Menu { instance } => {
                             node.set_has_popup(egui::accesskit::HasPopup::Menu);
                             node.set_expanded(self.open_menu == Some(&HostMenu::Panel(instance.clone())));
@@ -2914,10 +3711,15 @@ impl PanelHost for WorkspaceContentHost<'_> {
                             node.set_expanded(self.open_menu == Some(&HostMenu::Tabs(section.clone())));
                         }
                         HostPointerTarget::HeaderAction { action, .. } => {
-                            if let Some(pressed) =
-                                data.and_then(|data| data.actions.iter().find(|entry| entry.id == *action)).and_then(|entry| entry.pressed)
+                            if let Some(pressed) = data
+                                .and_then(|data| data.actions.iter().find(|entry| entry.id == *action))
+                                .and_then(|entry| entry.pressed)
                             {
-                                node.set_toggled(if pressed { egui::accesskit::Toggled::True } else { egui::accesskit::Toggled::False });
+                                node.set_toggled(if pressed {
+                                    egui::accesskit::Toggled::True
+                                } else {
+                                    egui::accesskit::Toggled::False
+                                });
                             }
                         }
                         _ => {}
@@ -2926,7 +3728,10 @@ impl PanelHost for WorkspaceContentHost<'_> {
                     if let HostPointerTarget::HeaderAction { instance, action } = target
                         && response.interact_rect.is_positive()
                     {
-                        solidcraft_ui_registry::publish_target(&format!("{}:{}", instance.0, action.0), response.interact_rect);
+                        solidcraft_ui_registry::publish_target(
+                            &format!("{}:{}", instance.0, action.0),
+                            response.interact_rect,
+                        );
                     }
                     let clicked = response.clicked();
                     let secondary = response.secondary_clicked();
@@ -2942,23 +3747,39 @@ impl PanelHost for WorkspaceContentHost<'_> {
                     }
                     if self.allow_actions && projected.is_none() && (clicked || secondary) {
                         match target {
-                            HostPointerTarget::Collapse { .. } if clicked => self.commands.push(HostCommand::WidgetLayout(
-                                apply_action(
-                                    self.layout.revision,
-                                    vec![Mutation::Collapse { section: section.section.clone(), collapsed: !section.collapsed }],
-                                ),
-                                control.id,
-                            )),
-                            HostPointerTarget::Close { instance } if clicked => self.commands.push(HostCommand::WidgetLayout(
-                                apply_action(self.layout.revision, vec![Mutation::Close { instance: instance.clone() }]),
-                                control.id,
-                            )),
-                            HostPointerTarget::HeaderAction { instance, action } if clicked => {
-                                self.frame_content.header_action_clicked(instance, action, response.rect);
+                            HostPointerTarget::Collapse { .. } if clicked => {
                                 self.commands.push(HostCommand::WidgetLayout(
                                     apply_action(
                                         self.layout.revision,
-                                        vec![Mutation::HeaderAction { instance: instance.clone(), action: action.clone() }],
+                                        vec![Mutation::Collapse {
+                                            section: section.section.clone(),
+                                            collapsed: !section.collapsed,
+                                        }],
+                                    ),
+                                    control.id,
+                                ))
+                            }
+                            HostPointerTarget::Close { instance } if clicked => {
+                                self.commands.push(HostCommand::WidgetLayout(
+                                    apply_action(
+                                        self.layout.revision,
+                                        vec![Mutation::Close {
+                                            instance: instance.clone(),
+                                        }],
+                                    ),
+                                    control.id,
+                                ))
+                            }
+                            HostPointerTarget::HeaderAction { instance, action } if clicked => {
+                                self.frame_content
+                                    .header_action_clicked(instance, action, response.rect);
+                                self.commands.push(HostCommand::WidgetLayout(
+                                    apply_action(
+                                        self.layout.revision,
+                                        vec![Mutation::HeaderAction {
+                                            instance: instance.clone(),
+                                            action: action.clone(),
+                                        }],
                                     ),
                                     control.id,
                                 ))
@@ -2980,7 +3801,9 @@ impl PanelHost for WorkspaceContentHost<'_> {
                                 source: response.id,
                                 secondary,
                             }),
-                            HostPointerTarget::Header { instance } | HostPointerTarget::Tab { instance } if secondary => {
+                            HostPointerTarget::Header { instance } | HostPointerTarget::Tab { instance }
+                                if secondary =>
+                            {
                                 self.commands.push(HostCommand::OpenMenu {
                                     menu: HostMenu::Panel(instance.clone()),
                                     anchor: control.bounds,
@@ -2988,9 +3811,16 @@ impl PanelHost for WorkspaceContentHost<'_> {
                                     secondary: true,
                                 });
                             }
-                            HostPointerTarget::Tab { instance } if !ui.input(|input| input.pointer.primary_released()) => {
+                            HostPointerTarget::Tab { instance }
+                                if !ui.input(|input| input.pointer.primary_released()) =>
+                            {
                                 self.commands.push(HostCommand::WidgetLayout(
-                                    apply_action(self.layout.revision, vec![Mutation::Activate { instance: instance.clone() }]),
+                                    apply_action(
+                                        self.layout.revision,
+                                        vec![Mutation::Activate {
+                                            instance: instance.clone(),
+                                        }],
+                                    ),
                                     control.id,
                                 ));
                             }
@@ -3008,16 +3838,26 @@ impl PanelHost for WorkspaceContentHost<'_> {
                     }
                     if paint_section.action_bar.is_none() && !paint_section.actions.is_empty() {
                         let menu = egui_rect(paint_section.menu);
-                        let x = if self.layout.direction == Direction::Rtl { menu.right() } else { menu.left() };
+                        let x = if self.layout.direction == Direction::Rtl {
+                            menu.right()
+                        } else {
+                            menu.left()
+                        };
                         let inset = t.space_8.min(header.height() / 2.0);
-                        t.secondary_vline(ui.painter(), x, egui::emath::Rangef::new(header.top() + inset, header.bottom() - inset), t.dialog_rule);
+                        t.secondary_vline(
+                            ui.painter(),
+                            x,
+                            egui::emath::Rangef::new(header.top() + inset, header.bottom() - inset),
+                            t.dialog_rule,
+                        );
                     }
                 }
                 // Content scrolls only where it chooses. Each slot is an isolated
                 // bounded child, so malicious/minimum-size content cannot enlarge
                 // the outer host or cover the shared menu and tab strip. Keep
                 // content fills inside the frame's rounded corners as well.
-                let mut content_ui = ui.new_child(egui::UiBuilder::new().id_salt("content_clip").max_rect(paint_bounds));
+                let mut content_ui =
+                    ui.new_child(egui::UiBuilder::new().id_salt("content_clip").max_rect(paint_bounds));
                 content_ui.set_clip_rect(content_clip);
                 let content_ui = &mut content_ui;
                 if let Some(title) = paint_section.header_content {
@@ -3079,63 +3919,99 @@ impl PanelHost for WorkspaceContentHost<'_> {
                         );
                     }
                     if let Some(footer) = paint_section.footer {
-                        let has_footer_actions = presentation.actions.iter().any(|action| !section.actions.iter().any(|(id, _)| *id == action.id));
-                        let row_height = if has_footer_actions { self.layout.metrics.control_extent.min(footer.size.height) } else { 0.0 };
+                        let has_footer_actions = presentation
+                            .actions
+                            .iter()
+                            .any(|action| !section.actions.iter().any(|(id, _)| *id == action.id));
+                        let row_height = if has_footer_actions {
+                            self.layout.metrics.control_extent.min(footer.size.height)
+                        } else {
+                            0.0
+                        };
                         if row_height > 0.0 && egui_rect(footer).intersect(content_ui.clip_rect()).is_positive() {
                             let inset = solidcraft_theme::Tokens::get().space_4.min(footer.size.width / 2.0);
                             let row = LogicalRect {
-                                origin: Point { x: footer.origin.x + inset, y: footer.origin.y },
-                                size: Size { width: footer.size.width - 2.0 * inset, height: row_height },
+                                origin: Point {
+                                    x: footer.origin.x + inset,
+                                    y: footer.origin.y,
+                                },
+                                size: Size {
+                                    width: footer.size.width - 2.0 * inset,
+                                    height: row_height,
+                                },
                             };
                             let actions_id = egui::Id::unique(("panel-actions", &context.instance, &context.owner));
-                            let mut actions = content_ui.new_child(egui::UiBuilder::new().scope_id(actions_id).max_rect(egui_rect(row)));
+                            let mut actions = content_ui
+                                .new_child(egui::UiBuilder::new().scope_id(actions_id).max_rect(egui_rect(row)));
                             actions.set_clip_rect(egui_rect(row).intersect(content_ui.clip_rect()));
-                            egui::ScrollArea::horizontal().id_salt("scroll").max_height(row_height).show(&mut actions, |ui| {
-                                ui.horizontal(|ui| {
-                                    for action in presentation.actions.iter().filter(|action| !section.actions.iter().any(|(id, _)| *id == action.id))
-                                    {
-                                        let target = HostControlTarget::Content { instance: context.instance.clone(), action: action.id.clone() };
-                                        let id = scoped_id(self.scope, self.window, Some(&context.owner), &target);
-                                        let response = ui
-                                            .push_id(id, |ui| {
-                                                ui.add_enabled_ui(action.enabled, |ui| {
-                                                    ui_kit::button(ui, action.label.as_str(), ui_kit::Button::Small)
+                            egui::ScrollArea::horizontal()
+                                .id_salt("scroll")
+                                .max_height(row_height)
+                                .show(&mut actions, |ui| {
+                                    ui.horizontal(|ui| {
+                                        for action in presentation
+                                            .actions
+                                            .iter()
+                                            .filter(|action| !section.actions.iter().any(|(id, _)| *id == action.id))
+                                        {
+                                            let target = HostControlTarget::Content {
+                                                instance: context.instance.clone(),
+                                                action: action.id.clone(),
+                                            };
+                                            let id = scoped_id(self.scope, self.window, Some(&context.owner), &target);
+                                            let response = ui
+                                                .push_id(id, |ui| {
+                                                    ui.add_enabled_ui(action.enabled, |ui| {
+                                                        ui_kit::button(ui, action.label.as_str(), ui_kit::Button::Small)
+                                                    })
+                                                    .inner
                                                 })
-                                                .inner
-                                            })
-                                            .inner;
-                                        if let Some(pressed) = action.pressed {
-                                            ui.ctx().accesskit_node_builder(response.id, |node| node.set_toggled(pressed.into()));
+                                                .inner;
+                                            if let Some(pressed) = action.pressed {
+                                                ui.ctx().accesskit_node_builder(response.id, |node| {
+                                                    node.set_toggled(pressed.into())
+                                                });
+                                            }
+                                            let visible =
+                                                response.rect.intersect(ui.clip_rect()).intersect(egui_rect(row));
+                                            if projected.is_none() && visible.is_positive() {
+                                                self.controls.push(HostFrameControl {
+                                                    id: response.id,
+                                                    target,
+                                                    bounds: logical_rect(visible),
+                                                    ink: logical_rect(visible),
+                                                    role: InputRole::Action,
+                                                    accessible_name: action.label.clone(),
+                                                    enabled: action.enabled && response.enabled(),
+                                                });
+                                            }
+                                            if self.allow_actions && projected.is_none() && response.clicked() {
+                                                self.commands.push(HostCommand::Content(
+                                                    context.instance.clone(),
+                                                    action.id.clone(),
+                                                    response.id,
+                                                ));
+                                            }
+                                            if let Some(reason) = &action.disabled_reason {
+                                                response.backing_on_disabled_hover_text(reason);
+                                            }
                                         }
-                                        let visible = response.rect.intersect(ui.clip_rect()).intersect(egui_rect(row));
-                                        if projected.is_none() && visible.is_positive() {
-                                            self.controls.push(HostFrameControl {
-                                                id: response.id,
-                                                target,
-                                                bounds: logical_rect(visible),
-                                                ink: logical_rect(visible),
-                                                role: InputRole::Action,
-                                                accessible_name: action.label.clone(),
-                                                enabled: action.enabled && response.enabled(),
-                                            });
-                                        }
-                                        if self.allow_actions && projected.is_none() && response.clicked() {
-                                            self.commands.push(HostCommand::Content(context.instance.clone(), action.id.clone(), response.id));
-                                        }
-                                        if let Some(reason) = &action.disabled_reason {
-                                            response.backing_on_disabled_hover_text(reason);
-                                        }
-                                    }
+                                    });
                                 });
-                            });
                         }
                         let remaining = footer.size.height - row_height;
                         render_slot(
                             content_ui,
                             ContentSlot::Footer,
                             LogicalRect {
-                                origin: Point { x: footer.origin.x, y: footer.origin.y + row_height },
-                                size: Size { width: footer.size.width, height: remaining },
+                                origin: Point {
+                                    x: footer.origin.x,
+                                    y: footer.origin.y + row_height,
+                                },
+                                size: Size {
+                                    width: footer.size.width,
+                                    height: remaining,
+                                },
                             },
                             content_context,
                             content,
@@ -3195,10 +4071,21 @@ impl PanelHost for WorkspaceContentHost<'_> {
         if let (Some(cards), Some(start)) = (self.drag_cards.as_mut(), start) {
             let end = shape_count(self.ui.ctx(), layer);
             if start < end {
-                cards.push(CardPaint { instance: geometry.instance.clone(), layer, bounds: paint_bounds, committed_bounds, start, end });
+                cards.push(CardPaint {
+                    instance: geometry.instance.clone(),
+                    layer,
+                    bounds: paint_bounds,
+                    committed_bounds,
+                    start,
+                    end,
+                });
             }
         }
-        if let Some(reason) = failure { Err(reason) } else { Ok(()) }
+        if let Some(reason) = failure {
+            Err(reason)
+        } else {
+            Ok(())
+        }
     }
 }
 
@@ -3220,12 +4107,19 @@ fn render_slot(
     }
     let bounds = egui_rect(bounds);
     let t = solidcraft_theme::Tokens::get();
-    let inset = bounds.shrink2(egui::vec2(t.space_4.min(bounds.width().max(0.0) / 2.0), t.space_2.min(bounds.height().max(0.0) / 2.0)));
+    let inset = bounds.shrink2(egui::vec2(
+        t.space_4.min(bounds.width().max(0.0) / 2.0),
+        t.space_2.min(bounds.height().max(0.0) / 2.0),
+    ));
     let clip = ui.clip_rect().intersect(inset);
     if !clip.is_positive() {
         return;
     }
-    let identity_slot = if slot == ContentSlot::Inline { ContentSlot::Body } else { slot };
+    let identity_slot = if slot == ContentSlot::Inline {
+        ContentSlot::Body
+    } else {
+        slot
+    };
     let identity = egui::Id::unique(("panel-content", &context.instance, &context.owner, identity_slot as u8));
     // Explicit UI identity survives a different section/column/native parent.
     // Each owner/instance mounts only once in its complete presentation cohort.
@@ -3233,15 +4127,26 @@ fn render_slot(
     child.set_clip_rect(clip);
     let mut local = SlotFocusServices {
         inner: &mut *services.local,
-        scope: LocalScope { workspace: context.workspace.clone(), document: context.document.clone(), viewport: context.viewport.clone() },
-        key: ControllerKey { instance: context.instance.clone(), owner: context.owner.clone() },
+        scope: LocalScope {
+            workspace: context.workspace.clone(),
+            document: context.document.clone(),
+            viewport: context.viewport.clone(),
+        },
+        key: ControllerKey {
+            instance: context.instance.clone(),
+            owner: context.owner.clone(),
+        },
         layer: child.layer_id(),
         viewport: child.ctx().viewport_id(),
         clip,
         wanted_focus,
         reports,
     };
-    let mut services = ContentServices { models: services.models, commands: &mut *services.commands, local: &mut local };
+    let mut services = ContentServices {
+        models: services.models,
+        commands: &mut *services.commands,
+        local: &mut local,
+    };
     let result = frame_content.render(slot, &mut child, context, content, &mut services);
     if let Err(reason) = result {
         *failure = Some(reason);
@@ -3264,14 +4169,32 @@ impl PanelLocalServices for SlotFocusServices<'_> {
     fn request(&mut self, scope: &LocalScope, request: LocalRequest) -> PanelResult<()> {
         self.inner.request(scope, request)
     }
-    fn request_overlay_layer(&mut self, scope: &LocalScope, instance: &InstanceId, region: InputRegion, layer: egui::LayerId) -> PanelResult<()> {
+    fn request_overlay_layer(
+        &mut self,
+        scope: &LocalScope,
+        instance: &InstanceId,
+        region: InputRegion,
+        layer: egui::LayerId,
+    ) -> PanelResult<()> {
         self.inner.request_overlay_layer(scope, instance, region, layer)
     }
-    fn register_focus_response(&mut self, scope: &LocalScope, instance: &InstanceId, response: &egui::Response) -> PanelResult<()> {
+    fn register_focus_response(
+        &mut self,
+        scope: &LocalScope,
+        instance: &InstanceId,
+        response: &egui::Response,
+    ) -> PanelResult<()> {
         scope.validate()?;
         valid_id(&instance.0)?;
-        if scope != &self.scope || instance != &self.key.instance || response.layer_id != self.layer || response.ctx.viewport_id() != self.viewport {
-            return Err(error(Rule::Placement, "focus response differs from current content render"));
+        if scope != &self.scope
+            || instance != &self.key.instance
+            || response.layer_id != self.layer
+            || response.ctx.viewport_id() != self.viewport
+        {
+            return Err(error(
+                Rule::Placement,
+                "focus response differs from current content render",
+            ));
         }
         let visible = response.interact_rect.intersect(self.clip);
         if !response.enabled()
@@ -3285,8 +4208,15 @@ impl PanelLocalServices for SlotFocusServices<'_> {
         // At most one current and one remembered candidate per mounted owner.
         let candidate = response.has_focus() || self.wanted_focus == Some(response.id);
         if candidate {
-            if self.reports.get(&response.id).is_some_and(|report| report.key != self.key || report.scope != self.scope) {
-                return Err(error(Rule::DuplicateId, "content focus response belongs to another owner"));
+            if self
+                .reports
+                .get(&response.id)
+                .is_some_and(|report| report.key != self.key || report.scope != self.scope)
+            {
+                return Err(error(
+                    Rule::DuplicateId,
+                    "content focus response belongs to another owner",
+                ));
             }
             if self.reports.len() >= MAX_INSTANCES * 2 && !self.reports.contains_key(&response.id) {
                 return Err(error(Rule::CollectionLimit, "content focus response bound"));
@@ -3299,7 +4229,16 @@ impl PanelLocalServices for SlotFocusServices<'_> {
             } else {
                 None
             };
-            self.reports.insert(response.id, ContentFocus { key: self.key.clone(), scope: self.scope.clone(), id: response.id, visible, selection });
+            self.reports.insert(
+                response.id,
+                ContentFocus {
+                    key: self.key.clone(),
+                    scope: self.scope.clone(),
+                    id: response.id,
+                    visible,
+                    selection,
+                },
+            );
         }
         Ok(())
     }
@@ -3321,7 +4260,11 @@ fn paint_drop_tabs(
     let Some(strip) = section.tab_strip else { return };
     let t = solidcraft_theme::Tokens::get();
     let rtl = direction == Direction::Rtl;
-    let mut cells: Vec<_> = section.tabs.iter().map(|tab| (&tab.instance, egui_rect(tab.bounds))).collect();
+    let mut cells: Vec<_> = section
+        .tabs
+        .iter()
+        .map(|tab| (&tab.instance, egui_rect(tab.bounds)))
+        .collect();
     let mut overflow = section.tab_overflow.map(egui_rect);
     if !cells.iter().any(|(id, _)| *id == dragged) {
         // Give the incoming tab a visible cell during the preview even when
@@ -3341,17 +4284,35 @@ fn paint_drop_tabs(
         cells.insert(at, (dragged, row));
         let width = row.width() / cells.len() as f32;
         for (i, (_, bounds)) in cells.iter_mut().enumerate() {
-            let x = if rtl { row.right() - width * (i + 1) as f32 } else { row.left() + width * i as f32 };
+            let x = if rtl {
+                row.right() - width * (i + 1) as f32
+            } else {
+                row.left() + width * i as f32
+            };
             *bounds = egui::Rect::from_min_size(egui::pos2(x, row.top()), egui::vec2(width, row.height()));
         }
     }
     if let Some(bounds) = overflow {
         let size = (bounds.width().min(bounds.height()).min(t.control_height) - 2.0 * t.form_icon_inset).max(0.0);
-        ui_kit::icons::paint_ink(ui.painter(), egui::Rect::from_center_size(bounds.center(), egui::vec2(size, size)), "dots", t.form_ink);
+        ui_kit::icons::paint_ink(
+            ui.painter(),
+            egui::Rect::from_center_size(bounds.center(), egui::vec2(size, size)),
+            "dots",
+            t.form_ink,
+        );
     }
     for (id, bounds) in cells {
         let Some(presentation) = metadata.get(id) else { continue };
-        ui_kit::paint_panel_tab(ui, bounds, &presentation.title, *id == section.instance, false, id == dragged, rtl, 1.0);
+        ui_kit::paint_panel_tab(
+            ui,
+            bounds,
+            &presentation.title,
+            *id == section.instance,
+            false,
+            id == dragged,
+            rtl,
+            1.0,
+        );
     }
 }
 
@@ -3365,7 +4326,13 @@ fn content_header_bounds(section: &HostSection) -> Option<LogicalRect> {
     if height <= 0.0 {
         return None;
     }
-    Some(LogicalRect { origin: Point { x: body.origin.x, y }, size: Size { width: body.size.width, height } })
+    Some(LogicalRect {
+        origin: Point { x: body.origin.x, y },
+        size: Size {
+            width: body.size.width,
+            height,
+        },
+    })
 }
 
 fn resolve_frame_layout(
@@ -3403,14 +4370,20 @@ fn scroll_tracks(layout: &HostLayout) -> Vec<(bool, LogicalRect)> {
     if !capacity.is_positive() {
         return Vec::new();
     }
-    let thickness = solidcraft_theme::Tokens::get().space_8.min(capacity.width()).min(capacity.height());
+    let thickness = solidcraft_theme::Tokens::get()
+        .space_8
+        .min(capacity.width())
+        .min(capacity.height());
     let horizontal = layout.extent.width > layout.capacity.size.width;
     let vertical = layout.extent.height > layout.capacity.size.height;
     let mut tracks = Vec::new();
     if horizontal {
         let bounds = egui::Rect::from_min_max(
             egui::pos2(capacity.left(), capacity.bottom() - thickness),
-            egui::pos2(capacity.right() - if vertical { thickness } else { 0.0 }, capacity.bottom()),
+            egui::pos2(
+                capacity.right() - if vertical { thickness } else { 0.0 },
+                capacity.bottom(),
+            ),
         );
         if bounds.is_positive() {
             tracks.push((true, logical_rect(bounds)));
@@ -3419,7 +4392,10 @@ fn scroll_tracks(layout: &HostLayout) -> Vec<(bool, LogicalRect)> {
     if vertical {
         let bounds = egui::Rect::from_min_max(
             egui::pos2(capacity.right() - thickness, capacity.top()),
-            egui::pos2(capacity.right(), capacity.bottom() - if horizontal { thickness } else { 0.0 }),
+            egui::pos2(
+                capacity.right(),
+                capacity.bottom() - if horizontal { thickness } else { 0.0 },
+            ),
         );
         if bounds.is_positive() {
             tracks.push((false, logical_rect(bounds)));
@@ -3429,7 +4405,10 @@ fn scroll_tracks(layout: &HostLayout) -> Vec<(bool, LogicalRect)> {
 }
 
 fn apply_action(revision: u64, mutations: Vec<Mutation>) -> LayoutAction {
-    LayoutAction::Apply { expected_revision: Some(revision), mutations }
+    LayoutAction::Apply {
+        expected_revision: Some(revision),
+        mutations,
+    }
 }
 
 impl WorkspacePanelHost {
@@ -3465,7 +4444,11 @@ impl WorkspacePanelHost {
                 if runtime.layout().interaction().focused.as_ref() != Some(instance) || section.collapsed {
                     presentation.push(HostSharedAction::Focus);
                 }
-                if !frame.layout.sections.iter().any(|card| card.section == section.id && card.side_strip)
+                if !frame
+                    .layout
+                    .sections
+                    .iter()
+                    .any(|card| card.section == section.id && card.side_strip)
                     && section_collapsible(layout, runtime.layout().registry(), section).unwrap_or(false)
                 {
                     presentation.push(HostSharedAction::Collapse);
@@ -3485,7 +4468,11 @@ impl WorkspacePanelHost {
                         .layout
                         .sections
                         .iter()
-                        .filter(|card| card.section != section.id && !card.peek && intersect_rect(card.outer, frame.layout.capacity).is_some())
+                        .filter(|card| {
+                            card.section != section.id
+                                && !card.peek
+                                && intersect_rect(card.outer, frame.layout.capacity).is_some()
+                        })
                         .map(|card| HostSharedAction::Join(card.section.clone())),
                 );
                 if !cfg!(target_arch = "wasm32") {
@@ -3505,7 +4492,13 @@ impl WorkspacePanelHost {
                                 &frame.layout.geometry_policy.identity_reservations,
                             )
                             .ok()?;
-                            prepare_host_layout(runtime.layout(), &runtime_scope(runtime), &frame.layout, action.clone()).ok()?;
+                            prepare_host_layout(
+                                runtime.layout(),
+                                &runtime_scope(runtime),
+                                &frame.layout,
+                                action.clone(),
+                            )
+                            .ok()?;
                             Some((shared, action))
                         })
                         .collect();
@@ -3513,8 +4506,13 @@ impl WorkspacePanelHost {
                         groups.push(admitted);
                     }
                 }
-                content_heading = metadata.get(instance).and_then(|presentation| presentation.menu_heading.clone());
-                let actions = metadata.get(instance).into_iter().flat_map(|presentation| &presentation.actions);
+                content_heading = metadata
+                    .get(instance)
+                    .and_then(|presentation| presentation.menu_heading.clone());
+                let actions = metadata
+                    .get(instance)
+                    .into_iter()
+                    .flat_map(|presentation| &presentation.actions);
                 content_actions.extend(actions.filter(|entry| {
                     !frame.controls.iter().any(|control| {
                         matches!(
@@ -3536,7 +4534,8 @@ impl WorkspacePanelHost {
         let mut items = Vec::new();
         let mut bindings: Vec<(String, HostControlTarget, HostCommand)> = Vec::new();
         if let Some(reason) = &self.last_rejection {
-            let mut item = ui_kit::Item::action("layout_rejection", locale.text(rule_key(reason.rule)), "").on_if(false);
+            let mut item =
+                ui_kit::Item::action("layout_rejection", locale.text(rule_key(reason.rule)), "").on_if(false);
             item.danger = true;
             items.push(item);
         }
@@ -3547,7 +4546,10 @@ impl WorkspacePanelHost {
                     items.push(ui_kit::Item::sep());
                 }
                 for (shared, action) in group {
-                    let target = HostControlTarget::Shared { instance: instance.clone(), action: shared.clone() };
+                    let target = HostControlTarget::Shared {
+                        instance: instance.clone(),
+                        action: shared.clone(),
+                    };
                     let label = shared_label(&shared, instance, runtime, metadata, locale);
                     let widget = control_id(runtime, owners, &target);
                     let mut item = panel_menu_item(widget, &label, true);
@@ -3563,9 +4565,15 @@ impl WorkspacePanelHost {
             if let Some(heading) = content_heading.as_deref().filter(|_| !content_actions.is_empty()) {
                 items.push(ui_kit::Item::heading(heading));
             }
-            let spec = layout.instance(instance).and_then(|panel| runtime.layout().registry().get(&panel.kind)).ok();
+            let spec = layout
+                .instance(instance)
+                .and_then(|panel| runtime.layout().registry().get(&panel.kind))
+                .ok();
             for action in content_actions {
-                let target = HostControlTarget::Content { instance: instance.clone(), action: action.id.clone() };
+                let target = HostControlTarget::Content {
+                    instance: instance.clone(),
+                    action: action.id.clone(),
+                };
                 let registered = spec.and_then(|spec| spec.header_actions.iter().find(|entry| entry.id == action.id));
                 let widget = control_id(runtime, owners, &target);
                 let mut item = panel_menu_item(widget, &action.label, action.enabled);
@@ -3580,7 +4588,13 @@ impl WorkspacePanelHost {
                 item.tip.clone_from(&action.disabled_reason);
                 let command = if registered.is_some() {
                     HostCommand::WidgetLayout(
-                        apply_action(frame.layout.revision, vec![Mutation::HeaderAction { instance: instance.clone(), action: action.id.clone() }]),
+                        apply_action(
+                            frame.layout.revision,
+                            vec![Mutation::HeaderAction {
+                                instance: instance.clone(),
+                                action: action.id.clone(),
+                            }],
+                        ),
                         widget,
                     )
                 } else {
@@ -3596,9 +4610,17 @@ impl WorkspacePanelHost {
             }
             let presentation = metadata.get(instance);
             let label = presentation.map_or_else(|| locale.text("ui.panel_host.tab"), |value| value.title.as_str());
-            let target = HostControlTarget::Shared { instance: instance.clone(), action: HostSharedAction::Focus };
+            let target = HostControlTarget::Shared {
+                instance: instance.clone(),
+                action: HostSharedAction::Focus,
+            };
             let widget = control_id(runtime, owners, &target);
-            let action = apply_action(runtime.layout().inspect().revision, vec![Mutation::Focus { instance: instance.clone() }]);
+            let action = apply_action(
+                runtime.layout().inspect().revision,
+                vec![Mutation::Focus {
+                    instance: instance.clone(),
+                }],
+            );
             let check = runtime.layout().prepare(action.clone());
             let accessible = locale.format("ui.panel_host.focus_target", &[("title", label)]);
             let mut item = panel_menu_item(widget, &accessible, check.is_ok());
@@ -3608,7 +4630,9 @@ impl WorkspacePanelHost {
             }
             bindings.push((item.id.clone(), target, HostCommand::WidgetLayout(action, widget)));
             items.push(item);
-            let target = HostControlTarget::PanelMenu { instance: instance.clone() };
+            let target = HostControlTarget::PanelMenu {
+                instance: instance.clone(),
+            };
             let widget = control_id(runtime, owners, &target);
             let label = format!("{label} — {}", locale.text("ui.panel_host.menu"));
             let mut item = panel_menu_item(widget, &label, true);
@@ -3616,7 +4640,12 @@ impl WorkspacePanelHost {
             bindings.push((
                 item.id.clone(),
                 target,
-                HostCommand::OpenMenu { menu: HostMenu::Panel(instance.clone()), anchor, source: widget, secondary: false },
+                HostCommand::OpenMenu {
+                    menu: HostMenu::Panel(instance.clone()),
+                    anchor,
+                    source: widget,
+                    secondary: false,
+                },
             ));
             items.push(item);
         }
@@ -3625,7 +4654,8 @@ impl WorkspacePanelHost {
             return;
         }
         let entry = self.menu_entry.take();
-        let keyboard_entry = entry.is_some_and(|source| ui.memory(|memory| memory.focused().is_none_or(|focused| focused == source)));
+        let keyboard_entry =
+            entry.is_some_and(|source| ui.memory(|memory| memory.focused().is_none_or(|focused| focused == source)));
         if self.pending_escape {
             ui_kit::Menu::dismiss(ui.ctx(), id);
             let opener = self.menu_opener;
@@ -3644,7 +4674,9 @@ impl WorkspacePanelHost {
                 && !input.pointer.any_released()
         });
         if keyboard_entry {
-            let first = items.iter().position(|item| item.enabled && !item.is_sep() && !item.is_heading());
+            let first = items
+                .iter()
+                .position(|item| item.enabled && !item.is_sep() && !item.is_heading());
             ui_kit::Menu::set_cursor(ui.ctx(), id, 0, first);
         }
         let output = ui_kit::Menu::popup_with_bounds(
@@ -3657,7 +4689,11 @@ impl WorkspacePanelHost {
         );
         // Area's first pass only measures rows. Publish popup input
         // and occlusion after the menu becomes visible, as with host chrome.
-        frame.menu_bounds = if output.sizing { None } else { output.rect.map(logical_rect) };
+        frame.menu_bounds = if output.sizing {
+            None
+        } else {
+            output.rect.map(logical_rect)
+        };
         self.menu_items.clear();
         for (item, response) in &output.rows {
             if output.sizing {
@@ -3667,34 +4703,57 @@ impl WorkspacePanelHost {
                 if response.enabled() {
                     self.menu_items.push(response.id);
                 }
-                if let HostControlTarget::Shared { instance, action: HostSharedAction::Collapse } = target {
+                if let HostControlTarget::Shared {
+                    instance,
+                    action: HostSharedAction::Collapse,
+                } = target
+                {
                     let expanded = layout.containing(instance).is_ok_and(|section| !section.collapsed);
-                    ui.ctx().accesskit_node_builder(response.id, |node| node.set_expanded(expanded));
+                    ui.ctx()
+                        .accesskit_node_builder(response.id, |node| node.set_expanded(expanded));
                 }
-                record_control(frame, response, target.clone(), &item.label, item.enabled, output.rect.unwrap_or(response.rect));
+                record_control(
+                    frame,
+                    response,
+                    target.clone(),
+                    &item.label,
+                    item.enabled,
+                    output.rect.unwrap_or(response.rect),
+                );
             }
         }
         if !output.sizing
             && keyboard_entry
-            && let Some((_, response)) = output.rows.iter().find(|(item, response)| item.enabled && response.enabled())
+            && let Some((_, response)) = output
+                .rows
+                .iter()
+                .find(|(item, response)| item.enabled && response.enabled())
         {
             ui_kit::Menu::focus_row(response);
             ui.ctx().request_repaint();
-        } else if keyboard_entry && output.sizing && output.open && ui.is_enabled() && output.rows.iter().any(|(item, _)| item.enabled) {
+        } else if keyboard_entry
+            && output.sizing
+            && output.open
+            && ui.is_enabled()
+            && output.rows.iter().any(|(item, _)| item.enabled)
+        {
             // A new popup Area first measures its rows with disabled input.
             // Keep the source until the visible pass can actually take focus.
             self.menu_entry = entry;
             ui.ctx().request_repaint();
         }
         if let Some(picked) = output.picked {
-            if allow_actions && let Some((_, _, mut command)) = bindings.into_iter().find(|(id, _, _)| *id == picked.id) {
+            if allow_actions && let Some((_, _, mut command)) = bindings.into_iter().find(|(id, _, _)| *id == picked.id)
+            {
                 if let Some((_, response)) = output.rows.iter().find(|(item, _)| item.id == picked.id) {
                     menu_pick.source = Some(response.id);
                     if keyboard_requested && owns_focused_action(ui.ctx(), response.id) {
                         menu_pick.keyboard_source = Some(response.id);
                     }
                     match &mut command {
-                        HostCommand::WidgetLayout(_, source) | HostCommand::Content(_, _, source) => *source = response.id,
+                        HostCommand::WidgetLayout(_, source) | HostCommand::Content(_, _, source) => {
+                            *source = response.id
+                        }
                         HostCommand::OpenMenu { anchor, source, .. } => {
                             *anchor = logical_rect(response.rect);
                             *source = response.id;
@@ -3712,7 +4771,12 @@ impl WorkspacePanelHost {
             frame.menu_bounds = None;
             self.clear_menu();
             ui.ctx().request_repaint();
-            if let Some(opener) = opener.filter(|opener| frame.controls.iter().any(|control| control.id == *opener && control.enabled)) {
+            if let Some(opener) = opener.filter(|opener| {
+                frame
+                    .controls
+                    .iter()
+                    .any(|control| control.id == *opener && control.enabled)
+            }) {
                 ui.memory_mut(|memory| memory.request_focus(opener));
                 self.owned_focus = Some(opener);
             }
@@ -3760,7 +4824,8 @@ fn paint_resize_handles(
     }
     let mut before_menu = true;
     for control in controls {
-        if matches!(&control.target, HostControlTarget::Pointer(HostPointerTarget::Menu { instance: id }) if id == instance) {
+        if matches!(&control.target, HostControlTarget::Pointer(HostPointerTarget::Menu { instance: id }) if id == instance)
+        {
             before_menu = false;
         }
         let HostControlTarget::Pointer(HostPointerTarget::Resize { section: id, edge }) = &control.target else {
@@ -3775,7 +4840,11 @@ fn paint_resize_handles(
             HostResizeEdge::TopLeft | HostResizeEdge::BottomRight => ui_kit::SashAxis::NorthwestSoutheast,
             HostResizeEdge::TopRight | HostResizeEdge::BottomLeft => ui_kit::SashAxis::NortheastSouthwest,
         };
-        let extent = if axis == ui_kit::SashAxis::Vertical { outer.width } else { outer.height };
+        let extent = if axis == ui_kit::SashAxis::Vertical {
+            outer.width
+        } else {
+            outer.height
+        };
         let keyboard = !floating || *edge == HostResizeEdge::BottomRight;
         ui_kit::panel_host_sash(
             ui,
@@ -3791,7 +4860,14 @@ fn paint_resize_handles(
     ui.set_clip_rect(clip);
 }
 
-fn record_control(frame: &mut HostFrame, response: &egui::Response, target: HostControlTarget, name: &str, enabled: bool, clip: egui::Rect) {
+fn record_control(
+    frame: &mut HostFrame,
+    response: &egui::Response,
+    target: HostControlTarget,
+    name: &str,
+    enabled: bool,
+    clip: egui::Rect,
+) {
     let bounds = response.rect.intersect(clip);
     if bounds.is_positive() && bounds.is_finite() {
         frame.controls.push(HostFrameControl {
@@ -3813,7 +4889,11 @@ fn shared_menu_icon(action: &HostSharedAction, collapsed: bool, direction: Direc
         HostSharedAction::ResetHeight => "panel_reset_height",
         HostSharedAction::Collapse if collapsed => return ui_kit::ItemIcon::paint(ui_kit::panel_expand_menu_icon),
         HostSharedAction::Collapse => return ui_kit::ItemIcon::paint(ui_kit::panel_collapse_menu_icon),
-        HostSharedAction::Move(zone @ (Zone::Left | Zone::Right)) if matches!(direction.edge(*zone), Ok(PhysicalEdge::Left)) => "panel_dock_left",
+        HostSharedAction::Move(zone @ (Zone::Left | Zone::Right))
+            if matches!(direction.edge(*zone), Ok(PhysicalEdge::Left)) =>
+        {
+            "panel_dock_left"
+        }
         HostSharedAction::Move(Zone::Left | Zone::Right) => "panel_dock_right",
         HostSharedAction::Move(Zone::Bottom) => "panel_dock_bottom",
         HostSharedAction::Move(Zone::Floating) => "panel_float",
@@ -3830,7 +4910,13 @@ fn shared_label(
     metadata: &BTreeMap<InstanceId, PanelPresentation>,
     locale: solidcraft_ui_text::Locale,
 ) -> String {
-    if *action == HostSharedAction::Collapse && runtime.layout().layout().containing(instance).is_ok_and(|section| section.collapsed) {
+    if *action == HostSharedAction::Collapse
+        && runtime
+            .layout()
+            .layout()
+            .containing(instance)
+            .is_ok_and(|section| section.collapsed)
+    {
         return locale.text("ui.panel_host.expand").to_owned();
     }
     if let HostSharedAction::Join(section) = action {
@@ -3843,7 +4929,10 @@ fn shared_label(
                 let display = metadata.get(&target.active)?.title.as_str();
                 // The Render scene tree and Inspector can both show the title
                 // "Scene". Use the registered panel name when titles collide.
-                if metadata.iter().any(|(id, other)| id != &target.active && other.title == display) {
+                if metadata
+                    .iter()
+                    .any(|(id, other)| id != &target.active && other.title == display)
+                {
                     let panel = layout.layout().instance(&target.active).ok()?;
                     let spec = layout.registry().get(&panel.kind).ok()?;
                     Some(locale.text(&spec.title_key))
@@ -3855,7 +4944,11 @@ fn shared_label(
         return locale.format("ui.panel_host.join_target", &[("title", title)]);
     }
     // In a section with several tabs, moving takes only this tab, not the whole panel (#17217).
-    let one_of_tabs = runtime.layout().layout().containing(instance).is_ok_and(|section| section.tabs.len() > 1);
+    let one_of_tabs = runtime
+        .layout()
+        .layout()
+        .containing(instance)
+        .is_ok_and(|section| section.tabs.len() > 1);
     let side = |zone: &Zone| matches!(runtime.environment().direction.edge(*zone), Ok(PhysicalEdge::Left));
     locale
         .text(match action {
@@ -3884,7 +4977,16 @@ fn shared_label(
 fn floated(shown: LogicalRect, capacity: LogicalRect) -> (Point, Size) {
     let step = solidcraft_theme::Tokens::get().space_24;
     let width = shown.size.width.min(capacity.size.width - 2.0 * step).max(1.0);
-    (Point { x: shown.origin.x + step, y: shown.origin.y - step }, Size { width, height: shown.size.height })
+    (
+        Point {
+            x: shown.origin.x + step,
+            y: shown.origin.y - step,
+        },
+        Size {
+            width,
+            height: shown.size.height,
+        },
+    )
 }
 
 /// The card Float lifts a panel from, and whether the panel keeps the card's size.
@@ -3908,15 +5010,27 @@ fn shared_action(
     let section = service.layout().containing(instance)?;
     let spec = service.registry().get(&panel.kind)?;
     let mutations = match action {
-        HostSharedAction::Focus => vec![Mutation::Focus { instance: instance.clone() }],
-        HostSharedAction::Close => vec![Mutation::Close { instance: instance.clone() }],
-        HostSharedAction::Collapse => vec![Mutation::Collapse { section: section.id.clone(), collapsed: !section.collapsed }],
-        HostSharedAction::ResetHeight => vec![Mutation::ResetSideHeight { section: section.id.clone() }],
+        HostSharedAction::Focus => vec![Mutation::Focus {
+            instance: instance.clone(),
+        }],
+        HostSharedAction::Close => vec![Mutation::Close {
+            instance: instance.clone(),
+        }],
+        HostSharedAction::Collapse => vec![Mutation::Collapse {
+            section: section.id.clone(),
+            collapsed: !section.collapsed,
+        }],
+        HostSharedAction::ResetHeight => vec![Mutation::ResetSideHeight {
+            section: section.id.clone(),
+        }],
         HostSharedAction::Join(target) => {
             let target_section = service.layout().section(target)?;
             vec![Mutation::Move {
                 instance: instance.clone(),
-                destination: Destination::JoinTab { section: target.clone(), index: target_section.tabs.len() },
+                destination: Destination::JoinTab {
+                    section: target.clone(),
+                    index: target_section.tabs.len(),
+                },
             }]
         }
         HostSharedAction::Move(zone) => {
@@ -3935,7 +5049,9 @@ fn shared_action(
             } else if *zone == Zone::Floating {
                 // From where the panel shows, not the free area's top-left corner, where a
                 // left-docked Browser starts and the float would cover it (#17047).
-                SectionLocation::Floating { origin: float_from.map_or(capacity.origin, |from| floated(from.shown, capacity).0) }
+                SectionLocation::Floating {
+                    origin: float_from.map_or(capacity.origin, |from| floated(from.shown, capacity).0),
+                }
             } else {
                 return Err(error(Rule::Capability, "window movement needs native pop-out"));
             };
@@ -3944,8 +5060,18 @@ fn shared_action(
                 _ => section.size,
             };
             vec![
-                Mutation::Move { instance: instance.clone(), destination: Destination::NewSection { section: id, index, location, size } },
-                Mutation::Focus { instance: instance.clone() },
+                Mutation::Move {
+                    instance: instance.clone(),
+                    destination: Destination::NewSection {
+                        section: id,
+                        index,
+                        location,
+                        size,
+                    },
+                },
+                Mutation::Focus {
+                    instance: instance.clone(),
+                },
             ]
         }
         HostSharedAction::Popout => {
@@ -3953,12 +5079,23 @@ fn shared_action(
                 return Err(error(Rule::FeatureDisabled, "panel cannot pop out"));
             }
             if cfg!(target_arch = "wasm32") {
-                return shared_action(runtime, instance, &HostSharedAction::Move(Zone::Floating), native, capacity, float_from, reservations);
+                return shared_action(
+                    runtime,
+                    instance,
+                    &HostSharedAction::Move(Zone::Floating),
+                    native,
+                    capacity,
+                    float_from,
+                    reservations,
+                );
             }
             if !native.native_windows {
                 return Err(error(Rule::Capability, "native panel windows unavailable"));
             }
-            vec![Mutation::Move { instance: instance.clone(), destination: popout_destination(service, instance, capacity.origin, reservations)? }]
+            vec![Mutation::Move {
+                instance: instance.clone(),
+                destination: popout_destination(service, instance, capacity.origin, reservations)?,
+            }]
         }
     };
     let action = apply_action(service.inspect().revision, mutations);
@@ -3984,7 +5121,12 @@ pub(super) fn popout_destination(
     let mut number = 0;
     let host = loop {
         let candidate = HostId::new(format!("host.window.{number}"))?;
-        if !service.layout().sections.iter().any(|section| matches!(&section.location, SectionLocation::Window { host, .. } if *host == candidate)) {
+        if !service
+            .layout()
+            .sections
+            .iter()
+            .any(|section| matches!(&section.location, SectionLocation::Window { host, .. } if *host == candidate))
+        {
             break candidate;
         }
         number += 1;
@@ -3992,11 +5134,23 @@ pub(super) fn popout_destination(
             return Err(error(Rule::CollectionLimit, "native host identity capacity"));
         }
     };
-    let zone = if section.location.zone().docked() { section.location.zone() } else { spec.default_zone };
+    let zone = if section.location.zone().docked() {
+        section.location.zone()
+    } else {
+        spec.default_zone
+    };
     let zone = if zone.docked() { zone } else { Zone::Left };
-    let return_index = service.layout().sections.iter().position(|entry| entry.id == section.id).unwrap_or(0);
+    let return_index = service
+        .layout()
+        .sections
+        .iter()
+        .position(|entry| entry.id == section.id)
+        .unwrap_or(0);
     let join = if section.tabs.len() > 1 {
-        Some(ReturnTab { section: section.id.clone(), index: section.tabs.iter().position(|entry| entry == instance).unwrap_or(0) })
+        Some(ReturnTab {
+            section: section.id.clone(),
+            index: section.tabs.iter().position(|entry| entry == instance).unwrap_or(0),
+        })
     } else {
         None
     };
@@ -4018,16 +5172,25 @@ pub(super) fn popout_destination(
                 .filter(|column| column.zone == zone)
                 .position(|column| Some(&column.id) == section.column.as_ref())
                 .unwrap_or(0),
-            column_width: section
-                .column
-                .as_ref()
-                .and_then(|id| service.layout().columns.iter().find(|column| column.id == *id).map(|column| column.width)),
+            column_width: section.column.as_ref().and_then(|id| {
+                service
+                    .layout()
+                    .columns
+                    .iter()
+                    .find(|column| column.id == *id)
+                    .map(|column| column.width)
+            }),
             weight: section.weight,
             preferred_extent: section.preferred_extent,
             extent_priority: section.extent_priority,
         },
     };
-    Ok(Destination::NewSection { section: id, index, location, size: section.size })
+    Ok(Destination::NewSection {
+        section: id,
+        index,
+        location,
+        size: section.size,
+    })
 }
 
 pub(super) fn new_section_identity(
@@ -4036,7 +5199,11 @@ pub(super) fn new_section_identity(
     reservations: &HostIdentityReservations,
 ) -> PanelResult<(SectionId, usize)> {
     let source = service.layout().containing(instance)?;
-    let index = service.layout().sections.len().saturating_sub(usize::from(source.tabs.len() == 1));
+    let index = service
+        .layout()
+        .sections
+        .len()
+        .saturating_sub(usize::from(source.tabs.len() == 1));
     if source.tabs.len() == 1 {
         return Ok((source.id.clone(), index));
     }

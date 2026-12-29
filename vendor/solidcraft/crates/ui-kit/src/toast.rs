@@ -74,8 +74,12 @@ pub struct Shown {
 pub fn action_spots(buttons: &[(f32, Action)], row_width: f32, gap: f32, height: f32) -> Vec<Rect> {
     let mut spots = vec![Rect::NOTHING; buttons.len()];
     let groups: [Vec<usize>; 2] = [
-        (0..buttons.len()).filter(|&i| buttons[i].1 != Action::Dismiss).collect(),
-        (0..buttons.len()).filter(|&i| buttons[i].1 == Action::Dismiss).collect(),
+        (0..buttons.len())
+            .filter(|&i| buttons[i].1 != Action::Dismiss)
+            .collect(),
+        (0..buttons.len())
+            .filter(|&i| buttons[i].1 == Action::Dismiss)
+            .collect(),
     ];
     let (mut x, mut y) = (0.0_f32, 0.0_f32);
     for group in groups.iter().filter(|g| !g.is_empty()) {
@@ -147,14 +151,19 @@ fn button_key(label: &str, kind: Action) -> egui::Id {
 
 /// The width a toast button with this text and kind was last drawn at, if it has been drawn.
 fn button_width(ctx: &egui::Context, label: &str, kind: Action) -> Option<f32> {
-    ctx.data(|data| data.get_temp::<f32>(button_key(label, kind))).filter(|width| width.is_finite() && *width > 0.0)
+    ctx.data(|data| data.get_temp::<f32>(button_key(label, kind)))
+        .filter(|width| width.is_finite() && *width > 0.0)
 }
 
 /// The share of a countdown of `lifetime` seconds left at `now` when it started at `since`: 1 when
 /// it starts, 0 when it is over, and 1 for times no clock gives (non-finite, or a start in the future).
 pub fn countdown_left(since: f64, now: f64, lifetime: f64) -> f32 {
     let left = 1.0 - (now - since) / lifetime;
-    if left.is_finite() { left.clamp(0.0, 1.0) as f32 } else { 1.0 }
+    if left.is_finite() {
+        left.clamp(0.0, 1.0) as f32
+    } else {
+        1.0
+    }
 }
 
 /// The countdown ring's radius around a toast's ×; the × is drawn inside it and its hit target is
@@ -202,7 +211,12 @@ fn close_button(ui: &egui::Ui, rect: Rect, id: egui::Id, left: Option<f32>) -> e
         }
     }
     let ink = if lit && ui.is_enabled() { t.text } else { t.text_dim };
-    crate::icons::paint_ink(painter, Rect::from_center_size(centre, vec2(t.space_10, t.space_10)), "close", ink);
+    crate::icons::paint_ink(
+        painter,
+        Rect::from_center_size(centre, vec2(t.space_10, t.space_10)),
+        "close",
+        ink,
+    );
     let label = solidcraft_ui_text::tr_by_id("ui.close");
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label));
     if response.hovered() && ui.is_enabled() {
@@ -217,9 +231,21 @@ fn close_button(ui: &egui::Ui, rect: Rect, id: egui::Id, left: Option<f32>) -> e
 /// the card, which button was clicked, if any, and where each button is (for handles); `None`
 /// where `free` has no room for it. The buttons and the × are not live while input is blocked
 /// ([`crate::input_blocked`]); none is laid outside the card, whose width is bounded by `free`.
-pub fn show(ui: &egui::Ui, free: Rect, place: Place, text: String, lead: Lead, actions: &[(&str, Action)], extras: Extras<'_>) -> Option<Shown> {
+pub fn show(
+    ui: &egui::Ui,
+    free: Rect,
+    place: Place,
+    text: String,
+    lead: Lead,
+    actions: &[(&str, Action)],
+    extras: Extras<'_>,
+) -> Option<Shown> {
     // Rects no screen has are rejected too: the corner layout anchors to `free`'s right edge.
-    if !free.is_finite() || !free.is_positive() || free.width() <= 40.0 || free.max.x.abs().max(free.max.y.abs()) > 1.0e7 {
+    if !free.is_finite()
+        || !free.is_positive()
+        || free.width() <= 40.0
+        || free.max.x.abs().max(free.max.y.abs()) > 1.0e7
+    {
         return None;
     }
     let t = Tokens::get();
@@ -231,33 +257,64 @@ pub fn show(ui: &egui::Ui, free: Rect, place: Place, text: String, lead: Lead, a
     let painter = ui.painter().with_clip_rect(free);
     // In the corner every toast is `WIDTH` wide (or the room there is); at the centre each is as
     // wide as its text, up to 440 points.
-    let wrap = if corner { (WIDTH.min(free.width()) - padding.x).max(0.0) } else { (free.width() - padding.x).min(440.0) };
+    let wrap = if corner {
+        (WIDTH.min(free.width()) - padding.x).max(0.0)
+    } else {
+        (free.width() - padding.x).min(440.0)
+    };
     // The × keeps the top-right corner: the text stops short of its ring.
     let radius = close_radius();
-    let close_room = if extras.close.is_some() { 2.0 * radius + t.space_4 + t.space_8 - t.space_12 } else { 0.0 };
-    let galley = painter.layout(text, crate::type_face::medium(t.font_label), t.text, (wrap - close_room).max(0.0));
+    let close_room = if extras.close.is_some() {
+        2.0 * radius + t.space_4 + t.space_8 - t.space_12
+    } else {
+        0.0
+    };
+    let galley = painter.layout(
+        text,
+        crate::type_face::medium(t.font_label),
+        t.text,
+        (wrap - close_room).max(0.0),
+    );
     // The buttons: each as wide as its text and a margin, in rows no wider than the text may be.
     let gap = t.space_8;
     let button_height = crate::row_height();
-    let row_width = if corner { wrap } else { (free.width() - padding.x).clamp(0.0, 440.0) };
+    let row_width = if corner {
+        wrap
+    } else {
+        (free.width() - padding.x).clamp(0.0, 440.0)
+    };
     // Each button's width as the kit drew it: the same text, font and padding, measured from the
     // button itself. Before a button was ever drawn, an estimate stands in for one frame.
     let sizes: Vec<(f32, Action)> = actions
         .iter()
         .map(|(label, kind)| {
             let width = button_width(ui.ctx(), label, *kind).unwrap_or_else(|| {
-                let padding = if *kind == Action::Primary { t.space_16 } else { t.space_12 };
-                painter.layout_no_wrap((*label).to_string(), crate::type_face::medium(t.font_label), t.text).size().x + 2.0 * padding
+                let padding = if *kind == Action::Primary {
+                    t.space_16
+                } else {
+                    t.space_12
+                };
+                painter
+                    .layout_no_wrap((*label).to_string(), crate::type_face::medium(t.font_label), t.text)
+                    .size()
+                    .x
+                    + 2.0 * padding
             });
             (width.min(row_width), *kind)
         })
         .collect();
-    let spots =
-        if corner { action_spots_trailing(&sizes, row_width, gap, button_height) } else { action_spots(&sizes, row_width, gap, button_height) };
+    let spots = if corner {
+        action_spots_trailing(&sizes, row_width, gap, button_height)
+    } else {
+        action_spots(&sizes, row_width, gap, button_height)
+    };
     let widest = spots.iter().map(|spot| spot.right()).fold(0.0, f32::max);
     let y = spots.iter().map(|spot| spot.top()).fold(0.0, f32::max);
     let actions_height = if spots.is_empty() { 0.0 } else { y + button_height + gap };
-    let content = vec2((galley.size().x + close_room).max(widest), galley.size().y + actions_height);
+    let content = vec2(
+        (galley.size().x + close_room).max(widest),
+        galley.size().y + actions_height,
+    );
     let mut size = content + padding;
     if corner {
         size.x = row_width + padding.x;
@@ -268,16 +325,26 @@ pub fn show(ui: &egui::Ui, free: Rect, place: Place, text: String, lead: Lead, a
     if !size.is_finite() || size.x > free.width() || size.y > free.height() {
         return None;
     }
-    let x = if corner { free.right() - size.x * 0.5 } else { free.center().x };
+    let x = if corner {
+        free.right() - size.x * 0.5
+    } else {
+        free.center().x
+    };
     let r = Rect::from_center_size(pos2(x, free.bottom() - size.y * 0.5), size);
     if !r.is_finite() {
         return None;
     }
     let frame = Container::new(ui.ctx(), Surface::Toast).frame(ui.ctx(), t.panel, crate::frame::Side::Left);
     Container::paint_frame(ui.painter(), frame, r.shrink(frame.stroke.width));
-    let dot = pos2(r.left() + t.space_14, r.center().y.min(r.top() + inset.y + galley.size().y / 2.0));
+    let dot = pos2(
+        r.left() + t.space_14,
+        r.center().y.min(r.top() + inset.y + galley.size().y / 2.0),
+    );
     match lead {
-        Lead::Spinner => egui::Spinner::new().size(t.space_12).color(t.text).paint_at(ui, Rect::from_center_size(dot, vec2(t.space_12, t.space_12))),
+        Lead::Spinner => egui::Spinner::new()
+            .size(t.space_12)
+            .color(t.text)
+            .paint_at(ui, Rect::from_center_size(dot, vec2(t.space_12, t.space_12))),
         Lead::Dot(error) => drop(painter.circle_filled(dot, 3.0, if error { t.error } else { t.text })),
     }
     let text_top = r.min + inset;
@@ -287,7 +354,13 @@ pub fn show(ui: &egui::Ui, free: Rect, place: Place, text: String, lead: Lead, a
     let blocked = crate::input_blocked();
     let card_clicked = extras.card_hint.is_some_and(|hint| {
         let sense = if blocked { Sense::hover() } else { Sense::click() };
-        ui.interact(r, egui::Id::unique(("sc_toast_card", extras.close.unwrap_or_default())), sense).backing_on_hover_text(hint).clicked()
+        ui.interact(
+            r,
+            egui::Id::unique(("sc_toast_card", extras.close.unwrap_or_default())),
+            sense,
+        )
+        .backing_on_hover_text(hint)
+        .clicked()
     });
     let mut clicked = None;
     let mut buttons = Vec::with_capacity(actions.len());
@@ -301,7 +374,10 @@ pub fn show(ui: &egui::Ui, free: Rect, place: Place, text: String, lead: Lead, a
         let mut button_ui = egui::Ui::new(
             ui.ctx().clone(),
             egui::Id::unique(("sc_toast_action", extras.close, label, index)),
-            egui::UiBuilder::new().layer_id(ui.layer_id()).max_rect(room).layout(egui::Layout::left_to_right(egui::Align::Center)),
+            egui::UiBuilder::new()
+                .layer_id(ui.layer_id())
+                .max_rect(room)
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
         );
         button_ui.set_clip_rect(button_ui.clip_rect().intersect(r));
         let response = button_ui
@@ -321,10 +397,14 @@ pub fn show(ui: &egui::Ui, free: Rect, place: Place, text: String, lead: Lead, a
         // Remember the width it was drawn at; laid out at another, the toast is laid out again next frame.
         let drawn = response.rect.width();
         if drawn.is_finite() && drawn > 0.0 {
-            if sizes.get(index).is_some_and(|(used, _)| (used - drawn).abs() > 0.5 && drawn < row_width) {
+            if sizes
+                .get(index)
+                .is_some_and(|(used, _)| (used - drawn).abs() > 0.5 && drawn < row_width)
+            {
                 ui.ctx().request_repaint();
             }
-            ui.ctx().data_mut(|data| data.insert_temp(button_key(label, *kind), drawn));
+            ui.ctx()
+                .data_mut(|data| data.insert_temp(button_key(label, *kind), drawn));
         }
         buttons.push(response.rect);
     }
@@ -332,8 +412,14 @@ pub fn show(ui: &egui::Ui, free: Rect, place: Place, text: String, lead: Lead, a
     let mut close = None;
     let mut closed = false;
     if let Some(handle) = extras.close {
-        let line = painter.layout_no_wrap("A".into(), crate::type_face::medium(t.font_label), t.text).size().y;
-        let centre = pos2(r.right() - t.space_8 - radius, (text_top.y + line * 0.5).max(r.top() + 6.0 + radius));
+        let line = painter
+            .layout_no_wrap("A".into(), crate::type_face::medium(t.font_label), t.text)
+            .size()
+            .y;
+        let centre = pos2(
+            r.right() - t.space_8 - radius,
+            (text_top.y + line * 0.5).max(r.top() + 6.0 + radius),
+        );
         let at = Rect::from_center_size(centre, vec2(2.0 * radius, 2.0 * radius));
         let mut close_ui = egui::Ui::new(
             ui.ctx().clone(),
@@ -352,10 +438,18 @@ pub fn show(ui: &egui::Ui, free: Rect, place: Place, text: String, lead: Lead, a
         if let Some((_, lifetime)) = extras.countdown {
             let every = lifetime / (std::f64::consts::TAU * f64::from(radius));
             let every = if every.is_finite() { every.clamp(0.05, 1.0) } else { 1.0 };
-            ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(every));
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_secs_f64(every));
         }
     }
-    Some(Shown { rect: r, clicked, buttons, close, closed, card_clicked })
+    Some(Shown {
+        rect: r,
+        clicked,
+        buttons,
+        close,
+        closed,
+        card_clicked,
+    })
 }
 
 /// A short notice's visible lifetime; hovering or focusing it pauses the countdown.
@@ -368,7 +462,11 @@ pub struct NoticeLifetime {
 
 impl NoticeLifetime {
     pub fn new(seconds: f64) -> Self {
-        Self { remaining: if seconds.is_finite() { seconds.max(0.0) } else { 0.0 }, last: None, held: false }
+        Self {
+            remaining: if seconds.is_finite() { seconds.max(0.0) } else { 0.0 },
+            last: None,
+            held: false,
+        }
     }
 
     /// Advances from the UI clock and returns whether the notice has expired.
@@ -412,11 +510,22 @@ fn layout_inline_notice(ui: &egui::Ui, text: &str, action: &str, max_width: f32)
     let action_text = painter.layout_no_wrap(action.to_owned(), crate::type_face::semibold(t.font_body), link_ink);
     let action_width = (action_text.size().x + t.space_12).min(max_width - t.space_24);
     let message_width = (max_width - action_width - t.space_24 - t.space_24).max(0.0);
-    let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), crate::type_face::medium(t.font_body), t.text);
-    job.wrap = egui::text::TextWrapping { max_width: message_width, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
+    let mut job =
+        egui::text::LayoutJob::simple_singleline(text.to_owned(), crate::type_face::medium(t.font_body), t.text);
+    job.wrap = egui::text::TextWrapping {
+        max_width: message_width,
+        max_rows: 1,
+        break_anywhere: true,
+        overflow_character: Some('…'),
+    };
     let message = painter.layout_job(job);
     let width = (t.space_24 + message.size().x + t.space_12 + action_width + t.space_12).min(max_width);
-    InlineNoticeLayout { message, action: action_text, action_width, size: vec2(width, INLINE_NOTICE_HEIGHT) }
+    InlineNoticeLayout {
+        message,
+        action: action_text,
+        action_width,
+        size: vec2(width, INLINE_NOTICE_HEIGHT),
+    }
 }
 
 /// Measure exactly the compact completion notice that [`inline_notice`] paints.
@@ -437,7 +546,12 @@ pub fn inline_notice(ui: &egui::Ui, free: Rect, id: egui::Id, text: &str, action
     let t = Tokens::get();
     let link_ink = solidcraft_theme::TabAccent::for_ramp(&t, solidcraft_theme::AccentRamp::Main).ink;
     let painter = ui.painter().with_clip_rect(free);
-    let InlineNoticeLayout { message, action: action_text, action_width, size } = layout_inline_notice(ui, text, action, free.width());
+    let InlineNoticeLayout {
+        message,
+        action: action_text,
+        action_width,
+        size,
+    } = layout_inline_notice(ui, text, action, free.width());
     let rect = Rect::from_center_size(pos2(free.center().x, free.bottom() - size.y / 2.0), size);
     let frame = Container::completion_notice_frame(ui.ctx());
     Container::paint_frame(ui.painter(), frame, rect.shrink(frame.stroke.width));
@@ -449,25 +563,47 @@ pub fn inline_notice(ui: &egui::Ui, free: Rect, id: egui::Id, text: &str, action
         node.set_live_atomic();
     });
     let check = rect.left_center() + vec2(t.space_12, 0.0);
-    painter
-        .add(egui::Shape::line(vec![check + vec2(-4.0, 0.0), check + vec2(-1.0, 3.0), check + vec2(5.0, -4.0)], Stroke::new(1.6, t.sketch_accent)));
-    painter.galley(rect.left_center() + vec2(t.space_24, -message.size().y / 2.0), message, t.text);
-    let link =
-        Rect::from_min_max(pos2(rect.right() - t.space_12 - action_width, rect.top() + 3.0), pos2(rect.right() - t.space_12, rect.bottom() - 3.0));
+    painter.add(egui::Shape::line(
+        vec![
+            check + vec2(-4.0, 0.0),
+            check + vec2(-1.0, 3.0),
+            check + vec2(5.0, -4.0),
+        ],
+        Stroke::new(1.6, t.sketch_accent),
+    ));
+    painter.galley(
+        rect.left_center() + vec2(t.space_24, -message.size().y / 2.0),
+        message,
+        t.text,
+    );
+    let link = Rect::from_min_max(
+        pos2(rect.right() - t.space_12 - action_width, rect.top() + 3.0),
+        pos2(rect.right() - t.space_12, rect.bottom() - 3.0),
+    );
     let blocked = crate::input_blocked() || !ui.is_enabled();
-    let response = ui.interact(link, id.with("link"), if blocked { Sense::hover() } else { Sense::click() });
+    let response = ui.interact(
+        link,
+        id.with("link"),
+        if blocked { Sense::hover() } else { Sense::click() },
+    );
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, !blocked, action));
-    ui.ctx().accesskit_node_builder(response.id, |node| node.set_role(egui::accesskit::Role::Link));
+    ui.ctx()
+        .accesskit_node_builder(response.id, |node| node.set_role(egui::accesskit::Role::Link));
     if response.has_focus() {
         painter.rect_stroke(link, t.radius_sm, Stroke::new(1.0, t.accent), egui::StrokeKind::Inside);
     }
     if response.hovered() && !blocked {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    painter.with_clip_rect(link).galley(link.left_center() + vec2(t.space_6, -action_text.size().y / 2.0), action_text, link_ink);
+    painter.with_clip_rect(link).galley(
+        link.left_center() + vec2(t.space_6, -action_text.size().y / 2.0),
+        action_text,
+        link_ink,
+    );
     // egui keeps interaction hits for the final release even after PointerGone. A retained
     // hit is not a hovering pointer; only the current hover position can hold the notice.
-    let hovering = ui.input(|input| input.pointer.hover_pos().is_some_and(|at| rect.contains(at))) && (status.hovered() || response.hovered());
+    let hovering = ui.input(|input| input.pointer.hover_pos().is_some_and(|at| rect.contains(at)))
+        && (status.hovered() || response.hovered());
     Some(InlineNoticeShown {
         rect,
         link,

@@ -19,7 +19,13 @@ pub fn attention_mark(painter: &Painter, target: Rect, count: Option<usize>) {
     match count {
         Some(n) => {
             painter.circle_filled(at, 6.5, t.warning);
-            painter.text(at, Align2::CENTER_CENTER, n.min(9).to_string(), egui::FontId::proportional(t.font_badge), t.panel);
+            painter.text(
+                at,
+                Align2::CENTER_CENTER,
+                n.min(9).to_string(),
+                egui::FontId::proportional(t.font_badge),
+                t.panel,
+            );
         }
         None => {
             painter.circle_filled(at, 4.0, t.warning);

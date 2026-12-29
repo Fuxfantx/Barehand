@@ -13,7 +13,7 @@ use windows::Win32::UI::Shell::{
 };
 use windows::core::PCWSTR;
 
-use crate::system::{shell_apartment, wide_path};
+use crate::system::{shell_apartment, shell_path};
 
 /// A Shell thumbnail as premultiplied RGBA pixels, top row first.
 pub struct Thumbnail {
@@ -24,7 +24,7 @@ pub struct Thumbnail {
 
 /// Ask the Windows Shell for a content thumbnail of `path`, fitted into `width`×`height`.
 pub fn thumbnail(path: &Path, width: u32, height: u32) -> Result<Thumbnail, String> {
-    let wide = wide_path(path)?;
+    let wide = shell_path(path)?;
     let _apartment = shell_apartment()?;
     let factory: IShellItemImageFactory = unsafe { SHCreateItemFromParsingName(PCWSTR(wide.as_ptr()), None) }
         .map_err(|error| format!("No Shell thumbnail is available: {error}"))?;

@@ -5,8 +5,8 @@ use solidcraft_panel_layout::*;
 
 use super::host::LocalScope;
 use super::layout::{
-    HostContentMetrics, HostLayout, HostMetrics, bottom, next_host_column_id, next_host_section_id, rect, resolve_host_prepared_with_snapshot,
-    resolve_host_projected, resolve_host_projected_with_snapshot, right,
+    HostContentMetrics, HostLayout, HostMetrics, bottom, next_host_column_id, next_host_section_id, rect,
+    resolve_host_prepared_with_snapshot, resolve_host_projected, resolve_host_projected_with_snapshot, right,
 };
 
 pub const HOST_DRAG_THRESHOLD: f32 = 6.0;
@@ -33,7 +33,10 @@ pub enum HostResizeEdge {
 
 impl HostResizeEdge {
     pub fn is_corner(self) -> bool {
-        matches!(self, Self::TopLeft | Self::TopRight | Self::BottomLeft | Self::BottomRight)
+        matches!(
+            self,
+            Self::TopLeft | Self::TopRight | Self::BottomLeft | Self::BottomRight
+        )
     }
 
     fn moves_west(self) -> bool {
@@ -207,9 +210,18 @@ pub enum HostPointerEvent {
 /// floats where it is let go.
 #[derive(Clone, Debug, PartialEq)]
 pub enum HostDropTargetId {
-    Dock { zone: Zone, before: Option<SectionId> },
-    Tab { section: SectionId, before: Option<InstanceId> },
-    Relative { section: SectionId, placement: RelativePlacement },
+    Dock {
+        zone: Zone,
+        before: Option<SectionId>,
+    },
+    Tab {
+        section: SectionId,
+        before: Option<InstanceId>,
+    },
+    Relative {
+        section: SectionId,
+        placement: RelativePlacement,
+    },
     Window,
     Float,
 }
@@ -319,7 +331,11 @@ fn current_owner_snapshot(service: &LayoutService, reference: &HostLayout, propo
         })
     });
     HostProposalSnapshot {
-        availability: proposed.instances.iter().map(|instance| (instance.id.clone(), service.availability(&instance.id))).collect(),
+        availability: proposed
+            .instances
+            .iter()
+            .map(|instance| (instance.id.clone(), service.availability(&instance.id)))
+            .collect(),
         metrics,
     }
 }
@@ -339,7 +355,10 @@ pub struct PreparedHostLayout {
 }
 impl std::fmt::Debug for PreparedHostLayout {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PreparedHostLayout").field("layout", &self.layout).field("scope", &self.scope).finish_non_exhaustive()
+        f.debug_struct("PreparedHostLayout")
+            .field("layout", &self.layout)
+            .field("scope", &self.scope)
+            .finish_non_exhaustive()
     }
 }
 impl PreparedHostLayout {
@@ -360,7 +379,12 @@ impl PreparedHostLayout {
     pub fn action(&self) -> &LayoutAction {
         &self.action
     }
-    pub fn validate_current(&self, service: &LayoutService, scope: &LocalScope, reference: &HostLayout) -> PanelResult<()> {
+    pub fn validate_current(
+        &self,
+        service: &LayoutService,
+        scope: &LocalScope,
+        reference: &HostLayout,
+    ) -> PanelResult<()> {
         validate_context(service, scope, reference)?;
         if self.scope != *scope || self.reference != *reference {
             return Err(error(Rule::Revision, "prepared host environment or scope changed"));
@@ -374,15 +398,28 @@ impl PreparedHostLayout {
             .layout()
             .instances
             .iter()
-            .filter(|instance| self.snapshot.availability.get(&instance.id).is_none_or(|state| *state == Availability::Available))
+            .filter(|instance| {
+                self.snapshot
+                    .availability
+                    .get(&instance.id)
+                    .is_none_or(|state| *state == Availability::Available)
+            })
             .map(|instance| instance.id.clone())
             .collect();
         if available != self.layout.allocation_environment.available {
-            return Err(error(Rule::Revision, "proposed availability differs from admitted geometry"));
+            return Err(error(
+                Rule::Revision,
+                "proposed availability differs from admitted geometry",
+            ));
         }
         Ok(())
     }
-    pub fn into_prepared(self, service: &LayoutService, scope: &LocalScope, reference: &HostLayout) -> PanelResult<PreparedLayout> {
+    pub fn into_prepared(
+        self,
+        service: &LayoutService,
+        scope: &LocalScope,
+        reference: &HostLayout,
+    ) -> PanelResult<PreparedLayout> {
         self.validate_current(service, scope, reference)?;
         Ok(self.prepared)
     }
@@ -391,13 +428,21 @@ impl PreparedHostLayout {
 /// Resolve the display while a dragged tab is outside every admitted target.
 /// The private topology keeps the committed layout and capture untouched. A
 /// contextual panel can be detached for display even when it cannot be closed.
-pub fn detached_drag_layout(service: &LayoutService, scope: &LocalScope, reference: &HostLayout, instance: &InstanceId) -> PanelResult<HostLayout> {
+pub fn detached_drag_layout(
+    service: &LayoutService,
+    scope: &LocalScope,
+    reference: &HostLayout,
+    instance: &InstanceId,
+) -> PanelResult<HostLayout> {
     validate_context(service, scope, reference)?;
     service.availability(instance).require()?;
     let section_id = &service.layout().containing(instance)?.id;
     let mut detached = service.layout().clone();
-    let panel =
-        detached.instances.iter_mut().find(|panel| &panel.id == instance).ok_or_else(|| error(Rule::MissingTarget, "detached panel missing"))?;
+    let panel = detached
+        .instances
+        .iter_mut()
+        .find(|panel| &panel.id == instance)
+        .ok_or_else(|| error(Rule::MissingTarget, "detached panel missing"))?;
     panel.requested_open = false;
     detached.sections.retain_mut(|section| {
         if &section.id != section_id {
@@ -423,7 +468,9 @@ pub fn prepare_host_layout(
     reference: &HostLayout,
     action: LayoutAction,
 ) -> PanelResult<PreparedHostLayout> {
-    prepare_host_layout_with_snapshot(service, scope, reference, action, |proposed| Ok(current_owner_snapshot(service, reference, proposed)))
+    prepare_host_layout_with_snapshot(service, scope, reference, action, |proposed| {
+        Ok(current_owner_snapshot(service, reference, proposed))
+    })
 }
 
 /// One pure owner/topology projection, one capture, then numeric normalization
@@ -473,21 +520,35 @@ pub fn prepare_host_layout_with_snapshot(
     let normalized = normalize_host_action(service, reference, &action, &snapshot)?;
     let proposed = project_captured(service, reference, normalized.action.clone(), &snapshot)?;
     if !same_owner_topology(&owners, &proposed) {
-        return Err(error(Rule::Revision, "numeric normalization changed captured owner topology"));
+        return Err(error(
+            Rule::Revision,
+            "numeric normalization changed captured owner topology",
+        ));
     }
     let context = reference.geometry_policy.identity_reservations.preparation_context()?;
     let prepared = service.prepare_with_context(normalized.action.clone(), &snapshot.availability, &context)?;
     if prepared.layout() != &proposed || prepared.layout().extent_priority_context != proposed.extent_priority_context {
-        return Err(error(Rule::Revision, "captured availability changed the structural projection"));
+        return Err(error(
+            Rule::Revision,
+            "captured availability changed the structural projection",
+        ));
     }
     let layout = resolve_host_prepared_with_snapshot(service, &prepared, reference, &snapshot)?;
     // Final allocation remains authoritative even after cohort capture.
     if let Some(expected) = &normalized.pair_geometry
         && (expected.extent != layout.extent
             || expected.sections.len() != layout.sections.len()
-            || expected.sections.iter().any(|old| !layout.sections.iter().any(|new| new.section == old.section && near_rect(old.outer, new.outer))))
+            || expected.sections.iter().any(|old| {
+                !layout
+                    .sections
+                    .iter()
+                    .any(|new| new.section == old.section && near_rect(old.outer, new.outer))
+            }))
     {
-        return Err(error(Rule::Bounds, "captured allocation changed the admitted pair geometry"));
+        return Err(error(
+            Rule::Bounds,
+            "captured allocation changed the admitted pair geometry",
+        ));
     }
     for section in &prepared.layout().sections {
         if section.location.zone() != Zone::Floating {
@@ -497,28 +558,62 @@ pub fn prepare_host_layout_with_snapshot(
             continue;
         }
         let old = service.layout().section(&section.id).ok();
-        let changed = old.is_none_or(|old| old.location != section.location || old.size != section.size || old.tabs != section.tabs);
-        if changed && !layout.sections.iter().any(|card| card.section == section.id && intersect_rect(card.header, layout.capacity).is_some()) {
-            return Err(error(Rule::NoSpace, "floating landing has no accessible clipped header"));
+        let changed = old
+            .is_none_or(|old| old.location != section.location || old.size != section.size || old.tabs != section.tabs);
+        if changed
+            && !layout
+                .sections
+                .iter()
+                .any(|card| card.section == section.id && intersect_rect(card.header, layout.capacity).is_some())
+        {
+            return Err(error(
+                Rule::NoSpace,
+                "floating landing has no accessible clipped header",
+            ));
         }
     }
     let extent = layout.extent;
     let overflow = extent.width > layout.capacity.size.width || extent.height > layout.capacity.size.height;
     let before = reference.extent;
-    let improves = extent.width <= before.width && extent.height <= before.height && (extent.width < before.width || extent.height < before.height);
+    let improves = extent.width <= before.width
+        && extent.height <= before.height
+        && (extent.width < before.width || extent.height < before.height);
     if overflow && !exempt && !improves {
-        return Err(error(Rule::NoSpace, "candidate does not strictly improve existing overflow"));
+        return Err(error(
+            Rule::NoSpace,
+            "candidate does not strictly improve existing overflow",
+        ));
     }
-    Ok(PreparedHostLayout { prepared, snapshot, action, layout, reference: reference.clone(), scope: scope.clone(), window: None })
+    Ok(PreparedHostLayout {
+        prepared,
+        snapshot,
+        action,
+        layout,
+        reference: reference.clone(),
+        scope: scope.clone(),
+        window: None,
+    })
 }
 
 fn project_reserved(service: &LayoutService, reference: &HostLayout, action: LayoutAction) -> PanelResult<Layout> {
-    service.project_with_context(action, &reference.geometry_policy.identity_reservations.preparation_context()?)
+    service.project_with_context(
+        action,
+        &reference.geometry_policy.identity_reservations.preparation_context()?,
+    )
 }
 
-fn project_captured(service: &LayoutService, reference: &HostLayout, action: LayoutAction, snapshot: &HostProposalSnapshot) -> PanelResult<Layout> {
+fn project_captured(
+    service: &LayoutService,
+    reference: &HostLayout,
+    action: LayoutAction,
+    snapshot: &HostProposalSnapshot,
+) -> PanelResult<Layout> {
     Ok(service
-        .prepare_with_context(action, &snapshot.availability, &reference.geometry_policy.identity_reservations.preparation_context()?)?
+        .prepare_with_context(
+            action,
+            &snapshot.availability,
+            &reference.geometry_policy.identity_reservations.preparation_context()?,
+        )?
         .layout()
         .clone())
 }
@@ -527,7 +622,9 @@ fn same_owner_topology(a: &Layout, b: &Layout) -> bool {
     let location = |a: &SectionLocation, b: &SectionLocation| match (a, b) {
         (SectionLocation::Dock { zone: a }, SectionLocation::Dock { zone: b }) => a == b,
         (SectionLocation::Floating { origin: a }, SectionLocation::Floating { origin: b }) => a == b,
-        (SectionLocation::Window { host: a, origin: x, .. }, SectionLocation::Window { host: b, origin: y, .. }) => a == b && x == y,
+        (SectionLocation::Window { host: a, origin: x, .. }, SectionLocation::Window { host: b, origin: y, .. }) => {
+            a == b && x == y
+        }
         _ => false,
     };
     a.version == b.version
@@ -535,7 +632,10 @@ fn same_owner_topology(a: &Layout, b: &Layout) -> bool {
         && a.columns == b.columns
         && a.instances.len() == b.instances.len()
         && a.sections.len() == b.sections.len()
-        && a.instances.iter().zip(&b.instances).all(|(a, b)| a.id == b.id && a.kind == b.kind && a.requested_open == b.requested_open)
+        && a.instances
+            .iter()
+            .zip(&b.instances)
+            .all(|(a, b)| a.id == b.id && a.kind == b.kind && a.requested_open == b.requested_open)
         && a.sections.iter().zip(&b.sections).all(|(a, b)| {
             a.id == b.id
                 && location(&a.location, &b.location)
@@ -561,7 +661,16 @@ fn with_axis(zone: Zone, mut size: Size, extent: f32) -> Size {
     size
 }
 fn near_rect(a: LogicalRect, b: LogicalRect) -> bool {
-    let tolerance = geometry_tolerance(&[a.origin.x, a.origin.y, b.origin.x, b.origin.y, a.size.width, a.size.height, b.size.width, b.size.height]);
+    let tolerance = geometry_tolerance(&[
+        a.origin.x,
+        a.origin.y,
+        b.origin.x,
+        b.origin.y,
+        a.size.width,
+        a.size.height,
+        b.size.width,
+        b.size.height,
+    ]);
     (a.origin.x - b.origin.x).abs() <= tolerance
         && (a.origin.y - b.origin.y).abs() <= tolerance
         && (a.size.width - b.size.width).abs() <= tolerance
@@ -590,19 +699,36 @@ fn allocated_pair<'a>(
     let b = state.section(second)?;
     let zone = a.location.zone();
     if !zone.docked() || b.location.zone() != zone || a.column != b.column || a.collapsed || b.collapsed {
-        return Err(error(Rule::Placement, "allocated sash requires one expanded dock group"));
+        return Err(error(
+            Rule::Placement,
+            "allocated sash requires one expanded dock group",
+        ));
     }
     let presented: Vec<_> = host
         .sections
         .iter()
-        .filter(|card| card.zone == zone && state.section(&card.section).is_ok_and(|section| section.column == a.column))
+        .filter(|card| {
+            card.zone == zone
+                && state
+                    .section(&card.section)
+                    .is_ok_and(|section| section.column == a.column)
+        })
         .collect();
     let pair = presented
         .windows(2)
-        .find(|pair| pair.first().is_some_and(|card| card.section == *first) && pair.get(1).is_some_and(|card| card.section == *second))
+        .find(|pair| {
+            pair.first().is_some_and(|card| card.section == *first)
+                && pair.get(1).is_some_and(|card| card.section == *second)
+        })
         .ok_or_else(|| error(Rule::Placement, "allocated sash requires presented adjacency"))?;
-    let first = pair.first().copied().ok_or_else(|| error(Rule::MissingTarget, "first allocated neighbour absent"))?;
-    let second = pair.get(1).copied().ok_or_else(|| error(Rule::MissingTarget, "second allocated neighbour absent"))?;
+    let first = pair
+        .first()
+        .copied()
+        .ok_or_else(|| error(Rule::MissingTarget, "first allocated neighbour absent"))?;
+    let second = pair
+        .get(1)
+        .copied()
+        .ok_or_else(|| error(Rule::MissingTarget, "second allocated neighbour absent"))?;
     let (a_min, a_max) = effective_allocation_bounds(state, service.registry(), a, &host.allocation_environment)?;
     let (b_min, b_max) = effective_allocation_bounds(state, service.registry(), b, &host.allocation_environment)?;
     let total = axis(zone, first.outer.size) + axis(zone, second.outer.size);
@@ -619,19 +745,37 @@ fn allocated_pair<'a>(
     if !total.is_finite() || lo > hi {
         return Err(error(Rule::Bounds, "allocated pair has no feasible interval"));
     }
-    Ok(AllocatedPair { first, second, zone, total, lower: lo, upper: hi, first_min: axis(zone, a_min), second_min: axis(zone, b_min) })
+    Ok(AllocatedPair {
+        first,
+        second,
+        zone,
+        total,
+        lower: lo,
+        upper: hi,
+        first_min: axis(zone, a_min),
+        second_min: axis(zone, b_min),
+    })
 }
 
 fn requested_pair_axis(pair: &AllocatedPair<'_>, a: Size, b: Size) -> PanelResult<f32> {
     a.validate()?;
     b.validate()?;
     let tolerance = geometry_tolerance(&[pair.total]);
-    let cross = |size: Size| if pair.zone == Zone::Bottom { size.height } else { size.width };
+    let cross = |size: Size| {
+        if pair.zone == Zone::Bottom {
+            size.height
+        } else {
+            size.width
+        }
+    };
     if (axis(pair.zone, a) + axis(pair.zone, b) - pair.total).abs() > tolerance
         || (cross(a) - cross(pair.first.outer.size)).abs() > tolerance
         || (cross(b) - cross(pair.second.outer.size)).abs() > tolerance
     {
-        return Err(error(Rule::Bounds, "pair request must conserve actual extent and cross axes"));
+        return Err(error(
+            Rule::Bounds,
+            "pair request must conserve actual extent and cross axes",
+        ));
     }
     Ok(axis(pair.zone, a))
 }
@@ -648,9 +792,16 @@ fn normalized_allocated_pair(
     let wanted = if let Some((a, b)) = requested {
         requested_pair_axis(&pair, a, b)?
     } else {
-        let a = service.registry().get(&state.instance(&pair.first.instance)?.kind)?.default_size;
-        let b = service.registry().get(&state.instance(&pair.second.instance)?.kind)?.default_size;
-        (f64::from(pair.total) * f64::from(axis(pair.zone, a)) / (f64::from(axis(pair.zone, a)) + f64::from(axis(pair.zone, b)))) as f32
+        let a = service
+            .registry()
+            .get(&state.instance(&pair.first.instance)?.kind)?
+            .default_size;
+        let b = service
+            .registry()
+            .get(&state.instance(&pair.second.instance)?.kind)?
+            .default_size;
+        (f64::from(pair.total) * f64::from(axis(pair.zone, a))
+            / (f64::from(axis(pair.zone, a)) + f64::from(axis(pair.zone, b)))) as f32
     };
     let split = wanted.clamp(pair.lower, pair.upper);
     let first_size = with_axis(pair.zone, pair.first.outer.size, split);
@@ -702,7 +853,8 @@ fn effective_pair_weights(
     let mut capped_lower_unit = 0.0_f64;
     for card in &host.sections {
         let member = state.section(&card.section)?;
-        if card.zone != zone || member.column != anchor.column || member.collapsed || member.preferred_extent.is_some() {
+        if card.zone != zone || member.column != anchor.column || member.collapsed || member.preferred_extent.is_some()
+        {
             continue;
         }
         let paired = member.id == *first || member.id == *second;
@@ -753,22 +905,55 @@ fn effective_pair_weights(
         || scale <= 0.0
         || scale > MAX_LOGICAL
     {
-        return Err(error(Rule::Bounds, "actual pair cannot be represented by bounded saved weights"));
+        return Err(error(
+            Rule::Bounds,
+            "actual pair cannot be represented by bounded saved weights",
+        ));
     }
     Ok((a, b, scale))
 }
 
 fn validate_allocated_pair(before: &HostLayout, after: &HostLayout, mutation: &Mutation) -> PanelResult<()> {
-    let Mutation::ResizeAllocatedPair { first, second, first_size, second_size, .. } = mutation else {
+    let Mutation::ResizeAllocatedPair {
+        first,
+        second,
+        first_size,
+        second_size,
+        ..
+    } = mutation
+    else {
         return Ok(());
     };
     for (id, size) in [(first, *first_size), (second, *second_size)] {
-        let old = before.sections.iter().find(|card| card.section == *id).ok_or_else(|| error(Rule::MissingTarget, "old pair member absent"))?;
-        let new = after.sections.iter().find(|card| card.section == *id).ok_or_else(|| error(Rule::MissingTarget, "new pair member absent"))?;
-        if !near_rect(LogicalRect { origin: new.outer.origin, size }, new.outer) {
-            return Err(error(Rule::Bounds, "saved shares cannot represent requested actual pair sizes"));
+        let old = before
+            .sections
+            .iter()
+            .find(|card| card.section == *id)
+            .ok_or_else(|| error(Rule::MissingTarget, "old pair member absent"))?;
+        let new = after
+            .sections
+            .iter()
+            .find(|card| card.section == *id)
+            .ok_or_else(|| error(Rule::MissingTarget, "new pair member absent"))?;
+        if !near_rect(
+            LogicalRect {
+                origin: new.outer.origin,
+                size,
+            },
+            new.outer,
+        ) {
+            return Err(error(
+                Rule::Bounds,
+                "saved shares cannot represent requested actual pair sizes",
+            ));
         }
-        let cross = |size: Size| if old.zone == Zone::Bottom { size.height } else { size.width };
+        let cross = |size: Size| {
+            if old.zone == Zone::Bottom {
+                size.height
+            } else {
+                size.width
+            }
+        };
         if (cross(old.outer.size) - cross(new.outer.size)).abs() > geometry_tolerance(&[cross(old.outer.size)]) {
             return Err(error(Rule::Bounds, "allocated pair changes actual cross axis"));
         }
@@ -776,22 +961,36 @@ fn validate_allocated_pair(before: &HostLayout, after: &HostLayout, mutation: &M
     for old in &before.sections {
         if old.section != *first
             && old.section != *second
-            && !after.sections.iter().any(|new| new.section == old.section && near_rect(old.outer, new.outer))
+            && !after
+                .sections
+                .iter()
+                .any(|new| new.section == old.section && near_rect(old.outer, new.outer))
         {
             return Err(error(Rule::Bounds, "allocated pair would move an unrelated neighbour"));
         }
     }
     let envelope = |host: &HostLayout| -> PanelResult<LogicalRect> {
-        let a =
-            host.sections.iter().find(|card| card.section == *first).ok_or_else(|| error(Rule::MissingTarget, "first pair envelope absent"))?.outer;
-        let b =
-            host.sections.iter().find(|card| card.section == *second).ok_or_else(|| error(Rule::MissingTarget, "second pair envelope absent"))?.outer;
+        let a = host
+            .sections
+            .iter()
+            .find(|card| card.section == *first)
+            .ok_or_else(|| error(Rule::MissingTarget, "first pair envelope absent"))?
+            .outer;
+        let b = host
+            .sections
+            .iter()
+            .find(|card| card.section == *second)
+            .ok_or_else(|| error(Rule::MissingTarget, "second pair envelope absent"))?
+            .outer;
         let x = a.origin.x.min(b.origin.x);
         let y = a.origin.y.min(b.origin.y);
         Ok(rect(x, y, right(a).max(right(b)) - x, bottom(a).max(bottom(b)) - y))
     };
     if !near_rect(envelope(before)?, envelope(after)?) {
-        return Err(error(Rule::Bounds, "allocated pair changes its anchored actual envelope"));
+        return Err(error(
+            Rule::Bounds,
+            "allocated pair changes its anchored actual envelope",
+        ));
     }
     if before.extent != after.extent {
         return Err(error(Rule::Bounds, "allocated pair changes scroll extent"));
@@ -813,28 +1012,54 @@ fn normalize_host_action(
     action: &LayoutAction,
     snapshot: &HostProposalSnapshot,
 ) -> PanelResult<NormalizedHostAction> {
-    let LayoutAction::Apply { expected_revision, mutations } = action else {
-        return Ok(NormalizedHostAction { action: action.clone(), pair_geometry: None });
+    let LayoutAction::Apply {
+        expected_revision,
+        mutations,
+    } = action
+    else {
+        return Ok(NormalizedHostAction {
+            action: action.clone(),
+            pair_geometry: None,
+        });
     };
     if mutations.len() > MAX_MUTATIONS {
         return Err(error(Rule::CollectionLimit, "host mutation cap"));
     }
-    if !mutations
-        .iter()
-        .any(|mutation| matches!(mutation, Mutation::ResizePair { .. } | Mutation::ResetPair { .. } | Mutation::ResizeAllocatedPair { .. }))
-    {
-        return Ok(NormalizedHostAction { action: action.clone(), pair_geometry: None });
+    if !mutations.iter().any(|mutation| {
+        matches!(
+            mutation,
+            Mutation::ResizePair { .. } | Mutation::ResetPair { .. } | Mutation::ResizeAllocatedPair { .. }
+        )
+    }) {
+        return Ok(NormalizedHostAction {
+            action: action.clone(),
+            pair_geometry: None,
+        });
     }
     let mut normalized = Vec::new();
     let mut state = service.layout().clone();
     let mut host = resolve_host_projected_with_snapshot(service, &state, reference, snapshot)?;
     for mutation in mutations {
         let next = match mutation {
-            Mutation::ResizePair { first, second, first_size, second_size } => {
-                normalized_allocated_pair(service, &state, &host, first, second, Some((*first_size, *second_size)))?
+            Mutation::ResizePair {
+                first,
+                second,
+                first_size,
+                second_size,
+            } => normalized_allocated_pair(service, &state, &host, first, second, Some((*first_size, *second_size)))?,
+            Mutation::ResetPair { first, second } => {
+                normalized_allocated_pair(service, &state, &host, first, second, None)?
             }
-            Mutation::ResetPair { first, second } => normalized_allocated_pair(service, &state, &host, first, second, None)?,
-            Mutation::ResizeAllocatedPair { first, second, first_size, second_size, first_weight, second_weight, other_weight_scale, .. } => {
+            Mutation::ResizeAllocatedPair {
+                first,
+                second,
+                first_size,
+                second_size,
+                first_weight,
+                second_weight,
+                other_weight_scale,
+                ..
+            } => {
                 let pair = allocated_pair(&state, service, &host, first, second)?;
                 let requested = requested_pair_axis(&pair, *first_size, *second_size)?;
                 if requested < pair.lower
@@ -859,14 +1084,24 @@ fn normalize_host_action(
         let mut proposed = project_captured(
             service,
             reference,
-            LayoutAction::Apply { expected_revision: *expected_revision, mutations: normalized.clone() },
+            LayoutAction::Apply {
+                expected_revision: *expected_revision,
+                mutations: normalized.clone(),
+            },
             snapshot,
         )?;
         let mut projected = resolve_host_projected_with_snapshot(service, &proposed, reference, snapshot)?;
-        if let Mutation::ResizeAllocatedPair { first, prefer_allocated: false, .. } = &next {
+        if let Mutation::ResizeAllocatedPair {
+            first,
+            prefer_allocated: false,
+            ..
+        } = &next
+        {
             let anchor = state.section(first)?;
             let explicit_group = state.sections.iter().any(|member| {
-                member.location.zone() == anchor.location.zone() && member.column == anchor.column && member.preferred_extent.is_some()
+                member.location.zone() == anchor.location.zone()
+                    && member.column == anchor.column
+                    && member.preferred_extent.is_some()
             });
             if explicit_group {
                 // Preserve explicit pair intent even when weights happen to
@@ -877,7 +1112,10 @@ fn normalize_host_action(
                 proposed = project_captured(
                     service,
                     reference,
-                    LayoutAction::Apply { expected_revision: *expected_revision, mutations: normalized.clone() },
+                    LayoutAction::Apply {
+                        expected_revision: *expected_revision,
+                        mutations: normalized.clone(),
+                    },
                     snapshot,
                 )?;
                 projected = resolve_host_projected_with_snapshot(service, &proposed, reference, snapshot)?;
@@ -889,14 +1127,21 @@ fn normalize_host_action(
         state = proposed;
     }
     Ok(NormalizedHostAction {
-        action: LayoutAction::Apply { expected_revision: *expected_revision, mutations: normalized },
+        action: LayoutAction::Apply {
+            expected_revision: *expected_revision,
+            mutations: normalized,
+        },
         pair_geometry: Some(host),
     })
 }
 
 /// Owner/topology staging only, before numeric pair normalization and capture.
 /// Omitted pair dimensions never create owners. This is not geometry admission.
-pub fn project_host_action(service: &LayoutService, reference: &HostLayout, action: &LayoutAction) -> PanelResult<Layout> {
+pub fn project_host_action(
+    service: &LayoutService,
+    reference: &HostLayout,
+    action: &LayoutAction,
+) -> PanelResult<Layout> {
     reference.validate()?;
     if reference.source_state != service.inspect()
         || reference.source_state.layout.extent_priority_context != service.layout().extent_priority_context
@@ -904,7 +1149,11 @@ pub fn project_host_action(service: &LayoutService, reference: &HostLayout, acti
     {
         return Err(error(Rule::Revision, "host projection source changed"));
     }
-    let topology = if let LayoutAction::Apply { expected_revision, mutations } = action {
+    let topology = if let LayoutAction::Apply {
+        expected_revision,
+        mutations,
+    } = action
+    {
         if mutations.is_empty() || mutations.len() > MAX_MUTATIONS {
             return Err(error(Rule::CollectionLimit, "host mutation cap"));
         }
@@ -914,10 +1163,22 @@ pub fn project_host_action(service: &LayoutService, reference: &HostLayout, acti
         validate_header_action_transaction(mutations)?;
         let owners: Vec<_> = mutations
             .iter()
-            .filter(|mutation| !matches!(mutation, Mutation::ResizePair { .. } | Mutation::ResetPair { .. } | Mutation::ResizeAllocatedPair { .. }))
+            .filter(|mutation| {
+                !matches!(
+                    mutation,
+                    Mutation::ResizePair { .. } | Mutation::ResetPair { .. } | Mutation::ResizeAllocatedPair { .. }
+                )
+            })
             .cloned()
             .collect();
-        if owners.is_empty() { LayoutAction::Inspect } else { LayoutAction::Apply { expected_revision: *expected_revision, mutations: owners } }
+        if owners.is_empty() {
+            LayoutAction::Inspect
+        } else {
+            LayoutAction::Apply {
+                expected_revision: *expected_revision,
+                mutations: owners,
+            }
+        }
     } else {
         action.clone()
     };
@@ -926,9 +1187,27 @@ pub fn project_host_action(service: &LayoutService, reference: &HostLayout, acti
 
 #[derive(Clone, Debug)]
 enum GestureKind {
-    Move { instance: InstanceId, section: SectionId, click_activates: bool, targets: Vec<HostDropTarget>, detached: Option<Box<HostLayout>> },
-    Resize { section: SectionId, edge: HostResizeEdge, size: Size, outer: LogicalRect },
-    Pair { first: SectionId, second: SectionId, first_size: Size, second_size: Size, zone: Zone, outer: LogicalRect },
+    Move {
+        instance: InstanceId,
+        section: SectionId,
+        click_activates: bool,
+        targets: Vec<HostDropTarget>,
+        detached: Option<Box<HostLayout>>,
+    },
+    Resize {
+        section: SectionId,
+        edge: HostResizeEdge,
+        size: Size,
+        outer: LogicalRect,
+    },
+    Pair {
+        first: SectionId,
+        second: SectionId,
+        first_size: Size,
+        second_size: Size,
+        zone: Zone,
+        outer: LogicalRect,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -991,7 +1270,10 @@ impl HostInteraction {
     /// The panel and the screen point where its desktop window would open.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn window_landing(&self) -> Option<(&InstanceId, Point)> {
-        let preview = self.preview.as_ref().filter(|preview| preview.rejection.is_none() && self.candidate.is_some())?;
+        let preview = self
+            .preview
+            .as_ref()
+            .filter(|preview| preview.rejection.is_none() && self.candidate.is_some())?;
         Some((self.move_source()?, preview.window?))
     }
 
@@ -1007,7 +1289,11 @@ impl HostInteraction {
 
     pub(super) fn detached_layout(&self) -> Option<&HostLayout> {
         match &self.capture {
-            Some(Gesture { kind: GestureKind::Move { detached, .. }, dragging: true, .. }) => detached.as_deref(),
+            Some(Gesture {
+                kind: GestureKind::Move { detached, .. },
+                dragging: true,
+                ..
+            }) => detached.as_deref(),
             _ => None,
         }
     }
@@ -1024,14 +1310,19 @@ impl HostInteraction {
     /// A suspended drag retains its source but has no current cursor position.
     pub fn move_source(&self) -> Option<&InstanceId> {
         match &self.capture {
-            Some(Gesture { kind: GestureKind::Move { instance, .. }, dragging: true, .. }) => Some(instance),
+            Some(Gesture {
+                kind: GestureKind::Move { instance, .. },
+                dragging: true,
+                ..
+            }) => Some(instance),
             _ => None,
         }
     }
 
     /// Where the held Move was pressed.
     pub fn move_start(&self) -> Option<Point> {
-        self.move_source().and(self.capture.as_ref().map(|capture| capture.start))
+        self.move_source()
+            .and(self.capture.as_ref().map(|capture| capture.start))
     }
 
     pub fn move_position(&self) -> Option<Point> {
@@ -1044,7 +1335,11 @@ impl HostInteraction {
     }
 
     fn suspend(&mut self) {
-        if let Some(Gesture { kind: GestureKind::Move { click_activates, .. }, .. }) = &mut self.capture {
+        if let Some(Gesture {
+            kind: GestureKind::Move { click_activates, .. },
+            ..
+        }) = &mut self.capture
+        {
             *click_activates = false;
         }
         self.preview = None;
@@ -1068,7 +1363,13 @@ impl HostInteraction {
 
     /// Call with live service/scope on each input event, including idle captured
     /// frames. Runtime preflights and consumes the owned release candidate.
-    pub fn update(&mut self, service: &LayoutService, scope: &LocalScope, layout: &HostLayout, event: HostPointerEvent) -> HostInteractionUpdate {
+    pub fn update(
+        &mut self,
+        service: &LayoutService,
+        scope: &LocalScope,
+        layout: &HostLayout,
+        event: HostPointerEvent,
+    ) -> HostInteractionUpdate {
         if matches!(event, HostPointerEvent::Cancel) {
             self.cancel();
             return HostInteractionUpdate::default();
@@ -1093,9 +1394,15 @@ impl HostInteraction {
             HostPointerEvent::Escape => {
                 let consumed = self.is_captured();
                 self.cancel();
-                HostInteractionUpdate { consumed, ..Default::default() }
+                HostInteractionUpdate {
+                    consumed,
+                    ..Default::default()
+                }
             }
-            HostPointerEvent::OutsidePress { at, inside_owned_overlay } => {
+            HostPointerEvent::OutsidePress {
+                at,
+                inside_owned_overlay,
+            } => {
                 if let Err(reason) = at.validate() {
                     self.cancel();
                     return rejected(reason, false);
@@ -1112,9 +1419,14 @@ impl HostInteraction {
                 }
                 let target = target.or_else(|| layout.hit_test(at));
                 if let Some(target) = &target
-                    && !layout.control(target).is_some_and(|control| control.bounds.contains(at))
+                    && !layout
+                        .control(target)
+                        .is_some_and(|control| control.bounds.contains(at))
                 {
-                    return rejected(error(Rule::MissingTarget, "pointer target is not under the press"), false);
+                    return rejected(
+                        error(Rule::MissingTarget, "pointer target is not under the press"),
+                        false,
+                    );
                 }
                 let Some(target) = target else {
                     return HostInteractionUpdate::default();
@@ -1150,17 +1462,33 @@ impl HostInteraction {
                     return rejected(reason, captured);
                 }
                 // A moved panel dragged out of the app window targets a desktop window.
-                let outside = self
-                    .drag_out
-                    .filter(|out| !out.window.contains(at) && matches!(&self.capture, Some(Gesture { kind: GestureKind::Move { .. }, .. })));
+                let outside = self.drag_out.filter(|out| {
+                    !out.window.contains(at)
+                        && matches!(
+                            &self.capture,
+                            Some(Gesture {
+                                kind: GestureKind::Move { .. },
+                                ..
+                            })
+                        )
+                });
                 // Inside the app window but off the canvas (the app bar): the panel
                 // floats at the nearest canvas point instead of disappearing.
                 let in_window = self.float_on_empty_drop
                     && self.drag_out.is_some_and(|out| out.window.contains(at))
-                    && matches!(&self.capture, Some(Gesture { kind: GestureKind::Move { .. }, .. }));
+                    && matches!(
+                        &self.capture,
+                        Some(Gesture {
+                            kind: GestureKind::Move { .. },
+                            ..
+                        })
+                    );
                 let at = if in_window && !layout.render_domain.contains(at) {
                     let domain = layout.render_domain;
-                    Point { x: at.x.clamp(domain.origin.x, right(domain)), y: at.y.clamp(domain.origin.y, bottom(domain)) }
+                    Point {
+                        x: at.x.clamp(domain.origin.x, right(domain)),
+                        y: at.y.clamp(domain.origin.y, bottom(domain)),
+                    }
                 } else {
                     at
                 };
@@ -1168,7 +1496,8 @@ impl HostInteraction {
                 // before PointerGone. Neither may destroy a valid gesture.
                 if !layout.render_domain.contains(at) && outside.is_none() {
                     if let Some(capture) = &mut self.capture {
-                        capture.dragging |= distance_squared(capture.start, at) >= HOST_DRAG_THRESHOLD * HOST_DRAG_THRESHOLD;
+                        capture.dragging |=
+                            distance_squared(capture.start, at) >= HOST_DRAG_THRESHOLD * HOST_DRAG_THRESHOLD;
                     }
                     self.suspend();
                     return self.current(self.is_captured());
@@ -1179,7 +1508,8 @@ impl HostInteraction {
                 self.last_position = Some(at);
                 capture.dragging |= distance_squared(capture.start, at) >= HOST_DRAG_THRESHOLD * HOST_DRAG_THRESHOLD;
                 if capture.dragging {
-                    let (preview, candidate) = preview_gesture(capture, service, layout, at, outside, self.float_on_empty_drop);
+                    let (preview, candidate) =
+                        preview_gesture(capture, service, layout, at, outside, self.float_on_empty_drop);
                     if preview.window.is_none() || candidate.is_none() {
                         self.window_shown = None;
                     }
@@ -1200,35 +1530,64 @@ impl HostInteraction {
                 if let Err(reason) = at.validate() {
                     return rejected(reason, true);
                 }
-                let to_window = shown.as_ref().is_some_and(|preview| preview.target == Some(HostDropTargetId::Window));
-                let to_float = shown.as_ref().is_some_and(|preview| preview.target == Some(HostDropTargetId::Float));
+                let to_window = shown
+                    .as_ref()
+                    .is_some_and(|preview| preview.target == Some(HostDropTargetId::Window));
+                let to_float = shown
+                    .as_ref()
+                    .is_some_and(|preview| preview.target == Some(HostDropTargetId::Float));
                 let outside = self.drag_out.is_some_and(|out| !out.window.contains(at));
-                let release_domain = if matches!(&capture.kind, GestureKind::Move { .. }) { layout.render_domain } else { layout.capacity };
+                let release_domain = if matches!(&capture.kind, GestureKind::Move { .. }) {
+                    layout.render_domain
+                } else {
+                    layout.capacity
+                };
                 let in_window = self.drag_out.is_some_and(|out| out.window.contains(at));
                 if !release_domain.contains(at) && !(to_window && outside) && !(to_float && in_window) {
                     return rejected(error(Rule::Placement, "release outside placement capacity"), true);
                 }
                 if last_position.is_none() {
-                    return HostInteractionUpdate { consumed: true, ..Default::default() };
+                    return HostInteractionUpdate {
+                        consumed: true,
+                        ..Default::default()
+                    };
                 }
                 if !capture.dragging {
                     // A release without a final Move is still positional input.
                     // It cannot turn an away-from-tab release into a click.
                     let click = distance_squared(capture.start, at) < HOST_DRAG_THRESHOLD * HOST_DRAG_THRESHOLD
-                        && layout.control(&capture.pressed_target).is_some_and(|control| control.bounds.contains(at))
+                        && layout
+                            .control(&capture.pressed_target)
+                            .is_some_and(|control| control.bounds.contains(at))
                         && layout.hit_test(at).as_ref() == Some(&capture.pressed_target);
                     if !click {
-                        return HostInteractionUpdate { consumed: true, ..Default::default() };
+                        return HostInteractionUpdate {
+                            consumed: true,
+                            ..Default::default()
+                        };
                     }
-                    if let GestureKind::Move { instance, click_activates: true, .. } = capture.kind
-                        && service.layout().containing(&instance).is_ok_and(|section| section.active != instance)
+                    if let GestureKind::Move {
+                        instance,
+                        click_activates: true,
+                        ..
+                    } = capture.kind
+                        && service
+                            .layout()
+                            .containing(&instance)
+                            .is_ok_and(|section| section.active != instance)
                     {
                         return prepared_update(service, scope, layout, vec![Mutation::Activate { instance }], true);
                     }
-                    return HostInteractionUpdate { consumed: true, ..Default::default() };
+                    return HostInteractionUpdate {
+                        consumed: true,
+                        ..Default::default()
+                    };
                 }
                 let Some(mut candidate) = candidate else {
-                    return HostInteractionUpdate { consumed: true, ..Default::default() };
+                    return HostInteractionUpdate {
+                        consumed: true,
+                        ..Default::default()
+                    };
                 };
                 // Resolve only the hit identity at release. Never allocate a new
                 // candidate at a position that was not shown to the user.
@@ -1250,22 +1609,39 @@ impl HostInteraction {
                     // The window opens where it was last shown, never at a
                     // landing computed from this release.
                     let (GestureKind::Move { instance, .. }, Some(rect)) = (&capture.kind, window_shown) else {
-                        return rejected(error(Rule::Placement, "release before the desktop window was shown"), true);
+                        return rejected(
+                            error(Rule::Placement, "release before the desktop window was shown"),
+                            true,
+                        );
                     };
                     candidate.window = Some((instance.clone(), rect));
                 }
                 if let Err(reason) = candidate.validate_current(service, scope, layout) {
                     return rejected(reason, true);
                 }
-                HostInteractionUpdate { candidate: Some(candidate), preview: shown, consumed: true, ..Default::default() }
+                HostInteractionUpdate {
+                    candidate: Some(candidate),
+                    preview: shown,
+                    consumed: true,
+                    ..Default::default()
+                }
             }
             HostPointerEvent::DoubleClick { target } => {
                 self.cancel();
                 if layout.control(&target).is_none() {
-                    return rejected(error(Rule::MissingTarget, "double-click target is not presented"), false);
+                    return rejected(
+                        error(Rule::MissingTarget, "double-click target is not presented"),
+                        false,
+                    );
                 }
                 if let HostPointerTarget::Sash { first, second } = target {
-                    prepared_update(service, scope, layout, vec![Mutation::ResetPair { first, second }], true)
+                    prepared_update(
+                        service,
+                        scope,
+                        layout,
+                        vec![Mutation::ResetPair { first, second }],
+                        true,
+                    )
                 } else {
                     HostInteractionUpdate::default()
                 }
@@ -1302,7 +1678,12 @@ fn validate_context(service: &LayoutService, scope: &LocalScope, layout: &HostLa
     Ok(())
 }
 
-fn validate_capture(capture: &Gesture, service: &LayoutService, scope: &LocalScope, layout: &HostLayout) -> PanelResult<()> {
+fn validate_capture(
+    capture: &Gesture,
+    service: &LayoutService,
+    scope: &LocalScope,
+    layout: &HostLayout,
+) -> PanelResult<()> {
     if capture.reference != *layout {
         return Err(error(Rule::Revision, "pointer environment signature changed"));
     }
@@ -1326,7 +1707,9 @@ fn validate_capture(capture: &Gesture, service: &LayoutService, scope: &LocalSco
             service.availability(instance).require()?;
             if service.layout().containing(instance)?.id != *section
                 || !layout.sections.iter().any(|presented| {
-                    presented.section == *section && (presented.instance == *instance || presented.tabs.iter().any(|tab| tab.instance == *instance))
+                    presented.section == *section
+                        && (presented.instance == *instance
+                            || presented.tabs.iter().any(|tab| tab.instance == *instance))
                 })
             {
                 return Err(error(Rule::MissingTarget, "pointer source is no longer presented"));
@@ -1342,7 +1725,11 @@ fn validate_capture(capture: &Gesture, service: &LayoutService, scope: &LocalSco
             service.availability(&geometry.instance).require()?;
         }
         GestureKind::Pair { first, second, .. } => {
-            if !layout.sashes.iter().any(|sash| sash.first == *first && sash.second == *second) {
+            if !layout
+                .sashes
+                .iter()
+                .any(|sash| sash.first == *first && sash.second == *second)
+            {
                 return Err(error(Rule::MissingTarget, "sash neighbours are no longer presented"));
             }
         }
@@ -1365,7 +1752,11 @@ fn begin_gesture(
                 .iter()
                 .find(|geometry| geometry.section == section.id)
                 .ok_or_else(|| error(Rule::MissingTarget, "drag source is not presented"))?;
-            let detached = live_drag_scope.and_then(|scope| detached_drag_layout(service, scope, layout, instance).ok().map(Box::new));
+            let detached = live_drag_scope.and_then(|scope| {
+                detached_drag_layout(service, scope, layout, instance)
+                    .ok()
+                    .map(Box::new)
+            });
             Ok(Some(GestureKind::Move {
                 instance: instance.clone(),
                 section: section.id.clone(),
@@ -1431,9 +1822,13 @@ pub(super) fn keyboard_resize_action(
     use ContextualPanelAction::*;
     if action == ResetSash {
         return match target {
-            HostPointerTarget::Sash { first, second } => {
-                Ok(self::action(layout.revision, vec![Mutation::ResetPair { first: first.clone(), second: second.clone() }]))
-            }
+            HostPointerTarget::Sash { first, second } => Ok(self::action(
+                layout.revision,
+                vec![Mutation::ResetPair {
+                    first: first.clone(),
+                    second: second.clone(),
+                }],
+            )),
             _ => Err(error(Rule::Availability, "focused control has no neighbour split")),
         };
     }
@@ -1446,7 +1841,12 @@ pub(super) fn keyboard_resize_action(
         _ => return Err(error(Rule::Availability, "action is not a resize")),
     };
     let preview = match begin_gesture(service, layout, target, None)? {
-        Some(GestureKind::Resize { section, edge, size, outer }) => {
+        Some(GestureKind::Resize {
+            section,
+            edge,
+            size,
+            outer,
+        }) => {
             let horizontal = matches!(edge, HostResizeEdge::Left | HostResizeEdge::Right);
             if !edge.is_corner() && ((horizontal && dx == 0.0) || (!horizontal && dy == 0.0)) {
                 return Err(error(Rule::Availability, "resize key is perpendicular to focused edge"));
@@ -1472,12 +1872,36 @@ pub(super) fn keyboard_resize_action(
             };
             resize_preview(service, layout, &section, edge, size, outer, dx, dy)
         }
-        Some(GestureKind::Pair { first, second, first_size, second_size, zone, outer }) => {
+        Some(GestureKind::Pair {
+            first,
+            second,
+            first_size,
+            second_size,
+            zone,
+            outer,
+        }) => {
             if (zone == Zone::Bottom && dx == 0.0) || (zone != Zone::Bottom && dy == 0.0) {
-                return Err(error(Rule::Availability, "resize key is perpendicular to focused split"));
+                return Err(error(
+                    Rule::Availability,
+                    "resize key is perpendicular to focused split",
+                ));
             }
-            let delta = if zone == Zone::Bottom { dx * if layout.direction == Direction::Rtl { -1.0 } else { 1.0 } } else { dy };
-            pair_preview(service, layout, &first, &second, first_size, second_size, zone, outer, delta)
+            let delta = if zone == Zone::Bottom {
+                dx * if layout.direction == Direction::Rtl { -1.0 } else { 1.0 }
+            } else {
+                dy
+            };
+            pair_preview(
+                service,
+                layout,
+                &first,
+                &second,
+                first_size,
+                second_size,
+                zone,
+                outer,
+                delta,
+            )
         }
         _ => return Err(error(Rule::Availability, "focused control is not a resize target")),
     };
@@ -1485,7 +1909,9 @@ pub(super) fn keyboard_resize_action(
         return Err(reason);
     }
     // A clamped split still owns the key, without manufacturing pointer input.
-    preview.action.ok_or_else(|| error(Rule::Bounds, "focused resize has reached its bound"))
+    preview
+        .action
+        .ok_or_else(|| error(Rule::Bounds, "focused resize has reached its bound"))
 }
 
 fn preview_gesture(
@@ -1497,25 +1923,77 @@ fn preview_gesture(
     float_on_empty_drop: bool,
 ) -> (HostPreview, Option<PreparedHostLayout>) {
     let mut preview = match &capture.kind {
-        GestureKind::Move { instance, section, targets, detached, .. } => {
+        GestureKind::Move {
+            instance,
+            section,
+            targets,
+            detached,
+            ..
+        } => {
             let window = outside.map(|out| {
                 // Keep the grabbed point of the header under the pointer.
-                let corner = layout.sections.iter().find(|card| card.section == *section).map_or(capture.start, |card| card.outer.origin);
-                Point { x: out.screen_origin.x + at.x - (capture.start.x - corner.x), y: out.screen_origin.y + at.y - (capture.start.y - corner.y) }
+                let corner = layout
+                    .sections
+                    .iter()
+                    .find(|card| card.section == *section)
+                    .map_or(capture.start, |card| card.outer.origin);
+                Point {
+                    x: out.screen_origin.x + at.x - (capture.start.x - corner.x),
+                    y: out.screen_origin.y + at.y - (capture.start.y - corner.y),
+                }
             });
             let float_from = float_on_empty_drop.then_some(capture.start);
-            move_preview(service, layout, detached.as_deref(), instance, section, at, targets, window, float_from)
+            move_preview(
+                service,
+                layout,
+                detached.as_deref(),
+                instance,
+                section,
+                at,
+                targets,
+                window,
+                float_from,
+            )
         }
-        GestureKind::Resize { section, edge, size, outer } => {
-            resize_preview(service, layout, section, *edge, *size, *outer, at.x - capture.start.x, at.y - capture.start.y)
-        }
-        GestureKind::Pair { first, second, first_size, second_size, zone, outer } => {
+        GestureKind::Resize {
+            section,
+            edge,
+            size,
+            outer,
+        } => resize_preview(
+            service,
+            layout,
+            section,
+            *edge,
+            *size,
+            *outer,
+            at.x - capture.start.x,
+            at.y - capture.start.y,
+        ),
+        GestureKind::Pair {
+            first,
+            second,
+            first_size,
+            second_size,
+            zone,
+            outer,
+        } => {
             let delta = if *zone == Zone::Bottom {
                 (at.x - capture.start.x) * if layout.direction == Direction::Rtl { -1.0 } else { 1.0 }
             } else {
                 at.y - capture.start.y
             };
-            pair_preview(service, layout, first, second, *first_size, *second_size, *zone, *outer, delta)
+            pair_preview(
+                service,
+                layout,
+                first,
+                second,
+                *first_size,
+                *second_size,
+                *zone,
+                *outer,
+                delta,
+            )
         }
     };
     let candidate = if let Some(action) = &preview.action {
@@ -1585,9 +2063,15 @@ fn move_preview(
     window: Option<Point>,
     float_from: Option<Point>,
 ) -> HostPreview {
-    let fallback = layout.sections.iter().find(|section| section.section == *source).map_or(layout.capacity, |section| section.outer);
+    let fallback = layout
+        .sections
+        .iter()
+        .find(|section| section.section == *source)
+        .map_or(layout.capacity, |section| section.outer);
     let result = (|| -> PanelResult<HostPreview> {
-        let window_target = window.map(|_| window_drop_target(service, layout, instance)).transpose()?;
+        let window_target = window
+            .map(|_| window_drop_target(service, layout, instance))
+            .transpose()?;
         let shown = detached.unwrap_or(layout);
         let Some(target) = window_target.as_ref().or_else(|| selected_target(targets, shown, at)) else {
             if window.is_none()
@@ -1629,15 +2113,44 @@ fn move_preview(
                 && let HostDropTargetId::Tab { section, before } = &target.id
                 && let Some(receiver) = layout.sections.iter().find(|old| old.section == *section)
             {
-                let next = before.as_ref().and_then(|id| receiver.tabs.iter().find(|tab| tab.instance == *id));
-                let bounds = next.or_else(|| receiver.tabs.last()).map(|tab| tab.bounds).or(receiver.title).unwrap_or(receiver.header);
-                (bounds, next.is_none(), Point { x: card.outer.origin.x - receiver.outer.origin.x, y: card.outer.origin.y - receiver.outer.origin.y })
+                let next = before
+                    .as_ref()
+                    .and_then(|id| receiver.tabs.iter().find(|tab| tab.instance == *id));
+                let bounds = next
+                    .or_else(|| receiver.tabs.last())
+                    .map(|tab| tab.bounds)
+                    .or(receiver.title)
+                    .unwrap_or(receiver.header);
+                (
+                    bounds,
+                    next.is_none(),
+                    Point {
+                        x: card.outer.origin.x - receiver.outer.origin.x,
+                        y: card.outer.origin.y - receiver.outer.origin.y,
+                    },
+                )
             } else {
-                (card.tabs.iter().find(|tab| tab.instance == *instance).map_or(card.header, |tab| tab.bounds), false, Point { x: 0.0, y: 0.0 })
+                (
+                    card.tabs
+                        .iter()
+                        .find(|tab| tab.instance == *instance)
+                        .map_or(card.header, |tab| tab.bounds),
+                    false,
+                    Point { x: 0.0, y: 0.0 },
+                )
             };
             let width = layout.metrics.sash_width.min(bounds.size.width);
-            let x = if rtl != trailing { right(bounds) - width } else { bounds.origin.x };
-            Some(rect(x + offset.x, bounds.origin.y + offset.y, width, bounds.size.height))
+            let x = if rtl != trailing {
+                right(bounds) - width
+            } else {
+                bounds.origin.x
+            };
+            Some(rect(
+                x + offset.x,
+                bounds.origin.y + offset.y,
+                width,
+                bounds.size.height,
+            ))
         } else {
             None
         };
@@ -1655,7 +2168,10 @@ fn move_preview(
     })();
     match result {
         Ok(preview) => preview,
-        Err(reason) => HostPreview { rejection: Some(reason), ..HostPreview::empty(fallback) },
+        Err(reason) => HostPreview {
+            rejection: Some(reason),
+            ..HostPreview::empty(fallback)
+        },
     }
 }
 
@@ -1673,13 +2189,25 @@ pub fn empty_workspace_float(
 ) -> PanelResult<HostPreview> {
     let cap = layout.capacity;
     let own = layout.sections.iter().find(|card| card.section == *source);
-    let floating = service.layout().section(source).is_ok_and(|section| section.location.zone() == Zone::Floating && section.tabs.len() == 1);
+    let floating = service
+        .layout()
+        .section(source)
+        .is_ok_and(|section| section.location.zone() == Zone::Floating && section.tabs.len() == 1);
     // A lone floating panel keeps its grab offset, so it can be nudged by less than its size.
-    let grab = own.filter(|_| floating).map(|card| Point { x: start.x - card.outer.origin.x, y: start.y - card.outer.origin.y });
+    let grab = own.filter(|_| floating).map(|card| Point {
+        x: start.x - card.outer.origin.x,
+        y: start.y - card.outer.origin.y,
+    });
     let above = at.y < cap.origin.y;
-    let clamped = Point { x: at.x.clamp(cap.origin.x, right(cap)), y: at.y.clamp(cap.origin.y, bottom(cap)) };
+    let clamped = Point {
+        x: at.x.clamp(cap.origin.x, right(cap)),
+        y: at.y.clamp(cap.origin.y, bottom(cap)),
+    };
     // Only a release on the navigator's own place covers it; near it the card lands below.
-    let displace = layout.geometry_policy.navigator.is_some_and(|navigator| navigator.contains(at));
+    let displace = layout
+        .geometry_policy
+        .navigator
+        .is_some_and(|navigator| navigator.contains(at));
     float_preview(service, layout, instance, clamped, grab, above, displace)
 }
 
@@ -1693,23 +2221,41 @@ fn float_preview(
     displace: bool,
 ) -> PanelResult<HostPreview> {
     let panel = service.layout().instance(instance)?;
-    if !service.registry().get(&panel.kind)?.allowed_zones.contains(&Zone::Floating) {
+    if !service
+        .registry()
+        .get(&panel.kind)?
+        .allowed_zones
+        .contains(&Zone::Floating)
+    {
         return Err(error(Rule::Placement, "panel cannot float"));
     }
     let size = service.layout().containing(instance)?.size;
-    let (section, index) = super::workspace::new_section_identity(service, instance, &layout.geometry_policy.identity_reservations)?;
-    let grab = grab.unwrap_or(Point { x: size.width / 2.0, y: layout.metrics.header_height / 2.0 });
+    let (section, index) =
+        super::workspace::new_section_identity(service, instance, &layout.geometry_policy.identity_reservations)?;
+    let grab = grab.unwrap_or(Point {
+        x: size.width / 2.0,
+        y: layout.metrics.header_height / 2.0,
+    });
     let cap = layout.capacity;
     let x = (at.x - grab.x).clamp(cap.origin.x, (right(cap) - size.width).max(cap.origin.x));
-    let mut y =
-        (if top_at_pointer { at.y } else { at.y - grab.y }).clamp(cap.origin.y, (bottom(cap) - layout.metrics.header_height).max(cap.origin.y));
+    let mut y = (if top_at_pointer { at.y } else { at.y - grab.y }).clamp(
+        cap.origin.y,
+        (bottom(cap) - layout.metrics.header_height).max(cap.origin.y),
+    );
     if !displace
         && let Some(keep) = layout.geometry_policy.keep_clear
         && intersect_rect(rect(x, y, size.width, size.height), keep).is_some()
     {
-        y = y.max((bottom(keep) + layout.metrics.gap).min((bottom(cap) - layout.metrics.header_height).max(cap.origin.y)));
+        y = y.max(
+            (bottom(keep) + layout.metrics.gap).min((bottom(cap) - layout.metrics.header_height).max(cap.origin.y)),
+        );
     }
-    let destination = Destination::NewSection { section, index, location: SectionLocation::Floating { origin: Point { x, y } }, size };
+    let destination = Destination::NewSection {
+        section,
+        index,
+        location: SectionLocation::Floating { origin: Point { x, y } },
+        size,
+    };
     let candidate = move_action(service, layout, instance, &destination, false)?;
     let proposed = project_reserved(service, layout, candidate.clone())?;
     let projected = resolve_host_projected(service, &proposed, layout)?;
@@ -1732,8 +2278,17 @@ fn float_preview(
 
 /// Everywhere outside the app window: the panel pops out there, through the
 /// same destination as Pop out to window.
-fn window_drop_target(service: &LayoutService, layout: &HostLayout, instance: &InstanceId) -> PanelResult<HostDropTarget> {
-    if !service.registry().get(&service.layout().instance(instance)?.kind)?.features.popout {
+fn window_drop_target(
+    service: &LayoutService,
+    layout: &HostLayout,
+    instance: &InstanceId,
+) -> PanelResult<HostDropTarget> {
+    if !service
+        .registry()
+        .get(&service.layout().instance(instance)?.kind)?
+        .features
+        .popout
+    {
         return Err(error(Rule::FeatureDisabled, "panel cannot pop out"));
     }
     let reservations = &layout.geometry_policy.identity_reservations;
@@ -1755,12 +2310,17 @@ fn move_action(
     destination: &Destination,
     live: bool,
 ) -> PanelResult<LayoutAction> {
-    let mut mutations = vec![Mutation::Move { instance: instance.clone(), destination: destination.clone() }];
+    let mut mutations = vec![Mutation::Move {
+        instance: instance.clone(),
+        destination: destination.clone(),
+    }];
     if let Destination::JoinTab { section, .. } = destination {
         // Keep the receiving tab visible. When reordering its active tab,
         // restore that activation after the move removes and reinserts it.
         if !live || service.layout().section(section)?.active == *instance {
-            mutations.push(Mutation::Activate { instance: instance.clone() });
+            mutations.push(Mutation::Activate {
+                instance: instance.clone(),
+            });
         }
     }
     service.layout().instance(instance)?;
@@ -1769,7 +2329,11 @@ fn move_action(
 
 /// Invisible physical regions. Geometry is logical already: do not multiply by
 /// device scale. Rejection is evaluated only for the selected target.
-pub fn host_drop_targets(service: &LayoutService, layout: &HostLayout, instance: &InstanceId) -> PanelResult<Vec<HostDropTarget>> {
+pub fn host_drop_targets(
+    service: &LayoutService,
+    layout: &HostLayout,
+    instance: &InstanceId,
+) -> PanelResult<Vec<HostDropTarget>> {
     layout.validate()?;
     let state = service.inspect();
     if layout.revision != state.revision
@@ -1784,13 +2348,19 @@ pub fn host_drop_targets(service: &LayoutService, layout: &HostLayout, instance:
     // A side column supplies its current width. A wide Bottom or floating
     // presentation must not stretch a newly created side column to that width.
     let column_width = if source.location.zone().side() {
-        let column = source.column.as_ref().ok_or_else(|| error(Rule::Placement, "side source has no column"))?;
+        let column = source
+            .column
+            .as_ref()
+            .ok_or_else(|| error(Rule::Placement, "side source has no column"))?;
         service.layout().column(column)?.width
     } else {
         let panel = service.layout().instance(instance)?;
         service.registry().get(&panel.kind)?.default_size.width
     };
-    let column_size = Size { width: column_width, ..source.size };
+    let column_size = Size {
+        width: column_width,
+        ..source.size
+    };
     let new_section = if source.tabs.len() == 1 {
         source.id.clone()
     } else {
@@ -1800,12 +2370,24 @@ pub fn host_drop_targets(service: &LayoutService, layout: &HostLayout, instance:
     let inner_left = innermost_receiving_column(layout, source, instance, Zone::Left);
     let inner_right = innermost_receiving_column(layout, source, instance, Zone::Right);
     let mut targets = Vec::new();
-    let mut add =
-        |id: HostDropTargetId, bounds: LogicalRect, destination: Destination, priority: u8, edge: Option<(bool, f32)>, stable_key: String| {
-            if bounds.validate().is_ok() {
-                targets.push(HostDropTarget { id, bounds, destination, rejection: None, priority, edge, stable_key });
-            }
-        };
+    let mut add = |id: HostDropTargetId,
+                   bounds: LogicalRect,
+                   destination: Destination,
+                   priority: u8,
+                   edge: Option<(bool, f32)>,
+                   stable_key: String| {
+        if bounds.validate().is_ok() {
+            targets.push(HostDropTarget {
+                id,
+                bounds,
+                destination,
+                rejection: None,
+                priority,
+                edge,
+                stable_key,
+            });
+        }
+    };
     for card in &layout.sections {
         let target = service.layout().section(&card.section)?;
         if source.id == target.id && source.tabs.len() == 1 {
@@ -1823,18 +2405,37 @@ pub fn host_drop_targets(service: &LayoutService, layout: &HostLayout, instance:
             let physical = layout.direction.edge(card.zone)?;
             for left in [true, false] {
                 let at = if left { card.outer.origin.x } else { right(card.outer) };
-                let placement =
-                    if left == (physical == PhysicalEdge::Left) { RelativePlacement::BeforeColumn } else { RelativePlacement::AfterColumn };
-                let inner = if card.zone == Zone::Left { &inner_left } else { &inner_right };
-                let outward =
-                    if placement == RelativePlacement::AfterColumn && target.column.as_ref().is_some_and(|column| Some(column) == inner.as_ref()) {
-                        clear_column_outward(layout, card.outer, left)
-                    } else {
-                        COLUMN_OUTWARD
-                    };
+                let placement = if left == (physical == PhysicalEdge::Left) {
+                    RelativePlacement::BeforeColumn
+                } else {
+                    RelativePlacement::AfterColumn
+                };
+                let inner = if card.zone == Zone::Left {
+                    &inner_left
+                } else {
+                    &inner_right
+                };
+                let outward = if placement == RelativePlacement::AfterColumn
+                    && target
+                        .column
+                        .as_ref()
+                        .is_some_and(|column| Some(column) == inner.as_ref())
+                {
+                    clear_column_outward(layout, card.outer, left)
+                } else {
+                    COLUMN_OUTWARD
+                };
                 add(
-                    HostDropTargetId::Relative { section: card.section.clone(), placement },
-                    rect(if left { at - outward } else { at - inward }, card.outer.origin.y, inward + outward, card.outer.size.height),
+                    HostDropTargetId::Relative {
+                        section: card.section.clone(),
+                        placement,
+                    },
+                    rect(
+                        if left { at - outward } else { at - inward },
+                        card.outer.origin.y,
+                        inward + outward,
+                        card.outer.size.height,
+                    ),
                     Destination::Relative {
                         section: card.section.clone(),
                         placement,
@@ -1849,15 +2450,26 @@ pub fn host_drop_targets(service: &LayoutService, layout: &HostLayout, instance:
             }
             for above in [true, false] {
                 let at = if above { card.outer.origin.y } else { bottom(card.outer) };
-                let placement = if above { RelativePlacement::Above } else { RelativePlacement::Below };
+                let placement = if above {
+                    RelativePlacement::Above
+                } else {
+                    RelativePlacement::Below
+                };
                 let band = if above { vertical } else { below };
                 add(
-                    HostDropTargetId::Relative { section: card.section.clone(), placement },
+                    HostDropTargetId::Relative {
+                        section: card.section.clone(),
+                        placement,
+                    },
                     rect(
                         card.outer.origin.x,
                         if above { at } else { at - band },
                         card.outer.size.width,
-                        band + if above { 0.0 } else { clear_below_end(layout, card.outer) - at },
+                        band + if above {
+                            0.0
+                        } else {
+                            clear_below_end(layout, card.outer) - at
+                        },
                     ),
                     Destination::Relative {
                         section: card.section.clone(),
@@ -1873,19 +2485,29 @@ pub fn host_drop_targets(service: &LayoutService, layout: &HostLayout, instance:
             }
         }
         add(
-            HostDropTargetId::Tab { section: card.section.clone(), before: None },
+            HostDropTargetId::Tab {
+                section: card.section.clone(),
+                before: None,
+            },
             rect(
                 card.outer.origin.x + if side { inward } else { 0.0 },
                 card.outer.origin.y + if side { vertical } else { 0.0 },
                 card.outer.size.width - if side { 2.0 * inward } else { 0.0 },
                 card.outer.size.height - if side { vertical + below } else { 0.0 },
             ),
-            Destination::JoinTab { section: card.section.clone(), index: tabs.len() },
+            Destination::JoinTab {
+                section: card.section.clone(),
+                index: tabs.len(),
+            },
             4,
             None,
             format!("tab:{}:end", card.section.0),
         );
-        let tab_priority = if card.zone == Zone::Bottom && source.id == target.id { 0 } else { 2 };
+        let tab_priority = if card.zone == Zone::Bottom && source.id == target.id {
+            0
+        } else {
+            2
+        };
         for (visible_index, tab) in card.tabs.iter().enumerate() {
             for leading in [true, false] {
                 let next = card.tabs.get(visible_index + usize::from(!leading));
@@ -1895,23 +2517,39 @@ pub fn host_drop_targets(service: &LayoutService, layout: &HostLayout, instance:
                 }
                 // The two halves adjacent to a slot resolve to the same
                 // insertion identity, with the dragged tab already removed.
-                let index =
-                    next.map_or(tabs.len(), |next| target.tabs.iter().take_while(|id| **id != next.instance).filter(|id| *id != instance).count());
+                let index = next.map_or(tabs.len(), |next| {
+                    target
+                        .tabs
+                        .iter()
+                        .take_while(|id| **id != next.instance)
+                        .filter(|id| *id != instance)
+                        .count()
+                });
                 let before = tabs.get(index).map(|id| (*id).clone());
                 let half_width = tab.bounds.size.width / 2.0;
                 let right_half = leading == (layout.direction == Direction::Rtl);
                 add(
-                    HostDropTargetId::Tab { section: card.section.clone(), before },
+                    HostDropTargetId::Tab {
+                        section: card.section.clone(),
+                        before,
+                    },
                     rect(
                         tab.bounds.origin.x + if right_half { half_width } else { 0.0 },
                         tab.bounds.origin.y + 9.0,
                         half_width,
                         (tab.bounds.size.height - 18.0).max(1.0),
                     ),
-                    Destination::JoinTab { section: card.section.clone(), index },
+                    Destination::JoinTab {
+                        section: card.section.clone(),
+                        index,
+                    },
                     tab_priority,
                     None,
-                    if leading { format!("tab:{}:{index}", card.section.0) } else { format!("tab:{}:{index}:after", card.section.0) },
+                    if leading {
+                        format!("tab:{}:{index}", card.section.0)
+                    } else {
+                        format!("tab:{}:{index}:after", card.section.0)
+                    },
                 );
             }
         }
@@ -1922,14 +2560,35 @@ pub fn host_drop_targets(service: &LayoutService, layout: &HostLayout, instance:
     let workspace_height = (workspace_bottom - layout.capacity.origin.y).max(0.0);
     let side_height = (workspace_height - 9.0).max(0.0);
     for zone in [Zone::Left, Zone::Right, Zone::Bottom] {
-        let first = layout.sections.iter().find(|card| card.zone == zone && !(card.section == source.id && source.tabs.len() == 1));
+        let first = layout
+            .sections
+            .iter()
+            .find(|card| card.zone == zone && !(card.section == source.id && source.tabs.len() == 1));
         let edge = layout.direction.edge(zone)?;
-        let thickness =
-            if zone == Zone::Bottom { BOTTOM_DOCK_BAND.min(workspace_height) } else { SIDE_DOCK_BAND.min(layout.render_domain.size.width) };
+        let thickness = if zone == Zone::Bottom {
+            BOTTOM_DOCK_BAND.min(workspace_height)
+        } else {
+            SIDE_DOCK_BAND.min(layout.render_domain.size.width)
+        };
         let bounds = match edge {
-            PhysicalEdge::Left => rect(layout.render_domain.origin.x, layout.capacity.origin.y, thickness, side_height),
-            PhysicalEdge::Right => rect(right(layout.render_domain) - thickness, layout.capacity.origin.y, thickness, side_height),
-            PhysicalEdge::Bottom => rect(layout.render_domain.origin.x, workspace_bottom - thickness, layout.render_domain.size.width, thickness),
+            PhysicalEdge::Left => rect(
+                layout.render_domain.origin.x,
+                layout.capacity.origin.y,
+                thickness,
+                side_height,
+            ),
+            PhysicalEdge::Right => rect(
+                right(layout.render_domain) - thickness,
+                layout.capacity.origin.y,
+                thickness,
+                side_height,
+            ),
+            PhysicalEdge::Bottom => rect(
+                layout.render_domain.origin.x,
+                workspace_bottom - thickness,
+                layout.render_domain.size.width,
+                thickness,
+            ),
         };
         let destination = if zone != Zone::Bottom
             && let Some(first) = first
@@ -1942,7 +2601,12 @@ pub fn host_drop_targets(service: &LayoutService, layout: &HostLayout, instance:
                 size: column_size,
             }
         } else {
-            let index = service.layout().sections.iter().filter(|section| !(section.id == source.id && source.tabs.len() == 1)).count();
+            let index = service
+                .layout()
+                .sections
+                .iter()
+                .filter(|section| !(section.id == source.id && source.tabs.len() == 1))
+                .count();
             Destination::NewSection {
                 section: new_section.clone(),
                 index,
@@ -1967,7 +2631,11 @@ pub fn host_drop_targets(service: &LayoutService, layout: &HostLayout, instance:
         );
         if first.is_none() && zone != Zone::Bottom {
             let width = (layout.render_domain.size.width - thickness).clamp(0.0, EMPTY_SIDE_EXTRA);
-            let x = if edge == PhysicalEdge::Left { bounds.origin.x + thickness } else { bounds.origin.x - width };
+            let x = if edge == PhysicalEdge::Left {
+                bounds.origin.x + thickness
+            } else {
+                bounds.origin.x - width
+            };
             add(
                 HostDropTargetId::Dock { zone, before: None },
                 rect(x, bounds.origin.y, width, bounds.size.height),
@@ -1986,7 +2654,12 @@ pub fn host_drop_targets(service: &LayoutService, layout: &HostLayout, instance:
 
 /// Use captured presentation, ignoring a whole source card that will vacate.
 /// Available retained tabs and other presented cards remain receivers.
-fn innermost_receiving_column(layout: &HostLayout, source: &Section, instance: &InstanceId, zone: Zone) -> Option<ColumnId> {
+fn innermost_receiving_column(
+    layout: &HostLayout,
+    source: &Section,
+    instance: &InstanceId,
+    zone: Zone,
+) -> Option<ColumnId> {
     let physical_left = layout.direction.edge(zone).ok()? == PhysicalEdge::Left;
     layout
         .sections
@@ -1994,10 +2667,22 @@ fn innermost_receiving_column(layout: &HostLayout, source: &Section, instance: &
         .filter(|card| card.zone == zone && intersect_rect(card.outer, layout.capacity).is_some())
         .filter_map(|card| {
             let section = layout.source_state.layout.section(&card.section).ok()?;
-            if section.id == source.id && !section.tabs.iter().any(|tab| tab != instance && layout.allocation_environment.available.contains(tab)) {
+            if section.id == source.id
+                && !section
+                    .tabs
+                    .iter()
+                    .any(|tab| tab != instance && layout.allocation_environment.available.contains(tab))
+            {
                 return None;
             }
-            Some((section.column.as_ref()?, if physical_left { right(card.outer) } else { -card.outer.origin.x }))
+            Some((
+                section.column.as_ref()?,
+                if physical_left {
+                    right(card.outer)
+                } else {
+                    -card.outer.origin.x
+                },
+            ))
         })
         .max_by(|a, b| a.1.total_cmp(&b.1))
         .map(|(column, _)| column.clone())
@@ -2010,16 +2695,28 @@ fn clear_column_outward(layout: &HostLayout, card: LogicalRect, left: bool) -> f
         return COLUMN_OUTWARD;
     };
     let at = if left { card.origin.x } else { right(card) };
-    let limit = if left { at - layout.capacity.origin.x } else { right(layout.capacity) - at };
+    let limit = if left {
+        at - layout.capacity.origin.x
+    } else {
+        right(layout.capacity) - at
+    };
     layout
         .painted
         .iter()
         .chain(&layout.chrome_obstacles)
         .filter_map(|bounds| intersect_rect(*bounds, layout.capacity))
         .filter(|bounds| {
-            bounds.origin.y < bottom(span) && bottom(*bounds) > span.origin.y && if left { bounds.origin.x < at } else { right(*bounds) > at }
+            bounds.origin.y < bottom(span)
+                && bottom(*bounds) > span.origin.y
+                && if left {
+                    bounds.origin.x < at
+                } else {
+                    right(*bounds) > at
+                }
         })
-        .fold(CENTRE_COLUMN_OUTWARD.min(limit), |extent, bounds| extent.min(if left { at - right(bounds) } else { bounds.origin.x - at }))
+        .fold(CENTRE_COLUMN_OUTWARD.min(limit), |extent, bounds| {
+            extent.min(if left { at - right(bounds) } else { bounds.origin.x - at })
+        })
         .max(COLUMN_OUTWARD)
 }
 
@@ -2036,26 +2733,42 @@ fn clear_below_end(layout: &HostLayout, card: LogicalRect) -> f32 {
         .chain(&layout.chrome_obstacles)
         .filter_map(|bounds| intersect_rect(*bounds, layout.capacity))
         .filter(|bounds| bounds.origin.x < right(span) && right(*bounds) > span.origin.x && bottom(*bounds) > start)
-        .fold(bottom(layout.capacity).max(start), |end, bounds| end.min(bounds.origin.y.max(start)))
+        .fold(bottom(layout.capacity).max(start), |end, bounds| {
+            end.min(bounds.origin.y.max(start))
+        })
 }
 
 fn selected_target<'a>(targets: &'a [HostDropTarget], layout: &HostLayout, at: Point) -> Option<&'a HostDropTarget> {
     if !layout.render_domain.contains(at) || layout.chrome_obstacles.iter().any(|bounds| bounds.contains(at)) {
         return None;
     }
-    let distance = |target: &HostDropTarget| target.edge.map_or(0.0, |(horizontal, edge)| ((if horizontal { at.x } else { at.y }) - edge).abs());
+    let distance = |target: &HostDropTarget| {
+        target.edge.map_or(0.0, |(horizontal, edge)| {
+            ((if horizontal { at.x } else { at.y }) - edge).abs()
+        })
+    };
     let visible = |target: &HostDropTarget| match &target.id {
         HostDropTargetId::Dock { .. } => true,
-        HostDropTargetId::Relative { section, placement: RelativePlacement::BeforeColumn | RelativePlacement::AfterColumn } => {
+        HostDropTargetId::Relative {
+            section,
+            placement: RelativePlacement::BeforeColumn | RelativePlacement::AfterColumn,
+        } => {
             at.y >= layout.capacity.origin.y
                 && at.y <= bottom(layout.capacity)
-                && layout.sections.iter().find(|card| card.section == *section).is_some_and(|card|
+                && layout
+                    .sections
+                    .iter()
+                    .find(|card| card.section == *section)
+                    .is_some_and(|card|
                     // Preserve inclusive old bands; the added strip stops
                     // before its far boundary, including obstacle paint.
                     (at.x >= card.outer.origin.x - COLUMN_OUTWARD && at.x <= right(card.outer) + COLUMN_OUTWARD)
                         || (at.x > target.bounds.origin.x && at.x < right(target.bounds)))
         }
-        HostDropTargetId::Relative { section, placement: RelativePlacement::Below } => {
+        HostDropTargetId::Relative {
+            section,
+            placement: RelativePlacement::Below,
+        } => {
             layout.capacity.contains(at)
                 && layout
                     .sections
@@ -2067,35 +2780,53 @@ fn selected_target<'a>(targets: &'a [HostDropTarget], layout: &HostLayout, at: P
     };
     // Enlarging clear-space regions must not change original edge-band ties.
     let area = |target: &HostDropTarget| match &target.id {
-        HostDropTargetId::Relative { section, placement: RelativePlacement::Below } => layout
+        HostDropTargetId::Relative {
+            section,
+            placement: RelativePlacement::Below,
+        } => layout
             .sections
             .iter()
             .find(|card| card.section == *section)
-            .map_or(0.0, |card| card.outer.size.width * 56.0_f32.min(card.outer.size.height * 0.25)),
-        HostDropTargetId::Relative { section, placement: RelativePlacement::BeforeColumn | RelativePlacement::AfterColumn } => layout
+            .map_or(0.0, |card| {
+                card.outer.size.width * 56.0_f32.min(card.outer.size.height * 0.25)
+            }),
+        HostDropTargetId::Relative {
+            section,
+            placement: RelativePlacement::BeforeColumn | RelativePlacement::AfterColumn,
+        } => layout
             .sections
             .iter()
             .find(|card| card.section == *section)
-            .map_or(0.0, |card| (64.0_f32.min(card.outer.size.width * 0.28) + COLUMN_OUTWARD) * card.outer.size.height),
+            .map_or(0.0, |card| {
+                (64.0_f32.min(card.outer.size.width * 0.28) + COLUMN_OUTWARD) * card.outer.size.height
+            }),
         _ => target.bounds.size.width * target.bounds.size.height,
     };
     // Inside the lower third, stacking wins over the adjacent-column bands.
     // The workspace's perimeter targets still take priority.
     let priority = |target: &HostDropTarget| match &target.id {
-        HostDropTargetId::Relative { section, placement: RelativePlacement::Below }
-            if layout.sections.iter().any(|card| card.section == *section && card.outer.contains(at)) =>
+        HostDropTargetId::Relative {
+            section,
+            placement: RelativePlacement::Below,
+        } if layout
+            .sections
+            .iter()
+            .any(|card| card.section == *section && card.outer.contains(at)) =>
         {
             2
         }
         _ => target.priority,
     };
-    targets.iter().filter(|target| target.bounds.contains(at) && visible(target)).min_by(|a, b| {
-        priority(a)
-            .cmp(&priority(b))
-            .then_with(|| distance(a).total_cmp(&distance(b)))
-            .then_with(|| area(a).total_cmp(&area(b)))
-            .then_with(|| a.stable_key.cmp(&b.stable_key))
-    })
+    targets
+        .iter()
+        .filter(|target| target.bounds.contains(at) && visible(target))
+        .min_by(|a, b| {
+            priority(a)
+                .cmp(&priority(b))
+                .then_with(|| distance(a).total_cmp(&distance(b)))
+                .then_with(|| area(a).total_cmp(&area(b)))
+                .then_with(|| a.stable_key.cmp(&b.stable_key))
+        })
 }
 
 fn resize_preview(
@@ -2110,9 +2841,17 @@ fn resize_preview(
 ) -> HostPreview {
     let result = (|| -> PanelResult<(LayoutAction, LogicalRect)> {
         let source = service.layout().section(section)?;
-        let (min, max) = effective_allocation_bounds(service.layout(), service.registry(), source, &layout.allocation_environment)?;
+        let (min, max) = effective_allocation_bounds(
+            service.layout(),
+            service.registry(),
+            source,
+            &layout.allocation_environment,
+        )?;
         if min.width > max.width || min.height > max.height {
-            return Err(error(Rule::IncompatibleTabs, "resize has incompatible composite limits"));
+            return Err(error(
+                Rule::IncompatibleTabs,
+                "resize has incompatible composite limits",
+            ));
         }
         if matches!(&source.location, SectionLocation::Floating { .. }) {
             // A user's resize starts at the displayed rect, including both
@@ -2140,7 +2879,14 @@ fn resize_preview(
             } else if edge.moves_south() {
                 size.height = (outer.size.height + dy).clamp(min.height, height_cap);
             }
-            let candidate = action(layout.revision, vec![Mutation::SetFloatingRect { section: section.clone(), origin, size }]);
+            let candidate = action(
+                layout.revision,
+                vec![Mutation::SetFloatingRect {
+                    section: section.clone(),
+                    origin,
+                    size,
+                }],
+            );
             let projected = project_resize(service, layout, &candidate)?;
             let bounds = projected
                 .sections
@@ -2158,23 +2904,41 @@ fn resize_preview(
             HostResizeEdge::Left => size.width = (outer.size.width - dx).clamp(min.width, max.width),
             HostResizeEdge::Right => size.width = (outer.size.width + dx).clamp(min.width, max.width),
             HostResizeEdge::Top if source.location.zone() == Zone::Bottom => {
-                size.height = bottom_resize_height(service.layout(), service.registry(), &layout.allocation_environment, outer.size.height - dy)?;
+                size.height = bottom_resize_height(
+                    service.layout(),
+                    service.registry(),
+                    &layout.allocation_environment,
+                    outer.size.height - dy,
+                )?;
             }
             HostResizeEdge::Top => size.height = (outer.size.height - dy).clamp(min.height, max.height),
             HostResizeEdge::Bottom => size.height = (outer.size.height + dy).clamp(min.height, max.height),
-            HostResizeEdge::TopLeft | HostResizeEdge::TopRight | HostResizeEdge::BottomLeft | HostResizeEdge::BottomRight => {
+            HostResizeEdge::TopLeft
+            | HostResizeEdge::TopRight
+            | HostResizeEdge::BottomLeft
+            | HostResizeEdge::BottomRight => {
                 return Err(error(Rule::Placement, "dock resize requires a dock edge"));
             }
         }
-        let mutation = if matches!(edge, HostResizeEdge::Left | HostResizeEdge::Right) && source.location.zone().side() {
+        let mutation = if matches!(edge, HostResizeEdge::Left | HostResizeEdge::Right) && source.location.zone().side()
+        {
             Mutation::SetColumnWidth {
-                column: source.column.clone().ok_or_else(|| error(Rule::MissingTarget, "side resize has no column"))?,
+                column: source
+                    .column
+                    .clone()
+                    .ok_or_else(|| error(Rule::MissingTarget, "side resize has no column"))?,
                 width: size.width,
             }
         } else if source.location.zone() == Zone::Bottom && edge == HostResizeEdge::Top {
-            Mutation::SetBottomHeight { section: section.clone(), height: size.height }
+            Mutation::SetBottomHeight {
+                section: section.clone(),
+                height: size.height,
+            }
         } else {
-            Mutation::SetSize { section: section.clone(), size }
+            Mutation::SetSize {
+                section: section.clone(),
+                size,
+            }
         };
         let candidate = action(layout.revision, vec![mutation]);
         let projected = project_resize(service, layout, &candidate)?;
@@ -2197,28 +2961,49 @@ fn resize_preview(
                 .filter(|card| card.zone == Zone::Bottom && !card.collapsed)
                 .any(|card| (card.outer.size.height - size.height).abs() > geometry_tolerance(&[size.height]))
         {
-            return Err(error(Rule::Bounds, "Bottom allocation changed proposed shared thickness"));
+            return Err(error(
+                Rule::Bounds,
+                "Bottom allocation changed proposed shared thickness",
+            ));
         }
         Ok((candidate, bounds))
     })();
     match result {
         Ok((candidate, bounds)) => resized_preview(layout, candidate, bounds, outer),
-        Err(reason) => HostPreview { rejection: Some(reason), ..HostPreview::empty(outer) },
+        Err(reason) => HostPreview {
+            rejection: Some(reason),
+            ..HostPreview::empty(outer)
+        },
     }
 }
 
-fn project_resize(service: &LayoutService, reference: &HostLayout, candidate: &LayoutAction) -> PanelResult<HostLayout> {
+fn project_resize(
+    service: &LayoutService,
+    reference: &HostLayout,
+    candidate: &LayoutAction,
+) -> PanelResult<HostLayout> {
     let proposed = project_reserved(service, reference, candidate.clone())?;
     resolve_host_projected(service, &proposed, reference)
 }
 
-fn resized_preview(layout: &HostLayout, candidate: LayoutAction, bounds: LogicalRect, original: LogicalRect) -> HostPreview {
+fn resized_preview(
+    layout: &HostLayout,
+    candidate: LayoutAction,
+    bounds: LogicalRect,
+    original: LogicalRect,
+) -> HostPreview {
     // The pointer may resolve back onto the current width across a whole gap.
     // Keep showing that valid landing without committing a no-op resize.
     if bounds == original {
-        HostPreview { projected: Some(layout.clone()), ..HostPreview::empty(bounds) }
+        HostPreview {
+            projected: Some(layout.clone()),
+            ..HostPreview::empty(bounds)
+        }
     } else {
-        HostPreview { action: Some(candidate), ..HostPreview::empty(bounds) }
+        HostPreview {
+            action: Some(candidate),
+            ..HostPreview::empty(bounds)
+        }
     }
 }
 
@@ -2263,7 +3048,10 @@ fn pair_preview(
     })();
     match result {
         Ok((candidate, bounds)) => resized_preview(layout, candidate, bounds, outer),
-        Err(reason) => HostPreview { rejection: Some(reason), ..HostPreview::empty(outer) },
+        Err(reason) => HostPreview {
+            rejection: Some(reason),
+            ..HostPreview::empty(outer)
+        },
     }
 }
 
@@ -2275,17 +3063,28 @@ fn prepared_update(
     consumed: bool,
 ) -> HostInteractionUpdate {
     match prepare_host_layout(service, scope, reference, action(service.inspect().revision, mutations)) {
-        Ok(candidate) => HostInteractionUpdate { candidate: Some(candidate), consumed, ..Default::default() },
+        Ok(candidate) => HostInteractionUpdate {
+            candidate: Some(candidate),
+            consumed,
+            ..Default::default()
+        },
         Err(reason) => rejected(reason, consumed),
     }
 }
 
 fn action(revision: u64, mutations: Vec<Mutation>) -> LayoutAction {
-    LayoutAction::Apply { expected_revision: Some(revision), mutations }
+    LayoutAction::Apply {
+        expected_revision: Some(revision),
+        mutations,
+    }
 }
 
 fn rejected(reason: PanelError, consumed: bool) -> HostInteractionUpdate {
-    HostInteractionUpdate { rejection: Some(reason), consumed, ..Default::default() }
+    HostInteractionUpdate {
+        rejection: Some(reason),
+        consumed,
+        ..Default::default()
+    }
 }
 
 fn distance_squared(a: Point, b: Point) -> f32 {

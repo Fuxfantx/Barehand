@@ -14,9 +14,18 @@ pub struct CommandRow<'a> {
 impl<'a> CommandRow<'a> {
     pub fn from_row(row: &'a Row) -> Option<Self> {
         let node = row.actions.first()?;
-        let NodeKind::Action(action) = &node.kind else { return None };
-        let ActionRef::Command { id, .. } = &action.action else { return None };
-        Some(Self { node, command: id, action, row })
+        let NodeKind::Action(action) = &node.kind else {
+            return None;
+        };
+        let ActionRef::Command { id, .. } = &action.action else {
+            return None;
+        };
+        Some(Self {
+            node,
+            command: id,
+            action,
+            row,
+        })
     }
 
     pub fn enabled(&self) -> bool {

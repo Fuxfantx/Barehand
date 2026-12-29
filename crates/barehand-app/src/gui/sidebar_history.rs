@@ -42,12 +42,28 @@ pub(crate) enum PageKind {
     Projects,
 }
 
-/// What gets keyboard focus when a page or the compact list returns.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum FocusToken {
-    Back(u64),
-    ViewAll { kind: PageKind, project: Option<String> },
-    Project(String),
+/// Capture the opener even for a pointer click: a later Escape still needs its row id.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct NavSource {
+    id: Id,
+    pub transfer_focus: bool,
+}
+
+impl NavSource {
+    pub(crate) fn keyboard(id: Id) -> Self {
+        Self {
+            id,
+            transfer_focus: true,
+        }
+    }
+
+    pub(crate) fn clicked(response: &egui::Response) -> Option<Self> {
+        // `clicked` includes Enter, Space and accessibility actions; `clicked_by` does not.
+        response.clicked().then(|| Self {
+            id: response.id,
+            transfer_focus: !response.clicked_by(egui::PointerButton::Primary),
+        })
+    }
 }
 
 /// Which state change the next frame must apply. Navigation is deferred by one frame so the
@@ -57,9 +73,11 @@ enum Intent {
     Push {
         kind: PageKind,
         project: Option<String>,
-        opened_from: FocusToken,
+        source: NavSource,
     },
-    Pop,
+    Pop {
+        restore_focus: bool,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -98,11 +116,11 @@ pub(crate) struct Page {
     /// The direction of the entrance currently running for the fixed header and scrolling list.
     pub header_sign: f32,
     pub list_sign: f32,
-    opened_from: FocusToken,
+    opened_from: Id,
 }
 
 impl Page {
-    fn new(serial: u64, kind: PageKind, project: Option<String>, opened_from: FocusToken) -> Self {
+    fn new(serial: u64, kind: PageKind, project: Option<String>, opened_from: Id) -> Self {
         Self {
             kind,
             project,
@@ -292,7 +310,7 @@ pub(crate) struct State {
     pending: Option<Intent>,
     compact_enter: Option<f32>,
     compact_scroll_restore: Option<f32>,
-    focus: Option<FocusToken>,
+    focus: Option<Id>,
 }
 
 impl State {
@@ -318,7 +336,7 @@ impl State {
     }
 
     pub(crate) fn pending_pop(&self) -> bool {
-        matches!(self.pending, Some(Intent::Pop))
+        matches!(self.pending, Some(Intent::Pop { .. }))
     }
 
     /// The offset a surface leaving this frame must be remembered with. A deeper page floats up
@@ -339,7 +357,7 @@ impl State {
         &mut self,
         kind: PageKind,
         project: Option<String>,
-        opened_from: FocusToken,
+        source: NavSource,
         compact_scroll: f32,
     ) -> bool {
         if self.pending.is_some() {
@@ -348,40 +366,32 @@ impl State {
         if self.pages.is_empty() {
             self.saved_compact_scroll = compact_scroll;
         }
-        self.pending = Some(Intent::Push {
-            kind,
-            project,
-            opened_from,
-        });
+        self.pending = Some(Intent::Push { kind, project, source });
         true
     }
 
-    pub(crate) fn request_pop(&mut self) -> bool {
+    pub(crate) fn request_pop(&mut self, restore_focus: bool) -> bool {
         if self.pages.is_empty() || self.pending.is_some() {
             return false;
         }
-        self.pending = Some(Intent::Pop);
+        self.pending = Some(Intent::Pop { restore_focus });
         true
     }
 
     pub(crate) fn apply_pending(&mut self) -> Option<NavChange> {
         match self.pending.take()? {
-            Intent::Push {
-                kind,
-                project,
-                opened_from,
-            } => {
+            Intent::Push { kind, project, source } => {
                 let serial = self.next_serial;
                 self.next_serial = self.next_serial.wrapping_add(1);
-                self.pages.push(Page::new(serial, kind, project, opened_from));
-                self.focus = Some(FocusToken::Back(serial));
+                self.pages.push(Page::new(serial, kind, project, source.id));
+                self.focus = source.transfer_focus.then(|| history_back_id(serial));
                 self.compact_enter = None;
                 self.compact_scroll_restore = None;
                 Some(NavChange::Push(serial))
             }
-            Intent::Pop => {
+            Intent::Pop { restore_focus } => {
                 let popped = self.pages.pop()?;
-                self.focus = Some(popped.opened_from);
+                self.focus = restore_focus.then_some(popped.opened_from);
                 if self.pages.is_empty() {
                     self.compact_enter = Some(-1.0);
                     self.compact_scroll_restore = Some(self.saved_compact_scroll);
@@ -405,7 +415,7 @@ impl State {
         self.compact_scroll_restore.take()
     }
 
-    pub(crate) fn take_focus(&mut self) -> Option<FocusToken> {
+    pub(crate) fn take_focus(&mut self) -> Option<Id> {
         self.focus.take()
     }
 
@@ -430,7 +440,7 @@ impl State {
         self.pages.truncate(index);
         self.pending = None;
         if let Some(parent) = self.pages.last_mut() {
-            self.focus = Some(FocusToken::Back(parent.serial));
+            self.focus = Some(history_back_id(parent.serial));
             parent.header_sign = -1.0;
             parent.list_sign = -1.0;
         } else {
@@ -510,8 +520,8 @@ mod tests {
             .collect()
     }
 
-    fn push(state: &mut State, kind: PageKind, project: Option<&str>, focus: FocusToken) {
-        assert!(state.request_push(kind, project.map(str::to_owned), focus, 0.0));
+    fn push(state: &mut State, kind: PageKind, project: Option<&str>, id: Id) {
+        assert!(state.request_push(kind, project.map(str::to_owned), NavSource::keyboard(id), 0.0));
         state.apply_pending().expect("the push applies on the next frame");
     }
 
@@ -548,10 +558,7 @@ mod tests {
             &mut state,
             PageKind::Conversations,
             None,
-            FocusToken::ViewAll {
-                kind: PageKind::Conversations,
-                project: None,
-            },
+            Id::unique("all-conversations"),
         );
         let page = state.current_mut().unwrap();
         let base = filter_history_ids(&items(75), "");
@@ -590,7 +597,7 @@ mod tests {
             &mut state,
             PageKind::Sessions,
             Some("project-path"),
-            FocusToken::Project("project-path".to_owned()),
+            Id::unique("project-path"),
         );
         let page = state.current_mut().unwrap();
         let matches = (0..130).collect();
@@ -618,10 +625,7 @@ mod tests {
             &mut state,
             PageKind::Conversations,
             None,
-            FocusToken::ViewAll {
-                kind: PageKind::Conversations,
-                project: None,
-            },
+            Id::unique("all-conversations"),
         );
         let page = state.current_mut().unwrap();
         page.refresh_matches(1, filter_history_ids(&rows, ""), rows.len());
@@ -644,15 +648,7 @@ mod tests {
     #[test]
     fn nested_pages_restore_query_pages_scroll_and_focus() {
         let mut state = State::default();
-        push(
-            &mut state,
-            PageKind::Projects,
-            None,
-            FocusToken::ViewAll {
-                kind: PageKind::Projects,
-                project: None,
-            },
-        );
+        push(&mut state, PageKind::Projects, None, Id::unique("all-projects"));
         {
             let page = state.current_mut().unwrap();
             page.query = "work".to_owned();
@@ -664,12 +660,12 @@ mod tests {
         assert!(state.request_push(
             PageKind::Sessions,
             Some("work".to_owned()),
-            FocusToken::Project("work".to_owned()),
+            NavSource::keyboard(Id::unique("work")),
             0.0,
         ));
         assert_eq!(state.apply_pending(), Some(NavChange::Push(1)));
         state.current_mut().unwrap().scroll = 310.0;
-        assert!(state.request_pop());
+        assert!(state.request_pop(true));
         assert_eq!(state.apply_pending(), Some(NavChange::Pop(1)));
         {
             let page = state.current().unwrap();
@@ -680,17 +676,11 @@ mod tests {
             assert_eq!(page.header_sign, -1.0);
             assert_eq!(page.list_sign, -1.0);
         }
-        assert_eq!(state.take_focus(), Some(FocusToken::Project("work".to_owned())));
-        assert!(state.request_pop());
+        assert_eq!(state.take_focus(), Some(Id::unique("work")));
+        assert!(state.request_pop(true));
         assert_eq!(state.apply_pending(), Some(NavChange::Compact));
         assert!(state.current().is_none());
-        assert_eq!(
-            state.take_focus(),
-            Some(FocusToken::ViewAll {
-                kind: PageKind::Projects,
-                project: None
-            })
-        );
+        assert_eq!(state.take_focus(), Some(Id::unique("all-projects")));
         assert_eq!(state.compact_enter_sign(), Some(-1.0));
     }
 
@@ -700,14 +690,11 @@ mod tests {
         assert!(state.request_push(
             PageKind::Conversations,
             None,
-            FocusToken::ViewAll {
-                kind: PageKind::Conversations,
-                project: None,
-            },
+            NavSource::keyboard(Id::unique("all-conversations")),
             145.0,
         ));
         state.apply_pending();
-        assert!(state.request_pop());
+        assert!(state.request_pop(true));
         state.apply_pending();
         assert_eq!(state.take_compact_scroll_restore(), Some(145.0));
         assert_eq!(state.compact_enter_sign(), Some(-1.0));
@@ -719,15 +706,12 @@ mod tests {
         assert!(state.request_push(
             PageKind::Conversations,
             None,
-            FocusToken::ViewAll {
-                kind: PageKind::Conversations,
-                project: None
-            },
+            NavSource::keyboard(Id::unique("all-conversations")),
             0.0,
         ));
         assert_eq!(state.exit_offset(), Vec2::new(0.0, -motion::RISE_FROM));
         state.apply_pending();
-        assert!(state.request_pop());
+        assert!(state.request_pop(true));
         assert_eq!(state.exit_offset(), Vec2::new(0.0, motion::RISE_FROM));
         state.apply_pending();
         assert_eq!(state.exit_offset(), Vec2::new(0.0, -motion::RISE_FROM));
@@ -778,7 +762,7 @@ mod tests {
 
     #[test]
     fn calendar_conversion_only_visits_new_rows_and_invalidates_on_day_or_revision_change() {
-        let mut page = Page::new(1, PageKind::Conversations, None, FocusToken::Back(0));
+        let mut page = Page::new(1, PageKind::Conversations, None, history_back_id(0));
         page.refresh_matches(1, (0..62).collect(), 62);
         let now = 1_800_000_000.0;
         page.prepare_periods(now, |_| now);
@@ -800,7 +784,7 @@ mod tests {
 
     #[test]
     fn deep_history_only_resolves_the_viewport_and_preserves_repeated_headings() {
-        let mut page = Page::new(1, PageKind::Conversations, None, FocusToken::Back(0));
+        let mut page = Page::new(1, PageKind::Conversations, None, history_back_id(0));
         page.refresh_matches(1, (0..20_000).collect(), 20_000);
         page.pages = 400;
         let now = 1_800_000_000.0;
@@ -820,7 +804,7 @@ mod tests {
 
     #[test]
     fn scrolling_to_the_bottom_does_not_halve_the_history_extent() {
-        let mut page = Page::new(1, PageKind::Conversations, None, FocusToken::Back(0));
+        let mut page = Page::new(1, PageKind::Conversations, None, history_back_id(0));
         for offset in [0.0, 150.0, 850.0, 975.0, 1000.0] {
             page.scroll = offset;
             page.measure_scroll(1450.0 - offset, 450.0);
@@ -841,19 +825,11 @@ mod tests {
     #[test]
     fn a_disappearing_project_page_falls_back_to_its_parent() {
         let mut state = State::default();
-        push(
-            &mut state,
-            PageKind::Projects,
-            None,
-            FocusToken::ViewAll {
-                kind: PageKind::Projects,
-                project: None,
-            },
-        );
+        push(&mut state, PageKind::Projects, None, Id::unique("all-projects"));
         assert!(state.request_push(
             PageKind::Sessions,
             Some("gone".to_owned()),
-            FocusToken::Project("gone".to_owned()),
+            NavSource::keyboard(Id::unique("gone")),
             0.0,
         ));
         state.apply_pending();
@@ -861,7 +837,7 @@ mod tests {
         assert_eq!(state.depth(), 1);
         assert_eq!(state.current().unwrap().kind, PageKind::Projects);
         let serial = state.current().unwrap().serial;
-        assert_eq!(state.take_focus(), Some(FocusToken::Back(serial)));
+        assert_eq!(state.take_focus(), Some(history_back_id(serial)));
         assert_eq!(state.current().unwrap().header_sign, -1.0);
 
         assert!(!state.retain_projects(|_| true));
@@ -869,23 +845,9 @@ mod tests {
         assert_eq!(state.depth(), 1);
 
         let mut root = State::default();
-        push(
-            &mut root,
-            PageKind::Sessions,
-            Some("gone"),
-            FocusToken::ViewAll {
-                kind: PageKind::Sessions,
-                project: Some("gone".to_owned()),
-            },
-        );
+        push(&mut root, PageKind::Sessions, Some("gone"), Id::unique("all-sessions"));
         assert!(root.retain_projects(|_| false));
         assert!(root.current().is_none());
-        assert_eq!(
-            root.take_focus(),
-            Some(FocusToken::ViewAll {
-                kind: PageKind::Sessions,
-                project: Some("gone".to_owned())
-            })
-        );
+        assert_eq!(root.take_focus(), Some(Id::unique("all-sessions")));
     }
 }

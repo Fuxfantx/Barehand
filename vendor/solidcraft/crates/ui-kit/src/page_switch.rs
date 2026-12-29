@@ -11,7 +11,16 @@ pub struct PageSwitch<'a> {
 
 impl<'a> PageSwitch<'a> {
     pub fn new(id: &'a str, labels: &'a [&'a str]) -> Self {
-        Self { id, labels, segments: super::Segments { page_switch: true, intrinsic: true, compact: true, ..Default::default() } }
+        Self {
+            id,
+            labels,
+            segments: super::Segments {
+                page_switch: true,
+                intrinsic: true,
+                compact: true,
+                ..Default::default()
+            },
+        }
     }
     pub fn counts(mut self, counts: &'a [usize]) -> Self {
         self.segments.counts = counts;
@@ -28,17 +37,33 @@ impl<'a> PageSwitch<'a> {
     }
     pub fn width(&self, ui: &Ui) -> f32 {
         let t = solidcraft_theme::Tokens::get();
-        let shown: Vec<_> = self.labels.iter().map(|label| solidcraft_ui_text::tr_label(label)).collect();
-        super::choice::segment_widths(ui, &shown, &[], self.segments.counts, true, t.font_label).iter().sum::<f32>() + t.space_2 * 2.0
+        let shown: Vec<_> = self
+            .labels
+            .iter()
+            .map(|label| solidcraft_ui_text::tr_label(label))
+            .collect();
+        super::choice::segment_widths(ui, &shown, &[], self.segments.counts, true, t.font_label)
+            .iter()
+            .sum::<f32>()
+            + t.space_2 * 2.0
     }
     pub fn show(self, ui: &mut Ui, selected: &mut usize) -> bool {
-        let Some(index) = selected_index(*selected, self.labels.len()) else { return false };
+        let Some(index) = selected_index(*selected, self.labels.len()) else {
+            return false;
+        };
         let before = *selected;
         *selected = index;
-        ui.push_id(self.id, |ui| super::segmented(ui, selected, self.labels, self.segments)).inner || before != *selected
+        ui.push_id(self.id, |ui| super::segmented(ui, selected, self.labels, self.segments))
+            .inner
+            || before != *selected
     }
 
-    pub(crate) fn show_controls(self, ui: &mut Ui, selected: &mut usize, mut observe: impl FnMut(&egui::Response)) -> bool {
+    pub(crate) fn show_controls(
+        self,
+        ui: &mut Ui,
+        selected: &mut usize,
+        mut observe: impl FnMut(&egui::Response),
+    ) -> bool {
         let scope = ui.make_persistent_id(self.id);
         let count = self.labels.len();
         let changed = self.show(ui, selected);
@@ -64,14 +89,21 @@ pub(super) struct Slide {
 
 impl Slide {
     pub fn new(target: [f32; 2], now: f64) -> Self {
-        Self { from: target, to: target, started: now }
+        Self {
+            from: target,
+            to: target,
+            started: now,
+        }
     }
     fn at(&self, now: f64, duration: f32) -> [f32; 2] {
         if !duration.is_finite() || duration <= 0.0 || !now.is_finite() {
             return self.to;
         }
         let progress = solidcraft_theme::panel_motion_ease(((now - self.started) / f64::from(duration)) as f32);
-        [egui::lerp(self.from[0]..=self.to[0], progress), egui::lerp(self.from[1]..=self.to[1], progress)]
+        [
+            egui::lerp(self.from[0]..=self.to[0], progress),
+            egui::lerp(self.from[1]..=self.to[1], progress),
+        ]
     }
     /// Retarget from the current position, so rapid reversals do not jump.
     pub fn sample(&mut self, target: [f32; 2], now: f64, duration: f32) -> [f32; 2] {
@@ -94,14 +126,19 @@ pub(super) fn highlight(ui: &Ui, track: egui::Rect, target: egui::Rect, reduced:
     let now = ui.input(|i| i.time);
     let target = [target.left() - track.left(), target.right() - track.left()];
     let key = ui.make_persistent_id("page_switch_slide");
-    let mut slide = ui.data(|data| data.get_temp::<Slide>(key)).unwrap_or_else(|| Slide::new(target, now));
+    let mut slide = ui
+        .data(|data| data.get_temp::<Slide>(key))
+        .unwrap_or_else(|| Slide::new(target, now));
     let position = slide.sample(target, now, duration);
     ui.data_mut(|data| data.insert_temp(key, slide));
     if position != target {
         ui.ctx().request_repaint();
     }
-    let pill = egui::Rect::from_min_max(egui::pos2(track.left() + position[0], track.top()), egui::pos2(track.left() + position[1], track.bottom()))
-        .shrink2(vec2(0.0, t.space_2));
+    let pill = egui::Rect::from_min_max(
+        egui::pos2(track.left() + position[0], track.top()),
+        egui::pos2(track.left() + position[1], track.bottom()),
+    )
+    .shrink2(vec2(0.0, t.space_2));
     solidcraft_ui_registry::publish_rect("page_switch:highlight", pill);
     egui::Shape::Vec(vec![
         egui::Shape::rect_filled(pill, t.control_radius, t.selected_bg),
@@ -116,17 +153,33 @@ pub(super) fn highlight(ui: &Ui, track: egui::Rect, target: egui::Rect, reduced:
 
 pub(super) fn badge_width(ui: &Ui, count: usize) -> f32 {
     let t = solidcraft_theme::Tokens::get();
-    (ui.painter().layout_no_wrap(count.to_string(), super::type_face::semibold(t.font_small), t.form_dim).size().x + t.space_10)
+    (ui.painter()
+        .layout_no_wrap(count.to_string(), super::type_face::semibold(t.font_small), t.form_dim)
+        .size()
+        .x
+        + t.space_10)
         .max(t.space_16 + t.space_2)
 }
 
 pub(super) fn badge(ui: &Ui, rect: egui::Rect, count: usize, active: bool) {
     let t = solidcraft_theme::Tokens::get();
     let rect = egui::Rect::from_center_size(rect.center(), vec2(rect.width(), t.space_16));
-    ui.painter().rect_filled(rect, t.radius_lg, if active { t.selected_bg } else { t.dialog_rule });
+    ui.painter()
+        .rect_filled(rect, t.radius_lg, if active { t.selected_bg } else { t.dialog_rule });
     let font = super::type_face::semibold(t.font_small);
     let text = count.to_string();
-    let width = ui.painter().layout_no_wrap(text.clone(), font.clone(), t.form_dim).size().x;
+    let width = ui
+        .painter()
+        .layout_no_wrap(text.clone(), font.clone(), t.form_dim)
+        .size()
+        .x;
     let text_rect = egui::Rect::from_center_size(rect.center(), vec2(width, rect.height()));
-    super::text::paint_text(ui, text_rect, &text, font, if active { t.form_primary } else { t.form_dim }, false);
+    super::text::paint_text(
+        ui,
+        text_rect,
+        &text,
+        font,
+        if active { t.form_primary } else { t.form_dim },
+        false,
+    );
 }

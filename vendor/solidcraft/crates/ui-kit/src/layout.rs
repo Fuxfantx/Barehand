@@ -25,8 +25,12 @@ pub fn scope_grow<R>(ui: &mut Ui, key: egui::Id, add: impl FnOnce(&mut Ui) -> R)
 
 /// A deliberate label grid for multi-column settings, inherited by the existing shared rows.
 pub fn settings_form<R>(ui: &mut Ui, label_width: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
-    ui.scope_builder(egui::UiBuilder::new().ui_stack_info(egui::UiStackInfo::default().with_tag_value(FIXED_LABEL, dimension(label_width))), add)
-        .inner
+    ui.scope_builder(
+        egui::UiBuilder::new()
+            .ui_stack_info(egui::UiStackInfo::default().with_tag_value(FIXED_LABEL, dimension(label_width))),
+        add,
+    )
+    .inner
 }
 
 /// Mark a form without global state: children inherit this tag through their UI stack.
@@ -45,15 +49,26 @@ fn scope_inner<R>(ui: &mut Ui, grow: Option<egui::Id>, add: impl FnOnce(&mut Ui)
         ui.spacing_mut().item_spacing = vec2(t.space_4, t.form_gap_y);
         ui.spacing_mut().interact_size.y = row_height();
         ui.spacing_mut().button_padding = vec2(t.space_8, t.space_4);
-        ui.style_mut().text_styles.insert(egui::TextStyle::Body, egui::FontId::proportional(t.font_label));
-        ui.style_mut().text_styles.insert(egui::TextStyle::Button, egui::FontId::proportional(t.font_label));
-        ui.style_mut().text_styles.insert(egui::TextStyle::Monospace, egui::FontId::monospace(t.font_body));
+        ui.style_mut()
+            .text_styles
+            .insert(egui::TextStyle::Body, egui::FontId::proportional(t.font_label));
+        ui.style_mut()
+            .text_styles
+            .insert(egui::TextStyle::Button, egui::FontId::proportional(t.font_label));
+        ui.style_mut()
+            .text_styles
+            .insert(egui::TextStyle::Monospace, egui::FontId::monospace(t.font_body));
         let visuals = ui.visuals_mut();
         visuals.weak_text_color = Some(t.form_dim);
         visuals.selection.stroke = egui::Stroke::new(1.0, selection_ink(&t));
         visuals.selection.bg_fill = t.selected_bg;
         visuals.widgets.noninteractive.bg_stroke = t.tertiary_border(t.dialog_rule);
-        for state in [&mut visuals.widgets.inactive, &mut visuals.widgets.hovered, &mut visuals.widgets.active, &mut visuals.widgets.open] {
+        for state in [
+            &mut visuals.widgets.inactive,
+            &mut visuals.widgets.hovered,
+            &mut visuals.widgets.active,
+            &mut visuals.widgets.open,
+        ] {
             state.bg_fill = t.control_fill;
             state.weak_bg_fill = t.control_fill;
             state.bg_stroke = t.control_border_stroke(t.control_border);
@@ -73,7 +88,11 @@ fn scope_inner<R>(ui: &mut Ui, grow: Option<egui::Id>, add: impl FnOnce(&mut Ui)
 /// selected elements (#11804). Every other theme keeps its look. Tokens: `form_primary,
 /// selected_bg, selected_ink`.
 pub fn selection_ink(t: &Tokens) -> egui::Color32 {
-    if solidcraft_theme::contrast_ratio(t.form_primary, t.selected_bg) >= SELECTION_INK_MIN_CONTRAST { t.form_primary } else { t.selected_ink }
+    if solidcraft_theme::contrast_ratio(t.form_primary, t.selected_bg) >= SELECTION_INK_MIN_CONTRAST {
+        t.form_primary
+    } else {
+        t.selected_ink
+    }
 }
 
 /// The ink to draw on `fill`: `preferred` where it reads there (at least `floor`:1, 3 for icons,
@@ -86,7 +105,11 @@ pub fn ink_on(t: &Tokens, fill: egui::Color32, preferred: egui::Color32, floor: 
     if contrast_ratio(preferred, fill) >= floor {
         return preferred;
     }
-    if contrast_ratio(t.selected_ink, fill) >= contrast_ratio(t.form_ink, fill) { t.selected_ink } else { t.form_ink }
+    if contrast_ratio(t.selected_ink, fill) >= contrast_ratio(t.form_ink, fill) {
+        t.selected_ink
+    } else {
+        t.form_ink
+    }
 }
 
 /// Below this contrast with `selected_bg`, a form's primary colour counts as the selection's own
@@ -95,10 +118,13 @@ const SELECTION_INK_MIN_CONTRAST: f64 = 1.5;
 
 /// Compact library cards share search, segment, chip and footer metrics.
 pub fn catalog_scope<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
-    ui.scope_builder(egui::UiBuilder::new().ui_stack_info(egui::UiStackInfo::default().with_tag("sc_catalog")), |ui| {
-        ui.spacing_mut().item_spacing.y = Tokens::get().space_8;
-        add(ui)
-    })
+    ui.scope_builder(
+        egui::UiBuilder::new().ui_stack_info(egui::UiStackInfo::default().with_tag("sc_catalog")),
+        |ui| {
+            ui.spacing_mut().item_spacing.y = Tokens::get().space_8;
+            add(ui)
+        },
+    )
     .inner
 }
 
@@ -116,17 +142,34 @@ pub fn catalog_footer_height(ui: &Ui) -> f32 {
 /// Single-line catalog note. Attach further guidance to the returned response.
 pub fn catalog_footer(ui: &mut Ui, text: &str) -> Response {
     let t = Tokens::get();
-    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), catalog_footer_height(ui)), egui::Sense::hover());
+    let (rect, response) = ui.allocate_exact_size(
+        vec2(ui.available_width(), catalog_footer_height(ui)),
+        egui::Sense::hover(),
+    );
     t.secondary_hline(ui.painter(), rect.x_range(), rect.top(), t.dialog_rule);
-    let icon =
-        egui::Rect::from_center_size(egui::pos2(rect.left() + t.space_6, rect.top() + t.space_8 + t.font_small * 0.5), vec2(t.space_12, t.space_12));
-    ui.painter().circle_stroke(icon.center(), t.space_4, t.control_border_stroke(t.form_dim));
-    ui.painter().text(icon.center(), egui::Align2::CENTER_CENTER, "i", crate::type_face::semibold(t.font_badge), t.form_dim);
-    let mut job =
-        egui::text::LayoutJob::simple(text.to_owned(), egui::FontId::proportional(t.font_small), t.form_dim, (rect.width() - t.space_24).max(1.0));
+    let icon = egui::Rect::from_center_size(
+        egui::pos2(rect.left() + t.space_6, rect.top() + t.space_8 + t.font_small * 0.5),
+        vec2(t.space_12, t.space_12),
+    );
+    ui.painter()
+        .circle_stroke(icon.center(), t.space_4, t.control_border_stroke(t.form_dim));
+    ui.painter().text(
+        icon.center(),
+        egui::Align2::CENTER_CENTER,
+        "i",
+        crate::type_face::semibold(t.font_badge),
+        t.form_dim,
+    );
+    let mut job = egui::text::LayoutJob::simple(
+        text.to_owned(),
+        egui::FontId::proportional(t.font_small),
+        t.form_dim,
+        (rect.width() - t.space_24).max(1.0),
+    );
     job.wrap.max_rows = 1;
     let galley = ui.painter().layout_job(job);
-    ui.painter().galley(rect.left_top() + vec2(t.space_24, t.space_8), galley, t.form_dim);
+    ui.painter()
+        .galley(rect.left_top() + vec2(t.space_24, t.space_8), galley, t.form_dim);
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), text));
     solidcraft_ui_registry::publish_rect("catalog:footer", rect);
     response
@@ -152,7 +195,8 @@ impl CatalogLayout {
         let key = id.to_owned();
         let id = ui.make_persistent_id(id);
         let t = Tokens::get();
-        let min_body_height = min_rows as f32 * (t.control_height + t.space_10) + min_rows.saturating_sub(1) as f32 * ui.spacing().item_spacing.y;
+        let min_body_height = min_rows as f32 * (t.control_height + t.space_10)
+            + min_rows.saturating_sub(1) as f32 * ui.spacing().item_spacing.y;
         Self {
             id,
             key,
@@ -164,7 +208,10 @@ impl CatalogLayout {
 
     pub fn body<R>(&self, ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
         let gap = ui.spacing().item_spacing.y;
-        let height = (ui.available_height() - self.footer_height - gap).max(self.min_body_height).min(ui.available_height()).max(0.0);
+        let height = (ui.available_height() - self.footer_height - gap)
+            .max(self.min_body_height)
+            .min(ui.available_height())
+            .max(0.0);
         let scroll = egui::ScrollArea::vertical()
             .id_salt(self.id.with("body"))
             .max_height(height)
@@ -194,11 +241,18 @@ impl CatalogLayout {
 
 /// Read the enclosing row accessibility label. Tokens: `none`.
 pub fn label(ui: &Ui) -> &str {
-    ui.stack().iter().find_map(|node| node.tags().get_downcast::<String>(LABEL)).map(String::as_str).unwrap_or("")
+    ui.stack()
+        .iter()
+        .find_map(|node| node.tags().get_downcast::<String>(LABEL))
+        .map(String::as_str)
+        .unwrap_or("")
 }
 
 fn handle_tag(ui: &Ui) -> Option<&str> {
-    ui.stack().iter().find_map(|node| node.tags().get_downcast::<String>(HANDLE)).map(String::as_str)
+    ui.stack()
+        .iter()
+        .find_map(|node| node.tags().get_downcast::<String>(HANDLE))
+        .map(String::as_str)
 }
 
 /// Publish accessibility and scenario geometry. Tokens: `none`.
@@ -227,7 +281,12 @@ pub fn row<R>(ui: &mut Ui, text: &str, control: impl FnOnce(&mut Ui) -> R) -> R 
 /// Override row labels' hover text within `add` when a description is available.
 /// Controls retain their own tooltips. Tokens: the enclosed rows' tokens.
 pub fn with_row_label_tooltip<R>(ui: &mut Ui, tip: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
-    ui.scope_builder(egui::UiBuilder::new().ui_stack_info(egui::UiStackInfo::default().with_tag_value(LABEL_TOOLTIP, tip.to_owned())), add).inner
+    ui.scope_builder(
+        egui::UiBuilder::new()
+            .ui_stack_info(egui::UiStackInfo::default().with_tag_value(LABEL_TOOLTIP, tip.to_owned())),
+        add,
+    )
+    .inner
 }
 
 /// Aligned label/value row for read-only text (what a sketch is on now): the value wraps in the
@@ -240,9 +299,15 @@ pub fn value_row(ui: &mut Ui, text: &str, value: &str) -> Response {
     let label_width = label_column(ui, text, width);
     let gutter = if label_width > 0.0 { label_gap(ui, width) } else { 0.0 };
     let value_width = (width - label_width - gutter).max(0.0);
-    let lines = ui.painter().layout(value.to_owned(), font, t.form_ink, value_width).size().y;
+    let lines = ui
+        .painter()
+        .layout(value.to_owned(), font, t.form_ink, value_width)
+        .size()
+        .y;
     let height = row_height().max(lines + t.space_8);
-    sized_row(ui, text, height, |ui| ui.add(egui::Label::new(RichText::new(value).size(t.font_label).color(t.form_ink)).wrap()))
+    sized_row(ui, text, height, |ui| {
+        ui.add(egui::Label::new(RichText::new(value).size(t.font_label).color(t.form_ink)).wrap())
+    })
 }
 
 /// Semantic ink for a form's explanatory message.
@@ -262,7 +327,14 @@ pub fn status_line(ui: &mut Ui, text: &str, tone: StatusTone) -> Response {
         StatusTone::Warning => t.warning,
         StatusTone::Error => t.error,
     };
-    let response = ui.add(egui::Label::new(RichText::new(solidcraft_ui_text::tr_label(text)).size(t.font_label).color(ink)).wrap());
+    let response = ui.add(
+        egui::Label::new(
+            RichText::new(solidcraft_ui_text::tr_label(text))
+                .size(t.font_label)
+                .color(ink),
+        )
+        .wrap(),
+    );
     solidcraft_ui_registry::publish_rect(&format!("dialog:status:{text}"), response.rect);
     response
 }
@@ -281,9 +353,10 @@ pub fn expr_row(ui: &mut Ui, label: &str, value: &mut String) -> bool {
 /// Expression row whose scenario/accessibility handles use `handle` instead of `label`, for
 /// disambiguating rows that share a caption in the same dialog.
 pub fn expr_row_as(ui: &mut Ui, label: &str, handle: &str, value: &mut String) -> bool {
-    ui.scope_builder(egui::UiBuilder::new().ui_stack_info(egui::UiStackInfo::default().with_tag_value(HANDLE, handle.to_owned())), |ui| {
-        expr_row(ui, label, value)
-    })
+    ui.scope_builder(
+        egui::UiBuilder::new().ui_stack_info(egui::UiStackInfo::default().with_tag_value(HANDLE, handle.to_owned())),
+        |ui| expr_row(ui, label, value),
+    )
     .inner
 }
 
@@ -337,7 +410,14 @@ pub fn hint_row_positive(ui: &mut Ui, label: &str, value: &mut String, hint: &st
 /// Expression row with an empty-value hint and step arrows; `next` steps the text as
 /// [`super::stepped_field`] describes, and `step` names the amount the arrows add. Its label
 /// scrubs a literal value as `expr_row`'s does. Tokens: `row, stepped_field`.
-pub fn step_row(ui: &mut Ui, label: &str, value: &mut String, hint: &str, step: &str, next: impl Fn(&str, i64) -> Option<String>) -> bool {
+pub fn step_row(
+    ui: &mut Ui,
+    label: &str,
+    value: &mut String,
+    hint: &str,
+    step: &str,
+    next: impl Fn(&str, i64) -> Option<String>,
+) -> bool {
     scrub_row(ui, label, |ui, scrub| {
         if let Some(scrub) = scrub {
             super::fields::scrub(ui, scrub, value, false);
@@ -350,7 +430,13 @@ pub fn step_row(ui: &mut Ui, label: &str, value: &mut String, hint: &str, step: 
 /// field is outlined in the warning colour and the message sits under it in that colour, so the
 /// colour is never the only cue. Returns accepted Enter and the field's response. Tokens: `row,
 /// checked_field, warning_caption`.
-pub fn checked_row(ui: &mut Ui, label: &str, value: &mut String, hint: &str, warning: Option<&str>) -> (bool, Response) {
+pub fn checked_row(
+    ui: &mut Ui,
+    label: &str,
+    value: &mut String,
+    hint: &str,
+    warning: Option<&str>,
+) -> (bool, Response) {
     let out = row(ui, label, |ui| super::checked_field(ui, value, hint, warning.is_some()));
     if let Some(message) = warning {
         warning_caption(ui, label, message);
@@ -375,7 +461,13 @@ pub fn choice_row(ui: &mut Ui, label: &str, id: &str, selected: &mut usize, opti
 pub fn action_row(ui: &mut Ui, key: &str, label: &str) -> bool {
     row(ui, "", |ui| {
         let rect = ui.max_rect();
-        let response = super::button_at(ui, &format!("action_row:{key}"), rect, solidcraft_ui_text::tr_label(label), super::Button::Normal);
+        let response = super::button_at(
+            ui,
+            &format!("action_row:{key}"),
+            rect,
+            solidcraft_ui_text::tr_label(label),
+            super::Button::Normal,
+        );
         solidcraft_ui_registry::publish_target(&format!("dialog:action:{key}"), response.rect);
         response.clicked()
     })
@@ -392,7 +484,13 @@ fn scrub_row<R>(ui: &mut Ui, text: &str, control: impl FnOnce(&mut Ui, Option<&R
     row_with(ui, text, row_height(), true, control)
 }
 
-fn row_with<R>(ui: &mut Ui, text: &str, height: f32, scrub: bool, control: impl FnOnce(&mut Ui, Option<&Response>) -> R) -> R {
+fn row_with<R>(
+    ui: &mut Ui,
+    text: &str,
+    height: f32,
+    scrub: bool,
+    control: impl FnOnce(&mut Ui, Option<&Response>) -> R,
+) -> R {
     let mut passthrough = false;
     if super::settings_search::querying(ui) {
         // A row with no label has no words to match; its controls supply them (#9265).
@@ -423,7 +521,13 @@ fn row_with<R>(ui: &mut Ui, text: &str, height: f32, scrub: bool, control: impl 
     result
 }
 
-fn sized_row_body<R>(ui: &mut Ui, text: &str, height: f32, scrub: bool, control: impl FnOnce(&mut Ui, Option<&Response>) -> R) -> R {
+fn sized_row_body<R>(
+    ui: &mut Ui,
+    text: &str,
+    height: f32,
+    scrub: bool,
+    control: impl FnOnce(&mut Ui, Option<&Response>) -> R,
+) -> R {
     let t = Tokens::get();
     let width = dimension(ui.available_width());
     let (rect, _) = ui.allocate_exact_size(vec2(width, height), egui::Sense::hover());
@@ -435,8 +539,16 @@ fn sized_row_body<R>(ui: &mut Ui, text: &str, height: f32, scrub: bool, control:
     // Measuring takes the original text and prepares it the same way, so column and row agree.
     let label_width = label_column(ui, text, width);
     let label_rect = egui::Rect::from_min_size(rect.min, vec2(label_width, rect.height()));
-    let help = ui.stack().iter().find_map(|node| node.tags().get_downcast::<String>(super::preferences_small::ROW_HELP)).cloned();
-    let tooltip = ui.stack().iter().find_map(|node| node.tags().get_downcast::<String>(LABEL_TOOLTIP)).cloned();
+    let help = ui
+        .stack()
+        .iter()
+        .find_map(|node| node.tags().get_downcast::<String>(super::preferences_small::ROW_HELP))
+        .cloned();
+    let tooltip = ui
+        .stack()
+        .iter()
+        .find_map(|node| node.tags().get_downcast::<String>(LABEL_TOOLTIP))
+        .cloned();
     let add_label = |ui: &mut Ui| {
         let response = ui.add(
             egui::Label::new(RichText::new(shown.clone()).size(t.font_label).color(t.dialog_label))
@@ -446,35 +558,53 @@ fn sized_row_body<R>(ui: &mut Ui, text: &str, height: f32, scrub: bool, control:
         response.backing_on_hover_text(tooltip.as_deref().unwrap_or(&shown))
     };
     if label_width > 0.0 {
-        ui.scope_builder(egui::UiBuilder::new().max_rect(label_rect).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
-            // Left aligned in the label column, as in the design.
-            if let Some(help) = &help {
-                ui.spacing_mut().item_spacing.x = t.space_4;
-                let width = (label_width - t.space_16 - t.space_4).max(0.0);
-                let label = ui
-                    .scope_builder(
-                        egui::UiBuilder::new()
-                            .max_rect(egui::Rect::from_min_size(label_rect.min, vec2(width, height)))
-                            .layout(egui::Layout::left_to_right(egui::Align::Center)),
-                        add_label,
-                    )
-                    .inner;
-                let help = super::help_icon(ui, help);
-                solidcraft_ui_registry::publish_rect(&format!("dialog:row_label:{text}"), label.rect);
-                solidcraft_ui_registry::publish_rect(&format!("dialog:row_help:{text}"), help.rect);
-            } else {
-                add_label(ui);
-            }
-        });
+        ui.scope_builder(
+            egui::UiBuilder::new()
+                .max_rect(label_rect)
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            |ui| {
+                // Left aligned in the label column, as in the design.
+                if let Some(help) = &help {
+                    ui.spacing_mut().item_spacing.x = t.space_4;
+                    let width = (label_width - t.space_16 - t.space_4).max(0.0);
+                    let label = ui
+                        .scope_builder(
+                            egui::UiBuilder::new()
+                                .max_rect(egui::Rect::from_min_size(label_rect.min, vec2(width, height)))
+                                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                            add_label,
+                        )
+                        .inner;
+                    let help = super::help_icon(ui, help);
+                    solidcraft_ui_registry::publish_rect(&format!("dialog:row_label:{text}"), label.rect);
+                    solidcraft_ui_registry::publish_rect(&format!("dialog:row_help:{text}"), help.rect);
+                } else {
+                    add_label(ui);
+                }
+            },
+        );
     }
     // Sensed after the label, so a drag on it reaches this rather than the label; a help icon
     // beside the label keeps its own hover and click.
-    let scrub_width = if help.is_some() { (label_width - t.space_16 - t.space_4).max(0.0) } else { label_width };
+    let scrub_width = if help.is_some() {
+        (label_width - t.space_16 - t.space_4).max(0.0)
+    } else {
+        label_width
+    };
     let scrub_rect = egui::Rect::from_min_size(label_rect.min, vec2(scrub_width, rect.height()));
     // Pointer-only scrub drag; keep labels out of keyboard Tab order.
-    let drag = (scrub && scrub_width > 0.0).then(|| ui.interact(scrub_rect, ui.scope_id().with(("sc_row_scrub", text)), egui::Sense::DRAG));
+    let drag = (scrub && scrub_width > 0.0).then(|| {
+        ui.interact(
+            scrub_rect,
+            ui.scope_id().with(("sc_row_scrub", text)),
+            egui::Sense::DRAG,
+        )
+    });
     let gutter = if label_width > 0.0 { label_gap(ui, width) } else { 0.0 };
-    let control_rect = egui::Rect::from_min_max(egui::pos2((label_rect.right() + gutter).min(rect.right()), rect.top()), rect.max);
+    let control_rect = egui::Rect::from_min_max(
+        egui::pos2((label_rect.right() + gutter).min(rect.right()), rect.top()),
+        rect.max,
+    );
     let result = ui
         .scope_builder(
             egui::UiBuilder::new()
@@ -520,7 +650,14 @@ fn caption_in(ui: &mut Ui, aligned_to: &str, text: &str, color: egui::Color32) {
     let left = (rect.left() + label_column(ui, aligned_to, width) + label_gap(ui, width)).min(rect.right());
     let text_rect = egui::Rect::from_min_max(egui::pos2(left, rect.top()), rect.max);
     // A caption cut to the row's width shows all of it on hover (#30209).
-    if paint_text_elided(ui, text_rect, text, egui::FontId::proportional(t.font_small), color, false) {
+    if paint_text_elided(
+        ui,
+        text_rect,
+        text,
+        egui::FontId::proportional(t.font_small),
+        color,
+        false,
+    ) {
         response.backing_on_hover_text(text);
     }
     solidcraft_ui_registry::publish_rect(&format!("dialog:caption:{aligned_to}"), text_rect);
@@ -533,7 +670,12 @@ pub fn below_row_control<R>(ui: &mut Ui, label: &str, width: f32, add: impl FnOn
     ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
         ui.add_space(inset);
-        ui.allocate_ui_with_layout(vec2(width.min((available - inset).max(0.0)), 0.0), egui::Layout::top_down(egui::Align::Min), add).inner
+        ui.allocate_ui_with_layout(
+            vec2(width.min((available - inset).max(0.0)), 0.0),
+            egui::Layout::top_down(egui::Align::Min),
+            add,
+        )
+        .inner
     })
     .inner
 }
@@ -550,7 +692,12 @@ pub struct FigureSlot {
 /// figure where the fields went, with leaders to them. At least four rows tall; the fields keep
 /// their labels' handles and accessible names. Returns whether Enter was accepted in a field.
 /// Tokens: `control_height, form_label_width, font_small, form_dim, space_2/4, label gap`.
-pub fn figure_rows(ui: &mut Ui, id: &str, fields: &mut [(&str, &mut String)], paint: impl FnOnce(&egui::Painter, egui::Rect, &[FigureSlot])) -> bool {
+pub fn figure_rows(
+    ui: &mut Ui,
+    id: &str,
+    fields: &mut [(&str, &mut String)],
+    paint: impl FnOnce(&egui::Painter, egui::Rect, &[FigureSlot]),
+) -> bool {
     let t = Tokens::get();
     let width = dimension(ui.available_width());
     let slot = t.font_small + t.space_2 + row_height();
@@ -559,14 +706,28 @@ pub fn figure_rows(ui: &mut Ui, id: &str, fields: &mut [(&str, &mut String)], pa
     let (rect, _) = ui.allocate_exact_size(vec2(width, height), egui::Sense::hover());
     let figure = egui::Rect::from_min_size(rect.min, vec2((t.form_label_width * 1.4).min(width * 0.45), height));
     let left = (figure.right() + label_gap(ui, width)).min(rect.right());
-    let focused = ui.ctx().memory(|m| m.focused()).and_then(|f| ui.ctx().read_response(f)).map(|r| r.rect);
+    let focused = ui
+        .ctx()
+        .memory(|m| m.focused())
+        .and_then(|f| ui.ctx().read_response(f))
+        .map(|r| r.rect);
     let mut enter = false;
     let mut top = rect.top() + (height - stack) / 2.0;
     let mut slots = Vec::with_capacity(fields.len());
     for (label, value) in fields.iter_mut() {
         let caption = egui::Rect::from_min_max(egui::pos2(left, top), egui::pos2(rect.right(), top + t.font_small));
-        paint_text(ui, caption, solidcraft_ui_text::tr_label(label), egui::FontId::proportional(t.font_small), t.form_dim, false);
-        let field = egui::Rect::from_min_max(egui::pos2(left, caption.bottom() + t.space_2), egui::pos2(rect.right(), top + slot));
+        paint_text(
+            ui,
+            caption,
+            solidcraft_ui_text::tr_label(label),
+            egui::FontId::proportional(t.font_small),
+            t.form_dim,
+            false,
+        );
+        let field = egui::Rect::from_min_max(
+            egui::pos2(left, caption.bottom() + t.space_2),
+            egui::pos2(rect.right(), top + slot),
+        );
         enter |= ui
             .scope_builder(
                 egui::UiBuilder::new()
@@ -595,7 +756,10 @@ pub fn figure_rows(ui: &mut Ui, id: &str, fields: &mut [(&str, &mut String)], pa
 /// Persisted disclosure with a rule and uppercase title. Tokens: `control_height, space_2, radius_sm, hover, dialog_rule, form_section_icon_size, form_gap_y, font_caption, font_section_tracking, text_dim`.
 /// Static section caption for a group that stays expanded.
 pub fn section_heading(ui: &mut Ui, title: &str) {
-    let (rect, _) = ui.allocate_exact_size(vec2(dimension(ui.available_width()), Tokens::get().space_16), egui::Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(
+        vec2(dimension(ui.available_width()), Tokens::get().space_16),
+        egui::Sense::hover(),
+    );
     paint_section_heading(ui, title, rect);
 }
 
@@ -603,7 +767,10 @@ pub fn section_heading(ui: &mut Ui, title: &str) {
 pub fn removable_heading(ui: &mut Ui, title: &str, action_name: &str, tooltip: &str) -> Response {
     let t = Tokens::get();
     let size = t.control_height.min(dimension(ui.available_width()));
-    let (rect, _) = ui.allocate_exact_size(vec2(dimension(ui.available_width()), t.control_height), egui::Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(
+        vec2(dimension(ui.available_width()), t.control_height),
+        egui::Sense::hover(),
+    );
     let rtl = solidcraft_ui_text::bidi::has_rtl(solidcraft_ui_text::tr_label(title));
     let mut caption = rect;
     let mut action = rect;
@@ -615,20 +782,38 @@ pub fn removable_heading(ui: &mut Ui, title: &str, action_name: &str, tooltip: &
         caption.max.x = (action.left() - t.space_4).max(rect.left());
     }
     paint_section_heading(ui, title, caption);
-    ui.scope_builder(egui::UiBuilder::new().max_rect(action).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
-        ui.set_clip_rect(ui.clip_rect().intersect(action));
-        named_control(ui, action_name, |ui| super::bin_button(ui, tooltip))
-    })
+    ui.scope_builder(
+        egui::UiBuilder::new()
+            .max_rect(action)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        |ui| {
+            ui.set_clip_rect(ui.clip_rect().intersect(action));
+            named_control(ui, action_name, |ui| super::bin_button(ui, tooltip))
+        },
+    )
     .inner
 }
 
 fn paint_section_heading(ui: &Ui, title: &str, rect: egui::Rect) {
     let t = Tokens::get();
-    paint_text(ui, rect, &solidcraft_ui_text::tr_label(title).to_uppercase(), crate::type_face::semibold(t.font_caption), t.form_dim, true);
+    paint_text(
+        ui,
+        rect,
+        &solidcraft_ui_text::tr_label(title).to_uppercase(),
+        crate::type_face::semibold(t.font_caption),
+        t.form_dim,
+        true,
+    );
     solidcraft_ui_registry::publish_rect(&format!("dialog:heading:{title}"), rect);
 }
 
-pub fn section<R>(ui: &mut Ui, id: impl egui::AsIdSalt, title: &str, default_open: bool, add: impl FnOnce(&mut Ui) -> R) -> Option<R> {
+pub fn section<R>(
+    ui: &mut Ui,
+    id: impl egui::AsIdSalt,
+    title: &str,
+    default_open: bool,
+    add: impl FnOnce(&mut Ui) -> R,
+) -> Option<R> {
     section_count(ui, id, title, default_open, None::<usize>, add)
 }
 
@@ -676,14 +861,21 @@ pub fn card_section_with_trailing<R>(
 ) -> Option<R> {
     let tokens = Tokens::get();
     let id = ui.make_persistent_id(id);
-    let mut open = ui.ctx().data_mut(|data| data.get_persisted::<bool>(id)).unwrap_or(default_open);
+    let mut open = ui
+        .ctx()
+        .data_mut(|data| data.get_persisted::<bool>(id))
+        .unwrap_or(default_open);
     let card = egui::Frame::new()
         .inner_margin(egui::Margin::same(tokens.space_8 as i8))
         .corner_radius(tokens.control_radius)
         .stroke(tokens.control_border_stroke(tokens.dialog_rule))
         .show(ui, |ui| {
-            let (rect, _) = ui.allocate_exact_size(vec2(dimension(ui.available_width()), tokens.control_height), egui::Sense::hover());
-            let rtl = solidcraft_ui_text::bidi::has_rtl(title) || ui.layout().main_dir() == egui::Direction::RightToLeft;
+            let (rect, _) = ui.allocate_exact_size(
+                vec2(dimension(ui.available_width()), tokens.control_height),
+                egui::Sense::hover(),
+            );
+            let rtl =
+                solidcraft_ui_text::bidi::has_rtl(title) || ui.layout().main_dir() == egui::Direction::RightToLeft;
             let leading = tokens.form_section_icon_size.min(rect.width());
             let action_width = tokens.control_height.min((rect.width() - leading).max(0.0));
             let (mut heading_rect, mut action_rect) = (rect, rect);
@@ -696,16 +888,26 @@ pub fn card_section_with_trailing<R>(
                     heading_rect.max.x = action_rect.left();
                 }
             }
-            let header = ui.interact(heading_rect, id.with("header"), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+            let header = ui
+                .interact(heading_rect, id.with("header"), egui::Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
             if header.clicked() {
                 open = !open;
                 header.request_focus();
                 ui.ctx().data_mut(|data| data.insert_persisted(id, open));
             }
             let icon = summary_icon.filter(|_| !open && delete.is_none());
-            let trailing = if icon.is_some() || delete.is_some() { action_width } else { 0.0 };
+            let trailing = if icon.is_some() || delete.is_some() {
+                action_width
+            } else {
+                0.0
+            };
             let center = rect.center().y;
-            let leading_x = if rtl { rect.right() - leading / 2.0 } else { rect.left() + leading / 2.0 };
+            let leading_x = if rtl {
+                rect.right() - leading / 2.0
+            } else {
+                rect.left() + leading / 2.0
+            };
             let chevron_rect = egui::Rect::from_center_size(egui::pos2(leading_x, center), vec2(leading, leading));
             let painter = ui.painter().with_clip_rect(ui.clip_rect().intersect(rect));
             if rtl && !open {
@@ -720,15 +922,28 @@ pub fn card_section_with_trailing<R>(
                 let right = rect.right() - trailing;
                 ((chevron_rect.right() + tokens.space_6).min(right), right)
             };
-            let text = egui::Rect::from_min_max(egui::pos2(text_left, rect.top()), egui::pos2(text_right, rect.bottom()));
-            paint_text(ui, text, title, crate::type_face::semibold(tokens.font_label), tokens.form_ink, false);
+            let text =
+                egui::Rect::from_min_max(egui::pos2(text_left, rect.top()), egui::pos2(text_right, rect.bottom()));
+            paint_text(
+                ui,
+                text,
+                title,
+                crate::type_face::semibold(tokens.font_label),
+                tokens.form_ink,
+                false,
+            );
             if let Some(icon) = icon.filter(|_| trailing > 0.0) {
-                let icon_x = if rtl { rect.left() + trailing / 2.0 } else { rect.right() - trailing / 2.0 };
+                let icon_x = if rtl {
+                    rect.left() + trailing / 2.0
+                } else {
+                    rect.right() - trailing / 2.0
+                };
                 let area = egui::Rect::from_center_size(egui::pos2(icon_x, center), vec2(trailing, trailing));
                 crate::icons::paint_icon(ui.painter(), area, icon, f32::from(tokens.icon.a()) / 255.0);
             }
             if let Some(action) = delete {
-                let button = super::icon_button_colored(ui, action_rect, "delete", action.tooltip, Some(tokens.form_error));
+                let button =
+                    super::icon_button_colored(ui, action_rect, "delete", action.tooltip, Some(tokens.form_error));
                 *action.clicked = button.clicked();
                 let visible = button.rect.intersect(ui.clip_rect());
                 solidcraft_ui_registry::publish_rect(action.target, button.rect);
@@ -736,8 +951,11 @@ pub fn card_section_with_trailing<R>(
                     solidcraft_ui_registry::publish_handle(action.target, visible.center());
                 }
             }
-            header.widget_info(|| egui::WidgetInfo::selected(egui::Role::DisclosureTriangle, ui.is_enabled(), open, title));
-            ui.ctx().accesskit_node_builder(header.id, |node| node.set_expanded(open));
+            header.widget_info(|| {
+                egui::WidgetInfo::selected(egui::Role::DisclosureTriangle, ui.is_enabled(), open, title)
+            });
+            ui.ctx()
+                .accesskit_node_builder(header.id, |node| node.set_expanded(open));
             solidcraft_ui_registry::publish_target(&format!("dialog:card_header:{title}"), heading_rect);
             hover(ui.rect_contains_pointer(rect));
             open.then(|| add(ui))
@@ -767,11 +985,24 @@ pub fn section_count<R>(
     count: Option<impl std::fmt::Display>,
     add: impl FnOnce(&mut Ui) -> R,
 ) -> Option<R> {
-    section_with_badge(ui, id, title, default_open, (count.map(|count| count.to_string()), false, false), add)
+    section_with_badge(
+        ui,
+        id,
+        title,
+        default_open,
+        (count.map(|count| count.to_string()), false, false),
+        add,
+    )
 }
 
 /// Dense editor disclosure: 24 pt heading and 6 pt field gaps, with the same saved state and commands.
-pub fn editor_section<R>(ui: &mut Ui, id: impl egui::AsIdSalt, title: &str, default_open: bool, add: impl FnOnce(&mut Ui) -> R) -> Option<R> {
+pub fn editor_section<R>(
+    ui: &mut Ui,
+    id: impl egui::AsIdSalt,
+    title: &str,
+    default_open: bool,
+    add: impl FnOnce(&mut Ui) -> R,
+) -> Option<R> {
     section_with_badge(ui, id, title, default_open, (None, false, true), add)
 }
 
@@ -786,8 +1017,9 @@ pub fn method_section<R>(
     reason: Option<&str>,
     add: impl FnOnce(&mut Ui) -> R,
 ) -> Option<R> {
-    let result =
-        section_with_badge(ui, id, title, false, (Some(method.to_owned()), false, true), |ui| ui.add_enabled_ui(reason.is_none(), add).inner);
+    let result = section_with_badge(ui, id, title, false, (Some(method.to_owned()), false, true), |ui| {
+        ui.add_enabled_ui(reason.is_none(), add).inner
+    });
     if let Some(reason) = reason {
         super::text(ui, reason, super::Text::Note("method_section_reason"));
     }
@@ -813,7 +1045,13 @@ fn section_with_badge<R>(
 }
 
 /// Present a section inside a nested field scope using the disclosure identity of its host.
-pub fn section_with_key<R>(ui: &mut Ui, id: egui::Id, title: &str, default_open: bool, add: impl FnOnce(&mut Ui) -> R) -> Option<R> {
+pub fn section_with_key<R>(
+    ui: &mut Ui,
+    id: egui::Id,
+    title: &str,
+    default_open: bool,
+    add: impl FnOnce(&mut Ui) -> R,
+) -> Option<R> {
     section_with_key_and_badge(ui, id, title, default_open, (None, false, false), add)
 }
 
@@ -828,14 +1066,22 @@ fn section_with_key_and_badge<R>(
     let (count, pending, compact) = badge;
     // A search still walks the body, so a setting inside a folded section can match, without
     // leaving the folded heading on screen for every query.
-    if super::settings_search::querying(ui) && super::settings_search::suppress_chrome(ui) && !super::settings_search::texts_hit(ui, &[title]) {
+    if super::settings_search::querying(ui)
+        && super::settings_search::suppress_chrome(ui)
+        && !super::settings_search::texts_hit(ui, &[title])
+    {
         return Some(add(ui));
     }
     let searching = super::settings_search::querying(ui);
     let t = Tokens::get();
     ui.add_space(t.space_2);
 
-    let mut open = !pending && (searching || ui.ctx().data_mut(|data| data.get_persisted::<bool>(id)).unwrap_or(default_open));
+    let mut open = !pending
+        && (searching
+            || ui
+                .ctx()
+                .data_mut(|data| data.get_persisted::<bool>(id))
+                .unwrap_or(default_open));
     let (rect, response) = ui.allocate_exact_size(
         vec2(
             dimension(ui.available_width()),
@@ -851,18 +1097,28 @@ fn section_with_key_and_badge<R>(
     );
     super::settings_search::follow(ui, title, rect);
     if response.hovered() || response.has_focus() {
-        ui.painter().rect_filled(rect.shrink2(vec2(0.0, 1.0)), t.radius_sm, t.hover);
+        ui.painter()
+            .rect_filled(rect.shrink2(vec2(0.0, 1.0)), t.radius_sm, t.hover);
     }
     let icon_rect = egui::Rect::from_center_size(
         egui::pos2(rect.left() + t.form_section_icon_size / 2.0, rect.center().y),
         vec2(t.form_section_icon_size, t.form_section_icon_size),
     );
     super::disclosure(ui.painter(), icon_rect.center(), open, t.form_dim);
-    let text_rect = egui::Rect::from_min_max(egui::pos2((icon_rect.right() + t.form_gap_y).min(rect.right()), rect.top()), rect.max);
+    let text_rect = egui::Rect::from_min_max(
+        egui::pos2((icon_rect.right() + t.form_gap_y).min(rect.right()), rect.top()),
+        rect.max,
+    );
     let caption = solidcraft_ui_text::tr_label(title).to_uppercase();
     let badge_value = count;
-    let badge_width = badge_value.as_ref().map_or(0.0, |value| label_width(ui, value) + t.space_12);
-    let reserved = if badge_value.is_some() { badge_width + t.space_12 } else { 0.0 };
+    let badge_width = badge_value
+        .as_ref()
+        .map_or(0.0, |value| label_width(ui, value) + t.space_12);
+    let reserved = if badge_value.is_some() {
+        badge_width + t.space_12
+    } else {
+        0.0
+    };
     let mut format = egui::TextFormat::simple(crate::type_face::semibold(t.font_caption), t.form_dim);
     format.extra_letter_spacing = t.font_caption * t.font_section_tracking;
     let title_width = ui
@@ -871,14 +1127,31 @@ fn section_with_key_and_badge<R>(
         .x
         .ceil()
         .min((text_rect.width() - reserved).max(0.0));
-    let title_rect = egui::Rect::from_min_max(text_rect.min, egui::pos2(text_rect.left() + title_width, text_rect.bottom()));
-    paint_text(ui, title_rect, &caption, crate::type_face::semibold(t.font_caption), t.form_dim, true);
+    let title_rect = egui::Rect::from_min_max(
+        text_rect.min,
+        egui::pos2(text_rect.left() + title_width, text_rect.bottom()),
+    );
+    paint_text(
+        ui,
+        title_rect,
+        &caption,
+        crate::type_face::semibold(t.font_caption),
+        t.form_dim,
+        true,
+    );
     let mut rule_left = title_rect.right() + t.space_12;
     let mut rule_right = rect.right();
     if let Some(value) = badge_value {
         let width = badge_width.min((rect.right() - rule_left).max(0.0));
-        let left = if pending { rect.right() - width } else { rule_left.min(rect.right()) };
-        let badge = egui::Rect::from_min_size(egui::pos2(left, rect.center().y - t.space_10), vec2(width, t.space_10 * 2.0));
+        let left = if pending {
+            rect.right() - width
+        } else {
+            rule_left.min(rect.right())
+        };
+        let badge = egui::Rect::from_min_size(
+            egui::pos2(left, rect.center().y - t.space_10),
+            vec2(width, t.space_10 * 2.0),
+        );
         ui.painter().rect_filled(badge, t.radius_xl, t.dialog_footer);
         ui.painter().with_clip_rect(ui.clip_rect().intersect(badge)).text(
             badge.center(),
@@ -897,9 +1170,17 @@ fn section_with_key_and_badge<R>(
     if rule_left < rule_right {
         t.secondary_hline(ui.painter(), rule_left..=rule_right, rect.center().y, t.dialog_rule);
     }
-    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::DisclosureTriangle, ui.is_enabled(), open, solidcraft_ui_text::tr_label(title)));
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::Role::DisclosureTriangle,
+            ui.is_enabled(),
+            open,
+            solidcraft_ui_text::tr_label(title),
+        )
+    });
     // A disclosure says whether it is open as expanded, as egui's own collapsing header does.
-    ui.ctx().accesskit_node_builder(response.id, |node| node.set_expanded(open));
+    ui.ctx()
+        .accesskit_node_builder(response.id, |node| node.set_expanded(open));
     solidcraft_ui_registry::publish_handle(&format!("dialog:section:{title}"), response.rect.center());
     solidcraft_ui_registry::publish_rect(&format!("dialog:section:{title}"), rect);
     if response.clicked() && !pending && !searching {
@@ -926,22 +1207,31 @@ pub fn search_fold<R>(ui: &mut Ui, title: &str, count: usize, add: impl FnOnce(&
     let id = egui::Id::unique(("prefs_search_fold", title));
     let query = super::settings_search::query(ui);
     let mut open = ui.data(|data| data.get_temp::<bool>(id)).unwrap_or(false);
-    let previous = ui.data(|data| data.get_temp::<String>(id.with("query"))).unwrap_or_default();
+    let previous = ui
+        .data(|data| data.get_temp::<String>(id.with("query")))
+        .unwrap_or_default();
     if previous != query {
         open = false;
     }
     super::settings_search::reveal(ui);
     ui.add_space(t.space_2);
-    let (rect, response) = ui.allocate_exact_size(vec2(dimension(ui.available_width()), row_height()), egui::Sense::click());
+    let (rect, response) = ui.allocate_exact_size(
+        vec2(dimension(ui.available_width()), row_height()),
+        egui::Sense::click(),
+    );
     if response.hovered() || response.has_focus() {
-        ui.painter().rect_filled(rect.shrink2(vec2(0.0, 1.0)), t.radius_sm, t.hover);
+        ui.painter()
+            .rect_filled(rect.shrink2(vec2(0.0, 1.0)), t.radius_sm, t.hover);
     }
     let icon_rect = egui::Rect::from_center_size(
         egui::pos2(rect.left() + t.form_section_icon_size / 2.0, rect.center().y),
         vec2(t.form_section_icon_size, t.form_section_icon_size),
     );
     super::disclosure(ui.painter(), icon_rect.center(), open, t.form_dim);
-    let text_rect = egui::Rect::from_min_max(egui::pos2((icon_rect.right() + t.form_gap_y).min(rect.right()), rect.top()), rect.max);
+    let text_rect = egui::Rect::from_min_max(
+        egui::pos2((icon_rect.right() + t.form_gap_y).min(rect.right()), rect.top()),
+        rect.max,
+    );
     let caption = title.to_uppercase();
     let badge_value = count.to_string();
     let badge_width = label_width(ui, &badge_value) + t.space_12;
@@ -954,11 +1244,24 @@ pub fn search_fold<R>(ui: &mut Ui, title: &str, count: usize, add: impl FnOnce(&
         .x
         .ceil()
         .min((text_rect.width() - reserved).max(0.0));
-    let title_rect = egui::Rect::from_min_max(text_rect.min, egui::pos2(text_rect.left() + title_width, text_rect.bottom()));
-    paint_text(ui, title_rect, &caption, crate::type_face::semibold(t.font_caption), t.form_dim, true);
+    let title_rect = egui::Rect::from_min_max(
+        text_rect.min,
+        egui::pos2(text_rect.left() + title_width, text_rect.bottom()),
+    );
+    paint_text(
+        ui,
+        title_rect,
+        &caption,
+        crate::type_face::semibold(t.font_caption),
+        t.form_dim,
+        true,
+    );
     let mut rule_left = title_rect.right() + t.space_12;
     let width = badge_width.min((rect.right() - rule_left).max(0.0));
-    let badge = egui::Rect::from_min_size(egui::pos2(rule_left.min(rect.right()), rect.center().y - t.space_10), vec2(width, t.space_10 * 2.0));
+    let badge = egui::Rect::from_min_size(
+        egui::pos2(rule_left.min(rect.right()), rect.center().y - t.space_10),
+        vec2(width, t.space_10 * 2.0),
+    );
     ui.painter().rect_filled(badge, t.radius_xl, t.dialog_footer);
     ui.painter().with_clip_rect(ui.clip_rect().intersect(badge)).text(
         badge.center(),
@@ -972,9 +1275,11 @@ pub fn search_fold<R>(ui: &mut Ui, title: &str, count: usize, add: impl FnOnce(&
         t.secondary_hline(ui.painter(), rule_left..=rect.right(), rect.center().y, t.dialog_rule);
     }
     let accessible = format!("{title} ({count})");
-    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::DisclosureTriangle, ui.is_enabled(), open, &accessible));
+    response
+        .widget_info(|| egui::WidgetInfo::selected(egui::Role::DisclosureTriangle, ui.is_enabled(), open, &accessible));
     // A disclosure says whether it is open as expanded, as egui's own collapsing header does.
-    ui.ctx().accesskit_node_builder(response.id, |node| node.set_expanded(open));
+    ui.ctx()
+        .accesskit_node_builder(response.id, |node| node.set_expanded(open));
     solidcraft_ui_registry::publish_rect("prefs:search:shortcuts", rect);
     solidcraft_ui_registry::publish_handle("prefs:search:shortcuts", response.rect.center());
     if response.clicked() {
@@ -1004,12 +1309,23 @@ pub fn list_row(ui: &mut Ui, key: &str, text: &str) -> Response {
 /// geometry (#26245). Tokens: `control_height, space_8, font_label; icon-button tokens`.
 pub fn list_row_inked(ui: &mut Ui, key: &str, text: &str, ink: egui::Color32) -> Response {
     let t = Tokens::get();
-    let (rect, row) = ui.allocate_exact_size(vec2(dimension(ui.available_width()), row_height()), egui::Sense::hover());
-    let remove = egui::Rect::from_min_max(egui::pos2((rect.right() - row_height()).max(rect.left()), rect.top()), rect.max);
-    let label = egui::Rect::from_min_max(rect.min, egui::pos2((remove.left() - t.space_8).max(rect.left()), rect.bottom()));
+    let (rect, row) = ui.allocate_exact_size(
+        vec2(dimension(ui.available_width()), row_height()),
+        egui::Sense::hover(),
+    );
+    let remove = egui::Rect::from_min_max(
+        egui::pos2((rect.right() - row_height()).max(rect.left()), rect.top()),
+        rect.max,
+    );
+    let label = egui::Rect::from_min_max(
+        rect.min,
+        egui::pos2((remove.left() - t.space_8).max(rect.left()), rect.bottom()),
+    );
     let elided = crate::text::paint_text_elided(ui, label, text, egui::FontId::proportional(t.font_label), ink, false);
     let row = if elided { row.backing_on_hover_text(text) } else { row };
-    let response = ui.push_id(key, |ui| super::icon_button_at(ui, remove, "close", "Remove")).inner;
+    let response = ui
+        .push_id(key, |ui| super::icon_button_at(ui, remove, "close", "Remove"))
+        .inner;
     solidcraft_ui_registry::publish_rect(&format!("dialog:list:{key}"), rect);
     solidcraft_ui_registry::publish_handle(&format!("dialog:list:{key}:remove"), remove.center());
     response.union(row)
@@ -1025,29 +1341,52 @@ pub fn list_row_turned(ui: &mut Ui, key: &str, text: &str, ink: egui::Color32, t
     let h = row_height();
     let (rect, row) = ui.allocate_exact_size(vec2(dimension(ui.available_width()), h), egui::Sense::hover());
     let remove = egui::Rect::from_min_max(egui::pos2((rect.right() - h).max(rect.left()), rect.top()), rect.max);
-    let spin = egui::Rect::from_min_max(egui::pos2((remove.left() - h).max(rect.left()), rect.top()), egui::pos2(remove.left(), rect.bottom()));
+    let spin = egui::Rect::from_min_max(
+        egui::pos2((remove.left() - h).max(rect.left()), rect.top()),
+        egui::pos2(remove.left(), rect.bottom()),
+    );
     let box_left = (spin.left() - t.space_4 - t.control_height * 2.5).max(rect.left());
-    let field = egui::Rect::from_min_max(egui::pos2(box_left, rect.top()), egui::pos2((spin.left() - t.space_4).max(box_left), rect.bottom()));
-    let label = egui::Rect::from_min_max(rect.min, egui::pos2((field.left() - t.space_8).max(rect.left()), rect.bottom()));
+    let field = egui::Rect::from_min_max(
+        egui::pos2(box_left, rect.top()),
+        egui::pos2((spin.left() - t.space_4).max(box_left), rect.bottom()),
+    );
+    let label = egui::Rect::from_min_max(
+        rect.min,
+        egui::pos2((field.left() - t.space_8).max(rect.left()), rect.bottom()),
+    );
     let elided = crate::text::paint_text_elided(ui, label, text, egui::FontId::proportional(t.font_label), ink, false);
     let row = if elided { row.backing_on_hover_text(text) } else { row };
     let mut value = turn;
     let typed = ui
         .push_id((key, "turn"), |ui| {
-            let mut boxed = ui.new_child(egui::UiBuilder::new().max_rect(field).layout(egui::Layout::left_to_right(egui::Align::Center)));
+            let mut boxed = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(field)
+                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            );
             if turn != 0.0 {
                 boxed.visuals_mut().override_text_color = Some(t.accent);
             }
             named_control(&mut boxed, "Turn", |ui| super::angle_field(ui, &mut value)).changed()
         })
         .inner;
-    let more = ui.push_id((key, "turn_more"), |ui| quarter_turn_button_at(ui, spin, "Turn another 90°")).inner;
-    let response = ui.push_id(key, |ui| super::icon_button_at(ui, remove, "close", "Remove")).inner;
+    let more = ui
+        .push_id((key, "turn_more"), |ui| {
+            quarter_turn_button_at(ui, spin, "Turn another 90°")
+        })
+        .inner;
+    let response = ui
+        .push_id(key, |ui| super::icon_button_at(ui, remove, "close", "Remove"))
+        .inner;
     solidcraft_ui_registry::publish_rect(&format!("dialog:list:{key}"), rect);
     solidcraft_ui_registry::publish_handle(&format!("dialog:list:{key}:remove"), remove.center());
     solidcraft_ui_registry::publish_handle(&format!("dialog:list:{key}:turn"), spin.center());
     solidcraft_ui_registry::publish_handle(&format!("dialog:list:{key}:turn_box"), field.center());
-    let turned = if more.clicked() { Some((value + 90.0).rem_euclid(360.0)) } else { (typed && value.is_finite()).then_some(value) };
+    let turned = if more.clicked() {
+        Some((value + 90.0).rem_euclid(360.0))
+    } else {
+        (typed && value.is_finite()).then_some(value)
+    };
     (response.union(row), turned)
 }
 
@@ -1060,19 +1399,32 @@ fn quarter_turn_button_at(ui: &mut Ui, rect: egui::Rect, label: &str) -> Respons
     if response.hovered() {
         ui.painter().rect_filled(rect, t.control_radius, t.hover);
     }
-    let ink = if response.hovered() || response.has_focus() { t.form_ink } else { t.form_dim };
+    let ink = if response.hovered() || response.has_focus() {
+        t.form_ink
+    } else {
+        t.form_dim
+    };
     let glyph = rect.shrink(t.form_icon_inset);
     let (c, r) = (glyph.center(), glyph.width().min(glyph.height()) * 0.36);
     // Clockwise on screen (y down) from upper right round to upper left, the arrow's head at its end.
     let (from, to) = (-50f32.to_radians(), 245f32.to_radians());
     let at = |a: f32| c + egui::vec2(a.cos(), a.sin()) * r;
     let points: Vec<egui::Pos2> = (0..=24).map(|k| at(from + (to - from) * k as f32 / 24.0)).collect();
-    ui.painter().add(egui::Shape::line(points, egui::Stroke::new(t.space_2, ink)));
+    ui.painter()
+        .add(egui::Shape::line(points, egui::Stroke::new(t.space_2, ink)));
     let (end, along, out) = (at(to), egui::vec2(-to.sin(), to.cos()), egui::vec2(to.cos(), to.sin()));
     let head = r * 0.45;
-    ui.painter().add(egui::Shape::convex_polygon(vec![end + along * head, end + out * head * 0.6, end - out * head * 0.6], ink, egui::Stroke::NONE));
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), solidcraft_ui_text::tr_label(label)));
-    response.on_hover_cursor(egui::CursorIcon::PointingHand).backing_on_hover_text(solidcraft_ui_text::tr_label(label))
+    ui.painter().add(egui::Shape::convex_polygon(
+        vec![end + along * head, end + out * head * 0.6, end - out * head * 0.6],
+        ink,
+        egui::Stroke::NONE,
+    ));
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), solidcraft_ui_text::tr_label(label))
+    });
+    response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .backing_on_hover_text(solidcraft_ui_text::tr_label(label))
 }
 
 /// Full-width rule; Tokens: dialog_rule. Use between groups without extra padding.
@@ -1089,8 +1441,13 @@ pub fn divider(ui: &mut Ui, key: &str) {
 /// Give a compound row's subfield its accessible name without allocating layout space.
 /// Name a subfield without allocating another row. Tokens: `none`.
 pub fn named_control<R>(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
-    ui.scope_builder(egui::UiBuilder::new().id_salt(label).ui_stack_info(egui::UiStackInfo::default().with_tag_value(LABEL, label.to_owned())), add)
-        .inner
+    ui.scope_builder(
+        egui::UiBuilder::new()
+            .id_salt(label)
+            .ui_stack_info(egui::UiStackInfo::default().with_tag_value(LABEL, label.to_owned())),
+        add,
+    )
+    .inner
 }
 
 /// Publish geometry without replacing native accessibility. Tokens: `none`.
@@ -1117,11 +1474,15 @@ pub fn text_lines(ui: &mut Ui, id: &str, text: &str) {
     let lines: Vec<_> = text.lines().collect();
     let font = egui::FontId::monospace(t.font_small);
     let height = ui.fonts_mut(|f| f.row_height(&font));
-    let response = egui::ScrollArea::vertical().id_salt(id).max_height(t.control_height * 15.0).show_rows(ui, height, lines.len(), |ui, rows| {
-        for line in lines.get(rows).unwrap_or_default() {
-            ui.add(egui::Label::new(RichText::new(*line).font(font.clone()).color(t.form_ink)).truncate()).backing_on_hover_text(*line);
-        }
-    });
+    let response = egui::ScrollArea::vertical()
+        .id_salt(id)
+        .max_height(t.control_height * 15.0)
+        .show_rows(ui, height, lines.len(), |ui, rows| {
+            for line in lines.get(rows).unwrap_or_default() {
+                ui.add(egui::Label::new(RichText::new(*line).font(font.clone()).color(t.form_ink)).truncate())
+                    .backing_on_hover_text(*line);
+            }
+        });
     solidcraft_ui_registry::publish_rect(&format!("dialog:lines:{id}"), response.inner_rect);
 }
 
@@ -1145,7 +1506,12 @@ pub enum Text<'a> {
 
 fn note_galley(ui: &Ui, text: &str) -> std::sync::Arc<egui::Galley> {
     let t = Tokens::get();
-    ui.painter().layout(text.to_owned(), egui::FontId::proportional(t.font_small), t.form_dim, dimension(ui.available_width()))
+    ui.painter().layout(
+        text.to_owned(),
+        egui::FontId::proportional(t.font_small),
+        t.form_dim,
+        dimension(ui.available_width()),
+    )
 }
 
 /// Reserve the actual wrapped note height when budgeting a bounded card's scroll area.
@@ -1161,7 +1527,12 @@ pub fn note_height(ui: &Ui, text: &str) -> f32 {
 pub fn hint_space(ui: &mut Ui, text: &str) {
     let t = Tokens::get();
     let width = dimension(ui.available_width());
-    let galley = ui.painter().layout(text.to_owned(), egui::FontId::proportional(t.font_body), t.form_dim, width);
+    let galley = ui.painter().layout(
+        text.to_owned(),
+        egui::FontId::proportional(t.font_body),
+        t.form_dim,
+        width,
+    );
     ui.allocate_exact_size(vec2(width, galley.size().y), egui::Sense::hover());
 }
 
@@ -1191,8 +1562,17 @@ pub fn value_cell_with_tooltip(ui: &mut Ui, text: &str, key: &str, error: bool, 
 /// only if the cell clips it; `name` is what it reads as, the value with what it is ("Mass:
 /// 12.500 g"). True on the click that copied.
 pub fn copy_cell(ui: &mut Ui, value: &str, name: &str, mono: bool, hint: &str) -> bool {
-    let response = text_impl(ui, value, if mono { Text::MonoCell } else { Text::Cell }, CellTooltip::Hint(hint));
-    let response = if ui.stack().iter().any(|node| node.tags().contains(super::table::CELL_SELECTION)) {
+    let response = text_impl(
+        ui,
+        value,
+        if mono { Text::MonoCell } else { Text::Cell },
+        CellTooltip::Hint(hint),
+    );
+    let response = if ui
+        .stack()
+        .iter()
+        .any(|node| node.tags().contains(super::table::CELL_SELECTION))
+    {
         response.interact(egui::Sense::click())
     } else {
         response
@@ -1202,7 +1582,12 @@ pub fn copy_cell(ui: &mut Ui, value: &str, name: &str, mono: bool, hint: &str) -
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), name));
     if response.has_focus() {
         let t = Tokens::get();
-        ui.painter().rect_stroke(response.rect, t.radius_sm, egui::Stroke::new(1.0, t.form_primary), egui::StrokeKind::Inside);
+        ui.painter().rect_stroke(
+            response.rect,
+            t.radius_sm,
+            egui::Stroke::new(1.0, t.form_primary),
+            egui::StrokeKind::Inside,
+        );
     }
     let copied = response.clicked();
     if copied {
@@ -1229,7 +1614,10 @@ fn text_impl(ui: &mut Ui, text: &str, style: Text<'_>, hover_tooltip: CellToolti
         }
     }
     let t = Tokens::get();
-    let fixed = matches!(style, Text::Cell | Text::NameCell(_) | Text::SelectedNameCell | Text::MonoCell | Text::Value(_, _));
+    let fixed = matches!(
+        style,
+        Text::Cell | Text::NameCell(_) | Text::SelectedNameCell | Text::MonoCell | Text::Value(_, _)
+    );
     let ink = match style {
         Text::Hint(_) | Text::Note(_) | Text::MonoNote(_) => t.form_dim,
         Text::Inline | Text::MonoInline if in_catalog(ui) => t.form_dim,
@@ -1253,14 +1641,23 @@ fn text_impl(ui: &mut Ui, text: &str, style: Text<'_>, hover_tooltip: CellToolti
     let response = if fixed {
         let (rect, response) = ui.allocate_exact_size(
             vec2(dimension(ui.available_width()), row_height()),
-            if matches!(style, Text::Value(_, _)) || ui.stack().iter().any(|node| node.tags().contains(super::table::CELL_SELECTION)) {
+            if matches!(style, Text::Value(_, _))
+                || ui
+                    .stack()
+                    .iter()
+                    .any(|node| node.tags().contains(super::table::CELL_SELECTION))
+            {
                 egui::Sense::hover()
             } else {
                 egui::Sense::click()
             },
         );
         // Keep the full cell interactive. Only its text needs to clear the grid's inside focus stroke.
-        let text_rect = if ui.stack().iter().any(|node| node.tags().contains(super::grid::GRID_CELL)) {
+        let text_rect = if ui
+            .stack()
+            .iter()
+            .any(|node| node.tags().contains(super::grid::GRID_CELL))
+        {
             rect.shrink2(vec2(super::table::cell_inset(ui).min(rect.width() * 0.5), 0.0))
         } else {
             rect
@@ -1269,7 +1666,11 @@ fn text_impl(ui: &mut Ui, text: &str, style: Text<'_>, hover_tooltip: CellToolti
         let tooltip = match hover_tooltip {
             CellTooltip::Own => (!text.is_empty()).then(|| text.to_owned()),
             CellTooltip::Exact(tip) => (!tip.is_empty()).then(|| tip.to_owned()),
-            CellTooltip::Hint(hint) => Some(if elided { format!("{text}\n{hint}") } else { hint.to_owned() }),
+            CellTooltip::Hint(hint) => Some(if elided {
+                format!("{text}\n{hint}")
+            } else {
+                hint.to_owned()
+            }),
         };
         response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), text));
         match tooltip {
@@ -1291,21 +1692,43 @@ fn text_impl(ui: &mut Ui, text: &str, style: Text<'_>, hover_tooltip: CellToolti
         .inner
     } else if matches!(style, Text::Hint(_) | Text::Note(_) | Text::MonoNote(_)) {
         let width = dimension(ui.available_width());
-        let galley = if matches!(style, Text::Note(_)) { note_galley(ui, text) } else { ui.painter().layout(text.to_owned(), font, ink, width) };
-        let padding = if matches!(style, Text::Note(_) | Text::MonoNote(_)) { t.space_4 } else { 0.0 };
-        let (rect, response) = ui.allocate_exact_size(vec2(width, galley.size().y + padding * 2.0), egui::Sense::hover());
-        ui.painter().galley(egui::pos2(rect.left(), rect.top() + padding), galley, ink);
+        let galley = if matches!(style, Text::Note(_)) {
+            note_galley(ui, text)
+        } else {
+            ui.painter().layout(text.to_owned(), font, ink, width)
+        };
+        let padding = if matches!(style, Text::Note(_) | Text::MonoNote(_)) {
+            t.space_4
+        } else {
+            0.0
+        };
+        let (rect, response) =
+            ui.allocate_exact_size(vec2(width, galley.size().y + padding * 2.0), egui::Sense::hover());
+        ui.painter()
+            .galley(egui::pos2(rect.left(), rect.top() + padding), galley, ink);
         response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), text));
         response
     } else {
         let label = egui::Label::new(RichText::new(text).font(font).color(ink));
-        ui.add(if matches!(style, Text::Inline | Text::MonoInline) { label.truncate() } else { label.wrap() })
+        ui.add(if matches!(style, Text::Inline | Text::MonoInline) {
+            label.truncate()
+        } else {
+            label.wrap()
+        })
     };
-    let response = if matches!(style, Text::Hint(_)) { response.backing_on_hover_text(text) } else { response };
+    let response = if matches!(style, Text::Hint(_)) {
+        response.backing_on_hover_text(text)
+    } else {
+        response
+    };
     let (kind, key) = match style {
         Text::Hint(key) => ("hint", key),
         Text::Note(key) | Text::MonoNote(key) => ("note", key),
-        Text::Report(key, _) | Text::SuccessReport(key) | Text::Value(key, _) | Text::Error(key) | Text::Heading(key) => ("report", key),
+        Text::Report(key, _)
+        | Text::SuccessReport(key)
+        | Text::Value(key, _)
+        | Text::Error(key)
+        | Text::Heading(key) => ("report", key),
         Text::Inline | Text::MonoInline => ("inline", text),
         Text::Cell | Text::MonoCell | Text::NameCell(_) | Text::SelectedNameCell => ("cell", text),
     };

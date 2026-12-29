@@ -24,7 +24,13 @@ pub fn shortcut_binding_width(ui: &Ui, chord: &str, unassigned: &str) -> f32 {
     let parts = chord_parts(chord);
     parts
         .iter()
-        .map(|part| ui.painter().layout_no_wrap((*part).to_owned(), FontId::monospace(t.font_small), t.form_dim).size().x + t.space_10)
+        .map(|part| {
+            ui.painter()
+                .layout_no_wrap((*part).to_owned(), FontId::monospace(t.font_small), t.form_dim)
+                .size()
+                .x
+                + t.space_10
+        })
         .sum::<f32>()
         + t.space_4 * parts.len().saturating_sub(1) as f32
         + t.space_4 * 2.0
@@ -45,29 +51,56 @@ pub fn shortcut_binding(ui: &mut Ui, chord: &str, unassigned: &str, editable: bo
     let mut x = rect.left() + t.space_4;
     if chord.is_empty() {
         let ink = if editable { t.form_primary } else { t.form_dim };
-        let icon = Rect::from_center_size(pos2(x + t.space_12 * 0.5, rect.center().y), vec2(t.space_12, t.space_12));
+        let icon = Rect::from_center_size(
+            pos2(x + t.space_12 * 0.5, rect.center().y),
+            vec2(t.space_12, t.space_12),
+        );
         icons::paint_ink(ui.painter(), icon, "plus", ink);
-        let galley = ui.painter().layout_no_wrap(unassigned.to_owned(), FontId::proportional(t.font_label), ink);
+        let galley = ui
+            .painter()
+            .layout_no_wrap(unassigned.to_owned(), FontId::proportional(t.font_label), ink);
         let rise = egui::galley_cap_ink_rise(ui.painter(), &galley);
-        ui.painter().galley(pos2(icon.right() + t.space_8, rect.center().y - galley.size().y / 2.0 - rise), galley, ink);
+        ui.painter().galley(
+            pos2(icon.right() + t.space_8, rect.center().y - galley.size().y / 2.0 - rise),
+            galley,
+            ink,
+        );
     } else {
         for part in chord_parts(chord) {
-            let width = ui.painter().layout_no_wrap(part.to_owned(), FontId::monospace(t.font_small), t.form_dim).size().x + t.space_10;
+            let width = ui
+                .painter()
+                .layout_no_wrap(part.to_owned(), FontId::monospace(t.font_small), t.form_dim)
+                .size()
+                .x
+                + t.space_10;
             super::CommandSearch::key(ui, pos2(x + width, rect.center().y), part);
             x += width + t.space_4;
         }
     }
     if response.has_focus() || (editable && response.hovered()) {
-        ui.painter().rect_stroke(rect.shrink(0.5), t.radius_sm, Stroke::new(1.0, t.form_primary), egui::StrokeKind::Inside);
+        ui.painter().rect_stroke(
+            rect.shrink(0.5),
+            t.radius_sm,
+            Stroke::new(1.0, t.form_primary),
+            egui::StrokeKind::Inside,
+        );
     }
     response.widget_info(|| {
         egui::WidgetInfo::labeled(
-            if editable { egui::Role::Button } else { egui::Role::Label },
+            if editable {
+                egui::Role::Button
+            } else {
+                egui::Role::Label
+            },
             ui.is_enabled(),
             if chord.is_empty() { unassigned } else { chord },
         )
     });
-    if editable { response.on_hover_cursor(egui::CursorIcon::PointingHand) } else { response }
+    if editable {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        response
+    }
 }
 
 /// The shortcut pill at the end of a search field names the key that focuses it, as this platform
@@ -81,18 +114,29 @@ fn pill_chord(mac: bool) -> String {
 pub fn preferences_search_field(ui: &mut Ui, id: egui::Id, value: &mut String, hint: &str, prefix: &str) -> Response {
     let t = Tokens::get();
     let height = t.form_close_size;
-    let (r, _) = ui.allocate_exact_size(vec2(super::metrics::dimension(ui.available_width()), height), Sense::hover());
+    let (r, _) = ui.allocate_exact_size(
+        vec2(super::metrics::dimension(ui.available_width()), height),
+        Sense::hover(),
+    );
     let search = SearchBox::frame(ui, r, id, t.control_radius, None, prefix);
     let show_clear = !value.is_empty();
     let clear_side = if show_clear {
         height
     } else {
-        super::CommandSearch::key(ui, r.right_center() - vec2(t.space_6, 0.0), &pill_chord(cfg!(target_os = "macos"))) + t.space_12
+        super::CommandSearch::key(
+            ui,
+            r.right_center() - vec2(t.space_6, 0.0),
+            &pill_chord(cfg!(target_os = "macos")),
+        ) + t.space_12
     };
     let response = search.editor(ui, value, hint, usize::MAX, clear_side);
     if show_clear {
         let clear_rect = Rect::from_center_size(pos2(r.right() - height * 0.5, r.center().y), vec2(height, height));
-        let clear = ui.push_id(id.with("clear"), |ui| super::quiet_icon_button_at(ui, clear_rect, "close", "Clear")).inner;
+        let clear = ui
+            .push_id(id.with("clear"), |ui| {
+                super::quiet_icon_button_at(ui, clear_rect, "close", "Clear")
+            })
+            .inner;
         solidcraft_ui_registry::publish_handle(&format!("{prefix}:search:clear"), clear_rect.center());
         if clear.clicked() {
             value.clear();
@@ -116,18 +160,38 @@ impl SearchBox {
     /// `id` has the keyboard, and the magnifier: an icon, or a button labelled `end` (it ends the
     /// search; the caller reads [`SearchBox::magnifier`]). The frame is published as `{prefix}:search:frame`.
     /// Tokens: `control_fill, control_border, form_primary, form_dim, space_4/8/14`; quiet icon button tokens.
-    pub fn frame(ui: &mut Ui, rect: Rect, id: egui::Id, radius: impl Into<egui::CornerRadius>, end: Option<&str>, prefix: &str) -> Self {
+    pub fn frame(
+        ui: &mut Ui,
+        rect: Rect,
+        id: egui::Id,
+        radius: impl Into<egui::CornerRadius>,
+        end: Option<&str>,
+        prefix: &str,
+    ) -> Self {
         let t = Tokens::get();
         let frame = ui.interact(rect, id.with("frame"), Sense::click());
         let focused = ui.memory(|m| m.has_focus(id));
-        let border = if focused { Stroke::new(1.0, t.form_primary) } else { t.control_border_stroke(t.control_border) };
-        ui.painter().rect(rect, radius, t.control_fill, border, egui::StrokeKind::Inside);
+        let border = if focused {
+            Stroke::new(1.0, t.form_primary)
+        } else {
+            t.control_border_stroke(t.control_border)
+        };
+        ui.painter()
+            .rect(rect, radius, t.control_fill, border, egui::StrokeKind::Inside);
         let side = t.space_14;
-        let icon = Rect::from_center_size(pos2(rect.left() + t.space_8 + side * 0.5, rect.center().y), vec2(side, side));
+        let icon = Rect::from_center_size(
+            pos2(rect.left() + t.space_8 + side * 0.5, rect.center().y),
+            vec2(side, side),
+        );
         let magnifier = match end {
             Some(label) => {
                 let button = Rect::from_center_size(icon.center(), egui::Vec2::splat(rect.height() - 2.0 * t.space_4));
-                Some(ui.push_id(id.with("magnifier"), |ui| super::quiet_icon_button_at(ui, button, "zoom", label)).inner)
+                Some(
+                    ui.push_id(id.with("magnifier"), |ui| {
+                        super::quiet_icon_button_at(ui, button, "zoom", label)
+                    })
+                    .inner,
+                )
             }
             None => {
                 icons::paint_ink(ui.painter(), icon, "zoom", t.form_dim);
@@ -135,7 +199,12 @@ impl SearchBox {
             }
         };
         solidcraft_ui_registry::publish_rect(&format!("{prefix}:search:frame"), rect);
-        Self { rect, id, frame, magnifier }
+        Self {
+            rect,
+            id,
+            frame,
+            magnifier,
+        }
     }
 
     /// The frameless editor, from the magnifier to `trailing` short of the frame's end, holding at
@@ -145,7 +214,10 @@ impl SearchBox {
         let t = Tokens::get();
         let r = self.rect;
         let start = r.left() + t.space_8 + t.space_14 + t.space_6;
-        let editor = Rect::from_min_max(pos2(start.min(r.right()), r.top()), pos2((r.right() - trailing).max(start - t.space_6), r.bottom()));
+        let editor = Rect::from_min_max(
+            pos2(start.min(r.right()), r.top()),
+            pos2((r.right() - trailing).max(start - t.space_6), r.bottom()),
+        );
         let response = ui
             .scope_builder(egui::UiBuilder::new().max_rect(editor), |ui| {
                 ui.set_clip_rect(ui.clip_rect().intersect(editor));
@@ -175,7 +247,11 @@ impl SearchBox {
         }
         super::layout::publish(ui, &response, egui::Role::TextInput);
         response.widget_info(|| {
-            let mut info = egui::WidgetInfo::labeled(egui::Role::TextInput, ui.is_enabled(), solidcraft_ui_text::tr_label(hint));
+            let mut info = egui::WidgetInfo::labeled(
+                egui::Role::TextInput,
+                ui.is_enabled(),
+                solidcraft_ui_text::tr_label(hint),
+            );
             info.current_text_value = Some(value.clone());
             info
         });
@@ -223,14 +299,26 @@ mod tests {
     #[test]
     fn an_empty_search_field_draws_the_pill_with_that_label() {
         let ctx = crate::test_support::context();
-        let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 100.0))), ..Default::default() };
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 100.0))),
+            ..Default::default()
+        };
         let mut value = String::new();
         let output = crate::test_support::raw_frame(&ctx, input, |ui| {
-            preferences_search_field(ui, egui::Id::unique("prefs_search"), &mut value, "Search settings", "prefs");
+            preferences_search_field(
+                ui,
+                egui::Id::unique("prefs_search"),
+                &mut value,
+                "Search settings",
+                "prefs",
+            );
         });
         let expected = pill_chord(cfg!(target_os = "macos"));
         assert!(
-            output.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == expected)),
+            output
+                .shapes
+                .iter()
+                .any(|shape| matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == expected)),
             "the field ends with a pill naming the shortcut: {expected}"
         );
     }

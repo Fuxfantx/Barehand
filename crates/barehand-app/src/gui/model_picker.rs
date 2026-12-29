@@ -9,7 +9,7 @@ use barehand_ui::theme::Palette;
 use barehand_ui::widgets::{SegFit, SegMetrics, SegOption, layout_text, line, paint_segmented, truncated_line};
 use barehand_ui::widgets::{paint_galley_midline_centered, paint_weighted_label};
 use barehand_ui::{motion, theme, widgets};
-use egui::{Color32, CursorIcon, FontId, Frame, Id, Key, Margin, Pos2, Rect, ScrollArea, Sense, TextEdit, Ui, Vec2};
+use egui::{Color32, CursorIcon, FontId, Id, Key, Pos2, Rect, ScrollArea, Sense, Ui, Vec2};
 
 /// One connected model the picker can offer.
 #[derive(Clone, Debug)]
@@ -367,23 +367,7 @@ pub(super) fn show(
             if *focus_search && ui.is_enabled() {
                 ui.memory_mut(|memory| memory.request_focus(search_id));
             }
-            let search_response = ui.add_sized(
-                [ui.available_width(), 36.0],
-                TextEdit::singleline(search)
-                    .id(search_id)
-                    .hint_text("Search models")
-                    .font(FontId::new(13.0, fonts::regular()))
-                    .text_color(palette.ink)
-                    .frame(
-                        Frame::new()
-                            .fill(palette.fill)
-                            .corner_radius(theme::INPUT_RADIUS)
-                            .inner_margin(Margin::symmetric(10, 0)),
-                    )
-                    .align(egui::Align2::LEFT_CENTER)
-                    .min_size(Vec2::new(0.0, 36.0))
-                    .desired_width(f32::INFINITY),
-            );
+            let search_response = widgets::picker_search(ui, search, search_id, "Search models", palette);
             if *focus_search && ui.is_enabled() {
                 search_response.request_focus();
             }

@@ -91,7 +91,10 @@ pub struct Compass {
 /// Where a tip is drawn from the centre, for a direction posed on screen as `[right, down]`
 /// ([`ViewAxes::pose`]); a figure of the compass scales it.
 pub fn tip_offset([x, y]: [f64; 2]) -> egui::Vec2 {
-    vec2((x * AXIS_LENGTH * ART_SCALE) as f32, (y * AXIS_LENGTH * ART_SCALE) as f32)
+    vec2(
+        (x * AXIS_LENGTH * ART_SCALE) as f32,
+        (y * AXIS_LENGTH * ART_SCALE) as f32,
+    )
 }
 
 /// The six signed axes as `axes` poses them around `c`, back to front so overlapping tips have
@@ -110,7 +113,11 @@ pub fn tips(axes: &ViewAxes, c: Pos2) -> Vec<Tip> {
 
 /// The front-most tip within reach of `p`.
 pub fn hit(tips: &[Tip], p: Pos2) -> Option<usize> {
-    tips.iter().enumerate().rev().find(|(_, (_, _, at, _))| at.distance(p) <= crate::icons::glyphs::axis_radius()).map(|(i, _)| i)
+    tips.iter()
+        .enumerate()
+        .rev()
+        .find(|(_, (_, _, at, _))| at.distance(p) <= crate::icons::glyphs::axis_radius())
+        .map(|(i, _)| i)
 }
 
 /// Draw the compass; a tip or Home clicked this frame (a drag on it is [`orbit`]'s).
@@ -119,13 +126,22 @@ pub fn show(ui: &mut egui::Ui, compass: &Compass) -> Option<ViewAction> {
     let c = compass.centre;
     let tips = tips(&compass.axes, c);
     let hover = compass.hover;
-    let hovered = if compass.orbiting { None } else { hover.and_then(|p| hit(&tips, p)) };
+    let hovered = if compass.orbiting {
+        None
+    } else {
+        hover.and_then(|p| hit(&tips, p))
+    };
     let painter = ui.painter_at(compass.clip);
     let mut action = None;
     // The circle turns fully opaque under the pointer.
     let in_circle = hover.is_some_and(|p| p.distance(c) <= RADIUS);
     let fill = if in_circle || compass.orbiting { 1.0 } else { 0.35 };
-    painter.circle(c, RADIUS, t.overlay.gamma_multiply(fill), Stroke::new(1.0, t.border.gamma_multiply(0.75)));
+    painter.circle(
+        c,
+        RADIUS,
+        t.overlay.gamma_multiply(fill),
+        Stroke::new(1.0, t.border.gamma_multiply(0.75)),
+    );
     for (i, (name, d, at, depth)) in tips.iter().enumerate() {
         if i == 3 {
             // The origin dot sits behind the three front axes and over the three back ones.
@@ -139,14 +155,25 @@ pub fn show(ui: &mut egui::Ui, compass: &Compass) -> Option<ViewAction> {
         && let Some((name, d, _, _)) = tips.get(i)
     {
         solidcraft_ui_registry::publish_handle(&format!("axis_view_hover:{name}"), hover.unwrap_or(c));
-        ui.interact(Rect::from_center_size(hover.unwrap_or(c), vec2(2.0, 2.0)), ui.scope_id().with("axis_view_tip"), Sense::hover())
-            .backing_on_hover_text(solidcraft_ui_text::format(
-                if compass.snap_hint { "ui.view_compass_tip_snap" } else { "ui.view_compass_tip" },
-                &[("axis", &name.to_uppercase())],
-            ));
+        ui.interact(
+            Rect::from_center_size(hover.unwrap_or(c), vec2(2.0, 2.0)),
+            ui.scope_id().with("axis_view_tip"),
+            Sense::hover(),
+        )
+        .backing_on_hover_text(solidcraft_ui_text::format(
+            if compass.snap_hint {
+                "ui.view_compass_tip_snap"
+            } else {
+                "ui.view_compass_tip"
+            },
+            &[("axis", &name.to_uppercase())],
+        ));
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         if ui.input(|i| i.pointer.primary_clicked()) {
-            action = Some(ViewAction::Snap { axis: name, direction: *d });
+            action = Some(ViewAction::Snap {
+                axis: name,
+                direction: *d,
+            });
         }
     }
     let may_hover = hover.is_some() && !compass.orbiting;
@@ -155,7 +182,12 @@ pub fn show(ui: &mut egui::Ui, compass: &Compass) -> Option<ViewAction> {
     let hr = ui.interact(home, ui.scope_id().with("axis_view_home"), Sense::click());
     let home_hovered = may_hover && hr.hovered();
     // The home button sits in its own small round chip.
-    painter.circle(home.center(), 12.0, t.overlay.gamma_multiply(if home_hovered { 0.9 } else { 0.5 }), Stroke::new(1.0, t.border));
+    painter.circle(
+        home.center(),
+        12.0,
+        t.overlay.gamma_multiply(if home_hovered { 0.9 } else { 0.5 }),
+        Stroke::new(1.0, t.border),
+    );
     crate::icons::paint_icon(&painter, home, "home", f32::from(t.icon.a()) / 255.0);
     // Cursors: a grabbing hand while orbiting, an open hand over the circle, a pointer on the home
     // chip (the axis ends keep their pointing hand).
@@ -166,7 +198,11 @@ pub fn show(ui: &mut egui::Ui, compass: &Compass) -> Option<ViewAction> {
     } else if in_circle && hovered.is_none() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
     }
-    let hr = if may_hover { hr.backing_on_hover_text(&compass.home_label) } else { hr };
+    let hr = if may_hover {
+        hr.backing_on_hover_text(&compass.home_label)
+    } else {
+        hr
+    };
     if hr.clicked() {
         action = Some(ViewAction::Home);
     }
@@ -177,7 +213,12 @@ pub fn show(ui: &mut egui::Ui, compass: &Compass) -> Option<ViewAction> {
         // Register the click target before movement and press can arrive together next frame.
         let response = ui.interact(turn, ui.scope_id().with("axis_view_turn_around"), Sense::click());
         let hovered = may_act && response.hovered();
-        painter.circle(turn.center(), 12.0, t.overlay.gamma_multiply(if hovered { 0.9 } else { 0.5 }), Stroke::new(1.0, t.border));
+        painter.circle(
+            turn.center(),
+            12.0,
+            t.overlay.gamma_multiply(if hovered { 0.9 } else { 0.5 }),
+            Stroke::new(1.0, t.border),
+        );
         crate::icons::paint_icon(&painter, turn, "turn_around", f32::from(t.icon.a()) / 255.0);
         if hovered {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -217,7 +258,14 @@ pub fn orbit(ui: &egui::Ui, drag: &mut Drag, may_start: bool, starts_at: impl Fn
     let mut out = Orbit::default();
     let (pressed, down, decided, origin, pos, shift) = ui.input(|i| {
         let p = &i.pointer;
-        (p.primary_pressed(), p.primary_down(), p.is_decidedly_dragging(), p.press_origin(), p.interact_pos(), i.modifiers.shift)
+        (
+            p.primary_pressed(),
+            p.primary_down(),
+            p.is_decidedly_dragging(),
+            p.press_origin(),
+            p.interact_pos(),
+            i.modifiers.shift,
+        )
     });
     if pressed && may_start {
         drag.at = origin.filter(|p| starts_at(*p));
@@ -228,7 +276,9 @@ pub fn orbit(ui: &egui::Ui, drag: &mut Drag, may_start: bool, starts_at: impl Fn
         drag.warp = None;
         out.released = true;
     }
-    let Some(last) = drag.at.filter(|_| decided) else { return out };
+    let Some(last) = drag.at.filter(|_| decided) else {
+        return out;
+    };
     out.orbiting = true;
     ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
     if let Some(p) = pos {
@@ -244,7 +294,11 @@ pub fn orbit(ui: &egui::Ui, drag: &mut Drag, may_start: bool, starts_at: impl Fn
             }
             _ => last,
         };
-        out.step = Some(OrbitStep { dx: f64::from(p.x - from.x), dy: f64::from(p.y - from.y), snap: shift });
+        out.step = Some(OrbitStep {
+            dx: f64::from(p.x - from.x),
+            dy: f64::from(p.y - from.y),
+            snap: shift,
+        });
         drag.at = Some(p);
         // The OS stops feeding movement once the cursor is pinned at the screen edge, so an
         // orbit toward that edge would stall: warp the cursor back to the window centre and
@@ -252,7 +306,10 @@ pub fn orbit(ui: &egui::Ui, drag: &mut Drag, may_start: bool, starts_at: impl Fn
         let screen = ui.ctx().viewport_rect();
         let edge = 6.0;
         if drag.warp.is_none()
-            && (p.x <= screen.min.x + edge || p.x >= screen.max.x - edge || p.y <= screen.min.y + edge || p.y >= screen.max.y - edge)
+            && (p.x <= screen.min.x + edge
+                || p.x >= screen.max.x - edge
+                || p.y <= screen.min.y + edge
+                || p.y >= screen.max.y - edge)
         {
             let home = screen.center();
             drag.warp = Some(home);
@@ -269,17 +326,37 @@ mod tests {
     use egui::{Event, RawInput};
 
     /// Looking at the front: X to the right, Z up, -Y toward the viewer.
-    const FRONT: ViewAxes = ViewAxes { right: [1.0, 0.0, 0.0], up: [0.0, 0.0, 1.0], back: [0.0, -1.0, 0.0] };
+    const FRONT: ViewAxes = ViewAxes {
+        right: [1.0, 0.0, 0.0],
+        up: [0.0, 0.0, 1.0],
+        back: [0.0, -1.0, 0.0],
+    };
 
-    fn run(ctx: &egui::Context, events: Vec<Event>, hover: Option<Pos2>, drag: &mut Drag) -> (Option<ViewAction>, Orbit) {
+    fn run(
+        ctx: &egui::Context,
+        events: Vec<Event>,
+        hover: Option<Pos2>,
+        drag: &mut Drag,
+    ) -> (Option<ViewAction>, Orbit) {
         run_with_button(ctx, events, hover, drag, true)
     }
 
-    fn run_with_button(ctx: &egui::Context, events: Vec<Event>, hover: Option<Pos2>, drag: &mut Drag, shown: bool) -> (Option<ViewAction>, Orbit) {
+    fn run_with_button(
+        ctx: &egui::Context,
+        events: Vec<Event>,
+        hover: Option<Pos2>,
+        drag: &mut Drag,
+        shown: bool,
+    ) -> (Option<ViewAction>, Orbit) {
         let mut out = (None, Orbit::default());
         crate::test_support::raw_frame(
             ctx,
-            RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 400.0))), events, focused: true, ..Default::default() },
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 400.0))),
+                events,
+                focused: true,
+                ..Default::default()
+            },
             |ui| {
                 let orbit = super::orbit(ui, drag, true, |p| p.distance(pos2(200.0, 200.0)) <= RADIUS);
                 let compass = Compass {
@@ -311,9 +388,21 @@ mod tests {
         let tips = tips(&FRONT, pos2(200.0, 200.0));
         let x = tips.iter().find(|t| t.0 == "x").map(|t| t.2).unwrap();
         assert_eq!(x, pos2(200.0 + (38.0 * 0.84) as f32, 200.0), "X points right");
-        assert_eq!(click(&ctx, x), Some(ViewAction::Snap { axis: "x", direction: [1.0, 0.0, 0.0] }));
+        assert_eq!(
+            click(&ctx, x),
+            Some(ViewAction::Snap {
+                axis: "x",
+                direction: [1.0, 0.0, 0.0]
+            })
+        );
         let z = tips.iter().find(|t| t.0 == "z").map(|t| t.2).unwrap();
-        assert_eq!(click(&ctx, z), Some(ViewAction::Snap { axis: "z", direction: [0.0, 0.0, 1.0] }));
+        assert_eq!(
+            click(&ctx, z),
+            Some(ViewAction::Snap {
+                axis: "z",
+                direction: [0.0, 0.0, 1.0]
+            })
+        );
         assert_eq!(click(&ctx, pos2(163.0, 163.0)), Some(ViewAction::Home));
         assert_eq!(click(&ctx, pos2(237.0, 163.0)), Some(ViewAction::TurnAround));
         assert_eq!(click(&ctx, pos2(20.0, 20.0)), None, "outside the compass");
@@ -327,7 +416,10 @@ mod tests {
             let at = pos2(237.0, 163.0);
             run_with_button(&ctx, vec![Event::PointerMoved(at)], hover, &mut drag, shown);
             for pressed in [true, false] {
-                assert_eq!(run_with_button(&ctx, crate::test_support::pointer(at, pressed), hover, &mut drag, shown).0, None);
+                assert_eq!(
+                    run_with_button(&ctx, crate::test_support::pointer(at, pressed), hover, &mut drag, shown).0,
+                    None
+                );
             }
         }
     }
@@ -340,7 +432,12 @@ mod tests {
             let mut action = None;
             let output = crate::test_support::raw_frame(
                 &ctx,
-                RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 400.0))), events, focused: true, ..Default::default() },
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 400.0))),
+                    events,
+                    focused: true,
+                    ..Default::default()
+                },
                 |ui| {
                     let compass = Compass {
                         clip: ui.max_rect(),
@@ -383,9 +480,15 @@ mod tests {
             assert_eq!(snap, None, "dragging over a tip does not snap");
             steps.extend(orbit.step);
         }
-        let travel = steps.iter().fold((0.0, 0.0, false), |(x, y, held), s| (x + s.dx, y + s.dy, held || s.snap));
+        let travel = steps.iter().fold((0.0, 0.0, false), |(x, y, held), s| {
+            (x + s.dx, y + s.dy, held || s.snap)
+        });
         assert!(!steps.is_empty());
-        assert_eq!(travel, (50.0, -10.0, false), "the steps add up to the pointer's travel once the drag is decided");
+        assert_eq!(
+            travel,
+            (50.0, -10.0, false),
+            "the steps add up to the pointer's travel once the drag is decided"
+        );
         let end = pos2(230.0, 205.0);
         let (_, released) = run(&ctx, crate::test_support::pointer(end, false), Some(end), &mut drag);
         assert!(released.released && drag.at.is_none());

@@ -28,15 +28,41 @@ struct Row {
 
 /// The one table of levels, indexed by level (G0 first).
 const ROWS: [Row; HIGHEST + 1] = [
-    Row { word: "g0", label: "Position (G0)", tip: "ui.continuity_position_tip" },
-    Row { word: "g1", label: "Tangent (G1)", tip: "ui.continuity_tangent_tip" },
-    Row { word: "g2", label: "Curvature (G2)", tip: "ui.continuity_curvature_tip" },
-    Row { word: "g3", label: "Curvature change (G3)", tip: "ui.continuity_curvature_change_tip" },
-    Row { word: "g4", label: "Smooth curvature change (G4)", tip: "ui.continuity_smooth_curvature_change_tip" },
+    Row {
+        word: "g0",
+        label: "Position (G0)",
+        tip: "ui.continuity_position_tip",
+    },
+    Row {
+        word: "g1",
+        label: "Tangent (G1)",
+        tip: "ui.continuity_tangent_tip",
+    },
+    Row {
+        word: "g2",
+        label: "Curvature (G2)",
+        tip: "ui.continuity_curvature_tip",
+    },
+    Row {
+        word: "g3",
+        label: "Curvature change (G3)",
+        tip: "ui.continuity_curvature_change_tip",
+    },
+    Row {
+        word: "g4",
+        label: "Smooth curvature change (G4)",
+        tip: "ui.continuity_smooth_curvature_change_tip",
+    },
 ];
 
 /// Every label, G0 first, so a run of levels is a slice of it.
-const LABELS: [&str; HIGHEST + 1] = [ROWS[0].label, ROWS[1].label, ROWS[2].label, ROWS[3].label, ROWS[4].label];
+const LABELS: [&str; HIGHEST + 1] = [
+    ROWS[0].label,
+    ROWS[1].label,
+    ROWS[2].label,
+    ROWS[3].label,
+    ROWS[4].label,
+];
 
 /// The label of `level` ("Curvature (G2)"), a catalog key; the highest level past G4.
 pub fn label(level: usize) -> &'static str {
@@ -127,7 +153,14 @@ impl Levels {
 /// field (`|field| render(host, [field])`) and its result is returned. `level` is the chosen level
 /// and becomes what was picked; a level the feature does not offer shows, and becomes, the lowest.
 /// `help` is the hover text ([`Levels::help`]). Tokens: `row, dropdown`.
-pub fn field<R>(id: &str, label: &str, level: &mut usize, levels: Levels, help: &str, present: impl FnOnce(Field<'_>) -> R) -> R {
+pub fn field<R>(
+    id: &str,
+    label: &str,
+    level: &mut usize,
+    levels: Levels,
+    help: &str,
+    present: impl FnOnce(Field<'_>) -> R,
+) -> R {
     let mut index = levels.index(*level);
     let out = present(Field::choice(id, label, &mut index, levels.labels()).with_help(help));
     *level = levels.at(index);

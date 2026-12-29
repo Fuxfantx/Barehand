@@ -34,9 +34,15 @@ fn bar() -> Bar<'static> {
         active: false,
         slots: vec![
             slot(0, "fit", NavigationKind::Action, 100.0),
-            SlotView { alias: Some("test:styles"), ..slot(1, "styles", NavigationKind::Menu, 134.0) },
+            SlotView {
+                alias: Some("test:styles"),
+                ..slot(1, "styles", NavigationKind::Menu, 134.0)
+            },
         ],
-        overflow: vec![slot(2, "zoom", NavigationKind::Action, 0.0), slot(3, "view", NavigationKind::Menu, 0.0)],
+        overflow: vec![
+            slot(2, "zoom", NavigationKind::Action, 0.0),
+            slot(3, "view", NavigationKind::Menu, 0.0),
+        ],
         more: Rect::from_min_size(pos2(168.0, 304.0), vec2(26.0, 26.0)),
         labels: Default::default(),
     }
@@ -45,13 +51,22 @@ fn bar() -> Bar<'static> {
 /// Styles closes on a pick; View stays open and has a submenu.
 fn menu(id: &str) -> Menu {
     match id {
-        "styles" => Menu { entries: vec![crate::Item::action("wire", "Wire", "").alias("test:wire")], close_on_pick: true },
+        "styles" => Menu {
+            entries: vec![crate::Item::action("wire", "Wire", "").alias("test:wire")],
+            close_on_pick: true,
+        },
         "view" => Menu {
             entries: vec![
                 crate::Item::heading("Show"),
                 crate::Item::action("grid", "Grid", "").alias("test:grid"),
                 crate::Item::sep(),
-                crate::Item::submenu("preset", "Preset", "", vec![crate::Item::action("fast", "Fast", "").alias("test:fast")]).alias("test:preset"),
+                crate::Item::submenu(
+                    "preset",
+                    "Preset",
+                    "",
+                    vec![crate::Item::action("fast", "Fast", "").alias("test:fast")],
+                )
+                .alias("test:preset"),
             ],
             close_on_pick: false,
         },
@@ -66,7 +81,10 @@ struct Rig {
 
 impl Rig {
     fn new() -> Rig {
-        let rig = Rig { ctx: crate::test_support::context(), bar: bar() };
+        let rig = Rig {
+            ctx: crate::test_support::context(),
+            bar: bar(),
+        };
         rig.frame(Vec::new());
         rig
     }
@@ -76,7 +94,12 @@ impl Rig {
         let mut action = None;
         crate::test_support::raw_frame(
             &self.ctx,
-            RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 400.0))), events, focused: true, ..Default::default() },
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 400.0))),
+                events,
+                focused: true,
+                ..Default::default()
+            },
             |ui| action = show(ui, &self.bar, menu),
         );
         action
@@ -85,7 +108,17 @@ impl Rig {
     /// A press and release of `button` at `at`, then two quiet frames so a popup it opened is
     /// measured and placed: what the release returned.
     fn click_with(&self, at: egui::Pos2, button: PointerButton) -> Option<NavAction> {
-        let press = |pressed| vec![Event::PointerMoved(at), Event::PointerButton { pos: at, button, pressed, modifiers: Default::default() }];
+        let press = |pressed| {
+            vec![
+                Event::PointerMoved(at),
+                Event::PointerButton {
+                    pos: at,
+                    button,
+                    pressed,
+                    modifiers: Default::default(),
+                },
+            ]
+        };
         self.frame(vec![Event::PointerMoved(at)]);
         let action = self.frame(press(true)).or(self.frame(press(false)));
         self.frame(Vec::new());
@@ -98,7 +131,9 @@ impl Rig {
     }
 
     fn click_target(&self, name: &str) -> Option<NavAction> {
-        let at = solidcraft_ui_registry::rect_of(name).expect("the target is drawn").center();
+        let at = solidcraft_ui_registry::rect_of(name)
+            .expect("the target is drawn")
+            .center();
         self.click(at)
     }
 
@@ -110,10 +145,24 @@ impl Rig {
 #[test]
 fn a_slot_or_a_row_of_its_menu_is_returned_and_a_closing_menu_closes() {
     let rig = Rig::new();
-    assert_eq!(rig.click(pos2(113.0, 317.0)), Some(NavAction::Slot("fit".into())), "an action slot is returned, not run");
+    assert_eq!(
+        rig.click(pos2(113.0, 317.0)),
+        Some(NavAction::Slot("fit".into())),
+        "an action slot is returned, not run"
+    );
     assert_eq!(rig.click(pos2(147.0, 317.0)), None, "a menu slot opens its menu");
-    assert_eq!(solidcraft_ui_registry::handle_at("test:styles"), Some(pos2(147.0, 317.0)), "a slot's alias names it too");
-    assert_eq!(rig.click_target("test:wire"), Some(NavAction::Item { menu: "styles".into(), item: "wire".into() }));
+    assert_eq!(
+        solidcraft_ui_registry::handle_at("test:styles"),
+        Some(pos2(147.0, 317.0)),
+        "a slot's alias names it too"
+    );
+    assert_eq!(
+        rig.click_target("test:wire"),
+        Some(NavAction::Item {
+            menu: "styles".into(),
+            item: "wire".into()
+        })
+    );
     assert!(!rig.drawn("test:wire"), "a pick closes a menu that asks for it");
 }
 
@@ -121,33 +170,77 @@ fn a_slot_or_a_row_of_its_menu_is_returned_and_a_closing_menu_closes() {
 fn more_returns_a_folded_slot_and_opens_a_folded_menu_that_stays_open() {
     let rig = Rig::new();
     assert_eq!(rig.click_target("nav:more"), None);
-    assert_eq!(rig.click_target("nav:slot:zoom"), Some(NavAction::Slot("zoom".into())), "a folded slot is returned");
+    assert_eq!(
+        rig.click_target("nav:slot:zoom"),
+        Some(NavAction::Slot("zoom".into())),
+        "a folded slot is returned"
+    );
     assert!(!rig.drawn("nav:slot:zoom"), "and More closes");
     rig.click_target("nav:more");
-    assert_eq!(rig.click_target("nav:slot:view"), None, "a folded menu slot opens its menu");
-    assert!(rig.drawn("test:grid") && rig.drawn("nav:slot:zoom"), "the shared submenu keeps More visible beside View");
-    assert_eq!(rig.click_target("test:grid"), Some(NavAction::Item { menu: "view".into(), item: "grid".into() }));
-    assert!(rig.drawn("test:grid"), "a menu that does not close on a pick stays open");
+    assert_eq!(
+        rig.click_target("nav:slot:view"),
+        None,
+        "a folded menu slot opens its menu"
+    );
+    assert!(
+        rig.drawn("test:grid") && rig.drawn("nav:slot:zoom"),
+        "the shared submenu keeps More visible beside View"
+    );
+    assert_eq!(
+        rig.click_target("test:grid"),
+        Some(NavAction::Item {
+            menu: "view".into(),
+            item: "grid".into()
+        })
+    );
+    assert!(
+        rig.drawn("test:grid"),
+        "a menu that does not close on a pick stays open"
+    );
     assert_eq!(rig.click_target("test:preset"), None, "a row with a submenu opens it");
-    assert_eq!(rig.click_target("test:fast"), Some(NavAction::Item { menu: "view".into(), item: "fast".into() }), "a submenu row by its own id");
+    assert_eq!(
+        rig.click_target("test:fast"),
+        Some(NavAction::Item {
+            menu: "view".into(),
+            item: "fast".into()
+        }),
+        "a submenu row by its own id"
+    );
 }
 
 #[test]
 fn the_context_menus_return_customise_hide_reset_and_remove_with_the_slot_index() {
     let rig = Rig::new();
-    for (id, item) in [("customise", ContextItem::Customise), ("hide", ContextItem::Hide), ("reset", ContextItem::Reset)] {
+    for (id, item) in [
+        ("customise", ContextItem::Customise),
+        ("hide", ContextItem::Hide),
+        ("reset", ContextItem::Reset),
+    ] {
         rig.click_with(pos2(94.0, 317.0), PointerButton::Secondary);
         assert!(!rig.drawn("nav:context:remove"), "the bar's own menu");
-        assert_eq!(rig.click_target(&format!("nav:context:{id}")), Some(NavAction::Context(item)));
+        assert_eq!(
+            rig.click_target(&format!("nav:context:{id}")),
+            Some(NavAction::Context(item))
+        );
     }
     rig.click_with(pos2(147.0, 317.0), PointerButton::Secondary);
     assert!(!rig.drawn("nav:context:hide"), "a slot's menu");
-    assert_eq!(rig.click_target("nav:context:remove"), Some(NavAction::Context(ContextItem::Remove(1))), "removes the slot at its stored index");
+    assert_eq!(
+        rig.click_target("nav:context:remove"),
+        Some(NavAction::Context(ContextItem::Remove(1))),
+        "removes the slot at its stored index"
+    );
     rig.click_target("nav:more");
     rig.frame(vec![Event::PointerMoved(pos2(0.0, 0.0))]);
-    let folded = solidcraft_ui_registry::rect_of("nav:slot:view").expect("More is open").center();
+    let folded = solidcraft_ui_registry::rect_of("nav:slot:view")
+        .expect("More is open")
+        .center();
     rig.click_with(folded, PointerButton::Secondary);
-    assert_eq!(rig.click_target("nav:context:remove"), Some(NavAction::Context(ContextItem::Remove(3))), "a folded slot too");
+    assert_eq!(
+        rig.click_target("nav:context:remove"),
+        Some(NavAction::Context(ContextItem::Remove(3))),
+        "a folded slot too"
+    );
 }
 
 #[test]
@@ -160,7 +253,10 @@ fn removing_a_menu_trigger_discards_its_open_state() {
     rig.bar.overflow.clear();
     rig.frame(Vec::new());
     assert!(!rig.drawn("test:wire"));
-    rig.bar.slots.push(SlotView { alias: Some("test:styles"), ..slot(1, "styles", NavigationKind::Menu, 134.0) });
+    rig.bar.slots.push(SlotView {
+        alias: Some("test:styles"),
+        ..slot(1, "styles", NavigationKind::Menu, 134.0)
+    });
     rig.frame(Vec::new());
     rig.click_target("nav:slot:styles");
     assert!(rig.drawn("test:wire"), "the returning trigger opens on its first click");
@@ -253,7 +349,10 @@ fn dragging_another_widget_over_the_bar_keeps_it_idle_and_quiet() {
     // 2. Normal hover wakes the bar and highlights the slot.
     let hover_out = run(vec![Event::PointerMoved(fit_rect.center())], 0.1);
     let active_alpha = surface_alpha(&hover_out);
-    assert!(active_alpha > idle_alpha, "normal hover wakes the bar ({active_alpha} > {idle_alpha})");
+    assert!(
+        active_alpha > idle_alpha,
+        "normal hover wakes the bar ({active_alpha} > {idle_alpha})"
+    );
     assert!(slot_has_hover_fill(&hover_out), "normal hover highlights the slot");
     assert_eq!(hover_out.platform_output.cursor_icon, egui::CursorIcon::PointingHand);
 
@@ -264,20 +363,37 @@ fn dragging_another_widget_over_the_bar_keeps_it_idle_and_quiet() {
     let _ = run(crate::test_support::pointer(grip_rect.center(), true), 0.3);
     for step in 1..=3 {
         let drag_out = run(vec![Event::PointerMoved(fit_rect.center())], 0.3 + 0.5 * step as f64);
-        assert_eq!(surface_alpha(&drag_out), idle_alpha, "dragging over bar must keep idle alpha (step {step})");
-        assert!(!slot_has_hover_fill(&drag_out), "dragging over bar must not highlight slot (step {step})");
-        assert!(!tip_shown(&drag_out), "dragging over bar must not show tooltip (step {step})");
+        assert_eq!(
+            surface_alpha(&drag_out),
+            idle_alpha,
+            "dragging over bar must keep idle alpha (step {step})"
+        );
+        assert!(
+            !slot_has_hover_fill(&drag_out),
+            "dragging over bar must not highlight slot (step {step})"
+        );
+        assert!(
+            !tip_shown(&drag_out),
+            "dragging over bar must not show tooltip (step {step})"
+        );
         assert_ne!(drag_out.platform_output.cursor_icon, egui::CursorIcon::PointingHand);
     }
 
     // 4. Release while pointer sits on `fit`: the `drag_stopped` frame stays idle too.
     let release_out = run(crate::test_support::pointer(fit_rect.center(), false), 2.0);
     assert_eq!(surface_alpha(&release_out), idle_alpha, "release frame must stay idle");
-    assert!(!slot_has_hover_fill(&release_out), "release frame must not flash slot hover");
+    assert!(
+        !slot_has_hover_fill(&release_out),
+        "release frame must not flash slot hover"
+    );
     assert_ne!(release_out.platform_output.cursor_icon, egui::CursorIcon::PointingHand);
 
     // 5. Next settled frame with pointer still on `fit`: normal hover resumes.
     let settled_out = run(Vec::new(), 2.1);
-    assert_eq!(surface_alpha(&settled_out), active_alpha, "normal hover resumes after drag settles");
+    assert_eq!(
+        surface_alpha(&settled_out),
+        active_alpha,
+        "normal hover resumes after drag settles"
+    );
     assert!(slot_has_hover_fill(&settled_out));
 }

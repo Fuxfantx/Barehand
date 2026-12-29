@@ -10,12 +10,12 @@ use std::sync::OnceLock;
 use barehand_core::CancelToken;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileType, OPEN_EXISTING,
-    WriteFile, FILE_TYPE_UNKNOWN,
+    CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_UNKNOWN, GetFileType,
+    OPEN_EXISTING, WriteFile,
 };
 use windows::Win32::System::Console::{
-    AllocConsole, AttachConsole, GetConsoleMode, GetStdHandle, SetConsoleCtrlHandler,
-    SetConsoleOutputCP, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE,
+    AllocConsole, AttachConsole, GetConsoleMode, GetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE,
+    SetConsoleCtrlHandler, SetConsoleOutputCP,
 };
 use windows::core::{BOOL, w};
 

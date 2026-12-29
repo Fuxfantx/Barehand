@@ -104,7 +104,10 @@ struct Cache(Arc<Mutex<CacheEntries>>);
 
 /// Drop rasterised icon textures so the next paint uploads them again (wake from sleep, #8749).
 pub fn clear_texture_cache(ctx: &egui::Context) {
-    let cache = ctx.data_mut(|d| d.get_temp_mut_or_insert_with(egui::Id::unique("sc_icon_cache"), Cache::default).clone());
+    let cache = ctx.data_mut(|d| {
+        d.get_temp_mut_or_insert_with(egui::Id::unique("sc_icon_cache"), Cache::default)
+            .clone()
+    });
     if let Ok(mut entries) = cache.0.lock() {
         entries.textures.clear();
     }
@@ -129,7 +132,15 @@ pub fn paint_on(p: &Painter, r: Rect, name: &str, dark: Option<bool>, opacity: f
 
 /// Monochrome flat controls on the application bar use its text token exactly.
 pub fn paint_app_bar(p: &Painter, r: Rect, name: &str, opacity: f32) {
-    paint_with_ink(p, r, name, Some(true), opacity, Some(solidcraft_theme::Tokens::get().app_bar_text), Mirror::None);
+    paint_with_ink(
+        p,
+        r,
+        name,
+        Some(true),
+        opacity,
+        Some(solidcraft_theme::Tokens::get().app_bar_text),
+        Mirror::None,
+    );
 }
 
 /// A window icon is relative to the window presenting it.
@@ -159,11 +170,31 @@ enum Mirror {
     Horizontal,
 }
 
-fn paint_with_ink(p: &Painter, r: Rect, name: &str, dark: Option<bool>, opacity: f32, ink: Option<Color32>, mirror: Mirror) {
+fn paint_with_ink(
+    p: &Painter,
+    r: Rect,
+    name: &str,
+    dark: Option<bool>,
+    opacity: f32,
+    ink: Option<Color32>,
+    mirror: Mirror,
+) {
     let ctx = p.ctx();
     let resolved = resolve(name);
-    let look = Look::themed(dark.unwrap_or_else(|| ctx.global_style().visuals.dark_mode), resolved.accent, solidcraft_theme::vision());
-    paint_resolved(p, r, resolved, look, opacity, ink.map_or(Finish::Artwork, Finish::Ink), mirror);
+    let look = Look::themed(
+        dark.unwrap_or_else(|| ctx.global_style().visuals.dark_mode),
+        resolved.accent,
+        solidcraft_theme::vision(),
+    );
+    paint_resolved(
+        p,
+        r,
+        resolved,
+        look,
+        opacity,
+        ink.map_or(Finish::Artwork, Finish::Ink),
+        mirror,
+    );
 }
 
 /// Draw with a named palette ramp, preserving outlines, passive faces and transparency.
@@ -175,7 +206,11 @@ pub fn paint_accented(p: &Painter, r: Rect, name: &str, accent: Option<&str>, op
         Some(name) => accent_index(name).or(resolved.accent),
         None => None,
     };
-    let look = Look::themed(p.ctx().global_style().visuals.dark_mode, accent, solidcraft_theme::vision());
+    let look = Look::themed(
+        p.ctx().global_style().visuals.dark_mode,
+        accent,
+        solidcraft_theme::vision(),
+    );
     paint_resolved(p, r, resolved, look, opacity, Finish::Artwork, Mirror::None);
 }
 
@@ -186,7 +221,11 @@ pub fn paint_greyscale(p: &Painter, r: Rect, name: &str, accent: Option<&str>, o
         Some(name) => accent_index(name).or(resolved.accent),
         None => None,
     };
-    let look = Look::themed(p.ctx().global_style().visuals.dark_mode, accent, solidcraft_theme::vision());
+    let look = Look::themed(
+        p.ctx().global_style().visuals.dark_mode,
+        accent,
+        solidcraft_theme::vision(),
+    );
     paint_resolved(p, r, resolved, look, opacity, Finish::Greyscale, Mirror::None);
 }
 
@@ -196,7 +235,11 @@ pub fn paint_greyscale(p: &Painter, r: Rect, name: &str, accent: Option<&str>, o
 pub fn paint_danger(p: &Painter, r: Rect, name: &str, opacity: f32) {
     let set = installed();
     let resolved = set.resolve(name);
-    let look = Look::themed(p.ctx().global_style().visuals.dark_mode, set.accent_index(set.data().danger_accent), solidcraft_theme::vision());
+    let look = Look::themed(
+        p.ctx().global_style().visuals.dark_mode,
+        set.accent_index(set.data().danger_accent),
+        solidcraft_theme::vision(),
+    );
     paint_resolved(p, r, resolved, look, opacity, Finish::Danger, Mirror::None);
 }
 
@@ -204,13 +247,33 @@ pub fn paint_danger(p: &Painter, r: Rect, name: &str, opacity: f32) {
 /// its whites and greys as they are: a plugin's tint shader.
 pub fn paint_tinted(p: &Painter, r: Rect, name: &str, opacity: f32, tint: Color32, strength: f32) {
     let resolved = resolve(name);
-    let look = Look::themed(p.ctx().global_style().visuals.dark_mode, resolved.accent, solidcraft_theme::vision());
+    let look = Look::themed(
+        p.ctx().global_style().visuals.dark_mode,
+        resolved.accent,
+        solidcraft_theme::vision(),
+    );
     let (opacity, strength) = (opacity.clamp(0.0, 1.0), strength.clamp(0.0, 1.0));
     paint_resolved(p, r, resolved, look, opacity, Finish::Neutral, Mirror::None);
     if strength < 1.0 {
-        paint_resolved(p, r, resolved, look, opacity * (1.0 - strength), Finish::Accent, Mirror::None);
+        paint_resolved(
+            p,
+            r,
+            resolved,
+            look,
+            opacity * (1.0 - strength),
+            Finish::Accent,
+            Mirror::None,
+        );
     }
-    paint_resolved_in(p, r, resolved, look, Finish::AccentGrey, Mirror::None, tint.gamma_multiply(opacity * strength));
+    paint_resolved_in(
+        p,
+        r,
+        resolved,
+        look,
+        Finish::AccentGrey,
+        Mirror::None,
+        tint.gamma_multiply(opacity * strength),
+    );
 }
 
 /// How much of a pixel is colour rather than white or grey, by its saturation.
@@ -244,12 +307,23 @@ fn paint_resolved(p: &Painter, r: Rect, resolved: Resolved, look: Look, opacity:
     paint_resolved_in(p, r, resolved, look, finish, mirror, tint);
 }
 
-fn paint_resolved_in(p: &Painter, r: Rect, resolved: Resolved, look: Look, finish: Finish, mirror: Mirror, tint: Color32) {
+fn paint_resolved_in(
+    p: &Painter,
+    r: Rect,
+    resolved: Resolved,
+    look: Look,
+    finish: Finish,
+    mirror: Mirror,
+    tint: Color32,
+) {
     let ctx = p.ctx();
     let ppp = ctx.pixels_per_point().max(0.5);
     let side = r.width().min(r.height());
     let px = (side * ppp).round().clamp(8.0, 512.0) as u32;
-    let cache = ctx.data_mut(|d| d.get_temp_mut_or_insert_with(egui::Id::unique("sc_icon_cache"), Cache::default).clone());
+    let cache = ctx.data_mut(|d| {
+        d.get_temp_mut_or_insert_with(egui::Id::unique("sc_icon_cache"), Cache::default)
+            .clone()
+    });
     let Ok(mut entries) = cache.0.lock() else { return };
     let palette = theme_palette(solidcraft_theme::is_dark());
     if entries.palette != palette {
@@ -266,8 +340,14 @@ fn paint_resolved_in(p: &Painter, r: Rect, resolved: Resolved, look: Look, finis
             "window_here" | "window_other" => 25,
             _ => px,
         };
-        let Some(doc) = doc_for(resolved.master, artwork_size) else { return };
-        let pm = if finish == Finish::Danger { render_tinted(doc, look, px) } else { render(doc, look, px) };
+        let Some(doc) = doc_for(resolved.master, artwork_size) else {
+            return;
+        };
+        let pm = if finish == Finish::Danger {
+            render_tinted(doc, look, px)
+        } else {
+            render(doc, look, px)
+        };
         let Some(pm) = pm else { return };
         let mut image = egui::ColorImage::from_rgba_premultiplied([px as usize, px as usize], pm.data());
         if matches!(finish, Finish::Accent | Finish::AccentGrey | Finish::Neutral) {
@@ -291,7 +371,10 @@ fn paint_resolved_in(p: &Painter, r: Rect, resolved: Resolved, look: Look, finis
     let Some(tex) = map.get(&key) else { return };
     // Snap the image to whole physical pixels so it stays crisp.
     let size = px as f32 / ppp;
-    let min = pos2(((r.center().x - size / 2.0) * ppp).round() / ppp, ((r.center().y - size / 2.0) * ppp).round() / ppp);
+    let min = pos2(
+        ((r.center().x - size / 2.0) * ppp).round() / ppp,
+        ((r.center().y - size / 2.0) * ppp).round() / ppp,
+    );
     let uv = match mirror {
         Mirror::None => Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
         Mirror::Vertical => Rect::from_min_max(pos2(0.0, 1.0), pos2(1.0, 0.0)),

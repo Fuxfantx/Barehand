@@ -37,7 +37,10 @@ pub struct IntentSink {
 impl IntentSink {
     /// Create a producer for another presentation instance on this queue.
     pub fn for_host(&self, host: HostInstance) -> Self {
-        Self { host, producer: Arc::clone(&self.producer) }
+        Self {
+            host,
+            producer: Arc::clone(&self.producer),
+        }
     }
 
     pub fn post(&self, intent: Intent) -> Result<(), PostError> {
@@ -49,8 +52,18 @@ impl IntentSink {
         // Assign and send under the same lock so a preempted producer can never
         // deliver a lower sequence number after a later post or frame boundary.
         let mut producer = self.producer.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let sequence = producer.last_sequence.checked_add(1).ok_or(PostError::SequenceExhausted)?;
-        producer.sender.send(StampedIntent { host: self.host, sequence, intent }).map_err(|_| PostError::Closed)?;
+        let sequence = producer
+            .last_sequence
+            .checked_add(1)
+            .ok_or(PostError::SequenceExhausted)?;
+        producer
+            .sender
+            .send(StampedIntent {
+                host: self.host,
+                sequence,
+                intent,
+            })
+            .map_err(|_| PostError::Closed)?;
         producer.last_sequence = sequence;
         Ok(sequence)
     }
@@ -64,11 +77,20 @@ pub struct IntentQueue {
 impl IntentQueue {
     pub fn new() -> Self {
         let (sender, receiver) = mpsc::channel();
-        Self { receiver, producer: Arc::new(Mutex::new(Producer { sender, last_sequence: 0 })) }
+        Self {
+            receiver,
+            producer: Arc::new(Mutex::new(Producer {
+                sender,
+                last_sequence: 0,
+            })),
+        }
     }
 
     pub fn sink(&self, host: HostInstance) -> IntentSink {
-        IntentSink { host, producer: Arc::clone(&self.producer) }
+        IntentSink {
+            host,
+            producer: Arc::clone(&self.producer),
+        }
     }
 
     /// Take one finite batch in sequence order, even while other hosts are posting.

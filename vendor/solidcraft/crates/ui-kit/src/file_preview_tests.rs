@@ -13,7 +13,14 @@ fn run(mut lift: Lift, up: bool, frames: usize) -> (Lift, f32, f32) {
 #[test]
 fn the_lift_overshoots_a_little_settles_and_lands_without_going_through_the_ground() {
     let (up, most, _) = run(Lift::default(), true, 90);
-    assert_eq!(up, Lift { height: 1.0, speed: 0.0 }, "it comes to rest, so no more frames are asked for");
+    assert_eq!(
+        up,
+        Lift {
+            height: 1.0,
+            speed: 0.0
+        },
+        "it comes to rest, so no more frames are asked for"
+    );
     assert!(most > 1.03 && most < 1.2, "{most}");
     let (down, _, least) = run(up, false, 120);
     assert_eq!(down, Lift::default());
@@ -36,7 +43,13 @@ fn a_blur_spreads_the_footprint_without_moving_it() {
     assert!(at(x, y) >= at(x + 1, y));
     assert_eq!(at(0, 0), 0);
     assert!(blurred(&mask, [9, 8], 1).is_none(), "a mask of the wrong length");
-    assert_eq!(covered(&mask, size), Some(Rect::from_min_max(pos2(4.0 / 9.0, 3.0 / 7.0), pos2(5.0 / 9.0, 4.0 / 7.0))));
+    assert_eq!(
+        covered(&mask, size),
+        Some(Rect::from_min_max(
+            pos2(4.0 / 9.0, 3.0 / 7.0),
+            pos2(5.0 / 9.0, 4.0 / 7.0)
+        ))
+    );
     assert_eq!(covered(&[0; 63], size), None);
 }
 
@@ -57,10 +70,30 @@ fn a_shrunk_picture_keeps_its_shape_and_averages_its_pixels() {
 #[test]
 fn a_preview_draws_with_and_without_a_picture_at_any_size() {
     let ctx = Context::default();
-    let shadow = PreviewShadow { mask: vec![255; 16], size: [4, 4], area: Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)) };
-    let textures = PreviewTextures::load(&ctx, "test", PreviewImage { picture: ColorImage::filled([8, 6], Color32::WHITE), shadow: Some(shadow) });
+    let shadow = PreviewShadow {
+        mask: vec![255; 16],
+        size: [4, 4],
+        area: Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+    };
+    let textures = PreviewTextures::load(
+        &ctx,
+        "test",
+        PreviewImage {
+            picture: ColorImage::filled([8, 6], Color32::WHITE),
+            shadow: Some(shadow),
+        },
+    );
     let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-        for (n, size) in [vec2(48.0, 36.0), vec2(300.0, 84.0), vec2(2000.0, 4.0), vec2(0.0, 0.0), vec2(268.0, 150.0)].into_iter().enumerate() {
+        for (n, size) in [
+            vec2(48.0, 36.0),
+            vec2(300.0, 84.0),
+            vec2(2000.0, 4.0),
+            vec2(0.0, 0.0),
+            vec2(268.0, 150.0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
             let rect = Rect::from_min_size(pos2(10.0, 10.0), size);
             file_preview(ui, Id::unique(n), rect, Some(textures.art()), true, 1.0);
             file_preview(ui, Id::unique(("empty", n)), rect, None, true, 0.4);
@@ -75,9 +108,15 @@ fn the_grid_keeps_its_screen_coordinates_in_a_cropped_preview() {
     let ctx = Context::default();
     let screen = Rect::from_min_size(Pos2::ZERO, vec2(600., 360.));
     let slot = Rect::from_min_size(pos2(350., 150.), vec2(160., 120.));
-    let mut frame = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
-        file_preview(ui, Id::unique("part"), slot, None, false, 1.);
-    });
+    let mut frame = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        },
+        |ui| {
+            file_preview(ui, Id::unique("part"), slot, None, false, 1.);
+        },
+    );
     let mut textures = std::collections::HashMap::new();
     crate::test_support::textures_update(&mut textures, &frame.textures_delta);
     frame.textures_delta.clear();
@@ -90,5 +129,8 @@ fn the_grid_keeps_its_screen_coordinates_in_a_cropped_preview() {
             mismatches += 1;
         }
     }
-    assert!(mismatches < 30, "{mismatches} pixels changed in a crop of the same grid");
+    assert!(
+        mismatches < 30,
+        "{mismatches} pixels changed in a crop of the same grid"
+    );
 }

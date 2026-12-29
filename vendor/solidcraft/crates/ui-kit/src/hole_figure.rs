@@ -13,9 +13,16 @@ pub fn preview(ui: &mut egui::Ui, s: &Section) {
 }
 
 pub fn figure(ui: &mut egui::Ui, section: Section, dimensions: Vec<(Dim, &str, &mut String)>) -> bool {
-    let (keys, mut fields): (Vec<_>, Vec<_>) = dimensions.into_iter().map(|(key, label, value)| (key, (label, value))).unzip();
+    let (keys, mut fields): (Vec<_>, Vec<_>) = dimensions
+        .into_iter()
+        .map(|(key, label, value)| (key, (label, value)))
+        .unzip();
     crate::figure_rows(ui, "hole section", &mut fields, |painter, pic, slots| {
-        let slots: Vec<_> = keys.iter().zip(slots).map(|(key, slot)| (*key, slot.rect, slot.hot)).collect();
+        let slots: Vec<_> = keys
+            .iter()
+            .zip(slots)
+            .map(|(key, slot)| (*key, slot.rect, slot.hot))
+            .collect();
         paint(painter, pic, &section, &slots);
     })
 }
@@ -24,7 +31,11 @@ pub fn figure(ui: &mut egui::Ui, section: Section, dimensions: Vec<(Dim, &str, &
 fn head(p: &egui::Painter, tip: Pos2, from: Pos2, col: Color32) {
     let d = (tip - from).normalized();
     let n = vec2(-d.y, d.x);
-    p.add(Shape::convex_polygon(vec![tip, tip - d * 6.0 + n * 2.5, tip - d * 6.0 - n * 2.5], col, Stroke::NONE));
+    p.add(Shape::convex_polygon(
+        vec![tip, tip - d * 6.0 + n * 2.5, tip - d * 6.0 - n * 2.5],
+        col,
+        Stroke::NONE,
+    ));
 }
 
 /// A dimension line from `a` to `b` with arrowheads at both ends.
@@ -76,7 +87,11 @@ pub fn paint(p: &egui::Painter, pic: Rect, s: &Section, slots: &[(Dim, Rect, boo
     let y_of = |d: Dim| field(d).map(|(r, _)| r.center().y);
     let ink = |d: Dim| {
         let hot = field(d).is_some_and(|(_, h)| h);
-        if hot { Stroke::new(1.6, t.form_primary) } else { Stroke::new(1.0, t.form_dim) }
+        if hot {
+            Stroke::new(1.6, t.form_primary)
+        } else {
+            Stroke::new(1.0, t.form_dim)
+        }
     };
     // A leader from a dimension's point to its field's left edge.
     let leader = |d: Dim, from: Pos2| {
@@ -94,19 +109,27 @@ pub fn paint(p: &egui::Painter, pic: Rect, s: &Section, slots: &[(Dim, Rect, boo
     let wide = pic.width() * 0.20;
     let (left, right) = (pic.left() + pic.width() * 0.04, pic.left() + pic.width() * 0.68);
     // A far seat's diameter is dimensioned under the block, as the near seat's is over it.
-    let bottom = y_of(Dim::FarDiameter).map_or(pic.bottom() - 3.0, |y| y - 14.0).min(pic.bottom() - 3.0);
+    let bottom = y_of(Dim::FarDiameter)
+        .map_or(pic.bottom() - 3.0, |y| y - 14.0)
+        .min(pic.bottom() - 3.0);
     let top_r = wide;
     let bore_r = if s.kind == 0 { wide * 0.55 } else { wide * s.ratio };
     // The far seat (#17908): its rim on the bottom face, and where it meets the bore.
     let far_r = (bore_r / s.far_ratio.max(0.3)).min(wide * 1.1);
     let far_step = match s.far {
-        1 => y_of(Dim::FarDepth).map_or(bottom - 16.0, |y| y - 9.0).min(bottom - 12.0),
+        1 => y_of(Dim::FarDepth)
+            .map_or(bottom - 16.0, |y| y - 9.0)
+            .min(bottom - 12.0),
         2 => bottom - ((far_r - bore_r) / s.far_half.tan().max(0.2)).clamp(6.0, 28.0),
         _ => bottom,
     };
     // Down: the top face, the counterbore's floor or the countersink's end, the bore's bottom.
     let top = y_of(Dim::TopDiameter).map_or(pic.top() + 14.0, |y| y + 14.0);
-    let tip_h = if s.angled { (bore_r / s.tip_half.tan().max(0.2)).clamp(4.0, 16.0) } else { 0.0 };
+    let tip_h = if s.angled {
+        (bore_r / s.tip_half.tan().max(0.2)).clamp(4.0, 16.0)
+    } else {
+        0.0
+    };
     let cone_h = ((top_r - bore_r) / s.cs_half.tan().max(0.2)).clamp(6.0, 28.0);
     let hc_h = if s.kind == 2 && s.head_clearance > 0.0 {
         let max_hc = (bottom - top - tip_h - cone_h - 16.0).max(0.0);
@@ -161,38 +184,67 @@ pub fn paint(p: &egui::Painter, pic: Rect, s: &Section, slots: &[(Dim, Rect, boo
     for w in half.windows(2) {
         let &[(a, ya), (b, yb)] = w else { continue };
         if yb > ya {
-            p.add(Shape::convex_polygon(vec![pos2(cx - a, ya), pos2(cx + a, ya), pos2(cx + b, yb), pos2(cx - b, yb)], clear, Stroke::NONE));
+            p.add(Shape::convex_polygon(
+                vec![pos2(cx - a, ya), pos2(cx + a, ya), pos2(cx + b, yb), pos2(cx - b, yb)],
+                clear,
+                Stroke::NONE,
+            ));
         }
     }
     let apex = pos2(cx, shoulder + tip_h);
     if s.angled && !s.through {
-        p.add(Shape::convex_polygon(vec![pos2(cx - bore_r, shoulder), pos2(cx + bore_r, shoulder), apex], clear, Stroke::NONE));
+        p.add(Shape::convex_polygon(
+            vec![pos2(cx - bore_r, shoulder), pos2(cx + bore_r, shoulder), apex],
+            clear,
+            Stroke::NONE,
+        ));
     }
     // A tapped hole's thread: thin lines at the thread's major diameter, in the material.
     let thread_start = step + 2.0;
-    let thread_end = thread_start + ((if s.through { bore_end } else { shoulder - 3.0 }) - thread_start).max(0.0) * s.thread_fraction;
+    let thread_end = thread_start
+        + ((if s.through { bore_end } else { shoulder - 3.0 }) - thread_start).max(0.0) * s.thread_fraction;
     if s.tapped {
         let r = bore_r * 1.22;
         for x in [cx - r, cx + r] {
-            p.line_segment([pos2(x, thread_start), pos2(x, thread_end)], Stroke::new(1.0, t.form_ink));
+            p.line_segment(
+                [pos2(x, thread_start), pos2(x, thread_end)],
+                Stroke::new(1.0, t.form_ink),
+            );
         }
-        p.line_segment([pos2(cx - r, thread_end), pos2(cx - bore_r, thread_end)], Stroke::new(1.0, t.form_ink));
-        p.line_segment([pos2(cx + bore_r, thread_end), pos2(cx + r, thread_end)], Stroke::new(1.0, t.form_ink));
+        p.line_segment(
+            [pos2(cx - r, thread_end), pos2(cx - bore_r, thread_end)],
+            Stroke::new(1.0, t.form_ink),
+        );
+        p.line_segment(
+            [pos2(cx + bore_r, thread_end), pos2(cx + r, thread_end)],
+            Stroke::new(1.0, t.form_ink),
+        );
     }
     // A clearance hole's bolt: its shank, dashed, down through the bore.
     if s.clearance {
         let r = bore_r * 0.78;
         let end = if s.through { bottom + 1.0 } else { shoulder };
         for x in [cx - r, cx + r] {
-            p.extend(Shape::dashed_line(&[pos2(x, top - 6.0), pos2(x, end)], Stroke::new(1.0, t.form_ink), 3.0, 2.0));
+            p.extend(Shape::dashed_line(
+                &[pos2(x, top - 6.0), pos2(x, end)],
+                Stroke::new(1.0, t.form_ink),
+                3.0,
+                2.0,
+            ));
         }
     }
     // Outlines: the block's top and sides, the hole's walls and bottom.
     let edge = Stroke::new(1.4, t.form_ink);
     let wall = |sign: f32| -> Vec<Pos2> { half.iter().map(|(w, y)| pos2(cx + sign * w, *y)).collect() };
     let opening = half.first().map_or(bore_r, |x| x.0);
-    p.add(Shape::line(vec![pos2(left, bottom), pos2(left, top), pos2(cx - opening, top)], edge));
-    p.add(Shape::line(vec![pos2(cx + opening, top), pos2(right, top), pos2(right, bottom)], edge));
+    p.add(Shape::line(
+        vec![pos2(left, bottom), pos2(left, top), pos2(cx - opening, top)],
+        edge,
+    ));
+    p.add(Shape::line(
+        vec![pos2(cx + opening, top), pos2(right, top), pos2(right, bottom)],
+        edge,
+    ));
     p.add(Shape::line(wall(-1.0), edge));
     p.add(Shape::line(wall(1.0), edge));
     if s.through {
@@ -202,7 +254,10 @@ pub fn paint(p: &egui::Painter, pic: Rect, s: &Section, slots: &[(Dim, Rect, boo
     } else {
         p.line_segment([pos2(left, bottom), pos2(right, bottom)], edge);
         if s.angled {
-            p.add(Shape::line(vec![pos2(cx - bore_r, shoulder), apex, pos2(cx + bore_r, shoulder)], edge));
+            p.add(Shape::line(
+                vec![pos2(cx - bore_r, shoulder), apex, pos2(cx + bore_r, shoulder)],
+                edge,
+            ));
         } else {
             p.line_segment([pos2(cx - bore_r, shoulder), pos2(cx + bore_r, shoulder)], edge);
         }
@@ -210,10 +265,23 @@ pub fn paint(p: &egui::Painter, pic: Rect, s: &Section, slots: &[(Dim, Rect, boo
     // To an object: the face it stops at, dashed across the bottom of the hole.
     if s.to_object {
         let y = shoulder + tip_h + 3.0;
-        p.add(Shape::dashed_line(&[pos2(left - 2.0, y), pos2(right + 2.0, y)], Stroke::new(1.2, t.form_primary), 4.0, 3.0));
+        p.add(Shape::dashed_line(
+            &[pos2(left - 2.0, y), pos2(right + 2.0, y)],
+            Stroke::new(1.2, t.form_primary),
+            4.0,
+            3.0,
+        ));
     }
     // The hole's axis.
-    p.add(Shape::dashed_line(&[pos2(cx, top - 6.0), pos2(cx, (shoulder + tip_h + 6.0).min(pic.bottom()))], Stroke::new(0.8, t.form_dim), 6.0, 3.0));
+    p.add(Shape::dashed_line(
+        &[
+            pos2(cx, top - 6.0),
+            pos2(cx, (shoulder + tip_h + 6.0).min(pic.bottom())),
+        ],
+        Stroke::new(0.8, t.form_dim),
+        6.0,
+        3.0,
+    ));
 
     // Dimensions, each lined up with its field.
     let thin = |d: Dim| {
@@ -237,10 +305,19 @@ pub fn paint(p: &egui::Painter, pic: Rect, s: &Section, slots: &[(Dim, Rect, boo
         x += pic.width() * 0.10;
     }
     if let Some(y) = y_of(Dim::ThreadDepth) {
-        p.line_segment([pos2(cx + bore_r * 1.22, thread_start), pos2(x + 3.0, thread_start)], thin(Dim::ThreadDepth));
-        p.line_segment([pos2(cx + bore_r * 1.22, thread_end), pos2(x + 3.0, thread_end)], thin(Dim::ThreadDepth));
+        p.line_segment(
+            [pos2(cx + bore_r * 1.22, thread_start), pos2(x + 3.0, thread_start)],
+            thin(Dim::ThreadDepth),
+        );
+        p.line_segment(
+            [pos2(cx + bore_r * 1.22, thread_end), pos2(x + 3.0, thread_end)],
+            thin(Dim::ThreadDepth),
+        );
         dimension(p, pos2(x, thread_start), pos2(x, thread_end), ink(Dim::ThreadDepth));
-        leader(Dim::ThreadDepth, pos2(x, y.clamp(thread_start, thread_end.max(thread_start))));
+        leader(
+            Dim::ThreadDepth,
+            pos2(x, y.clamp(thread_start, thread_end.max(thread_start))),
+        );
         x += pic.width() * 0.10;
     }
     if let Some(y) = y_of(Dim::Depth) {
@@ -257,7 +334,14 @@ pub fn paint(p: &egui::Painter, pic: Rect, s: &Section, slots: &[(Dim, Rect, boo
         let up = -std::f32::consts::FRAC_PI_2;
         let mid = angle_arc(p, meet, r, up - s.cs_half, up + s.cs_half, ink(Dim::CsAngle));
         let end = meet + vec2((up + s.cs_half).cos(), (up + s.cs_half).sin()) * r;
-        leader(Dim::CsAngle, if (end.y - y).abs() < (mid.y - y).abs() { end } else { mid });
+        leader(
+            Dim::CsAngle,
+            if (end.y - y).abs() < (mid.y - y).abs() {
+                end
+            } else {
+                mid
+            },
+        );
     }
     if let Some(y) = y_of(Dim::Diameter) {
         let lo = if s.kind == 0 { top + 3.0 } else { step + 3.0 };
@@ -272,12 +356,18 @@ pub fn paint(p: &egui::Painter, pic: Rect, s: &Section, slots: &[(Dim, Rect, boo
         let r = (bore_r.hypot(tip_h) * 0.8).max(6.0);
         let up = -std::f32::consts::FRAC_PI_2;
         angle_arc(p, apex, r, up - s.tip_half, up + s.tip_half, ink(Dim::TipAngle));
-        leader(Dim::TipAngle, apex + vec2((up + s.tip_half).cos(), (up + s.tip_half).sin()) * r);
+        leader(
+            Dim::TipAngle,
+            apex + vec2((up + s.tip_half).cos(), (up + s.tip_half).sin()) * r,
+        );
     }
     // The far seat's sizes (#17908), mirroring the near seat's: its depth right of the material,
     // its angle between the cone's sides, its diameter under the block.
     if let Some(y) = y_of(Dim::FarDepth) {
-        p.line_segment([pos2(cx + far_r, far_step), pos2(x + 3.0, far_step)], thin(Dim::FarDepth));
+        p.line_segment(
+            [pos2(cx + far_r, far_step), pos2(x + 3.0, far_step)],
+            thin(Dim::FarDepth),
+        );
         p.line_segment([pos2(right, bottom), pos2(x + 3.0, bottom)], thin(Dim::FarDepth));
         dimension(p, pos2(x, far_step), pos2(x, bottom), ink(Dim::FarDepth));
         leader(Dim::FarDepth, pos2(x, y.clamp(far_step + 2.0, bottom - 2.0)));
@@ -290,7 +380,14 @@ pub fn paint(p: &egui::Painter, pic: Rect, s: &Section, slots: &[(Dim, Rect, boo
         let down = std::f32::consts::FRAC_PI_2;
         let mid = angle_arc(p, meet, r, down - s.far_half, down + s.far_half, ink(Dim::FarAngle));
         let end = meet + vec2((down - s.far_half).cos(), (down - s.far_half).sin()) * r;
-        leader(Dim::FarAngle, if (end.y - y).abs() < (mid.y - y).abs() { end } else { mid });
+        leader(
+            Dim::FarAngle,
+            if (end.y - y).abs() < (mid.y - y).abs() {
+                end
+            } else {
+                mid
+            },
+        );
     }
     if let Some(y) = y_of(Dim::FarDiameter) {
         let (a, b) = (pos2(cx - far_r, y), pos2(cx + far_r, y));

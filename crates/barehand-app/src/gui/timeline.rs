@@ -13,7 +13,22 @@ use barehand_core::config::Language;
 
 pub const GUTTER: f32 = 38.0;
 
-/// One visible tick: item index, screen-space y, and whether it is a user message.
+const ROW: f32 = 18.0;
+const MAX_HEIGHT: f32 = ROW * 16.0;
+
+/// Use the same footprint for input routing and painting. Only full rows at rest.
+pub fn viewport(log: Rect, dock_top: f32, ticks: usize) -> Rect {
+    let bottom = (dock_top - 10.0).min(log.bottom());
+    let available = (bottom - log.top() - 12.0).min(MAX_HEIGHT);
+    if ticks < 2 || available < 2.0 * ROW {
+        return Rect::NOTHING;
+    }
+    let height = (available / ROW).floor().min(ticks as f32) * ROW;
+    let center = Pos2::new(log.left() + GUTTER * 0.5, (log.top() + bottom) * 0.5);
+    Rect::from_center_size(center, Vec2::new(GUTTER, height))
+}
+
+/// One navigable item, independent of its position in the viewport.
 pub struct Tick {
     pub index: usize,
     pub user: bool,
@@ -30,11 +45,7 @@ fn tick_label(tick: &Tick, language: Language) -> String {
     format!("{kind} #{}", tick.ordinal)
 }
 
-/// Draw the centred ticks. Returns the item index whose tick was clicked.
-///
-/// Every tick is painted and every tick answers the pointer. The caller samples the log to one
-/// tick per twelve points of rail height before drawing (see `TimelineCache`), so the number of
-/// interaction ids stays bounded by the gutter rather than by the length of the history.
+/// Scroll the full index, but only register and paint ticks in the visible slice.
 pub fn draw(
     ui: &mut Ui,
     gutter: Rect,
@@ -43,55 +54,62 @@ pub fn draw(
     language: Language,
     base_id: Id,
 ) -> Option<usize> {
-    if ticks.len() < 2 {
-        return None;
-    }
-    let painter = ui.painter().clone();
-    let x = gutter.center().x;
-    let step = ((gutter.height() - 20.0) / (ticks.len() - 1) as f32).min(18.0);
-    let span = step * (ticks.len() - 1) as f32;
-    let top = gutter.center().y - span * 0.5;
-    let bottom = top + span;
-    // The dashes follow one fixed pattern, so the number of segments depends on the gutter height
-    // alone and not on how many turns the log holds.
-    let mut y = top;
-    while y < bottom {
-        painter.line_segment(
-            [Pos2::new(x, y), Pos2::new(x, (y + 2.0).min(bottom))],
-            Stroke::new(1.0, palette.edge),
-        );
-        y += 6.0;
-    }
-    let mut clicked = None;
-    for (ordinal, tick) in ticks.iter().enumerate() {
-        let y = top + step * ordinal as f32;
-        let response = ui
-            .interact(
-                Rect::from_center_size(Pos2::new(x, y), Vec2::new(20.0, 12.0)),
-                base_id.with(("vertical-timeline", tick.index)),
-                Sense::click(),
-            )
-            .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .on_hover_text(tick_label(tick, language));
-        // Ease hover radius and ink on the control clock.
-        let hovered = motion::hover(ui.ctx(), response.id.with("hover"), response.hovered());
-        if tick.user {
-            painter.circle_filled(
-                Pos2::new(x, y),
-                2.0 + 1.0 * hovered,
-                palette.accent.lerp_to_gamma(palette.ink, hovered),
-            );
-        } else {
-            painter.line_segment(
-                [Pos2::new(x - 3.0, y), Pos2::new(x + 3.0, y)],
-                Stroke::new(1.0, palette.link.lerp_to_gamma(palette.ink, hovered)),
-            );
-        }
-        if response.clicked() {
-            clicked = Some(tick.index);
-        }
-    }
-    clicked
+    let mut rail = ui.new_child(
+        egui::UiBuilder::new()
+            .scope_id(base_id.with("timeline"))
+            .max_rect(gutter)
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+    );
+    rail.shrink_clip_rect(gutter);
+    rail.spacing_mut().item_spacing.y = 0.0;
+    egui::ScrollArea::vertical()
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+        .auto_shrink([false, false])
+        .stick_to_bottom(true)
+        .show_rows(&mut rail, ROW, ticks.len(), |ui, range| {
+            let painter = ui.painter();
+            let x = gutter.center().x;
+            let mut clicked = None;
+            for (row, ordinal) in range.enumerate() {
+                let tick = &ticks[ordinal];
+                let y = ui.max_rect().top() + (row as f32 + 0.5) * ROW;
+                if ordinal + 1 < ticks.len() {
+                    for dy in [0.0, 6.0, 12.0] {
+                        painter.line_segment(
+                            [Pos2::new(x, y + dy), Pos2::new(x, y + dy + 2.0)],
+                            Stroke::new(1.0, palette.edge),
+                        );
+                    }
+                }
+                let response = ui
+                    .interact(
+                        Rect::from_center_size(Pos2::new(x, y), Vec2::new(GUTTER, ROW)),
+                        base_id.with(("vertical-timeline", tick.index)),
+                        Sense::click(),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(tick_label(tick, language));
+                // Ease hover radius and ink on the control clock.
+                let hovered = motion::hover(ui.ctx(), response.id.with("hover"), response.hovered());
+                if tick.user {
+                    painter.circle_filled(
+                        Pos2::new(x, y),
+                        2.0 + 1.0 * hovered,
+                        palette.accent.lerp_to_gamma(palette.ink, hovered),
+                    );
+                } else {
+                    painter.line_segment(
+                        [Pos2::new(x - 3.0, y), Pos2::new(x + 3.0, y)],
+                        Stroke::new(1.0, palette.link.lerp_to_gamma(palette.ink, hovered)),
+                    );
+                }
+                if response.clicked() {
+                    clicked = Some(tick.index);
+                }
+            }
+            clicked
+        })
+        .inner
 }
 
 #[cfg(test)]

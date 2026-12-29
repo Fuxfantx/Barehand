@@ -22,9 +22,9 @@ use crate::plan_limits::{PlanLimit, PlanLimitState, RateWindow};
 use barehand_core::config::Language;
 
 use super::{
-    App, ButtonKind, CARD_RADIUS, CONTROL_HEIGHT, ROW_MIN, ROW_PAD_X, RowSpec, SectionLead, SegControl, SegMetrics,
-    SettingsState, UsagePeriod, allocate_run, button_at, button_at_enabled, button_width, control_rect, draw_rows,
-    empty_card, layout_text, section_head, seg_at, seg_width, select_at, text_input_at, text_segment,
+    App, ButtonKind, CARD_RADIUS, CONTROL_HEIGHT, ROW_MIN, ROW_PAD_X, RowSpec, SECTION_GAP, SectionLead, SegControl,
+    SegMetrics, SettingsState, UsagePeriod, allocate_run, button_at, button_at_enabled, button_width, control_rect,
+    draw_rows, empty_card, layout_text, section_head, seg_at, seg_width, select_at, text_input_at, text_segment,
 };
 
 /// Every settings card anchors its button row to the same inner-footer line, so wrapped text or an
@@ -401,11 +401,10 @@ fn draw_usage_service_filter(
             labels[index].to_owned()
         };
     }
-    ui.add_space(18.0);
 }
 
 fn draw_usage_limits(
-    language: Language,
+    app: &mut App,
     ui: &mut Ui,
     state: &mut SettingsState,
     width: f32,
@@ -421,17 +420,16 @@ fn draw_usage_limits(
     {
         return;
     }
-    let heading = layout_text(
-        ui.ctx(),
-        t(language, "Plan limits", "套餐额度"),
-        FontId::new(14.0, fonts::named(fonts::SEMIBOLD)),
-        palette.ink,
+    let language = app.cfg.language;
+    section_head(
+        app,
+        ui,
         width,
-        Some(19.6),
+        t(language, "Plan limits", "套餐额度"),
+        None,
+        SectionLead::BetweenSections,
+        palette,
     );
-    let (heading_rect, _) = ui.allocate_exact_size(Vec2::new(width, heading.size().y), Sense::hover());
-    ui.painter().galley(heading_rect.min, heading, Color32::PLACEHOLDER);
-    ui.add_space(8.0);
     let refresh = egui::Frame::new()
         .fill(palette.raised)
         .stroke(Stroke::new(1.0, palette.hair))
@@ -460,7 +458,6 @@ fn draw_usage_limits(
     if refresh {
         state.usage_limits.refresh(ui.ctx());
     }
-    ui.add_space(18.0);
 }
 
 fn draw_usage_limit_group(
@@ -900,7 +897,11 @@ pub(super) fn draw_usage_page(app: &mut App, ui: &mut Ui, state: &mut SettingsSt
     let current = current_usage_service(app, &configured_ids);
     let configured_labels = usage_configured_labels(configured_ids.iter(), |id| usage_custom_connection_label(app, id));
     draw_usage_service_filter(language, ui, state, width, palette, &configured_labels, &current);
-    draw_usage_limits(language, ui, state, width, now, palette, &configured_labels);
+    if !configured_labels.is_empty() {
+        draw_usage_limits(app, ui, state, width, now, palette, &configured_labels);
+        // The overview has its own title inside the card, not a separate heading row.
+        ui.add_space(SECTION_GAP);
+    }
     let providers = if state.usage_service.is_empty() {
         configured_ids
     } else {
@@ -1199,18 +1200,15 @@ pub(super) fn draw_usage_page(app: &mut App, ui: &mut Ui, state: &mut SettingsSt
     }
 
     if !models.is_empty() {
-        ui.add_space(24.0);
-        let heading = layout_text(
-            ui.ctx(),
-            t(language, "By model", "按模型"),
-            FontId::new(14.0, fonts::named(fonts::SEMIBOLD)),
-            palette.ink,
+        section_head(
+            app,
+            ui,
             width,
-            Some(19.6),
+            t(language, "By model", "按模型"),
+            None,
+            SectionLead::BetweenSections,
+            palette,
         );
-        let (heading_rect, _) = ui.allocate_exact_size(Vec2::new(width, heading.size().y), Sense::hover());
-        ui.painter().galley(heading_rect.min, heading, Color32::PLACEHOLDER);
-        ui.add_space(8.0);
         let details: Vec<String> = models
             .iter()
             .map(|usage| {
@@ -2919,11 +2917,7 @@ pub(super) fn draw_about_page(app: &mut App, ui: &mut Ui, width: f32, palette: P
     );
     let tagline = layout_text(
         ui.ctx(),
-        t(
-            language,
-            "One loop, one shell tool, and a transcript the model edits itself.",
-            "一个循环、一个 shell 工具，以及由模型自行编辑的转录。",
-        ),
+        barehand_ui::brand::TAGLINE_ALT,
         FontId::new(13.0, fonts::regular()),
         palette.muted,
         width - 80.0,

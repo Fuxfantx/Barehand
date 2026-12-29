@@ -342,15 +342,20 @@ impl Line {
     #[must_use]
     pub fn text(&self) -> String {
         let mut s = String::with_capacity(self.cells.len());
+        self.append_text(&mut s, true);
+        s
+    }
+
+    pub(crate) fn append_text(&self, out: &mut String, trim: bool) {
+        let start = out.len();
         for cell in &self.cells {
             if !cell.is_spacer() {
-                cell.push_text(&mut s);
+                cell.push_text(out);
             }
         }
-        while s.ends_with(' ') {
-            s.pop();
+        if trim {
+            out.truncate(start + out[start..].trim_end_matches(' ').len());
         }
-        s
     }
 
     /// Whether the row paints nothing and continues nowhere.
@@ -596,6 +601,8 @@ pub struct Screen {
     on_alt: bool,
     scrollback: VecDeque<Line>,
     scrollback_cap: usize,
+    // A transcript drains history incrementally. ED 3 / RIS also invalidate already drained rows.
+    pub(crate) history_cleared: bool,
     dropped_lines: u64,
     links: Vec<Link>,
     /// Sorted slot numbers. Cells retain stable 1-based indices into `links`.
@@ -663,6 +670,7 @@ impl Screen {
             on_alt: false,
             scrollback: VecDeque::new(),
             scrollback_cap: DEFAULT_SCROLLBACK,
+            history_cleared: false,
             dropped_lines: 0,
             links: Vec::new(),
             link_order: Vec::new(),
@@ -1571,6 +1579,7 @@ impl Screen {
 
     /// Drop the history. Also the dock's own "clear scrollback" affordance, hence public.
     pub fn clear_scrollback(&mut self) {
+        self.history_cleared = true;
         if self.scrollback.is_empty() {
             return;
         }
@@ -2339,6 +2348,7 @@ impl Screen {
             cols,
             rows,
             scrollback_cap: cap,
+            history_cleared: true,
             title,
             icon_name: icon,
             ignored,

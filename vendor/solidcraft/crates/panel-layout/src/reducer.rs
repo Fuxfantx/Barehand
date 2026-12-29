@@ -17,9 +17,23 @@ pub enum RelativePlacement {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Destination {
-    NewSection { section: SectionId, index: usize, location: SectionLocation, size: Size },
-    JoinTab { section: SectionId, index: usize },
-    Relative { section: SectionId, placement: RelativePlacement, new_section: SectionId, new_column: Option<ColumnId>, size: Size },
+    NewSection {
+        section: SectionId,
+        index: usize,
+        location: SectionLocation,
+        size: Size,
+    },
+    JoinTab {
+        section: SectionId,
+        index: usize,
+    },
+    Relative {
+        section: SectionId,
+        placement: RelativePlacement,
+        new_section: SectionId,
+        new_column: Option<ColumnId>,
+        size: Size,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -122,7 +136,10 @@ pub fn validate_header_action_transaction(mutations: &[Mutation]) -> PanelResult
         return Err(error(Rule::CollectionLimit, "header action transaction cap"));
     }
     if mutations.len() != 1 && mutations.iter().any(|m| matches!(m, Mutation::HeaderAction { .. })) {
-        return Err(error(Rule::Capability, "header actions require a standalone transaction"));
+        return Err(error(
+            Rule::Capability,
+            "header actions require a standalone transaction",
+        ));
     }
     Ok(())
 }
@@ -230,7 +247,10 @@ impl ContextualPanelAction {
 pub trait ActionSink {
     /// Optional live-host target resolution. Headless sinks cannot infer UI focus.
     fn resolve_contextual(&self, _action: ContextualPanelAction) -> PanelResult<LayoutAction> {
-        Err(error(Rule::Availability, "live panel host keyboard context is unavailable"))
+        Err(error(
+            Rule::Availability,
+            "live panel host keyboard context is unavailable",
+        ))
     }
     fn dispatch(&mut self, action: LayoutAction) -> PanelResult<LayoutReply>;
     fn inspect(&self) -> LayoutReply;
@@ -242,7 +262,11 @@ pub trait ActionSink {
     fn project_in_context(&self, action: LayoutAction, _context: &LayoutPreparationContext) -> PanelResult<Layout> {
         self.project(action)
     }
-    fn dispatch_in_context(&mut self, action: LayoutAction, _context: &LayoutPreparationContext) -> PanelResult<LayoutReply> {
+    fn dispatch_in_context(
+        &mut self,
+        action: LayoutAction,
+        _context: &LayoutPreparationContext,
+    ) -> PanelResult<LayoutReply> {
         self.dispatch(action)
     }
 }
@@ -298,7 +322,11 @@ impl LayoutService {
         Ok(Self {
             identity: std::sync::Arc::new(()),
             registry,
-            identities: layout.instances.iter().map(|p| (p.id.clone(), p.kind.clone())).collect(),
+            identities: layout
+                .instances
+                .iter()
+                .map(|p| (p.id.clone(), p.kind.clone()))
+                .collect(),
             layout,
             revision: 0,
             availability: AvailabilityMap::new(),
@@ -328,7 +356,10 @@ impl LayoutService {
     pub fn set_availability(&mut self, values: AvailabilityMap) -> PanelResult<()> {
         validate_availability(&values)?;
         if self.availability != values {
-            let revision = self.revision.checked_add(1).ok_or_else(|| error(Rule::Revision, "layout revision exhausted"))?;
+            let revision = self
+                .revision
+                .checked_add(1)
+                .ok_or_else(|| error(Rule::Revision, "layout revision exhausted"))?;
             self.availability = values;
             self.revision = revision;
             self.reconcile_interaction();
@@ -339,7 +370,10 @@ impl LayoutService {
         let layout = &self.layout;
         let availability = &self.availability;
         let visible = |id: &InstanceId| {
-            layout.instance(id).is_ok_and(|p| p.requested_open) && availability.get(id).is_none_or(|state| *state == Availability::Available)
+            layout.instance(id).is_ok_and(|p| p.requested_open)
+                && availability
+                    .get(id)
+                    .is_none_or(|state| *state == Availability::Available)
         };
         if self.interaction.focused.as_ref().is_some_and(|id| !visible(id)) {
             self.interaction.focused = None;
@@ -382,8 +416,14 @@ impl LayoutService {
     ) -> PanelResult<PreparedLayout> {
         self.prepare_internal(action, sections, columns, Some(availability), false, None)
     }
-    pub fn project_with_context(&self, action: LayoutAction, context: &LayoutPreparationContext) -> PanelResult<Layout> {
-        Ok(self.prepare_internal(action, &context.sections, &context.columns, None, true, Some(context))?.next)
+    pub fn project_with_context(
+        &self,
+        action: LayoutAction,
+        context: &LayoutPreparationContext,
+    ) -> PanelResult<Layout> {
+        Ok(self
+            .prepare_internal(action, &context.sections, &context.columns, None, true, Some(context))?
+            .next)
     }
     pub fn prepare_with_context(
         &self,
@@ -391,7 +431,14 @@ impl LayoutService {
         availability: &AvailabilityMap,
         context: &LayoutPreparationContext,
     ) -> PanelResult<PreparedLayout> {
-        self.prepare_internal(action, &context.sections, &context.columns, Some(availability), false, Some(context))
+        self.prepare_internal(
+            action,
+            &context.sections,
+            &context.columns,
+            Some(availability),
+            false,
+            Some(context),
+        )
     }
     fn prepare_internal(
         &self,
@@ -417,8 +464,7 @@ impl LayoutService {
         }
         let action_availability = captured_availability.unwrap_or(&self.availability);
         let mut next = self.layout.clone();
-        let content_only =
-            matches!(&action, LayoutAction::Apply { mutations, .. } if matches!(mutations.as_slice(), [Mutation::HeaderAction { .. }]));
+        let content_only = matches!(&action, LayoutAction::Apply { mutations, .. } if matches!(mutations.as_slice(), [Mutation::HeaderAction { .. }]));
         let authors_priority = matches!(&action, LayoutAction::Apply { mutations, .. } if mutations.iter().any(|m|
             matches!(m, Mutation::SetSize { .. } | Mutation::ResizeAllocatedPair { prefer_allocated: true, .. })));
         if let Some(context) = full_context.filter(|_| !content_only) {
@@ -437,7 +483,10 @@ impl LayoutService {
                         })
                 })
             {
-                return Err(error(Rule::Capability, "preparation context omits retained priority records"));
+                return Err(error(
+                    Rule::Capability,
+                    "preparation context omits retained priority records",
+                ));
             }
             if authors_priority
                 && self.layout.extent_priority_context.records.iter().any(|old| {
@@ -455,7 +504,10 @@ impl LayoutService {
             }
             next.extent_priority_context = context.extent_priorities.clone();
         } else if authors_priority && (!sections.is_empty() || !columns.is_empty()) {
-            return Err(error(Rule::Capability, "external reservations require full priority context for authored sizing"));
+            return Err(error(
+                Rule::Capability,
+                "external reservations require full priority context for authored sizing",
+            ));
         }
         let mut interaction = self.interaction.clone();
         let mut effects = Vec::new();
@@ -464,18 +516,29 @@ impl LayoutService {
         let synchronize_priorities = matches!(&action, LayoutAction::Apply { mutations, .. }
             if !matches!(mutations.as_slice(), [Mutation::HeaderAction { .. }]))
             || matches!(&action, LayoutAction::Replace { .. });
-        if let LayoutAction::Replace { expected_revision, layout } = &action {
+        if let LayoutAction::Replace {
+            expected_revision,
+            layout,
+        } = &action
+        {
             if expected_revision.is_some_and(|r| r != self.revision) {
                 return Err(error(Rule::Revision, "stale layout revision"));
             }
             validate(layout, &self.registry)?;
-            reservations.validate_replacement(&self.layout, layout, full_context.and_then(|context| context.replacement_ownership.as_ref()))?;
+            reservations.validate_replacement(
+                &self.layout,
+                layout,
+                full_context.and_then(|context| context.replacement_ownership.as_ref()),
+            )?;
             next = layout.clone();
             if !next.extent_priority_context.complete
                 && let Some(context) = full_context
             {
                 if next.workspace != self.layout.workspace && !context.extent_priorities.records.is_empty() {
-                    return Err(error(Rule::Capability, "workspace replacement requires incoming recovery context"));
+                    return Err(error(
+                        Rule::Capability,
+                        "workspace replacement requires incoming recovery context",
+                    ));
                 }
                 next.extent_priority_context = context.extent_priorities.clone();
             }
@@ -484,7 +547,11 @@ impl LayoutService {
             }
             interaction = InteractionState::default();
         }
-        if let LayoutAction::Apply { expected_revision, mutations } = action {
+        if let LayoutAction::Apply {
+            expected_revision,
+            mutations,
+        } = action
+        {
             if expected_revision.is_some_and(|r| r != self.revision) {
                 return Err(error(Rule::Revision, "stale layout revision"));
             }
@@ -524,8 +591,15 @@ impl LayoutService {
             normalize_column_widths(&mut next, &self.registry)?;
             validate(&next, &self.registry)?;
             for before in &self.layout.instances {
-                if next.instances.iter().any(|after| after.id == before.id && after.kind != before.kind) {
-                    return Err(error(Rule::DuplicateId, "transaction cannot reuse an instance for another kind"));
+                if next
+                    .instances
+                    .iter()
+                    .any(|after| after.id == before.id && after.kind != before.kind)
+                {
+                    return Err(error(
+                        Rule::DuplicateId,
+                        "transaction cannot reuse an instance for another kind",
+                    ));
                 }
             }
         }
@@ -538,7 +612,10 @@ impl LayoutService {
         }
         for p in &next.instances {
             if identities.get(&p.id).is_some_and(|kind| *kind != p.kind) {
-                return Err(error(Rule::DuplicateId, "instance identity cannot change kind across layouts/workspaces"));
+                return Err(error(
+                    Rule::DuplicateId,
+                    "instance identity cannot change kind across layouts/workspaces",
+                ));
             }
             identities.insert(p.id.clone(), p.kind.clone());
         }
@@ -553,12 +630,18 @@ impl LayoutService {
                 if !self.capabilities.native_windows || new.len() > self.capabilities.max_native_hosts {
                     return Err(error(Rule::Capability, "native hosts unavailable or at capacity"));
                 }
-                effects.push(HostEffect::CreateNative { host: host.clone(), section: section.clone() });
+                effects.push(HostEffect::CreateNative {
+                    host: host.clone(),
+                    section: section.clone(),
+                });
             } else if self.layout.workspace != next.workspace || old.iter().any(|(h, s)| h == host && s != section) {
                 if !self.capabilities.native_windows {
                     return Err(error(Rule::Capability, "cannot rebind unsupported native host"));
                 }
-                effects.push(HostEffect::RebindNative { host: host.clone(), section: section.clone() });
+                effects.push(HostEffect::RebindNative {
+                    host: host.clone(),
+                    section: section.clone(),
+                });
             }
         }
         for (host, _) in old {
@@ -566,14 +649,16 @@ impl LayoutService {
                 effects.push(HostEffect::ReleaseNative { host });
             }
         }
-        if interaction.focused.as_ref().is_some_and(|id| !next.containing(id).is_ok_and(|s| !s.collapsed && s.active == *id)) {
+        if interaction
+            .focused
+            .as_ref()
+            .is_some_and(|id| !next.containing(id).is_ok_and(|s| !s.collapsed && s.active == *id))
+        {
             interaction.focused = None;
         }
-        if interaction
-            .peek
-            .as_ref()
-            .is_some_and(|id| !next.instance(id).is_ok_and(|p| p.requested_open) || !next.containing(id).is_ok_and(|s| s.collapsed))
-        {
+        if interaction.peek.as_ref().is_some_and(|id| {
+            !next.instance(id).is_ok_and(|p| p.requested_open) || !next.containing(id).is_ok_and(|s| s.collapsed)
+        }) {
             interaction.peek = None;
         }
         effects.retain(|effect| match effect {
@@ -581,7 +666,10 @@ impl LayoutService {
             HostEffect::Peek { instance } => interaction.peek.as_ref() == Some(instance),
             _ => true,
         });
-        let changed = next != self.layout || interaction != self.interaction || availability != self.availability || !effects.is_empty();
+        let changed = next != self.layout
+            || interaction != self.interaction
+            || availability != self.availability
+            || !effects.is_empty();
         if changed && self.revision == u64::MAX {
             return Err(error(Rule::Revision, "layout revision exhausted"));
         }
@@ -598,17 +686,26 @@ impl LayoutService {
     }
     /// Geometry and environment remain caller-owned. Failed admission cannot
     /// publish a candidate or consume its proposed identities.
-    pub fn prepare_admitted(&self, action: LayoutAction, admission: impl FnOnce(&Layout, &Layout) -> PanelResult<()>) -> PanelResult<PreparedLayout> {
+    pub fn prepare_admitted(
+        &self,
+        action: LayoutAction,
+        admission: impl FnOnce(&Layout, &Layout) -> PanelResult<()>,
+    ) -> PanelResult<PreparedLayout> {
         let prepared = self.prepare(action)?;
         admission(&self.layout, prepared.layout())?;
         Ok(prepared)
     }
     pub fn commit(&mut self, prepared: PreparedLayout) -> PanelResult<LayoutReply> {
-        if !std::sync::Arc::ptr_eq(&prepared.service_identity, &self.identity) || prepared.base_revision != self.revision {
+        if !std::sync::Arc::ptr_eq(&prepared.service_identity, &self.identity)
+            || prepared.base_revision != self.revision
+        {
             return Err(error(Rule::Revision, "candidate became stale"));
         }
         if prepared.changed {
-            self.revision = self.revision.checked_add(1).ok_or_else(|| error(Rule::Revision, "layout revision exhausted"))?;
+            self.revision = self
+                .revision
+                .checked_add(1)
+                .ok_or_else(|| error(Rule::Revision, "layout revision exhausted"))?;
         }
         self.layout = prepared.next;
         self.interaction = prepared.interaction;
@@ -630,7 +727,10 @@ fn validate_availability(values: &AvailabilityMap) -> PanelResult<()> {
         if let Availability::Unavailable { reason } = state
             && (reason.is_empty() || reason.len() > 256)
         {
-            return Err(error(Rule::Availability, "availability reason must contain 1..256 bytes"));
+            return Err(error(
+                Rule::Availability,
+                "availability reason must contain 1..256 bytes",
+            ));
         }
     }
     Ok(())
@@ -658,7 +758,10 @@ pub fn validate_lifecycle_intents(mutations: &[Mutation]) -> PanelResult<()> {
         entry.0 += 1;
         entry.1 |= terminal;
         if entry.1 && entry.0 > 1 {
-            return Err(error(Rule::Lifecycle, "Close/Destroy cannot share a batch with another operation on that instance"));
+            return Err(error(
+                Rule::Lifecycle,
+                "Close/Destroy cannot share a batch with another operation on that instance",
+            ));
         }
     }
     Ok(())
@@ -666,10 +769,17 @@ pub fn validate_lifecycle_intents(mutations: &[Mutation]) -> PanelResult<()> {
 
 impl ActionSink for LayoutService {
     fn project_in_context(&self, action: LayoutAction, context: &LayoutPreparationContext) -> PanelResult<Layout> {
-        Ok(self.prepare_internal(action, &context.sections, &context.columns, None, false, Some(context))?.next)
+        Ok(self
+            .prepare_internal(action, &context.sections, &context.columns, None, false, Some(context))?
+            .next)
     }
-    fn dispatch_in_context(&mut self, action: LayoutAction, context: &LayoutPreparationContext) -> PanelResult<LayoutReply> {
-        let prepared = self.prepare_internal(action, &context.sections, &context.columns, None, false, Some(context))?;
+    fn dispatch_in_context(
+        &mut self,
+        action: LayoutAction,
+        context: &LayoutPreparationContext,
+    ) -> PanelResult<LayoutReply> {
+        let prepared =
+            self.prepare_internal(action, &context.sections, &context.columns, None, false, Some(context))?;
         self.commit(prepared)
     }
     fn project(&self, action: LayoutAction) -> PanelResult<Layout> {
@@ -711,18 +821,40 @@ fn available(map: &AvailabilityMap, id: &InstanceId) -> PanelResult<()> {
 }
 
 fn section_mut<'a>(layout: &'a mut Layout, id: &SectionId) -> PanelResult<&'a mut Section> {
-    layout.sections.iter_mut().find(|s| s.id == *id).ok_or_else(|| error(Rule::MissingTarget, "section not found"))
+    layout
+        .sections
+        .iter_mut()
+        .find(|s| s.id == *id)
+        .ok_or_else(|| error(Rule::MissingTarget, "section not found"))
 }
 
 fn remember(layout: &mut Layout, id: &InstanceId) -> PanelResult<()> {
     let section = layout.containing(id)?.clone();
-    let section_index = layout.sections.iter().position(|s| s.id == section.id).ok_or_else(|| error(Rule::MissingTarget, "section not found"))?;
-    let tab_index = section.tabs.iter().position(|p| p == id).ok_or_else(|| error(Rule::MissingTarget, "tab not found"))?;
+    let section_index = layout
+        .sections
+        .iter()
+        .position(|s| s.id == section.id)
+        .ok_or_else(|| error(Rule::MissingTarget, "section not found"))?;
+    let tab_index = section
+        .tabs
+        .iter()
+        .position(|p| p == id)
+        .ok_or_else(|| error(Rule::MissingTarget, "tab not found"))?;
     let column = section.column.as_ref().map(|id| layout.column(id)).transpose()?;
-    let column_index =
-        column.map_or(0, |column| layout.columns.iter().filter(|c| c.zone == column.zone).position(|c| c.id == column.id).unwrap_or(0));
+    let column_index = column.map_or(0, |column| {
+        layout
+            .columns
+            .iter()
+            .filter(|c| c.zone == column.zone)
+            .position(|c| c.id == column.id)
+            .unwrap_or(0)
+    });
     let column_width = column.map(|column| column.width);
-    let p = layout.instances.iter_mut().find(|p| p.id == *id).ok_or_else(|| error(Rule::MissingTarget, "instance not found"))?;
+    let p = layout
+        .instances
+        .iter_mut()
+        .find(|p| p.id == *id)
+        .ok_or_else(|| error(Rule::MissingTarget, "instance not found"))?;
     p.memory = PlacementMemory {
         section: section.id,
         location: section.location,
@@ -763,8 +895,22 @@ fn restore_column(layout: &mut Layout, id: ColumnId, zone: Zone, rank: usize, wi
     if layout.columns.len() >= MAX_SECTIONS {
         return Err(error(Rule::CollectionLimit, "column cap"));
     }
-    let index = layout.columns.iter().enumerate().filter(|(_, c)| c.zone == zone).nth(rank).map(|(i, _)| i).unwrap_or(layout.columns.len());
-    layout.columns.insert(index, Column { id: id.clone(), zone, width });
+    let index = layout
+        .columns
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.zone == zone)
+        .nth(rank)
+        .map(|(i, _)| i)
+        .unwrap_or(layout.columns.len());
+    layout.columns.insert(
+        index,
+        Column {
+            id: id.clone(),
+            zone,
+            width,
+        },
+    );
     Ok(id)
 }
 
@@ -779,15 +925,27 @@ fn fresh_section(layout: &Layout, id: &InstanceId, section: &SectionId) -> Panel
         SectionLocation::Window { return_to, .. } if return_to.section.as_ref() == Some(section))
     });
     if own != Some(section) && !native_own && layout.instances.iter().any(|p| p.memory.section == *section) {
-        return Err(error(Rule::DuplicateId, "new-section identity reserved by placement memory"));
+        return Err(error(
+            Rule::DuplicateId,
+            "new-section identity reserved by placement memory",
+        ));
     }
-    for location in layout.sections.iter().map(|s| &s.location).chain(layout.instances.iter().map(|p| &p.memory.location)) {
+    for location in layout
+        .sections
+        .iter()
+        .map(|s| &s.location)
+        .chain(layout.instances.iter().map(|p| &p.memory.location))
+    {
         if let SectionLocation::Window { return_to, .. } = location
-            && (return_to.section.as_ref() == Some(section) || return_to.join.as_ref().is_some_and(|join| join.section == *section))
+            && (return_to.section.as_ref() == Some(section)
+                || return_to.join.as_ref().is_some_and(|join| join.section == *section))
             && own != Some(section)
             && !native_own
         {
-            return Err(error(Rule::DuplicateId, "new-section identity reserved by native return"));
+            return Err(error(
+                Rule::DuplicateId,
+                "new-section identity reserved by native return",
+            ));
         }
     }
     Ok(())
@@ -795,17 +953,41 @@ fn fresh_section(layout: &Layout, id: &InstanceId, section: &SectionId) -> Panel
 
 fn column_insert_index(layout: &Layout, column: &ColumnId, requested: usize) -> PanelResult<usize> {
     let target = layout.column(column)?;
-    let rank = layout.columns.iter().position(|c| c.id == *column).ok_or_else(|| error(Rule::MissingTarget, "column absent"))?;
-    let members: Vec<_> = layout.sections.iter().enumerate().filter(|(_, s)| s.column.as_ref() == Some(column)).map(|(i, _)| i).collect();
+    let rank = layout
+        .columns
+        .iter()
+        .position(|c| c.id == *column)
+        .ok_or_else(|| error(Rule::MissingTarget, "column absent"))?;
+    let members: Vec<_> = layout
+        .sections
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.column.as_ref() == Some(column))
+        .map(|(i, _)| i)
+        .collect();
     if let (Some(first), Some(last)) = (members.first(), members.last()) {
         return Ok(requested.clamp(*first, last.saturating_add(1)));
     }
-    for (index, section) in layout.sections.iter().enumerate().filter(|(_, s)| s.location.zone() == target.zone) {
-        if section.column.as_ref().and_then(|id| layout.columns.iter().position(|c| c.id == *id)).is_some_and(|other| other > rank) {
+    for (index, section) in layout
+        .sections
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.location.zone() == target.zone)
+    {
+        if section
+            .column
+            .as_ref()
+            .and_then(|id| layout.columns.iter().position(|c| c.id == *id))
+            .is_some_and(|other| other > rank)
+        {
             return Ok(index);
         }
     }
-    Ok(layout.sections.iter().rposition(|s| s.location.zone() == target.zone).map_or(requested.min(layout.sections.len()), |index| index + 1))
+    Ok(layout
+        .sections
+        .iter()
+        .rposition(|s| s.location.zone() == target.zone)
+        .map_or(requested.min(layout.sections.len()), |index| index + 1))
 }
 
 struct Reservations<'a> {
@@ -878,7 +1060,11 @@ impl Reservations<'_> {
                     }
                 }
             }
-            Destination::Relative { new_section, new_column, .. } => {
+            Destination::Relative {
+                new_section,
+                new_column,
+                ..
+            } => {
                 self.section(layout, instance, new_section)?;
                 if let Some(id) = new_column {
                     self.column(layout, instance, id)?;
@@ -890,24 +1076,45 @@ impl Reservations<'_> {
     }
     fn validate_mutation(&self, layout: &Layout, mutation: &Mutation) -> PanelResult<()> {
         match mutation {
-            Mutation::Open { instance, destination: Some(destination), .. } | Mutation::Move { instance, destination } => {
-                self.destination(layout, instance, destination)
+            Mutation::Open {
+                instance,
+                destination: Some(destination),
+                ..
             }
+            | Mutation::Move { instance, destination } => self.destination(layout, instance, destination),
             _ => Ok(()),
         }
     }
-    fn validate_replacement(&self, before: &Layout, after: &Layout, captured: Option<&ReplacementIdentityOwnership>) -> PanelResult<()> {
+    fn validate_replacement(
+        &self,
+        before: &Layout,
+        after: &Layout,
+        captured: Option<&ReplacementIdentityOwnership>,
+    ) -> PanelResult<()> {
         let after_ownership = ReplacementIdentityOwnership::from_layout(after)?;
         let captured_section = |id: &SectionId| {
-            captured.is_some_and(|captured| captured.sections.get(id).is_some_and(|owners| after_ownership.sections.get(id) == Some(owners)))
+            captured.is_some_and(|captured| {
+                captured
+                    .sections
+                    .get(id)
+                    .is_some_and(|owners| after_ownership.sections.get(id) == Some(owners))
+            })
         };
         let captured_column = |id: &ColumnId| {
-            captured.is_some_and(|captured| captured.columns.get(id).is_some_and(|owners| after_ownership.columns.get(id) == Some(owners)))
+            captured.is_some_and(|captured| {
+                captured
+                    .columns
+                    .get(id)
+                    .is_some_and(|owners| after_ownership.columns.get(id) == Some(owners))
+            })
         };
         for section in &after.sections {
             if before.section(&section.id).is_err()
                 && self.sections.contains(&section.id)
-                && !section.tabs.iter().any(|id| Self::owns_section(before, id, &section.id))
+                && !section
+                    .tabs
+                    .iter()
+                    .any(|id| Self::owns_section(before, id, &section.id))
                 && !captured_section(&section.id)
             {
                 return Err(error(Rule::DuplicateId, "replacement steals reserved section"));
@@ -944,7 +1151,10 @@ impl Reservations<'_> {
         for column in &after.columns {
             if before.column(&column.id).is_err()
                 && self.columns.contains(&column.id)
-                && !after.instances.iter().any(|p| Self::owns_column(before, &p.id, &column.id))
+                && !after
+                    .instances
+                    .iter()
+                    .any(|p| Self::owns_column(before, &p.id, &column.id))
                 && !captured_column(&column.id)
             {
                 return Err(error(Rule::DuplicateId, "replacement steals reserved dormant column"));
@@ -1007,11 +1217,20 @@ fn place_remembered(
     remembered: bool,
 ) -> PanelResult<()> {
     match destination {
-        Destination::NewSection { section, index, mut location, mut size } => {
+        Destination::NewSection {
+            section,
+            index,
+            mut location,
+            mut size,
+        } => {
             fresh_section(layout, id, &section)?;
             if let SectionLocation::Window { return_to, .. } = &mut location {
                 if return_to.zone.side() && return_to.column.is_none() {
-                    let existing = layout.sections.iter().filter(|s| s.location.zone() == return_to.zone).find_map(|s| s.column.clone());
+                    let existing = layout
+                        .sections
+                        .iter()
+                        .filter(|s| s.location.zone() == return_to.zone)
+                        .find_map(|s| s.column.clone());
                     let column = match existing {
                         Some(column) => column,
                         None => {
@@ -1026,7 +1245,12 @@ fn place_remembered(
                         }
                     };
                     return_to.column_width = Some(layout.column(&column)?.width);
-                    return_to.column_index = layout.columns.iter().filter(|c| c.zone == return_to.zone).position(|c| c.id == column).unwrap_or(0);
+                    return_to.column_index = layout
+                        .columns
+                        .iter()
+                        .filter(|c| c.zone == return_to.zone)
+                        .position(|c| c.id == column)
+                        .unwrap_or(0);
                     return_to.column = Some(column);
                 }
                 if return_to.section.is_none() {
@@ -1064,13 +1288,26 @@ fn place_remembered(
                         .skip(index)
                         .find(|s| s.location.zone() == zone)
                         .and_then(|s| s.column.clone())
-                        .or_else(|| layout.sections.iter().rev().find(|s| s.location.zone() == zone).and_then(|s| s.column.clone()));
+                        .or_else(|| {
+                            layout
+                                .sections
+                                .iter()
+                                .rev()
+                                .find(|s| s.location.zone() == zone)
+                                .and_then(|s| s.column.clone())
+                        });
                     Some(match existing {
                         Some(column) => column,
                         None => {
                             created_column = true;
                             let column = next_column_id_with_reservations(layout, reservations.columns)?;
-                            restore_column(layout, column, zone, MAX_SECTIONS, new_column_width.unwrap_or(size.width))?
+                            restore_column(
+                                layout,
+                                column,
+                                zone,
+                                MAX_SECTIONS,
+                                new_column_width.unwrap_or(size.width),
+                            )?
                         }
                     })
                 }
@@ -1083,7 +1320,11 @@ fn place_remembered(
             {
                 size.width = layout.column(column)?.width;
             }
-            let index = if let Some(column) = &column { column_insert_index(layout, column, index)? } else { index };
+            let index = if let Some(column) = &column {
+                column_insert_index(layout, column, index)?
+            } else {
+                index
+            };
             layout.sections.insert(
                 index,
                 Section {
@@ -1096,7 +1337,9 @@ fn place_remembered(
                     column,
                     preferred_extent: memory.as_ref().and_then(|m| m.preferred_extent),
                     extent_priority: memory.as_ref().map_or(0, |m| m.extent_priority),
-                    weight: memory.map_or(if zone == Zone::Bottom { size.width } else { size.height }, |m| m.weight),
+                    weight: memory.map_or(if zone == Zone::Bottom { size.width } else { size.height }, |m| {
+                        m.weight
+                    }),
                 },
             );
         }
@@ -1108,14 +1351,26 @@ fn place_remembered(
             s.tabs.insert(index, id.clone());
             // Joining never steals active tab or resizes the group.
         }
-        Destination::Relative { section, placement, new_section, new_column, mut size } => {
+        Destination::Relative {
+            section,
+            placement,
+            new_section,
+            new_column,
+            mut size,
+        } => {
             fresh_section(layout, id, &new_section)?;
             size.validate()?;
             let target = layout.section(&section)?.clone();
             let zone = target.location.zone();
-            let target_column = target.column.as_ref().ok_or_else(|| error(Rule::Placement, "relative placement requires side column"))?;
-            let target_index =
-                layout.sections.iter().position(|s| s.id == section).ok_or_else(|| error(Rule::MissingTarget, "relative target absent"))?;
+            let target_column = target
+                .column
+                .as_ref()
+                .ok_or_else(|| error(Rule::Placement, "relative placement requires side column"))?;
+            let target_index = layout
+                .sections
+                .iter()
+                .position(|s| s.id == section)
+                .ok_or_else(|| error(Rule::MissingTarget, "relative target absent"))?;
             let (column, index, weight) = match placement {
                 RelativePlacement::Above | RelativePlacement::Below => {
                     if new_column.is_some() {
@@ -1124,14 +1379,23 @@ fn place_remembered(
                     validate_weight(target.weight)?;
                     // Stack weights are relative, not logical heights. A zero
                     // anchor stays at minimum; the new section can use surplus.
-                    let weight = if target.weight > 0.0 { target.weight } else { default_weight() };
-                    (target_column.clone(), target_index + usize::from(placement == RelativePlacement::Below), weight)
+                    let weight = if target.weight > 0.0 {
+                        target.weight
+                    } else {
+                        default_weight()
+                    };
+                    (
+                        target_column.clone(),
+                        target_index + usize::from(placement == RelativePlacement::Below),
+                        weight,
+                    )
                 }
                 RelativePlacement::BeforeColumn | RelativePlacement::AfterColumn => {
                     if let Some(width) = new_column_width {
                         size.width = width;
                     }
-                    let column = new_column.ok_or_else(|| error(Rule::Placement, "column placement requires identity"))?;
+                    let column =
+                        new_column.ok_or_else(|| error(Rule::Placement, "column placement requires identity"))?;
                     valid_id(&column.0)?;
                     if layout.columns.iter().any(|c| c.id == column)
                         || layout.instances.iter().any(|p| p.memory.column.as_ref() == Some(&column))
@@ -1148,12 +1412,26 @@ fn place_remembered(
                         .position(|c| c.id == *target_column)
                         .ok_or_else(|| error(Rule::MissingTarget, "target column absent"))?;
                     let index = if after {
-                        layout.sections.iter().rposition(|s| s.column.as_ref() == Some(target_column)).map(|i| i + 1)
+                        layout
+                            .sections
+                            .iter()
+                            .rposition(|s| s.column.as_ref() == Some(target_column))
+                            .map(|i| i + 1)
                     } else {
-                        layout.sections.iter().position(|s| s.column.as_ref() == Some(target_column))
+                        layout
+                            .sections
+                            .iter()
+                            .position(|s| s.column.as_ref() == Some(target_column))
                     }
                     .ok_or_else(|| error(Rule::MissingTarget, "target column empty"))?;
-                    layout.columns.insert(rank + usize::from(after), Column { id: column.clone(), zone, width: size.width });
+                    layout.columns.insert(
+                        rank + usize::from(after),
+                        Column {
+                            id: column.clone(),
+                            zone,
+                            width: size.width,
+                        },
+                    );
                     (column, index, size.height)
                 }
             };
@@ -1181,10 +1459,18 @@ fn place_remembered(
 /// identity, to a zone this panel may not occupy: the panel then opens alone at its own
 /// remembered location, which validation keeps in an allowed zone, and keeps its remembered
 /// column under the new identity.
-fn reopen_destination(layout: &Layout, registry: &PanelRegistry, reservations: &Reservations<'_>, p: &PanelInstance) -> PanelResult<Destination> {
+fn reopen_destination(
+    layout: &Layout,
+    registry: &PanelRegistry,
+    reservations: &Reservations<'_>,
+    p: &PanelInstance,
+) -> PanelResult<Destination> {
     let section = match layout.section(&p.memory.section) {
         Ok(s) if registry.get(&p.kind)?.allowed_zones.contains(&s.location.zone()) => {
-            return Ok(Destination::JoinTab { section: s.id.clone(), index: p.memory.tab_index.min(s.tabs.len()) });
+            return Ok(Destination::JoinTab {
+                section: s.id.clone(),
+                index: p.memory.tab_index.min(s.tabs.len()),
+            });
         }
         Ok(_) => next_section_id_with_reservations(layout, reservations.sections)?,
         Err(_) => p.memory.section.clone(),
@@ -1197,13 +1483,31 @@ fn reopen_destination(layout: &Layout, registry: &PanelRegistry, reservations: &
     })
 }
 
-fn inherited_extent_preference(source: Zone, target: Zone, preferred_extent: Option<f32>, extent_priority: u16) -> (Option<f32>, u16) {
+fn inherited_extent_preference(
+    source: Zone,
+    target: Zone,
+    preferred_extent: Option<f32>,
+    extent_priority: u16,
+) -> (Option<f32>, u16) {
     // Free placements retain latent intent; only concrete dock axes establish incompatibility.
-    if source.docked() && target.docked() && source.side() != target.side() { (None, 0) } else { (preferred_extent, extent_priority) }
+    if source.docked() && target.docked() && source.side() != target.side() {
+        (None, 0)
+    } else {
+        (preferred_extent, extent_priority)
+    }
 }
 
-fn inherit_native_preference(destination: &mut Destination, source: Zone, preferred_extent: Option<f32>, extent_priority: u16) -> PanelResult<()> {
-    if let Destination::NewSection { location: SectionLocation::Window { return_to, .. }, .. } = destination {
+fn inherit_native_preference(
+    destination: &mut Destination,
+    source: Zone,
+    preferred_extent: Option<f32>,
+    extent_priority: u16,
+) -> PanelResult<()> {
+    if let Destination::NewSection {
+        location: SectionLocation::Window { return_to, .. },
+        ..
+    } = destination
+    {
         validate_extent_priority(return_to.preferred_extent, return_to.extent_priority)?;
         if return_to.preferred_extent.is_none() {
             (return_to.preferred_extent, return_to.extent_priority) =
@@ -1223,7 +1527,11 @@ struct MutationContext<'a, 'r> {
 
 impl MutationContext<'_, '_> {
     fn require_available(&self, instance: &InstanceId) -> PanelResult<()> {
-        if self.defer_availability { Ok(()) } else { available(self.availability, instance) }
+        if self.defer_availability {
+            Ok(())
+        } else {
+            available(self.availability, instance)
+        }
     }
 }
 
@@ -1234,11 +1542,23 @@ fn apply(
     effects: &mut Vec<HostEffect>,
     mutation: Mutation,
 ) -> PanelResult<()> {
-    let MutationContext { registry, availability, caps, reservations, defer_availability } = *context;
-    let changes_placement =
-        matches!(&mutation, Mutation::Open { .. } | Mutation::Move { .. } | Mutation::Focus { .. } | Mutation::NativeClose { .. });
+    let MutationContext {
+        registry,
+        availability,
+        caps,
+        reservations,
+        defer_availability,
+    } = *context;
+    let changes_placement = matches!(
+        &mutation,
+        Mutation::Open { .. } | Mutation::Move { .. } | Mutation::Focus { .. } | Mutation::NativeClose { .. }
+    );
     match mutation {
-        Mutation::Open { kind, instance, destination } => {
+        Mutation::Open {
+            kind,
+            instance,
+            destination,
+        } => {
             valid_id(&instance.0)?;
             registry.get(&kind)?;
             context.require_available(&instance)?;
@@ -1259,7 +1579,12 @@ fn apply(
                     Some(destination) => destination,
                     None => reopen_destination(layout, registry, reservations, &p)?,
                 };
-                inherit_native_preference(&mut destination, p.memory.location.zone(), p.memory.preferred_extent, p.memory.extent_priority)?;
+                inherit_native_preference(
+                    &mut destination,
+                    p.memory.location.zone(),
+                    p.memory.preferred_extent,
+                    p.memory.extent_priority,
+                )?;
                 let created = !matches!(&destination, Destination::JoinTab { .. });
                 place_remembered(layout, &instance, destination, reservations, None, remembered)?;
                 if created {
@@ -1279,7 +1604,8 @@ fn apply(
                     s.collapsed = p.memory.collapsed;
                 }
             } else {
-                let destination = destination.ok_or_else(|| error(Rule::Placement, "new instance requires explicit destination"))?;
+                let destination =
+                    destination.ok_or_else(|| error(Rule::Placement, "new instance requires explicit destination"))?;
                 place(layout, &instance, destination, reservations, None)?;
                 let s = layout.containing(&instance)?.clone();
                 layout.instances.push(PanelInstance {
@@ -1322,7 +1648,10 @@ fn apply(
             }
             layout.instances.retain(|p| p.id != instance);
         }
-        Mutation::Move { instance, mut destination } => {
+        Mutation::Move {
+            instance,
+            mut destination,
+        } => {
             context.require_available(&instance)?;
             if !layout.instance(&instance)?.requested_open {
                 return Err(error(Rule::Placement, "cannot move a closed instance"));
@@ -1333,7 +1662,10 @@ fn apply(
                 Some(column) => layout.column(column)?.width,
                 None => registry.get(&layout.instance(&instance)?.kind)?.default_size.width,
             };
-            if let Destination::NewSection { location: SectionLocation::Window { return_to, .. }, .. } = &mut destination
+            if let Destination::NewSection {
+                location: SectionLocation::Window { return_to, .. },
+                ..
+            } = &mut destination
                 && source.location.zone() == return_to.zone
                 && source.location.zone().docked()
             {
@@ -1341,23 +1673,39 @@ fn apply(
                 if return_to.column.is_none() {
                     return_to.column = source.column.clone();
                     return_to.column_width = column.map(|c| c.width);
-                    return_to.column_index = column
-                        .map_or(0, |column| layout.columns.iter().filter(|c| c.zone == column.zone).position(|c| c.id == column.id).unwrap_or(0));
+                    return_to.column_index = column.map_or(0, |column| {
+                        layout
+                            .columns
+                            .iter()
+                            .filter(|c| c.zone == column.zone)
+                            .position(|c| c.id == column.id)
+                            .unwrap_or(0)
+                    });
                     return_to.weight = source.weight;
                 }
                 if return_to.section.is_none() {
                     return_to.section = Some(source.id.clone());
                 }
                 if return_to.join.is_none() && source.tabs.len() > 1 {
-                    return_to.join =
-                        Some(ReturnTab { section: source.id.clone(), index: source.tabs.iter().position(|p| *p == instance).unwrap_or(0) });
+                    return_to.join = Some(ReturnTab {
+                        section: source.id.clone(),
+                        index: source.tabs.iter().position(|p| *p == instance).unwrap_or(0),
+                    });
                 }
             }
-            inherit_native_preference(&mut destination, source.location.zone(), source.preferred_extent, source.extent_priority)?;
+            inherit_native_preference(
+                &mut destination,
+                source.location.zone(),
+                source.preferred_extent,
+                source.extent_priority,
+            )?;
             if let Destination::Relative { section, .. } = &destination
                 && layout.section(section)?.tabs == [instance.clone()]
             {
-                return Err(error(Rule::Placement, "relative destination cannot target its sole moving tab"));
+                return Err(error(
+                    Rule::Placement,
+                    "relative destination cannot target its sole moving tab",
+                ));
             }
             remember(layout, &instance)?;
             detach(layout, &instance);
@@ -1370,8 +1718,12 @@ fn apply(
             if let Some(id) = new_section {
                 let section = section_mut(layout, &id)?;
                 section.collapsed = collapsed;
-                (section.preferred_extent, section.extent_priority) =
-                    inherited_extent_preference(source.location.zone(), section.location.zone(), source.preferred_extent, source.extent_priority);
+                (section.preferred_extent, section.extent_priority) = inherited_extent_preference(
+                    source.location.zone(),
+                    section.location.zone(),
+                    source.preferred_extent,
+                    source.extent_priority,
+                );
             }
         }
         Mutation::Activate { instance } => {
@@ -1384,7 +1736,12 @@ fn apply(
             let p = layout.instance(&instance)?.clone();
             if !p.requested_open {
                 let mut destination = reopen_destination(layout, registry, reservations, &p)?;
-                inherit_native_preference(&mut destination, p.memory.location.zone(), p.memory.preferred_extent, p.memory.extent_priority)?;
+                inherit_native_preference(
+                    &mut destination,
+                    p.memory.location.zone(),
+                    p.memory.preferred_extent,
+                    p.memory.extent_priority,
+                )?;
                 place_remembered(layout, &instance, destination, reservations, None, true)?;
                 if let Some(entry) = layout.instances.iter_mut().find(|p| p.id == instance) {
                     entry.requested_open = true;
@@ -1419,7 +1776,11 @@ fn apply(
             let source = layout.section(&section)?;
             let zone = source.location.zone();
             let column = source.column.clone();
-            let priority = if zone.docked() { Some(next_extent_priority(layout, zone, &column)?) } else { None };
+            let priority = if zone.docked() {
+                Some(next_extent_priority(layout, zone, &column)?)
+            } else {
+                None
+            };
             if let Some(column) = layout.section(&section)?.column.clone() {
                 set_column_width(layout, registry, &column, size.width)?;
                 size.width = layout.column(&column)?.width;
@@ -1453,8 +1814,14 @@ fn apply(
                 return Err(error(Rule::Bounds, "Bottom height outside common row bounds"));
             }
             // A height in a gap between the admitted ones snaps to the nearer.
-            let height = resolve_bottom_height(&bottom_height_ranges(layout, registry, shown)?, height).unwrap_or(height);
-            let members: BTreeSet<_> = layout.sections.iter().filter(|s| shown(s)).flat_map(|s| s.tabs.iter().cloned()).collect();
+            let height =
+                resolve_bottom_height(&bottom_height_ranges(layout, registry, shown)?, height).unwrap_or(height);
+            let members: BTreeSet<_> = layout
+                .sections
+                .iter()
+                .filter(|s| shown(s))
+                .flat_map(|s| s.tabs.iter().cloned())
+                .collect();
             for target in layout.sections.iter_mut().filter(|s| shown(s)) {
                 target.size.height = height;
             }
@@ -1476,11 +1843,17 @@ fn apply(
                 return Err(error(Rule::Capability, "header action is not registered for panel"));
             }
             if !panel.requested_open {
-                return Err(error(Rule::Availability, "header action requires an open presented tab"));
+                return Err(error(
+                    Rule::Availability,
+                    "header action requires an open presented tab",
+                ));
             }
             let section = layout.containing(&instance)?;
             if !defer_availability && presented_tab(section, availability) != Some(&instance) {
-                return Err(error(Rule::Availability, "header action requires the presented available tab"));
+                return Err(error(
+                    Rule::Availability,
+                    "header action requires the presented available tab",
+                ));
             }
             effects.push(HostEffect::HeaderAction { instance, action });
             // Content-only dispatch deliberately bypasses catalogue staging.
@@ -1492,7 +1865,10 @@ fn apply(
             LogicalRect { origin, size }.validate()?;
             let source = layout.section(&section)?;
             if !matches!(&source.location, SectionLocation::Floating { .. }) {
-                return Err(error(Rule::Placement, "section rect requires an existing floating section"));
+                return Err(error(
+                    Rule::Placement,
+                    "section rect requires an existing floating section",
+                ));
             }
             let (min, max) = tab_bounds(layout, registry, source)?;
             if !size.within(min, max) {
@@ -1506,11 +1882,22 @@ fn apply(
                 remember(layout, &instance)?;
             }
         }
-        Mutation::ResizePair { first, second, first_size, second_size } => {
+        Mutation::ResizePair {
+            first,
+            second,
+            first_size,
+            second_size,
+        } => {
             first_size.validate()?;
             second_size.validate()?;
             let (a, b, zone) = pair(layout, &first, &second)?;
-            let sum = |a: Size, b: Size| if zone == Zone::Bottom { a.width + b.width } else { a.height + b.height };
+            let sum = |a: Size, b: Size| {
+                if zone == Zone::Bottom {
+                    a.width + b.width
+                } else {
+                    a.height + b.height
+                }
+            };
             if (sum(a.size, b.size) - sum(first_size, second_size)).abs() > 0.01 {
                 return Err(error(Rule::Bounds, "paired sash must conserve shared extent"));
             }
@@ -1521,7 +1908,13 @@ fn apply(
             }
             let total_weight = a.weight + b.weight;
             let extent = sum(first_size, second_size);
-            let first_weight = total_weight * (if zone == Zone::Bottom { first_size.width } else { first_size.height }) / extent;
+            let first_weight = total_weight
+                * (if zone == Zone::Bottom {
+                    first_size.width
+                } else {
+                    first_size.height
+                })
+                / extent;
             section_mut(layout, &first)?.size = first_size;
             section_mut(layout, &first)?.weight = first_weight;
             section_mut(layout, &first)?.preferred_extent = None;
@@ -1549,7 +1942,10 @@ fn apply(
                 }
             }
             if !other_weight_scale.is_finite() || other_weight_scale <= 0.0 || other_weight_scale > MAX_LOGICAL {
-                return Err(error(Rule::Bounds, "unpaired weight scale must be finite positive bounded"));
+                return Err(error(
+                    Rule::Bounds,
+                    "unpaired weight scale must be finite positive bounded",
+                ));
             }
             let (a, b, zone) = presented_pair(layout, &first, &second, availability)?;
             let (a_min, a_max) = tab_bounds(layout, registry, a)?;
@@ -1569,7 +1965,11 @@ fn apply(
             }
             let column = a.column.clone();
             let total = saved_group_total(layout, zone, &column)?;
-            let priority = if prefer_allocated { next_extent_priority(layout, zone, &column)? } else { 0 };
+            let priority = if prefer_allocated {
+                next_extent_priority(layout, zone, &column)?
+            } else {
+                0
+            };
             let axis = |size: Size| if zone == Zone::Bottom { size.width } else { size.height };
             let authored_extents = prefer_allocated.then_some((axis(first_size), axis(second_size), priority));
             reweight_group(
@@ -1577,7 +1977,14 @@ fn apply(
                 zone,
                 &column,
                 total,
-                PairReweight { first: &first, second: &second, first_weight, second_weight, other_weight_scale, authored_extents },
+                PairReweight {
+                    first: &first,
+                    second: &second,
+                    first_weight,
+                    second_weight,
+                    other_weight_scale,
+                    authored_extents,
+                },
             )?;
             let target = section_mut(layout, &first)?;
             if zone == Zone::Bottom {
@@ -1647,7 +2054,10 @@ fn apply(
                 && let Some(target) = layout.sections.iter_mut().find(|s| {
                     s.id == join.section
                         && s.location.zone() == return_to.zone
-                        && return_to.column.as_ref().is_none_or(|column| s.column.as_ref() == Some(column))
+                        && return_to
+                            .column
+                            .as_ref()
+                            .is_none_or(|column| s.column.as_ref() == Some(column))
                 })
             {
                 if target.tabs.len().saturating_add(section.tabs.len()) > MAX_TABS {
@@ -1674,12 +2084,22 @@ fn apply(
                     Some(column) => column,
                     None => next_column_id_with_reservations(layout, reservations.columns)?,
                 };
-                Some(restore_column(layout, column, return_to.zone, return_to.column_index, return_to.column_width.unwrap_or(return_to.size.width))?)
+                Some(restore_column(
+                    layout,
+                    column,
+                    return_to.zone,
+                    return_to.column_index,
+                    return_to.column_width.unwrap_or(return_to.size.width),
+                )?)
             } else {
                 None
             };
             if let Some(id) = return_to.section {
-                section.id = if layout.section(&id).is_ok() { next_section_id_with_reservations(layout, reservations.sections)? } else { id };
+                section.id = if layout.section(&id).is_ok() {
+                    next_section_id_with_reservations(layout, reservations.sections)?
+                } else {
+                    id
+                };
             }
             let index = match &section.column {
                 Some(column) => column_insert_index(layout, column, return_to.index)?,
@@ -1709,14 +2129,21 @@ fn apply(
 fn normalize_fixed_bottom_rows(layout: &mut Layout, registry: &PanelRegistry) -> PanelResult<()> {
     let mut fixed = Vec::new();
     let mut open = Vec::new();
-    for section in layout.sections.iter().filter(|section| section.location.zone() == Zone::Bottom) {
+    for section in layout
+        .sections
+        .iter()
+        .filter(|section| section.location.zone() == Zone::Bottom)
+    {
         let mut declared = false;
         for instance in &section.tabs {
             let spec = registry.get(&layout.instance(instance)?.kind)?;
             declared |= spec.fixed_bottom_height.is_some();
             if spec.bottom_always_open {
                 // Arriving from another zone, the card starts at its smallest height.
-                open.push((section.id.clone(), layout.instance(instance)?.memory.location.zone() != Zone::Bottom));
+                open.push((
+                    section.id.clone(),
+                    layout.instance(instance)?.memory.location.zone() != Zone::Bottom,
+                ));
             }
         }
         if declared {
@@ -1730,7 +2157,9 @@ fn normalize_fixed_bottom_rows(layout: &mut Layout, registry: &PanelRegistry) ->
         section.collapsed = false;
     }
     for (id, arrived) in open {
-        let smallest = bottom_height_ranges(layout, registry, |s| s.id == id)?.first().map(|range| range.0);
+        let smallest = bottom_height_ranges(layout, registry, |s| s.id == id)?
+            .first()
+            .map(|range| range.0);
         let section = section_mut(layout, &id)?;
         section.collapsed = false;
         if let Some(height) = smallest.filter(|_| arrived) {
@@ -1743,10 +2172,20 @@ fn normalize_fixed_bottom_rows(layout: &mut Layout, registry: &PanelRegistry) ->
 
 fn prune_columns(layout: &mut Layout) {
     let mut used = std::collections::BTreeSet::new();
-    for column in layout.sections.iter().filter_map(|s| s.column.clone()).chain(layout.instances.iter().filter_map(|p| p.memory.column.clone())) {
+    for column in layout
+        .sections
+        .iter()
+        .filter_map(|s| s.column.clone())
+        .chain(layout.instances.iter().filter_map(|p| p.memory.column.clone()))
+    {
         used.insert(column);
     }
-    for location in layout.sections.iter().map(|s| &s.location).chain(layout.instances.iter().map(|p| &p.memory.location)) {
+    for location in layout
+        .sections
+        .iter()
+        .map(|s| &s.location)
+        .chain(layout.instances.iter().map(|p| &p.memory.location))
+    {
         if let SectionLocation::Window { return_to, .. } = location
             && let Some(column) = &return_to.column
         {
@@ -1763,7 +2202,11 @@ fn set_column_width(layout: &mut Layout, registry: &PanelRegistry, id: &ColumnId
         return Err(error(Rule::Bounds, "column width outside composite stack bounds"));
     }
     let width = resolve_column_width(layout, registry, id, width)?;
-    let column = layout.columns.iter_mut().find(|c| c.id == *id).ok_or_else(|| error(Rule::MissingTarget, "column absent"))?;
+    let column = layout
+        .columns
+        .iter_mut()
+        .find(|c| c.id == *id)
+        .ok_or_else(|| error(Rule::MissingTarget, "column absent"))?;
     column.width = width;
     for section in layout.sections.iter_mut().filter(|s| s.column.as_ref() == Some(id)) {
         section.size.width = width;
@@ -1802,7 +2245,12 @@ fn next_extent_priority(layout: &mut Layout, zone: Zone, column: &Option<ColumnI
         let memory = &panel.memory;
         collect(memory.preferred_extent, memory.extent_priority)?;
     }
-    for location in layout.sections.iter().map(|s| &s.location).chain(layout.instances.iter().map(|p| &p.memory.location)) {
+    for location in layout
+        .sections
+        .iter()
+        .map(|s| &s.location)
+        .chain(layout.instances.iter().map(|p| &p.memory.location))
+    {
         if let SectionLocation::Window { return_to, .. } = location {
             collect(return_to.preferred_extent, return_to.extent_priority)?;
         }
@@ -1823,19 +2271,35 @@ fn next_extent_priority(layout: &mut Layout, zone: Zone, column: &Option<ColumnI
     let mut compact = std::collections::BTreeMap::new();
     let mut ordinal = 0_u16;
     for rank in ranks {
-        ordinal = ordinal.checked_add(1).ok_or_else(|| error(Rule::CollectionLimit, "extent priority compaction exhausted"))?;
+        ordinal = ordinal
+            .checked_add(1)
+            .ok_or_else(|| error(Rule::CollectionLimit, "extent priority compaction exhausted"))?;
         compact.insert(rank, ordinal);
     }
     for section in &mut layout.sections {
-        section.extent_priority = compact.get(&section.extent_priority).copied().unwrap_or(section.extent_priority);
+        section.extent_priority = compact
+            .get(&section.extent_priority)
+            .copied()
+            .unwrap_or(section.extent_priority);
     }
     for panel in &mut layout.instances {
         let memory = &mut panel.memory;
-        memory.extent_priority = compact.get(&memory.extent_priority).copied().unwrap_or(memory.extent_priority);
+        memory.extent_priority = compact
+            .get(&memory.extent_priority)
+            .copied()
+            .unwrap_or(memory.extent_priority);
     }
-    for location in layout.sections.iter_mut().map(|s| &mut s.location).chain(layout.instances.iter_mut().map(|p| &mut p.memory.location)) {
+    for location in layout
+        .sections
+        .iter_mut()
+        .map(|s| &mut s.location)
+        .chain(layout.instances.iter_mut().map(|p| &mut p.memory.location))
+    {
         if let SectionLocation::Window { return_to, .. } = location {
-            return_to.extent_priority = compact.get(&return_to.extent_priority).copied().unwrap_or(return_to.extent_priority);
+            return_to.extent_priority = compact
+                .get(&return_to.extent_priority)
+                .copied()
+                .unwrap_or(return_to.extent_priority);
         }
     }
     for record in &mut layout.extent_priority_context.records {
@@ -1859,24 +2323,41 @@ fn saved_group_total(layout: &Layout, zone: Zone, column: &Option<ColumnId>) -> 
         let memory = &instance.memory;
         if same_group(zone, column, &memory.location, &memory.column) {
             validate_weight(memory.weight)?;
-            members.entry(memory.section.clone()).and_modify(|weight| *weight = (*weight).max(memory.weight)).or_insert(memory.weight);
+            members
+                .entry(memory.section.clone())
+                .and_modify(|weight| *weight = (*weight).max(memory.weight))
+                .or_insert(memory.weight);
         }
     }
-    for (location, fallback) in
-        layout.sections.iter().map(|s| (&s.location, &s.id)).chain(layout.instances.iter().map(|p| (&p.memory.location, &p.memory.section)))
+    for (location, fallback) in layout
+        .sections
+        .iter()
+        .map(|s| (&s.location, &s.id))
+        .chain(layout.instances.iter().map(|p| (&p.memory.location, &p.memory.section)))
     {
         if let SectionLocation::Window { return_to, .. } = location
             && return_to.zone == zone
             && (zone == Zone::Bottom || &return_to.column == column)
         {
             validate_weight(return_to.weight)?;
-            let section = return_to.join.as_ref().map(|join| &join.section).or(return_to.section.as_ref()).unwrap_or(fallback);
-            members.entry(section.clone()).and_modify(|weight| *weight = (*weight).max(return_to.weight)).or_insert(return_to.weight);
+            let section = return_to
+                .join
+                .as_ref()
+                .map(|join| &join.section)
+                .or(return_to.section.as_ref())
+                .unwrap_or(fallback);
+            members
+                .entry(section.clone())
+                .and_modify(|weight| *weight = (*weight).max(return_to.weight))
+                .or_insert(return_to.weight);
         }
     }
     let total: f64 = members.values().map(|weight| f64::from(*weight)).sum();
     if !total.is_finite() || total <= 0.0 {
-        return Err(error(Rule::Bounds, "resize group must have positive total saved weight"));
+        return Err(error(
+            Rule::Bounds,
+            "resize group must have positive total saved weight",
+        ));
     }
     Ok(total)
 }
@@ -1891,7 +2372,10 @@ pub fn normalized_pair_weights(layout: &Layout, first: &SectionId, second: &Sect
     }
     let (a, b, zone) = expanded_group_pair(layout, first, second)?;
     let total = saved_group_total(layout, zone, &a.column)?;
-    Ok(((f64::from(a.weight) / total) as f32, (f64::from(b.weight) / total) as f32))
+    Ok((
+        (f64::from(a.weight) / total) as f32,
+        (f64::from(b.weight) / total) as f32,
+    ))
 }
 
 struct PairReweight<'a> {
@@ -1903,8 +2387,21 @@ struct PairReweight<'a> {
     authored_extents: Option<(f32, f32, u16)>,
 }
 
-fn reweight_group(layout: &mut Layout, zone: Zone, column: &Option<ColumnId>, total: f64, plan: PairReweight<'_>) -> PanelResult<()> {
-    let PairReweight { first, second, first_weight, second_weight, other_weight_scale, authored_extents } = plan;
+fn reweight_group(
+    layout: &mut Layout,
+    zone: Zone,
+    column: &Option<ColumnId>,
+    total: f64,
+    plan: PairReweight<'_>,
+) -> PanelResult<()> {
+    let PairReweight {
+        first,
+        second,
+        first_weight,
+        second_weight,
+        other_weight_scale,
+        authored_extents,
+    } = plan;
     let fraction = |id: &SectionId, weight: f32| {
         if id == first {
             first_weight
@@ -1930,20 +2427,29 @@ fn reweight_group(layout: &mut Layout, zone: Zone, column: &Option<ColumnId>, to
         let memory = &mut instance.memory;
         if same_group(zone, column, &memory.location, &memory.column) {
             memory.weight = fraction(&memory.section, memory.weight);
-            preference(&memory.section, &mut memory.preferred_extent, &mut memory.extent_priority);
+            preference(
+                &memory.section,
+                &mut memory.preferred_extent,
+                &mut memory.extent_priority,
+            );
         }
     }
-    for (location, fallback) in layout
-        .sections
-        .iter_mut()
-        .map(|s| (&mut s.location, &s.id))
-        .chain(layout.instances.iter_mut().map(|p| (&mut p.memory.location, &p.memory.section)))
-    {
+    for (location, fallback) in layout.sections.iter_mut().map(|s| (&mut s.location, &s.id)).chain(
+        layout
+            .instances
+            .iter_mut()
+            .map(|p| (&mut p.memory.location, &p.memory.section)),
+    ) {
         if let SectionLocation::Window { return_to, .. } = location
             && return_to.zone == zone
             && (zone == Zone::Bottom || &return_to.column == column)
         {
-            let id = return_to.join.as_ref().map(|join| &join.section).or(return_to.section.as_ref()).unwrap_or(fallback);
+            let id = return_to
+                .join
+                .as_ref()
+                .map(|join| &join.section)
+                .or(return_to.section.as_ref())
+                .unwrap_or(fallback);
             return_to.weight = fraction(id, return_to.weight);
             preference(id, &mut return_to.preferred_extent, &mut return_to.extent_priority);
         }
@@ -1955,7 +2461,11 @@ fn reweight_group(layout: &mut Layout, zone: Zone, column: &Option<ColumnId>, to
     Ok(())
 }
 
-fn expanded_group_pair<'a>(layout: &'a Layout, first: &SectionId, second: &SectionId) -> PanelResult<(&'a Section, &'a Section, Zone)> {
+fn expanded_group_pair<'a>(
+    layout: &'a Layout,
+    first: &SectionId,
+    second: &SectionId,
+) -> PanelResult<(&'a Section, &'a Section, Zone)> {
     if first == second {
         return Err(error(Rule::Placement, "sash requires distinct sections"));
     }
@@ -1963,7 +2473,10 @@ fn expanded_group_pair<'a>(layout: &'a Layout, first: &SectionId, second: &Secti
     let b = layout.section(second)?;
     let zone = a.location.zone();
     if !same_group(zone, &a.column, &b.location, &b.column) || a.collapsed || b.collapsed {
-        return Err(error(Rule::Placement, "sash requires expanded sections in one dock group"));
+        return Err(error(
+            Rule::Placement,
+            "sash requires expanded sections in one dock group",
+        ));
     }
     Ok((a, b, zone))
 }
@@ -1977,31 +2490,46 @@ fn presented_pair<'a>(
     let (a, b, zone) = expanded_group_pair(layout, first, second)?;
     let mut previous = None;
     for section in &layout.sections {
-        if same_group(zone, &a.column, &section.location, &section.column) && presented_tab(section, availability).is_some() {
+        if same_group(zone, &a.column, &section.location, &section.column)
+            && presented_tab(section, availability).is_some()
+        {
             if previous == Some(first) && section.id == *second {
                 return Ok((a, b, zone));
             }
             previous = Some(&section.id);
         }
     }
-    Err(error(Rule::Placement, "allocated sash requires ordered presented neighbours"))
+    Err(error(
+        Rule::Placement,
+        "allocated sash requires ordered presented neighbours",
+    ))
 }
 
-fn pair<'a>(layout: &'a Layout, first: &SectionId, second: &SectionId) -> PanelResult<(&'a Section, &'a Section, Zone)> {
+fn pair<'a>(
+    layout: &'a Layout,
+    first: &SectionId,
+    second: &SectionId,
+) -> PanelResult<(&'a Section, &'a Section, Zone)> {
     if first == second {
         return Err(error(Rule::Placement, "sash requires two distinct neighbours"));
     }
     let a = layout.section(first)?;
     let b = layout.section(second)?;
     let zone = a.location.zone();
-    let edge: Vec<_> = layout.sections.iter().filter(|s| s.location.zone() == zone && s.column == a.column).collect();
+    let edge: Vec<_> = layout
+        .sections
+        .iter()
+        .filter(|s| s.location.zone() == zone && s.column == a.column)
+        .collect();
     if !zone.docked()
         || (zone.side() && a.column.is_none())
         || b.location.zone() != zone
         || a.column != b.column
         || a.collapsed
         || b.collapsed
-        || !edge.windows(2).any(|p| p.first().is_some_and(|s| s.id == *first) && p.get(1).is_some_and(|s| s.id == *second))
+        || !edge
+            .windows(2)
+            .any(|p| p.first().is_some_and(|s| s.id == *first) && p.get(1).is_some_and(|s| s.id == *second))
     {
         return Err(error(Rule::Placement, "sash requires ordered neighbours in one dock"));
     }

@@ -139,6 +139,11 @@ pub trait ResponseSink {
     fn on_head(&mut self, status: u16, headers: &[(String, String)]) -> Result<(), HttpError>;
     /// A chunk of response body bytes in arrival order.
     fn on_data(&mut self, data: &[u8]) -> Result<(), HttpError>;
+    /// Optional protocol-level idle clock. Heartbeats can keep the socket busy without
+    /// advancing a response. The transport applies the same idle budget to both clocks.
+    fn idle_since(&self) -> Option<std::time::Instant> {
+        None
+    }
     /// The response ended normally.
     fn on_end(&mut self) -> Result<(), HttpError> {
         Ok(())
