@@ -168,6 +168,8 @@ pub enum AgentEvent {
     TurnStarted {
         /// Session-wide model-call number.
         model_call: u32,
+        /// Only the journal prefix through this byte belongs to earlier calls.
+        journal_bytes: Option<u64>,
     },
     /// A transient failure; the host must discard any partial text from the previous attempt.
     Retrying {
@@ -550,8 +552,8 @@ impl TurnConfig {
         self.stream_max_retries = Some(stream_max_retries.min(100));
         self.timeouts.idle_ms = stream_idle_timeout_ms.clamp(1_000, 86_400_000);
         self.retry_budget = retry_budget_s
-            .filter(|seconds| seconds.is_finite() && *seconds > 0.0)
-            .map(|seconds| Duration::from_secs_f64(seconds.clamp(1.0, 86_400.0)));
+            .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
+            .map(|seconds| Duration::try_from_secs_f64(seconds).unwrap_or(Duration::MAX));
         self.unbounded_connection_retries = unbounded_connection_retries;
     }
 

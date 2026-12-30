@@ -29,10 +29,10 @@
 //! something, and this crate cannot keep that promise by itself.
 
 use egui::text::{ByteIndex, LayoutJob, LayoutSection, TextFormat};
-use egui::{Align, Color32, FontId, Pos2, Rect, Response, Sense, Shape, Stroke, Ui, Vec2, WidgetText};
+use egui::{Align, Color32, FontId, Pos2, Rect, Response, Sense, Shape, Stroke, Ui, Vec2};
 
 use crate::cell::{Attrs, ColorWord, NO_LINK, Run, char_width, flag};
-use crate::screen::{CursorShape, FlatCell, Link, Screen, Selection};
+use crate::screen::{CursorShape, FlatCell, Screen, Selection};
 
 /// The default cell box, `(width, height)` in points: `12.5px` monospace at the dock's measured `1.35`
 /// line height (`.termdock .terminal-screen { font: 12.5px/1.35 }`), with
@@ -121,23 +121,6 @@ impl Style {
             cell: Vec2::ZERO,
             dim: 0.55,
         }
-    }
-
-    /// Use a specific monospace face and line height, keeping the colours.
-    #[must_use]
-    pub fn with_font(mut self, font_id: FontId) -> Self {
-        let size = font_id.size;
-        // A cell with no usable width would collapse the grid, so an explicit one is kept only when it is
-        // positive and finite; otherwise the fallback is the advance a typical mono face gives at this size
-        // (0.6 em), which [`measure`] then corrects against the font that will really draw.
-        let w = if self.cell.x > 0.0 && self.cell.x.is_finite() {
-            self.cell.x
-        } else {
-            size * 0.6
-        };
-        self.cell = Vec2::new(w, size * LINE_HEIGHT);
-        self.font_id = font_id;
-        self
     }
 
     /// Set the cell box explicitly, e.g. from a host that already measured the font.
@@ -327,12 +310,6 @@ impl Rendered {
     #[must_use]
     pub fn selected_text(&self, screen: &Screen, sel: &Selection) -> String {
         screen.selected_text(sel)
-    }
-
-    /// Whether the pane is showing the live prompt rather than history.
-    #[must_use]
-    pub fn at_live(&self) -> bool {
-        self.grid.top_row == 0 || self.cursor_rect.is_some()
     }
 }
 
@@ -583,21 +560,6 @@ pub fn paint_selection(ui: &Ui, screen: &Screen, style: &Style, grid: &Grid, sel
     }
 }
 
-/// A labelled cell, drawn as terminal text — for a dialog that must show a command the way the dock does
-/// rather than as a proportional-UI string.
-#[must_use]
-pub fn preview_cell(style: &Style, text: &str) -> WidgetText {
-    let mut f = TextFormat::simple(style.font_id.clone(), style.fg);
-    f.valign = Align::Min;
-    let mut job = LayoutJob {
-        break_on_newline: false,
-        ..LayoutJob::default()
-    };
-    job.wrap.max_width = f32::INFINITY;
-    job.append(text, 0.0, f);
-    WidgetText::from(job)
-}
-
 /// The glyph sitting under the caret (base plus retained marks), if any.
 ///
 /// A space needs no redraw (the block *is* the glyph), and neither does a wide glyph's tail: half a CJK
@@ -714,13 +676,6 @@ pub fn xterm_256(i: u8) -> Color32 {
     let v = usize::from(i).saturating_sub(232);
     let c = (8 + v * 10).min(255) as u8;
     Color32::from_rgb(c, c, c)
-}
-
-/// The link a run carries, resolved through the screen's table. Exposed so a shell can show the target in a
-/// status line without walking `Rendered::links`.
-#[must_use]
-pub fn link_of<'a>(screen: &'a Screen, attrs: &Attrs) -> Option<&'a Link> {
-    screen.link(attrs.link)
 }
 
 /// Find bare URLs in a slice of row text: `(byte_start, byte_end, url)`.

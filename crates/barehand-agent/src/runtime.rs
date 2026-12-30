@@ -142,7 +142,7 @@ fn is_local_base_url(base_url: &str) -> bool {
 }
 
 const TOOL_OUTPUT_MAX_CHARS: usize = 40_000;
-const TOOL_RESULT_PLACEHOLDER: &str = "[stopped by the person before this tool produced a result]";
+const TOOL_RESULT_PLACEHOLDER: &str = "[no result produced yet]";
 
 /// A decoded chunk of tool output. Incomplete UTF-8 at the end is held for the next chunk.
 struct Utf8Stream {
@@ -1852,6 +1852,7 @@ impl Runtime<'_> {
             let planned_call = self.state.turns.saturating_add(1);
             (self.emit)(AgentEvent::TurnStarted {
                 model_call: planned_call,
+                journal_bytes: self.journal_file.as_ref().and_then(|file| file.byte_len()),
             });
             let mut retries = RetryState::default();
             let mut produced_output = false;
@@ -4146,9 +4147,16 @@ mod tests {
             calls: AtomicUsize::new(0),
         });
         let mut cfg = config(&dir, transport.clone());
-        cfg.request_max_retries = Some(3);
-        cfg.stream_max_retries = Some(3);
-        cfg.retry_budget = Some(Duration::ZERO);
+        for (input, expected) in [
+            (None, None),
+            (Some(0.25), Some(Duration::from_millis(250))),
+            (Some(90_000.0), Some(Duration::from_secs(90_000))),
+            (Some(f64::MAX), Some(Duration::MAX)),
+            (Some(0.0), Some(Duration::ZERO)),
+        ] {
+            cfg.set_network_limits(3, 3, 10_000, input, false);
+            assert_eq!(cfg.retry_budget, expected);
+        }
         let cancel = CancelToken::new();
         let mut events = Vec::new();
         let outcome = crate::run_turn(

@@ -4,13 +4,13 @@
 //! the interface lives in Windows Credential Manager under the connection id.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::error::{Error, Result};
-use crate::models::{ApiStyle, ConnectionConfig};
+use crate::models::ConnectionConfig;
 use crate::paths::{Paths, atomic_write};
 
 /// Colour scheme preference.
@@ -823,7 +823,7 @@ impl Config {
     /// Keep the exact bytes that passed validation for the GUI's recovery backup.
     pub fn load_snapshot(paths: &Paths) -> Result<(Self, Option<Vec<u8>>)> {
         let path = paths.config_file();
-        match std::fs::read(&path) {
+        match crate::paths::read_replacing(&path) {
             Ok(bytes) => {
                 let mut config: Self = serde_json::from_slice(&bytes).map_err(|e| Error::json(&path, e))?;
                 config.clamp();
@@ -863,19 +863,9 @@ impl Config {
         self.connections.get(service)
     }
 
-    /// The config entry for a service, if any.
-    pub fn connection_mut(&mut self, service: &str) -> Option<&mut ConnectionConfig> {
-        self.connections.get_mut(service)
-    }
-
     /// Default model as two halves.
     pub fn default_model(&self) -> Option<crate::models::ModelRef> {
         self.default_model.as_deref().and_then(crate::models::ModelRef::parse)
-    }
-
-    /// The same for a service-level default, without global fallback.
-    pub fn connection_style(&self, service: &str) -> Option<ApiStyle> {
-        self.connections.get(service).and_then(|c| c.api_style)
     }
 
     /// Add a project unless the folder is already listed. Returns true when it was added.
@@ -892,18 +882,6 @@ impl Config {
     /// Remove a project from the sidebar. It does not delete sessions or files.
     pub fn remove_project(&mut self, path: &str) {
         self.projects.retain(|p| !p.path.eq_ignore_ascii_case(path));
-    }
-}
-
-/// Resolve a possibly relative folder path against the process working directory.
-pub fn absolute_folder(folder: &str) -> PathBuf {
-    let path = PathBuf::from(folder);
-    if path.is_absolute() {
-        path
-    } else {
-        std::env::current_dir()
-            .unwrap_or_else(|_| PathBuf::from("."))
-            .join(path)
     }
 }
 

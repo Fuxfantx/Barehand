@@ -7,18 +7,6 @@ use egui::theme::StyleProvider;
 use egui::widget_style::{StyleArgs, TextEditStyle};
 use egui::{Color32, Context, CornerRadius, Shadow, Stroke, Vec2};
 
-/// One type scale shared by chrome and reading UI.
-pub mod type_scale {
-    pub const XS: f32 = 11.0;
-    pub const S: f32 = 12.0;
-    pub const M: f32 = 13.0;
-    pub const L: f32 = 14.0;
-    pub const XL: f32 = 16.0;
-    pub const XXL: f32 = 20.0;
-    pub const XXXL: f32 = 28.0;
-    pub const FIGURE: f32 = 40.0;
-}
-
 /// Shared chrome metrics; reading typography remains independent.
 pub const CONTROL_RADIUS: u8 = 8;
 pub const PANEL_RADIUS: u8 = 14;
@@ -35,7 +23,6 @@ pub const ROW_RADIUS: f32 = 8.0;
 /// Square icon buttons (`.icon` is `28px` with `7px` radius).
 pub const ICON_BUTTON_RADIUS: f32 = 7.0;
 pub const CONTROL_HEIGHT: f32 = 34.0;
-pub const COMPACT_HEIGHT: f32 = 28.0;
 pub const CONTROL_FONT: f32 = 13.0;
 
 /// Semantic corner radius for controls by size class, in whole points.
@@ -63,18 +50,6 @@ pub fn control_radius(height: f32) -> f32 {
 pub fn nested_radius(outer: f32, inset: f32) -> f32 {
     (outer - inset.max(0.0)).max(0.0)
 }
-
-/// The eight colour stops FreeHand's progress and brand gradients use.
-pub const SPECTRUM: [Color32; 8] = [
-    Color32::from_rgb(0xff, 0xc4, 0x2e),
-    Color32::from_rgb(0xff, 0x8a, 0x2a),
-    Color32::from_rgb(0xff, 0x4a, 0x4a),
-    Color32::from_rgb(0xff, 0x4d, 0x8d),
-    Color32::from_rgb(0xd4, 0x3d, 0xd0),
-    Color32::from_rgb(0x7a, 0x4d, 0xff),
-    Color32::from_rgb(0x3a, 0x78, 0xff),
-    Color32::from_rgb(0x22, 0xc3, 0xf3),
-];
 
 /// The measured FreeHand CSS custom properties, in a form the painter can use directly.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

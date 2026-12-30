@@ -101,23 +101,8 @@ impl State {
             self.invalidate();
         }
     }
-    /// Whether the current query has at least one match in work items (anything outside the
-    /// person's messages and the model's final replies). Lets the bar hint that widening the
-    /// scope would reveal matches.
-    pub fn scope_matches_work(&self, items: &[ConvItem]) -> bool {
-        if self.query.trim().is_empty() {
-            return false;
-        }
-        if self.built_for == self.query {
-            // The budgeted scan saw this query. It may still be running, in which case the hint
-            // covers the rows examined so far and becomes true when it reaches a matching row.
-            return self.work_matches;
-        }
-        // One-shot callers that never ran `refresh_budgeted` keep the full answer.
-        let query = Query::new(&self.query);
-        items
-            .iter()
-            .any(|item| !in_conversation(item) && item_occurrences(item, &query, true, self.language) > 0)
+    pub fn scope_matches_work(&self) -> bool {
+        self.work_matches && self.built_for == self.query
     }
 
     pub fn invalidate(&mut self) {
@@ -414,6 +399,7 @@ fn in_conversation(item: &ConvItem) -> bool {
     )
 }
 
+#[cfg(test)]
 fn item_occurrences(item: &ConvItem, query: &Query, include_work: bool, language: Language) -> usize {
     if !include_work && !in_conversation(item) {
         return 0;
@@ -1019,26 +1005,15 @@ mod tests {
             query: "hidden".into(),
             ..State::default()
         };
-        assert!(state.scope_matches_work(&items), "hidden matches live in work items");
-        // A budgeted default-scope scan records the same hint without rescanning every frame.
-        state.refresh_budgeted(&items, 1);
-        while state.scanning {
-            state.refresh_budgeted(&items, 1);
-        }
         assert!(
-            state.scope_matches_work(&items),
-            "the completed scan found the tool output"
+            !state.scope_matches_work(),
+            "the hint must not run a second, unbudgeted scan"
         );
-        let state = State {
-            query: "visible".into(),
-            ..State::default()
-        };
-        assert!(!state.scope_matches_work(&items), "a visible match is not work");
-        let state = State {
-            query: "   ".into(),
-            ..State::default()
-        };
-        assert!(!state.scope_matches_work(&items));
+        for (query, expected) in [("hidden", true), ("visible", false), ("   ", false)] {
+            state.query = query.into();
+            while state.refresh_budgeted(&items, 1) {}
+            assert_eq!(state.scope_matches_work(), expected);
+        }
     }
 
     #[test]
@@ -1051,7 +1026,7 @@ mod tests {
         // The first budget only examines the user message, so the work answer is not known yet.
         assert!(state.refresh_budgeted(&items, 1));
         assert!(
-            !state.scope_matches_work(&items),
+            !state.scope_matches_work(),
             "the published prefix has no work match yet"
         );
         assert!(
@@ -1059,22 +1034,19 @@ mod tests {
             "the second budget finishes the scan"
         );
         assert!(!state.scanning);
-        assert!(
-            state.scope_matches_work(&items),
-            "the tool output is the recorded work match"
-        );
+        assert!(state.scope_matches_work(), "the tool output is the recorded work match");
         // Changing the query drops the old hint until the next scan reaches the same row.
         state.query = "question".into();
-        assert!(!state.scope_matches_work(&items));
+        assert!(!state.scope_matches_work());
         while state.refresh_budgeted(&items, 1) {}
-        assert!(!state.scope_matches_work(&items));
+        assert!(!state.scope_matches_work());
         // Widening the scope also records the hint for a work-matching query.
         state.query = "hidden".into();
         state.set_include_work(true);
         while state.refresh_budgeted(&items, 1) {}
-        assert!(state.scope_matches_work(&items));
+        assert!(state.scope_matches_work());
         state.set_include_work(false);
-        assert!(!state.scope_matches_work(&items));
+        assert!(!state.scope_matches_work());
     }
 
     #[test]
@@ -1091,7 +1063,7 @@ mod tests {
         assert!(state.matches.is_empty());
         assert!(!state.refresh_budgeted(&items, usize::MAX));
         assert_eq!(state.matches.iter().map(|hit| hit.item).collect::<Vec<_>>(), vec![0, 1]);
-        assert!(state.scope_matches_work(&items));
+        assert!(state.scope_matches_work());
         // Same scope again is a no-op and does not rescan.
         state.set_include_work(true);
         assert!(!state.scanning);

@@ -215,29 +215,10 @@ fn truncate_chars(text: &mut String, limit: usize) -> bool {
 /// crate never has to invent a separate "worktree vs commit" diff path.
 ///
 /// # Errors
-/// As [`Store::commit_now`], then as [`diff`].
+/// As `Store::commit_now`, then as [`diff`].
 pub fn diff_against_workdir(store: &mut Store, from: &SnapshotId) -> Result<Patch> {
-    let now = store.commit_now("diff", Some(from))?;
+    let now = store.commit_now("diff")?;
     diff(store, from, &now)
-}
-
-/// The patch between two recorded turns, resolving the turn numbers through `snapshots.json`.
-///
-/// # Errors
-/// [`crate::error::Error::NoSnapshot`] when either turn was never checkpointed, then as [`diff`].
-pub fn diff_turns(store: &mut Store, turn_a: u32, turn_b: u32) -> Result<Patch> {
-    let a = store
-        .manifest()
-        .entry(turn_a)
-        .map(|e| e.commit.clone())
-        .ok_or(crate::error::Error::NoSnapshot { turn: turn_a })?;
-    let b = if let Some(e) = store.manifest().entry(turn_b) {
-        e.commit.clone()
-    } else {
-        // The live folder is the sensible reading of "the later turn" when that turn never ran.
-        return diff_against_workdir(store, &a);
-    };
-    diff(store, &a, &b)
 }
 
 /// `git diff --name-status --no-renames -z` fields: a flat `status NUL path NUL …` list

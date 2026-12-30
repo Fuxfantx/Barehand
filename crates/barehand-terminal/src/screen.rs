@@ -1052,12 +1052,6 @@ impl Screen {
         self.cur().autowrap
     }
 
-    /// `DECOM` on the visible buffer.
-    #[must_use]
-    pub fn origin_mode(&self) -> bool {
-        self.cur().origin
-    }
-
     /// The visible scroll region as an inclusive `(top, bottom)`.
     #[must_use]
     pub fn region(&self) -> (u16, u16) {

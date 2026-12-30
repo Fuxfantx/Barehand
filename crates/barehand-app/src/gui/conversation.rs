@@ -55,6 +55,11 @@ pub fn install_log_scroll_style(ui: &mut Ui) {
     let scroll = &mut ui.spacing_mut().scroll;
     scroll.floating = true;
     scroll.floating_allocated_width = 0.0;
+    // Near WinUI's 0.33 s decay at speed, with a finite low-speed stop. A
+    // 1000 pt/s release carries ~255 pt in 0.84 s; a 100 pt/s nudge only ~12 pt.
+    scroll.kinetic.decay_time = 0.320;
+    scroll.kinetic.touch_braking = 240.0;
+    scroll.kinetic.stop_distance = 0.5;
 }
 
 /// Maximum row width of the Session Log column.
@@ -423,6 +428,7 @@ pub struct LiveTurn {
     pub retry: Option<RetryInfo>,
     pub(crate) sleeping: Option<Countdown>,
     pub model_call: u32,
+    pub(super) journal_bytes: Option<u64>,
     pub(crate) output_tokens: u64,
     pub(crate) preparing_tool: Option<String>,
     /// Unix time when the running turn began, for the Working line's elapsed time.
@@ -453,6 +459,10 @@ fn append_live_output(output: &mut String, text: &str) {
 }
 
 impl LiveTurn {
+    fn identity(&self) -> (u64, u32) {
+        (self.started.to_bits(), self.model_call)
+    }
+
     fn tool_index(&mut self, id: &str) -> Option<usize> {
         if let Some(index) = self.last_tool
             && self.tools.get(index).is_some_and(|tool| tool.id == id)
@@ -461,6 +471,19 @@ impl LiveTurn {
         }
         self.last_tool = self.tools.iter().position(|tool| tool.id == id);
         self.last_tool
+    }
+
+    pub(super) fn take_completed_call(&mut self) -> Self {
+        let started = self.started;
+        let last_tool_caption = self.tools.last().map(|tool| tool_description(&tool.name, &tool.args));
+        std::mem::replace(
+            self,
+            Self {
+                started,
+                last_tool_caption,
+                ..Default::default()
+            },
+        )
     }
 
     fn reset_call(&mut self) {
@@ -491,7 +514,11 @@ impl LiveTurn {
     /// without copying arbitrarily large strings on the window thread.
     pub fn apply(&mut self, event: AgentEvent) {
         match event {
-            AgentEvent::TurnStarted { model_call } => {
+            AgentEvent::TurnStarted {
+                model_call,
+                journal_bytes,
+            } => {
+                self.journal_bytes = journal_bytes;
                 self.model_call = model_call;
                 self.reset_call();
             }
@@ -673,7 +700,7 @@ pub struct ConversationUiState {
     last_reflow_width: Option<f32>,
     last_replay: Option<u64>,
     /// Scalar row geometry, retained until the card finishes collapsing.
-    tool_cards: HashMap<Id, ToolCardLayout>,
+    tool_cards: HashMap<Symbol, ToolCardLayout>,
     gutter_numbers: GutterNumbers,
 }
 
@@ -819,6 +846,46 @@ impl Default for ConversationUiState {
 }
 
 impl ConversationUiState {
+    // The cursor ends at this call, so a later reuse of a wire ID cannot
+    // steal the disclosure. A live slot number alone is not a card identity.
+    pub(super) fn settle_call(&mut self, call: &LiveTurn, cursor: &JournalCursor, items: &[ConvItem]) {
+        if self.pacing_call != Some(call.identity()) {
+            return;
+        }
+        for (slot, tool) in call.tools.iter().enumerate() {
+            let live = Symbol::Live(slot);
+            if self.open_tools.remove(&live)
+                && let Some(&index) = cursor.parser.tools.get(&tool.id)
+                && let Some(ConvItem::Tool { id, .. }) = items.get(index)
+            {
+                self.open_tools.insert(*id);
+                if let Some(layout) = self.tool_cards.remove(&live) {
+                    self.tool_cards.insert(*id, layout);
+                }
+            }
+        }
+        if (self.live_reasoning_open || self.live_summary_open)
+            && let Some(&first) = call.tools.first().and_then(|tool| cursor.parser.tools.get(&tool.id))
+        {
+            for (index, item) in items[..first].iter().enumerate().rev() {
+                match item {
+                    ConvItem::Reasoning { text, phases, .. } => {
+                        let (open, body) = if phases.is_some() {
+                            (self.live_summary_open, &call.reasoning_summary)
+                        } else {
+                            (self.live_reasoning_open, &call.reasoning_text)
+                        };
+                        if open && text == body {
+                            self.open_reasoning.insert(index);
+                        }
+                    }
+                    ConvItem::Assistant { final_reply: false, .. } | ConvItem::Note { .. } => {}
+                    _ => break,
+                }
+            }
+        }
+    }
+
     pub(super) fn toggle_work(&mut self, key: WorkKey) {
         if !self.open_work.remove(&key) {
             self.open_work.insert(key);
@@ -1833,6 +1900,10 @@ impl JournalDelta {
         }
     }
 
+    pub fn append_only(&self) -> bool {
+        !self.reset && self.edits.is_empty()
+    }
+
     pub fn changed(&self) -> bool {
         self.reset || !self.appended.is_empty() || !self.edits.is_empty()
     }
@@ -2134,7 +2205,7 @@ impl JournalCursor {
 
     #[cfg(test)]
     pub fn refresh(&mut self, path: &Path) -> std::io::Result<JournalDelta> {
-        self.refresh_cancellable(path, &barehand_core::cancel::CancelToken::new())
+        self.refresh_cancellable(path, &barehand_core::cancel::CancelToken::new(), None)
     }
 
     /// Read and parse one journal snapshot on the caller's worker, stopping between 64 KiB
@@ -2146,11 +2217,12 @@ impl JournalCursor {
         &mut self,
         path: &Path,
         cancel: &barehand_core::cancel::CancelToken,
+        through: Option<u64>,
     ) -> std::io::Result<JournalDelta> {
         // No partially parsed batch can become the base of a subsequent append.
         // The UI retains its last committed rows until a complete replacement arrives.
         let mut working = self.clone();
-        match working.read_snapshot(path, cancel) {
+        match working.read_snapshot(path, cancel, through) {
             Ok(delta) => {
                 *self = working;
                 Ok(delta)
@@ -2172,6 +2244,7 @@ impl JournalCursor {
         &mut self,
         path: &Path,
         cancel: &barehand_core::cancel::CancelToken,
+        through: Option<u64>,
     ) -> std::io::Result<JournalDelta> {
         use std::io::{Read, Seek};
         if cancel.is_cancelled() {
@@ -2192,7 +2265,9 @@ impl JournalCursor {
         let file_id = barehand_agent::file_identity(&file)?;
         let created = before.created().ok();
         let modified = before.modified().ok();
-        let len = before.len() as usize;
+        // A busy reader may start after the next call has already written its
+        // reasoning and tools. Those rows still belong to the live renderer.
+        let len = before.len().min(through.unwrap_or(u64::MAX)) as usize;
         let mut buffer = vec![0; VERIFY_BLOCK.min(len)];
         #[cfg(test)]
         {
@@ -2241,7 +2316,8 @@ impl JournalCursor {
         let current = current_file.metadata()?;
         // A long first parse can overlap the next append. Publish that complete
         // prefix now instead of restarting from byte zero until the writer stops.
-        delta.more = current.len() > before.len();
+        let grew = current.len() > before.len();
+        delta.more = grew && through.is_none();
         let stable = |meta: &std::fs::Metadata| {
             meta.created().ok() == created
                 && (meta.len() > before.len() || (meta.len() == before.len() && meta.modified().ok() == modified))
@@ -2250,7 +2326,7 @@ impl JournalCursor {
         if !stable(&after)
             || !stable(&current)
             || barehand_agent::file_identity(&current_file)? != file_id
-            || (delta.more && !self.verify(&mut current_file, &mut buffer, false, cancel)?)
+            || (grew && !self.verify(&mut current_file, &mut buffer, false, cancel)?)
         {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::WouldBlock,
@@ -2300,7 +2376,7 @@ pub(super) struct LogView<'a> {
     pub live: Option<&'a LiveTurn>,
     pub base_id: Id,
     pub width: f32,
-    pub content_top: f32,
+    pub menu_anchor: Option<Pos2>,
     pub style: LogStyle,
     pub images_dir: &'a Path,
     pub link_base: Option<&'a Path>,
@@ -2319,6 +2395,15 @@ pub(super) struct LogActions {
     pub menu: Option<ContextMenu>,
 }
 
+pub(super) fn secondary_click(input: &egui::InputState) -> Option<Pos2> {
+    if !input.pointer.secondary_clicked() {
+        return None;
+    }
+    input
+        .pointer_button_event(egui::PointerButton::Secondary, false)
+        .map(|(pos, _)| pos)
+}
+
 pub(super) fn render(
     ui: &mut Ui,
     view: LogView<'_>,
@@ -2330,7 +2415,7 @@ pub(super) fn render(
         items,
         live,
         width,
-        content_top,
+        menu_anchor,
         style,
         base_id,
         find,
@@ -2372,7 +2457,7 @@ pub(super) fn render(
         let force_body = !state.open_tools.contains(id) || outside_viewport(ui, Timeline::HEIGHT);
         find_tool_output_target(query, target, ordinal, item, force_body)
     });
-    let pacing_call = live.map(|turn| (turn.started.to_bits(), turn.model_call));
+    let pacing_call = live.map(LiveTurn::identity);
     if pacing_call != state.pacing_call || live.is_some_and(|turn| turn.assistant_text.is_empty()) {
         // A turn this panel has not been pacing is text the reader never watched arrive: coming
         // back to a conversation shows what is already there at once.
@@ -2381,6 +2466,9 @@ pub(super) fn render(
             // Live tool indices are local to a model call. Reusing slot zero must not open
             // another command, even when the person keeps the Working group open.
             state.open_tools.retain(|id| matches!(id, Symbol::History(_)));
+            state.tool_cards.retain(|id, _| matches!(id, Symbol::History(_)));
+            state.live_reasoning_open = false;
+            state.live_summary_open = false;
             if arriving && state.pacing_call.is_some() {
                 state.live_work_open = false;
             }
@@ -2392,12 +2480,14 @@ pub(super) fn render(
             state.pacing.catch_up(&turn.assistant_text);
         }
     }
-    // The header is painted over the top of the scrolling log. A secondary click there belongs
-    // to the window chrome, never to the hidden row underneath it.
-    let pointer_in_content = ui
-        .ctx()
-        .input(|input| input.pointer.latest_pos())
-        .is_none_or(|position| position.y >= content_top);
+    let row_menu = |ui: &Ui, start: Pos2| {
+        menu_anchor.filter(|&pos| {
+            let height = (ui.cursor().top() - start.y).max(1.0);
+            Rect::from_min_size(start, Vec2::new(width, height))
+                .intersect(ui.clip_rect())
+                .contains(pos)
+        })
+    };
     let gap = |ui: &mut Ui, top: f32, pending: &mut f32| {
         let gap = top.max(*pending);
         if gap > 0.0 {
@@ -2740,13 +2830,7 @@ pub(super) fn render(
                 Id::unique((base_id, "work-header", run.run_key())),
                 icons,
             );
-            let header_end = ui.cursor().min;
-            if pointer_in_content
-                && ui.input(|input| input.pointer.secondary_clicked())
-                && let Some(anchor) = ui.ctx().input(|input| input.pointer.latest_pos())
-                && Rect::from_min_size(header_start, Vec2::new(width, (header_end.y - header_start.y).max(1.0)))
-                    .contains(anchor)
-            {
+            if let Some(anchor) = row_menu(ui, header_start) {
                 actions.menu = Some(work_context_menu(run, items, open, anchor, language));
             }
             if header_clicked {
@@ -2764,15 +2848,7 @@ pub(super) fn render(
                     timeline.connect(ui, palette.edge);
                     let open = history_node(ui, state, &view, tool_index, width, icons, can_skip);
                     body_margin = if open { TOOL_CARD_BOTTOM_GAP } else { 2.0 };
-                    if pointer_in_content
-                        && ui.input(|input| input.pointer.secondary_clicked())
-                        && let Some(anchor) = ui.ctx().input(|input| input.pointer.latest_pos())
-                        && Rect::from_min_size(
-                            tool_start,
-                            Vec2::new(width, (ui.cursor().top() - tool_start.y).max(1.0)),
-                        )
-                        .contains(anchor)
-                    {
+                    if let Some(anchor) = row_menu(ui, tool_start) {
                         actions.menu = Some(item_context_menu(item, anchor, language, None, None));
                     }
                 }
@@ -2915,13 +2991,7 @@ pub(super) fn render(
                     }
                 }
             }
-            let item_end = ui.cursor().min;
-            if pointer_in_content
-                && ui.input(|input| input.pointer.secondary_clicked())
-                && let Some(anchor) = ui.ctx().input(|input| input.pointer.latest_pos())
-                && Rect::from_min_size(item_start, Vec2::new(width, (item_end.y - item_start.y).max(1.0)))
-                    .contains(anchor)
-            {
+            if let Some(anchor) = row_menu(ui, item_start) {
                 actions.menu = Some(item_context_menu(
                     item,
                     anchor,
@@ -3086,12 +3156,12 @@ pub(super) fn render(
                                 if draw_reasoning_node(ui, &node, palette, language, icons) {
                                     *open = !*open;
                                 }
-                                pending_margin = 8.0;
+                                pending_margin = 2.0;
                             }
                         }
                         LiveNode::Note(note) => {
                             draw_note(ui, note, width, note_color(note, palette));
-                            pending_margin = 6.0;
+                            pending_margin = 2.0;
                         }
                         LiveNode::Tool(index) => {
                             let tool = &live.tools[*index];
@@ -3617,7 +3687,6 @@ fn draw_user(
     let text_height = galley.as_ref().map(|g| g.size().y).unwrap_or(0.0);
     let thumb_height = 84.0;
     let thumb_gap = 8.0;
-    let available_width = text_width;
     let mut placed = Vec::with_capacity(images.len());
     let mut picture_height = 0.0;
     if !images.is_empty() {
@@ -3628,8 +3697,8 @@ fn draw_user(
             let aspect = entry
                 .map(|(_, size)| if size.y > 0.0 { size.x / size.y } else { 1.0 })
                 .unwrap_or(1.0);
-            let width = (aspect * thumb_height).clamp(48.0, 240.0).min(available_width);
-            if x > 0.0 && x + width > available_width {
+            let width = (aspect * thumb_height).clamp(48.0, 240.0).min(text_width);
+            if x > 0.0 && x + width > text_width {
                 x = 0.0;
                 y += thumb_height + thumb_gap;
             }
@@ -3730,7 +3799,7 @@ fn draw_user(
         for (index, name) in audio.iter().enumerate() {
             let chip = Rect::from_min_size(
                 Pos2::new(rect.left() + 14.0, audio_top + index as f32 * 28.0),
-                Vec2::new(available_width.min(240.0), 24.0),
+                Vec2::new(text_width.min(240.0), 24.0),
             );
             painter.rect_filled(chip, 8.0, palette.fill);
             painter.rect_stroke(chip, 8.0, Stroke::new(1.0, palette.hair), StrokeKind::Inside);
@@ -4274,9 +4343,7 @@ fn draw_work_header(
     let painter = ui.painter().clone();
     let response = ui
         .interact(rect, id, Sense::click())
-        .on_hover_cursor(CursorIcon::PointingHand)
-        // The model's status sentence can be cut short by an ellipsis; hovering still shows it whole.
-        .on_hover_text(label.to_owned());
+        .on_hover_cursor(CursorIcon::PointingHand);
     let font = FontId::new(13.0, fonts::regular());
     let text_x = rect.left();
     let available = rect.width().max(0.0);
@@ -4339,7 +4406,13 @@ fn draw_work_header(
         Pos2::new(text_x + label_width + counts_slot + 14.0, rect.center().y),
         palette.faint,
     );
-    response.clicked()
+    let clicked = response.clicked();
+    if label_item.galley.as_ref().is_some_and(|galley| galley.elided)
+        && response.hover_pos().is_some_and(|pos| pos.x < counts_x)
+    {
+        response.on_hover_text(label);
+    }
+    clicked
 }
 
 /// A one-line header label whose value dissolves from the string it replaced instead of cutting.
@@ -4508,11 +4581,10 @@ fn draw_tool(
     if !open
         && outside_viewport(ui, Timeline::HEIGHT)
         && find_target.is_none()
-        && (!state.tool_cards.contains_key(&base_id)
-            || barehand_ui::motion::fraction_at_rest(ui.ctx(), progress_id, 0.0))
+        && (!state.tool_cards.contains_key(&id) || barehand_ui::motion::fraction_at_rest(ui.ctx(), progress_id, 0.0))
     {
         ui.allocate_space(Vec2::new(width, Timeline::HEIGHT));
-        state.tool_cards.remove(&base_id);
+        state.tool_cards.remove(&id);
         #[cfg(test)]
         SKIPPED_TOOL_NODES.with(|n| n.set(n.get() + 1));
         return;
@@ -4659,15 +4731,15 @@ fn draw_tool(
     // scale. Don't rehash a multi-megabyte output on every scroll tick.
     if (open_now || collapsing) && !state.layout.open_card_heights.contains_key(&base_id) {
         let key = tool_card_layout_key(width, ui.ctx().pixels_per_point(), command, output);
-        if state.tool_cards.get(&base_id).is_none_or(|layout| layout.key != key) {
+        if state.tool_cards.get(&id).is_none_or(|layout| layout.key != key) {
             let layout = build_tool_card_layout(ui.ctx(), width, key, command, output, palette);
-            state.tool_cards.insert(base_id, layout);
+            state.tool_cards.insert(id, layout);
             #[cfg(test)]
             TOOL_CARD_LAYOUTS.with(|count| count.set(count.get() + 1));
         }
     }
     fold.show(ui, width, FOLD_LIFT, true, |ui| {
-        let Some(layout) = state.tool_cards.get(&base_id) else {
+        let Some(layout) = state.tool_cards.get(&id) else {
             return ui.cursor().min.y;
         };
         if !layout.has_content {
@@ -4759,7 +4831,7 @@ fn draw_tool(
         ui.cursor().min.y
     });
     if !open_now && barehand_ui::motion::fraction_at_rest(ui.ctx(), progress_id, 0.0) {
-        state.tool_cards.remove(&base_id);
+        state.tool_cards.remove(&id);
     }
 }
 
@@ -5232,7 +5304,7 @@ mod tests {
                     items,
                     live,
                     width,
-                    content_top: 0.0,
+                    menu_anchor: ctx.input(secondary_click),
                     style: test_log_style(),
                     base_id: Id::unique(10001),
                     images_dir: Path::new(""),
@@ -5427,7 +5499,7 @@ mod tests {
                                             items: &items,
                                             live: None,
                                             width: 700.0,
-                                            content_top: 0.0,
+                                            menu_anchor: None,
                                             style: test_log_style(),
                                             base_id: Id::unique(90001),
                                             images_dir: Path::new(""),
@@ -5552,7 +5624,7 @@ mod tests {
                 };
                 assert!(shown(label), "{label}");
                 assert_eq!(
-                    shown("Checking layout\nAlign `code` with surrounding 中文 text."),
+                    shown("Checking layout\n\nAlign `code` with surrounding 中文 text."),
                     was_open
                 );
                 assert_eq!(open, was_open ^ click);
@@ -5599,7 +5671,10 @@ mod tests {
         let mut state = ConversationUiState::default();
         reveal_find_target(&delta.appended, 1, &mut state);
         assert!(state.open_reasoning.contains(&1) && !state.open_reasoning.contains(&0));
-        live.apply(AgentEvent::TurnStarted { model_call: 2 });
+        live.apply(AgentEvent::TurnStarted {
+            model_call: 2,
+            journal_bytes: None,
+        });
         assert_eq!(live.summary_phases, 0);
     }
 
@@ -5652,12 +5727,13 @@ mod tests {
         let note = shapes
             .iter()
             .find_map(|s| match &s.shape {
-                egui::Shape::Text(s) if s.galley.text() == "First stage\nSecond stage" => Some(&s.galley),
+                egui::Shape::Text(s) if s.galley.text() == "First stage\n\nSecond stage" => Some(&s.galley),
                 _ => None,
             })
             .expect("one contiguous, selectable summary");
-        assert_eq!(note.rows.len(), 2);
-        assert!(note.rows[0].pos.y < note.rows[1].pos.y);
+        assert_eq!(note.rows.len(), 3);
+        assert_eq!(note.rows[1].size.y, 6.0);
+        assert!(note.rows[2].pos.y > note.rows[0].rect().bottom());
         assert!(text_shape_rect(&shapes, "Reasoning · raw").is_positive());
     }
 
@@ -5751,7 +5827,10 @@ mod tests {
         assert!(!state.live_work_open);
         state.live_work_open = true;
         state.open_tools.insert(Symbol::Live(0));
-        live.apply(AgentEvent::TurnStarted { model_call: 2 });
+        live.apply(AgentEvent::TurnStarted {
+            model_call: 2,
+            journal_bytes: None,
+        });
         render_frame(&ctx, &items, &mut state, 500.0, 0.0, Some(&live));
         assert!(state.live_work_open, "manual expansion lasts across calls");
         assert!(!state.open_tools.contains(&Symbol::Live(0)));
@@ -5797,7 +5876,7 @@ mod tests {
         token.cancel();
         let mut fresh = JournalCursor::default();
         let error = fresh
-            .refresh_cancellable(&path, &token)
+            .refresh_cancellable(&path, &token, None)
             .expect_err("pre-cancelled read is refused");
         assert_eq!(error.kind(), std::io::ErrorKind::Interrupted);
         assert_eq!(fresh.source_len(), 0);
@@ -5814,7 +5893,7 @@ mod tests {
             &journal_line(&event_assistant("tail appended after the committed snapshot")),
         );
         let error = cursor
-            .refresh_cancellable(&path, &token)
+            .refresh_cancellable(&path, &token, None)
             .expect_err("cancelled append read is refused");
         assert_eq!(error.kind(), std::io::ErrorKind::Interrupted);
         assert_eq!(cursor.source_len(), committed_bytes, "partial tail must not commit");
@@ -6204,7 +6283,7 @@ mod tests {
                             items,
                             live,
                             width: 500.0,
-                            content_top: 0.0,
+                            menu_anchor: None,
                             style: test_log_style(),
                             base_id: Id::unique("inline-reply"),
                             images_dir: &images_dir,
@@ -6553,7 +6632,7 @@ mod tests {
                             live: None,
                             base_id: Id::unique("row-height"),
                             width,
-                            content_top: 0.0,
+                            menu_anchor: None,
                             style: LogStyle {
                                 font_size: 15.5,
                                 font,
@@ -7170,7 +7249,10 @@ mod tests {
             "Run the tests"
         );
         let mut switching = live.clone();
-        switching.apply(AgentEvent::TurnStarted { model_call: 2 });
+        switching.apply(AgentEvent::TurnStarted {
+            model_call: 2,
+            journal_bytes: None,
+        });
         assert_eq!(
             live_description(&[], &switching, None, Language::English),
             "Run the tests"
@@ -7909,7 +7991,10 @@ mod tests {
 
         // Same header and fold id, but no body yet on the next call. Opening
         // Working must not borrow even one frame of the old body's height.
-        live.apply(AgentEvent::TurnStarted { model_call: 2 });
+        live.apply(AgentEvent::TurnStarted {
+            model_call: 2,
+            journal_bytes: None,
+        });
         live.apply(AgentEvent::ReasoningDelta { text: " \n".into() });
         state.live_work_open = true;
         for time in [0.5, 0.53, 0.56, 0.59, 0.8] {
@@ -7926,6 +8011,43 @@ mod tests {
             assert_eq!(bottom, closed_bottom, "empty Working at {time}");
         }
         barehand_ui::motion::set_enabled(&ctx, false);
+    }
+
+    #[test]
+    fn working_tooltip_only_shows_the_full_elided_title() {
+        let ctx = egui::Context::default();
+        barehand_ui::install(&ctx, false);
+        barehand_ui::motion::set_enabled(&ctx, false);
+        ctx.all_styles_mut(|s| s.interaction.tooltip_delay = 0.0);
+        let id = Id::unique("working-tooltip");
+        let label = "Checking mixed 中文 output";
+        let mut icons = IconCache::default();
+        for (width, x, expected) in [
+            (500.0, 30.0, false),
+            (124.0, 30.0, true),
+            (124.0, 110.0, false),
+            (500.0, 30.0, false),
+        ] {
+            let mut tip = false;
+            for _ in 0..5 {
+                let output = ctx.run_ui(
+                    egui::RawInput {
+                        events: vec![egui::Event::PointerMoved(Pos2::new(x, 12.0))],
+                        ..Default::default()
+                    },
+                    |ui| {
+                        let fold = Fold::timeline(ui.ctx(), id, true, WORK_SECONDS);
+                        draw_work_header(ui, (label, " · 12s"), &fold, width, Palette::light(), id, &mut icons);
+                    },
+                );
+                let row = ctx.read_response(id).unwrap().rect;
+                tip = output.shapes.iter().any(|s| matches!(&s.shape,
+                    egui::Shape::Text(text) if text.galley.text() == label && !text.galley.elided && text.pos.y > row.bottom()
+                ));
+                output.drop_without_applying_deltas();
+            }
+            assert_eq!(tip, expected, "width={width}, x={x}");
+        }
     }
 
     #[test]
@@ -9306,7 +9428,7 @@ mod tests {
         };
         find.refresh_budgeted(&items, usize::MAX);
         assert_eq!(find.hit(), None, "work-only match is hidden in default scope");
-        assert!(find.scope_matches_work(&items));
+        assert!(find.scope_matches_work());
         find.set_include_work(true);
         assert!(find.scanning && find.scroll_to.is_none());
         while find.refresh_budgeted(&items, 1) {}
@@ -9555,7 +9677,7 @@ mod tests {
         frame(&mut state, 0.01, &result);
         assert_eq!(state.tool_cards.len(), 1, "the body loads before the fold starts");
         assert_eq!(TOOL_CARD_LAYOUTS.with(std::cell::Cell::get), 1);
-        let open_ptr = state.tool_cards.get(&base).unwrap().output.as_ptr();
+        let open_ptr = state.tool_cards.get(&card).unwrap().output.as_ptr();
         frame(&mut state, 0.08, &result);
         frame(&mut state, 0.30, &result);
         assert_eq!(
@@ -9563,7 +9685,7 @@ mod tests {
             1,
             "an unchanged open card reuses its row geometry"
         );
-        assert_eq!(state.tool_cards.get(&base).unwrap().output.as_ptr(), open_ptr);
+        assert_eq!(state.tool_cards.get(&card).unwrap().output.as_ptr(), open_ptr);
 
         let mut changed = result.clone();
         changed.result.push_str("\nline four");
@@ -9754,7 +9876,7 @@ mod tests {
                                         items,
                                         live,
                                         width,
-                                        content_top: 0.0,
+                                        menu_anchor: None,
                                         style: test_log_style(),
                                         base_id: Id::unique(10001),
                                         images_dir: Path::new(""),
@@ -11445,7 +11567,7 @@ mod tests {
                                                 items,
                                                 live: None,
                                                 width: 500.0,
-                                                content_top: 0.0,
+                                                menu_anchor: None,
                                                 style: test_log_style(),
                                                 base_id: Id::unique(30001),
                                                 images_dir: Path::new(""),

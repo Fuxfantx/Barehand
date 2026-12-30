@@ -17,8 +17,8 @@ use egui::{
 const PANEL_WIDTH: f32 = 300.0;
 const PANEL_PAD: f32 = 8.0;
 const PANEL_STROKE: f32 = 1.0;
-const ROW_HEIGHT: f32 = 42.0;
-const LIST_MAX: f32 = 220.0;
+const ROW_HEIGHT: f32 = 50.0;
+const LIST_MAX: f32 = 5.0 * ROW_HEIGHT;
 
 /// Picker-local state, reset each time the welcome chip opens it.
 #[derive(Clone, Debug, Default)]
@@ -218,9 +218,8 @@ pub fn show(
                                     state.selected = index;
                                 }
                                 let emphasis = motion::row_hover(ui.ctx(), response.id, state.selected == index);
-                                // The plate sits 3 px inside the item rect, so it takes the
-                                // nested radius rather than a 7 px icon radius.
-                                let plate = row.shrink2(Vec2::new(0.0, 3.0));
+                                // Leave air outside the plate without introducing dead hit zones.
+                                let plate = row.shrink2(Vec2::new(0.0, 4.0));
                                 ui.painter().rect_filled(
                                     plate,
                                     theme::control_radius(plate.height()),
@@ -248,7 +247,7 @@ pub fn show(
                                     },
                                 );
                                 let name = truncated_line(ui.ctx(), name, name_font, palette.ink, words_width);
-                                let hint_font = FontId::new(11.5, fonts::regular());
+                                let hint_font = FontId::new(10.5, fonts::regular());
                                 let hint = truncated_line(ui.ctx(), hint, hint_font, palette.faint, words_width);
                                 icons.paint(
                                     ui.ctx(),
@@ -260,13 +259,12 @@ pub fn show(
                                     ),
                                     palette.muted,
                                 );
-                                // Name (13 px, 17.5 box) and hint (11.5 px, 15.4 box) are one stacked
-                                // block centred on the row: half their sum plus 2 px of gap puts the
-                                // axes at -8.25 and +9.65, instead of overlapping at -8/+8.
-                                let name_axis = row.center().y - 8.25;
-                                let hint_axis = row.center().y + 9.65;
-                                paint_galley_text_band_centered(ui.painter(), row.left() + 34.0, name_axis, name);
-                                paint_galley_text_band_centered(ui.painter(), row.left() + 34.0, hint_axis, hint);
+                                // Reserve space below the path for descenders and underscores.
+                                // The bands stay fixed as row contents and font fallback change.
+                                let x = row.left() + 34.0;
+                                let y = plate.center().y;
+                                paint_galley_text_band_centered(ui.painter(), x, y - 9.0, name);
+                                paint_galley_text_band_centered(ui.painter(), x, y + 8.0, hint);
                                 if is_current {
                                     icons.paint(
                                         ui.ctx(),
@@ -459,6 +457,72 @@ mod tests {
             frame(0.10, vec![key(Key::Enter)]).0,
             Outcome::Pick(Choice::AddProject)
         ));
+    }
+
+    #[test]
+    fn project_text_keeps_margins_inside_the_selected_plate() {
+        let project = Project {
+            name: "Project_gy".into(),
+            path: "C:/my_repo/目录".into(),
+        };
+        for scale in [1.0, 1.25, 1.5, 1.75, 2.0, 2.25] {
+            let ctx = Context::default();
+            barehand_ui::install(&ctx, false);
+            fonts::install(&ctx);
+            motion::set_enabled(&ctx, false);
+            ctx.set_pixels_per_point(scale);
+            let mut state = State {
+                just_opened: true,
+                source: vec![project.clone()],
+                available: vec![true],
+                ..Default::default()
+            };
+            let mut icons = IconCache::new();
+            let anchor = Rect::from_min_size(Pos2::new(180.0, 64.0), Vec2::new(150.0, 30.0));
+            let current = Some(project.path.as_str());
+            let mut draw = || {
+                ctx.run_ui(egui::RawInput::default(), |_| {
+                    let _ = show(&ctx, anchor, current, &mut state, &mut icons, Palette::light());
+                })
+            };
+            draw().drop_without_applying_deltas();
+            let frame = draw();
+            let atlas = ctx.fonts(|f| f.image());
+            let ink = |label: &str| {
+                frame
+                    .shapes
+                    .iter()
+                    .find_map(|s| match &s.shape {
+                        egui::Shape::Text(t) if t.galley.text() == label => {
+                            Some(crate::test_support::text_ink(t, &atlas, scale))
+                        }
+                        _ => None,
+                    })
+                    .unwrap()
+            };
+            let title = ink(&project.name);
+            let path = ink(&project.path);
+            let plate = frame
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Rect(r)
+                        if r.fill == Palette::light().hover && r.rect.contains(title.center() / scale) =>
+                    {
+                        Some(r.rect)
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            let top = title.top() - plate.top() * scale;
+            let gap = path.top() - title.bottom();
+            let bottom = plate.bottom() * scale - path.bottom();
+            assert!(
+                top.min(bottom) >= 5.0 * scale - 0.5 && gap >= 3.0 * scale - 0.5,
+                "{scale}x: {top}, {gap}, {bottom}"
+            );
+            frame.drop_without_applying_deltas();
+        }
     }
 
     #[test]

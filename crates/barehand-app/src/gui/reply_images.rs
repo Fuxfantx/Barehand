@@ -108,10 +108,18 @@ impl ReplyImage {
             .and_then(Path::parent)
             .ok_or("Invalid session folder")?;
         let roots = file_links::roots(Some(&self.cwd), Some(session), home);
-        if !self.source.is_absolute() || file_links::link_outside_roots(&self.source, &roots) {
-            return Err(file_links::RevealError::Outside.message().0.into());
-        }
-        let path = file_links::resolve_file(&self.source, &roots, false).map_err(|e| e.message().0)?;
+        let primary = self.cwd.join(&self.source);
+        let path = if primary.is_absolute() && !file_links::link_outside_roots(&primary, &roots) {
+            file_links::resolve_file(&primary, &roots, false)
+        } else {
+            Err(file_links::RevealError::Outside)
+        };
+        let path = path
+            .or_else(|error| {
+                let candidate = file_links::session_candidate(&self.source, session).ok_or(error)?;
+                file_links::session_fallback(&primary, &candidate, session).ok_or(error)
+            })
+            .map_err(|e| e.message().0)?;
         let bytes = crate::read_bounded(&path, MAX_DECODE_BYTES)?;
         let image = decode_image(&bytes)?;
         Ok((bytes, image))
@@ -200,6 +208,21 @@ mod tests {
         image::RgbaImage::from_pixel(width, height, image::Rgba(color))
             .save(path)
             .unwrap();
+    }
+
+    #[test]
+    fn relative_images_prefer_work_then_fall_back_to_the_session() {
+        let root = temp_dir("relative-image");
+        let session = root.join("sessions").join("first");
+        fs::create_dir_all(&session).unwrap();
+        let image = |path: &Path| ReplyImage::new(thumbnail_path(&session, 1, 0, "plot.png"), path.to_owned(), &root);
+        chart(&session.join("plot.png"), 4, 4, [0, 0, 0, 255]);
+        let relative = image(Path::new("plot.png"));
+        assert_eq!(relative.original().unwrap().1.width(), 4);
+        assert!(image(&root.join("plot.png")).original().is_err());
+        chart(&root.join("plot.png"), 8, 8, [0, 0, 0, 255]);
+        assert_eq!(relative.original().unwrap().1.width(), 8);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

@@ -151,9 +151,7 @@ fn usage_custom_connection_label(app: &App, provider: &str) -> Option<String> {
         return None;
     }
     config
-        .and_then(|config| config.label.as_deref())
-        .map(str::trim)
-        .filter(|label| !label.is_empty())
+        .and_then(ConnectionConfig::display_name)
         .map(str::to_owned)
         .or_else(|| {
             SERVICES
@@ -2947,31 +2945,7 @@ pub(super) fn draw_about_page(app: &mut App, ui: &mut Ui, width: f32, palette: P
     );
     let (settings_value, settings_desc) = settings_file_health(app, language);
     let (shell_value, shell_desc) = shell_health(app, language);
-    let (usable, configured, services) = connection_counts(app);
-    let models_value = match language {
-        Language::Chinese => format!("{usable} 个可用"),
-        Language::English => format!("{usable} usable"),
-    };
-    let models_desc = if usable == 0 {
-        t(
-            language,
-            "No model connection is ready. Add or repair one in Models.",
-            "没有就绪的模型连接。请在“模型”页添加或修复。",
-        )
-        .to_owned()
-    } else {
-        let mut text = match language {
-            Language::Chinese => format!("{services} 个服务中已配置 {configured} 个"),
-            Language::English => format!("{configured} configured of {services} services"),
-        };
-        if let Some(default) = &app.cfg.default_model {
-            text.push_str(&match language {
-                Language::Chinese => format!(" · 默认 {default}"),
-                Language::English => format!(" · default {default}"),
-            });
-        }
-        text
-    };
+    let (models_value, models_desc) = models_health(app, language);
     let data_value = match language {
         Language::Chinese => format!("{} 个活跃", app.sessions.len()),
         Language::English => format!("{} active", app.sessions.len()),
@@ -2997,11 +2971,20 @@ pub(super) fn draw_about_page(app: &mut App, ui: &mut Ui, width: f32, palette: P
     };
     let health_rows = [
         (t(language, "Settings file", "设置文件"), settings_value, settings_desc),
-        (t(language, "PowerShell", "PowerShell"), shell_value, shell_desc),
+        ("PowerShell", shell_value, shell_desc),
         (t(language, "Models", "模型"), models_value, models_desc),
         (t(language, "Conversations", "对话"), data_value, data_desc),
     ];
-    let health_value_w = 190.0;
+    let health_value_w = health_rows
+        .iter()
+        .map(|(_, value, _)| {
+            widgets::line(ui.ctx(), value, FontId::new(13.5, fonts::regular()), palette.muted)
+                .size()
+                .x
+                .ceil()
+        })
+        .fold(0.0, f32::max)
+        .min(190.0);
     let specs = health_rows.each_ref().map(|(title, _, desc)| RowSpec {
         title,
         desc: Some(desc.as_str()),
@@ -3044,8 +3027,8 @@ pub(super) fn draw_about_page(app: &mut App, ui: &mut Ui, width: f32, palette: P
         extra_height: 0.0,
     });
     for (index, area) in draw_rows(ui, width, &specs, palette).into_iter().enumerate() {
-        if index == 0 {
-            let open_rect = Rect::from_min_max(area.min, Pos2::new(area.left() + open_w, area.bottom()));
+        let copy_rect = if index == 0 {
+            let [open_rect, copy_rect] = widgets::fitted_columns(area, &[open_w, copy_w], 8.0);
             if button_at_enabled(
                 ui,
                 open_rect,
@@ -3057,11 +3040,10 @@ pub(super) fn draw_about_page(app: &mut App, ui: &mut Ui, width: f32, palette: P
             ) {
                 app.profile_writes.open = true;
             }
-        }
-        let copy_rect = Rect::from_min_max(
-            Pos2::new((area.right() - copy_w).max(area.left()), area.top()),
-            area.max,
-        );
+            copy_rect
+        } else {
+            area
+        };
         if button_at(
             ui,
             copy_rect,
@@ -3247,15 +3229,29 @@ fn shell_health(app: &App, language: Language) -> (String, String) {
             .to_owned(),
         );
     };
-    let product = if engine.version.trim().is_empty() {
-        engine.product.clone()
-    } else {
-        format!("{} {}", engine.product, engine.version.trim())
-    };
-    (
-        engine.category.label().to_owned(),
-        format!("{product} · {}", shorten_path(&engine.path)),
-    )
+    (engine.version.trim().to_owned(), engine.path.display().to_string())
+}
+
+fn models_health(app: &App, language: Language) -> (String, String) {
+    let (usable, configured, _) = connection_counts(app);
+    let default = app
+        .cfg
+        .default_model
+        .clone()
+        .or_else(|| {
+            crate::connections::first_available_model(&app.connections).map(|choice| choice.reference.to_string())
+        })
+        .unwrap_or_else(|| "—".into());
+    match language {
+        Language::English => (
+            format!("{usable} usable"),
+            format!("{configured} services configured · default {default}"),
+        ),
+        Language::Chinese => (
+            format!("{usable} 个可用"),
+            format!("已配置 {configured} 个服务 · 默认 {default}"),
+        ),
+    }
 }
 
 fn connection_counts(app: &App) -> (usize, usize, usize) {
@@ -3304,7 +3300,7 @@ fn diagnostics_report(app: &App) -> String {
             "Models: {usable} usable, {configured} configured, {services} services; default {}",
             app.cfg.default_model.as_deref().unwrap_or("none")
         ),
-        format!("Shell: {shell_status} — {shell_detail}"),
+        format!("PowerShell: {shell_status} — {shell_detail}"),
         format!("MCP servers: {}", app.cfg.mcp_servers.len()),
         format!(
             "Side Chat: {} lanes, {} running",
@@ -3319,6 +3315,36 @@ fn diagnostics_report(app: &App) -> String {
 mod tests {
     use super::*;
     use crate::test_support::temp_dir as workspace_test_dir;
+
+    #[test]
+    fn health_separates_the_shell_version_and_preserves_full_paths_and_model_ids() {
+        let (mut app, root) = crate::gui::app::tests::test_app("health");
+        let path = root.join("PowerShell").join("pwsh.exe");
+        app.engine = Some(barehand_core::script::ShellInstance {
+            id: "pwsh".into(),
+            category: Default::default(),
+            product: "PowerShell".into(),
+            path: path.clone(),
+            version: "7.6.0\r\n".into(),
+            arch: "ARM64".into(),
+            native: true,
+        });
+        assert_eq!(
+            shell_health(&app, Language::English),
+            ("7.6.0".into(), path.display().to_string())
+        );
+        app.connections.clear();
+        app.cfg.default_model = Some("work/provider/model".into());
+        assert_eq!(
+            models_health(&app, Language::English).1,
+            "0 services configured · default work/provider/model"
+        );
+        assert_eq!(
+            models_health(&app, Language::Chinese).1,
+            "已配置 0 个服务 · 默认 work/provider/model"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
 
     #[test]
     fn confirmation_viewport_grows_for_validation_and_shrinks_to_the_screen() {

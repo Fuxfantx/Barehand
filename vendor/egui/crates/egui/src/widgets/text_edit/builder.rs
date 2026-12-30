@@ -14,10 +14,9 @@ use crate::{
     os::OperatingSystem,
     output::OutputEvent,
     response,
-    text::CharIndex,
-    text_edit::state::{TextDragMode, TextEditCursorPurpose},
+    text_edit::state::TextEditCursorPurpose,
     text_selection::{
-        self, CCursorRange, DraggedText, ExternalTextDrop, external_text_drop_id,
+        self, CCursorRange, DraggedText, TextDragSource,
         text_cursor_state::cursor_rect,
         visuals::{
             SELECTION_PAD_X, append_selection_mesh, paint_selection_bands, row_at_y,
@@ -97,6 +96,7 @@ pub struct TextEdit<'t> {
     cursor_at_end: bool,
     min_size: Vec2,
     align: Option<Align2>,
+    text_center_y: Option<fn(&Galley) -> f32>,
     clip_text: bool,
     char_limit: usize,
     return_key: Option<KeyboardShortcut>,
@@ -161,6 +161,7 @@ impl<'t> TextEdit<'t> {
             cursor_at_end: true,
             min_size: Vec2::ZERO,
             align: None,
+            text_center_y: None,
             clip_text: false,
             char_limit: usize::MAX,
             return_key: Some(KeyboardShortcut::new(Modifiers::NONE, Key::Enter)),
@@ -416,6 +417,13 @@ impl<'t> TextEdit<'t> {
         self
     }
 
+    /// Override the center of a vertically centered line (relative to its galley top).
+    /// Also applies to hint text, before positioning the caret, selection and IME.
+    pub fn text_center_y(mut self, center: fn(&Galley) -> f32) -> Self {
+        self.text_center_y = Some(center);
+        self
+    }
+
     /// Set the horizontal align of the inner text.
     #[deprecated = "Use `align` instead"]
     #[inline]
@@ -522,6 +530,7 @@ impl<'t> TextEdit<'t> {
             cursor_at_end,
             min_size,
             align,
+            text_center_y,
             clip_text,
             char_limit,
             return_key,
@@ -664,6 +673,12 @@ impl<'t> TextEdit<'t> {
                     CCursorRange::default()
                 };
                 prev_cursor_range = state.cursor.range(galley);
+                // Layout retries see the same input, but the buffer and cursor already
+                // contain this frame's edits. Never type the first key after a drop twice.
+                if ui.ctx().current_pass_index() != 0 {
+                    cursor_range = Some(prev_cursor_range.unwrap_or(default_cursor_range));
+                    return;
+                }
 
                 let (changed, new_cursor_range) = events(
                     ui,
@@ -715,6 +730,7 @@ impl<'t> TextEdit<'t> {
         let should_shrink = clip_text || multiline;
 
         let mut get_galley = None;
+        let mut text_width = allocate_width - frame.total_margin().sum().x;
         let inner_rect_id = IdSalt::new("text_edit_rect");
         let mut response = {
             let any_shrink = hint_text.any_shrink();
@@ -764,14 +780,13 @@ impl<'t> TextEdit<'t> {
 
                 // Calculate the empty galley, so it can be read later. The available width is
                 // technically wrong, but doesn't matter since the galley is empty
-                let available_width = allocate_width - frame.total_margin().sum().x;
-                let galley = layouter(ui, text, available_width);
+                let galley = layouter(ui, text, text_width);
 
                 // We can't update the galley immediately here, since it would show both hint text
                 // and the newly typed letter. So we pass a clone instead, and accept having a frame
                 // delay on the very first keystroke.
                 let mut galley_clone = Arc::clone(&galley);
-                handle_events(ui, &mut galley_clone, layouter, available_width, &mut *text);
+                handle_events(ui, &mut galley_clone, layouter, text_width, &mut *text);
 
                 get_galley = Some(galley);
             } else {
@@ -780,12 +795,13 @@ impl<'t> TextEdit<'t> {
                 // edits
                 atoms.push_right(
                     AtomKind::closure(|ui, args| {
-                        let mut galley = layouter(ui, text, args.available_size.x);
+                        text_width = args.available_size.x;
+                        let mut galley = layouter(ui, text, text_width);
 
                         // Handling events here allows us to update the galley immediately on
                         // keystrokes, avoiding frame delays, and ensuring the scroll_to within
                         // ScrollAreas works correctly.
-                        handle_events(ui, &mut galley, layouter, args.available_size.x, &mut *text);
+                        handle_events(ui, &mut galley, layouter, text_width, &mut *text);
 
                         let intrinsic_size = galley.intrinsic_size();
                         let mut size = galley.size();
@@ -841,7 +857,7 @@ impl<'t> TextEdit<'t> {
                 .wrap_mode(wrap_mode)
                 .allocate(ui);
 
-            allocated.paint(ui)
+            allocated.paint_with_text_center(ui, text_center_y)
         };
 
         let inner_rect = response.rect(inner_rect_id).unwrap_or(Rect::ZERO);
@@ -890,45 +906,36 @@ impl<'t> TextEdit<'t> {
 
             let cursor_at_pointer = galley.cursor_from_pos(pointer_pos - hit_origin);
             let selection_before = state.cursor.char_range();
-            // Classify the gesture once, when the button goes down: a drag beginning on the
-            // highlight moves it, and a drag beginning anywhere else selects. The decision is
-            // sticky until release, so a selection drag that later crosses the old highlight
-            // can never turn into a move.
+            // Only a press on a pre-existing highlight can start a drag. A selection
+            // growing under the pointer must never turn into a drag mid-gesture.
             if ui.input(|i| i.pointer.primary_pressed()) {
                 let press = ui
                     .input(|i| i.pointer.press_origin())
                     .unwrap_or(pointer_pos);
-                if response.rect.contains(press) && !ui.input(|i| i.modifiers.shift) {
-                    let inside = match selection_before {
-                        Some(range) if !range.is_empty() => {
-                            let press_cursor = galley.cursor_from_pos(press - hit_origin);
-                            range.contains(CCursorRange::one(press_cursor))
-                        }
-                        _ => false,
-                    };
-                    state.drag_mode = Some(if inside {
-                        TextDragMode::Move
-                    } else {
-                        TextDragMode::Select
+                state.dragging_selection = !password
+                    && text.is_mutable()
+                    && response.rect.contains(press)
+                    && !ui.input(|i| i.modifiers.shift || i.primary_press_is_touch())
+                    && selection_before.is_some_and(|range| {
+                        !range.is_empty()
+                            && range.contains(CCursorRange::one(
+                                galley.cursor_from_pos(press - hit_origin),
+                            ))
                     });
-                }
             }
-            let move_selection = state.drag_mode == Some(TextDragMode::Move);
+            let move_selection = state.dragging_selection;
             if move_selection
-                && text.is_mutable()
                 && response.drag_started_by(crate::PointerButton::Primary)
                 && !DragAndDrop::has_any_payload(ui.ctx())
                 && let Some(range) = selection_before
             {
-                let sorted = range.as_sorted_char_range();
                 let selected = range.slice_str(text.as_str()).to_owned();
                 if !selected.is_empty() {
                     DragAndDrop::set_payload(
                         ui.ctx(),
                         DraggedText {
                             text: selected,
-                            source: Some(response.id),
-                            source_range: Some((sorted.start.0, sorted.end.0)),
+                            source: Some(TextDragSource { id, range }),
                         },
                     );
                 }
@@ -952,7 +959,9 @@ impl<'t> TextEdit<'t> {
                 state.cursor.set_char_range(selection_before);
                 state.cursor_purpose = TextEditCursorPurpose::Selection;
                 state.last_interaction_time = ui.input(|i| i.time);
-                ui.memory_mut(|mem| mem.request_focus(response.id));
+                if ui.input(|i| i.pointer.primary_down()) {
+                    response.request_focus();
+                }
                 false
             } else {
                 state.cursor.pointer_interaction(
@@ -975,123 +984,69 @@ impl<'t> TextEdit<'t> {
                         .set_char_range(Some(CCursorRange::one(cursor_at_pointer)));
                 }
             }
-            if ui.input(|i| i.pointer.any_released()) {
-                state.drag_mode = None;
-            }
+        }
+        // OLE takes capture; there need not be a button-up over this widget.
+        if state.dragging_selection && !ui.input(|i| i.pointer.primary_down()) {
+            state.dragging_selection = false;
         }
 
-        // While text is being dragged in, show the caret at the actual drop position instead
-        // of only changing the mouse cursor. This is the same cursor the drop handler uses.
+        let mut drop_preview = None;
+        let mut dropped_here = false;
         if interactive
             && text.is_mutable()
-            && response.contains_pointer()
-            && ui.input(|i| i.pointer.primary_down())
-            && DragAndDrop::payload::<DraggedText>(ui.ctx()).is_some()
-            // With a live selection the drop replaces the highlighted range; an insertion
-            // caret at either end would suggest a different, non-existent operation.
-            && state.cursor.char_range().is_none_or(|range| range.is_empty())
-            && let Some(pointer_pos) = ui.input(|i| i.pointer.latest_pos())
+            && response.enabled()
+            && let Some((pos, drop)) = text_drop_target(&response)
         {
-            let drop_cursor = galley.cursor_from_pos(pointer_pos - hit_origin);
-            let cursor_rect = TSTransform::from_translation(hit_origin.to_vec2())
-                * cursor_rect(&galley, &drop_cursor, row_height);
-            text_selection::visuals::paint_cursor_end(&painter, ui.visuals(), cursor_rect);
-        }
-
-        // Drop text that was dragged from another label or text edit. Moving within the same
-        // text edit removes the source range, dragging elsewhere inserts a copy.
-        if interactive
-            && ui.is_enabled()
-            && text.is_mutable()
-            && response.contains_pointer()
-            && ui.input(|i| i.pointer.any_released())
-            && let Some(payload) = DragAndDrop::take_payload::<DraggedText>(ui.ctx())
-            && let Some(pointer_pos) = ui.input(|i| i.pointer.latest_pos())
-        {
-            let drop_cursor = galley.cursor_from_pos(pointer_pos - hit_origin);
-            let mut drop_index = drop_cursor.index.0;
-            let mut moved = false;
-            let mut no_op = false;
-            if payload.source == Some(response.id)
-                && let Some((start, end)) = payload.source_range
-                && start <= end
-                && end <= text.as_str().chars().count()
-            {
-                if drop_index >= start && drop_index <= end {
-                    // Dropping back inside the selected range is a no-op.
-                    no_op = true;
-                    state
-                        .cursor
-                        .set_char_range(Some(CCursorRange::one(CCursor::new(drop_index))));
-                    state.cursor_purpose = TextEditCursorPurpose::Selection;
-                    state.last_interaction_time = ui.input(|i| i.time);
-                } else {
-                    text.delete_char_range(CharIndex(start)..CharIndex(end));
-                    if drop_index > end {
-                        drop_index -= end - start;
+            let mut cursor = galley.cursor_from_pos(pos - hit_origin);
+            match drop {
+                TextDrop::Preview => drop_preview = Some(cursor),
+                TextDrop::Insert(payload) => {
+                    // The native loop can process edits before the drop arrives.
+                    let source = payload
+                        .source
+                        .filter(|s| s.id == id && s.range.slice_str(text.as_str()) == payload.text)
+                        .map(|s| s.range.as_sorted_char_range());
+                    // Moving within one field is a no-op inside the original selection.
+                    if !payload.text.is_empty()
+                        && !source
+                            .as_ref()
+                            .is_some_and(|r| (r.start..=r.end).contains(&cursor.index))
+                    {
+                        let before = state
+                            .cursor
+                            .char_range()
+                            .unwrap_or(CCursorRange::one(cursor));
+                        state
+                            .undoer
+                            .lock()
+                            .add_undo(&(before, text.as_str().to_owned()));
+                        if let Some(range) = source {
+                            if cursor.index > range.end {
+                                cursor.index.0 -= range.end.0 - range.start.0;
+                            }
+                            text.delete_char_range(range);
+                        }
+                        cursor = insert_replacing_selection(
+                            text,
+                            &CCursorRange::one(cursor),
+                            &payload.text,
+                            multiline,
+                            char_limit,
+                        );
+                        // The field can be unfocused, so keyboard processing above need not
+                        // have run. Keep the galley, returned range and IME anchor in sync now.
+                        galley = layouter(ui, text, text_width);
+                        text_changed = true;
                     }
-                    moved = true;
-                }
-            }
-            let insertion = if no_op || moved && payload.text.is_empty() {
-                String::new()
-            } else if multiline {
-                payload.text.clone()
-            } else {
-                payload.text.replace(['\r', '\n'], " ")
-            };
-            if !insertion.is_empty() {
-                let mut cursor = CCursor::new(drop_index);
-                text.insert_text_at(&mut cursor, &insertion, char_limit);
-                state
-                    .cursor
-                    .set_char_range(Some(CCursorRange::one(cursor)));
-                state.cursor_purpose = TextEditCursorPurpose::Selection;
-                state.last_interaction_time = ui.input(|i| i.time);
-                ui.memory_mut(|mem| mem.request_focus(response.id));
-                text_changed = true;
-                response.mark_changed();
-                ui.ctx().request_repaint();
-            } else if moved {
-                text_changed = true;
-                response.mark_changed();
-            }
-        }
-
-        // Text delivered by an OS drag. The drop position decides both target and caret, so
-        // settings inputs, the composer and terminals all insert at the pointer.
-        if interactive
-            && ui.is_enabled()
-            && text.is_mutable()
-            && let Some(drop) =
-                ui.ctx()
-                    .data(|data| data.get_temp::<ExternalTextDrop>(external_text_drop_id()))
-        {
-            let drop_pos = ui
-                .ctx()
-                .layer_transform_from_global(ui.layer_id())
-                .map_or(drop.pos, |transform| transform * drop.pos);
-            if response.rect.contains(drop_pos) {
-                ui.ctx().data_mut(|data| {
-                    data.remove_temp::<ExternalTextDrop>(external_text_drop_id());
-                });
-                let drop_cursor = galley.cursor_from_pos(drop_pos - hit_origin);
-                let insertion = if multiline {
-                    drop.text
-                } else {
-                    drop.text.replace(['\r', '\n'], " ")
-                };
-                if !insertion.is_empty() {
-                    let mut cursor = drop_cursor;
-                    text.insert_text_at(&mut cursor, &insertion, char_limit);
-                    state
-                        .cursor
-                        .set_char_range(Some(CCursorRange::one(cursor)));
+                    dropped_here = response.contains_pointer();
+                    cursor_range = Some(CCursorRange::one(cursor));
+                    state.cursor.set_char_range(cursor_range);
                     state.cursor_purpose = TextEditCursorPurpose::Selection;
                     state.last_interaction_time = ui.input(|i| i.time);
-                    ui.memory_mut(|mem| mem.request_focus(response.id));
-                    text_changed = true;
-                    response.mark_changed();
+                    response.request_focus();
+                    if !ui.input(|i| i.focused) {
+                        ui.ctx().send_viewport_cmd(crate::ViewportCommand::Focus);
+                    }
                     ui.ctx().request_repaint();
                 }
             }
@@ -1134,7 +1089,7 @@ impl<'t> TextEdit<'t> {
             ui.ctx().request_repaint(); // The galley is now stale
         }
 
-        if interactive && response.hovered() {
+        if interactive && (response.hovered() || drop_preview.is_some() || dropped_here) {
             ui.set_cursor_icon(CursorIcon::Text);
         }
 
@@ -1147,7 +1102,10 @@ impl<'t> TextEdit<'t> {
             .intersect(inner_rect) // limit pos to the response rect area
             .min;
         if align.y() == Align::Center {
-            galley_pos.y -= galley_cap_ink_rise(ui.painter(), &galley);
+            galley_pos.y = text_center_y.map_or_else(
+                || galley_pos.y - galley_cap_ink_rise(ui.painter(), &galley),
+                |center| inner_rect.center().y - center(&galley),
+            );
         }
         let has_focus = ui.memory(|mem| mem.has_focus(id));
         let visible = ui.is_rect_visible(inner_rect);
@@ -1197,7 +1155,9 @@ impl<'t> TextEdit<'t> {
                 .range(&galley)
                 .is_some_and(|range| !range.is_empty());
             if !has_focus {
-                text_selection::motion::clear_caret(ui.ctx(), id);
+                if drop_preview.is_none() {
+                    text_selection::motion::clear_caret(ui.ctx(), id);
+                }
                 if had_selection && let Some(range) = state.cursor.range(&galley) {
                     // Drop the stored highlight but keep a caret: the motion cache below plays
                     // the departing highlight toward this frame's left click before it vanishes.
@@ -1211,13 +1171,13 @@ impl<'t> TextEdit<'t> {
             // focused, non-empty TextEdit selection claims ownership; one that lost ownership is
             // cleared and stops painting immediately. A caret-only TextEdit owns nothing, so a
             // departing label highlight may still collapse after a click in the composer.
-            let live_selection = has_focus
-                && state
-                    .cursor
-                    .range(&galley)
-                    .is_some_and(|range| !range.is_empty());
+            let live_selection = has_focus && had_selection;
             let claims_selection = live_selection && {
-                let active = selection_changed
+                // Preedit is the IME's live replacement range, never a passive highlight.
+                // On the first keystroke the hint galley is still empty, so the range can
+                // first become visible on an idle frame with no prior selection owner.
+                let active = state.cursor_purpose.is_ime_composition()
+                    || selection_changed
                     || response.changed()
                     || (ui.input(|input| input.pointer.primary_down())
                         && response.is_pointer_button_down_on())
@@ -1251,12 +1211,10 @@ impl<'t> TextEdit<'t> {
                 .map(|global| (global - origin).to_pos2());
             let show_live = has_focus
                 && claims_selection
-                && (state.cursor_purpose.is_selection()
-                    || should_paint_ime_visuals_the_legacy_way);
+                && (state.cursor_purpose.is_selection() || should_paint_ime_visuals_the_legacy_way);
             // A focused IME composition that is not painted as a selection leaves the motion
             // state alone; every other case may paint live bands or a departing collapse.
-            let should_animate = may_paint
-                && (show_live || !has_focus || !live_selection);
+            let should_animate = may_paint && (show_live || !has_focus || !live_selection);
             let mut repaint_clips = Vec::new();
             let mut text_galley = None;
             let mut wash = None;
@@ -1280,12 +1238,13 @@ impl<'t> TextEdit<'t> {
                     && ui.input(|input| input.pointer.primary_down())
                     && response.is_pointer_button_down_on()
                 {
-                    ui.input(|input| input.pointer.latest_pos()).and_then(|pos| {
-                        if !inner_rect.contains(pos) {
-                            return None;
-                        }
-                        row_at_y(&galley, pos.y - origin.y)
-                    })
+                    ui.input(|input| input.pointer.latest_pos())
+                        .and_then(|pos| {
+                            if !inner_rect.contains(pos) {
+                                return None;
+                            }
+                            row_at_y(&galley, pos.y - origin.y)
+                        })
                 } else {
                     None
                 };
@@ -1328,9 +1287,8 @@ impl<'t> TextEdit<'t> {
                         painted.as_ref()
                     };
                     let mut mesh = epaint::Mesh::default();
-                    repaint_clips = append_selection_mesh(
-                        &mut mesh, snapped, ui.visuals(), bands, pointer_row,
-                    );
+                    repaint_clips =
+                        append_selection_mesh(&mut mesh, snapped, ui.visuals(), bands, pointer_row);
                     wash = Some((clip, mesh));
                 } else if !painted.is_empty() {
                     // Embedded washes need a glyph-only copy for the foreground pass.
@@ -1370,6 +1328,13 @@ impl<'t> TextEdit<'t> {
                 );
             }
 
+            // Paint a single solid caret above the glyphs, without changing the live
+            // selection, keyboard focus, scroll target or IME anchor during hover.
+            if let Some(cursor) = drop_preview {
+                let rect = cursor_rect(&galley, &cursor, row_height).translate(origin.to_vec2());
+                let (rect, _) = text_selection::motion::animate_caret(ui.ctx(), id, rect);
+                text_selection::visuals::paint_cursor_end(&painter, ui.visuals(), rect);
+            }
             if has_focus && let Some(cursor_range) = state.cursor.range(&galley) {
                 let primary_cursor_rect = cursor_rect(&galley, &cursor_range.primary, row_height)
                     .translate(origin.to_vec2() + caret_shift);
@@ -1390,10 +1355,10 @@ impl<'t> TextEdit<'t> {
                     // * Don't give the impression that the user can type into a window without focus
                     // * Don't repaint the ui because of a blinking cursor in an app that is not in focus
                     let viewport_has_focus = ui.input(|i| i.focused);
-                    if viewport_has_focus {
+                    if viewport_has_focus && drop_preview.is_none() {
                         let actual_selection = state.cursor_purpose.is_selection();
                         if should_paint_ime_visuals_the_legacy_way || actual_selection {
-                            // A highlight means typing/dropping replaces the range; a caret
+                            // A highlight means typing replaces the range; a caret
                             // at either end would suggest an insertion point that does not
                             // exist.
                             if cursor_range.is_empty() {
@@ -1557,10 +1522,53 @@ impl<'t> TextEdit<'t> {
             galley_pos,
             text_clip_rect,
             state,
+            drop_preview: drop_preview.is_some(),
             cursor_range,
         };
         (output, text)
     }
+}
+
+enum TextDrop {
+    Preview,
+    Insert(text_selection::ExternalTextDrop),
+}
+
+/// The release and a later hover can arrive in one pass. Only retest widgets when the
+/// pointer has already moved on; the ordinary drag path uses egui's cached hit result.
+fn text_drop_target(response: &Response) -> Option<(Pos2, TextDrop)> {
+    let ctx = &response.ctx;
+    let (pointer, dropped, hovering) = ctx.input(|i| {
+        (
+            i.pointer.latest_pos(),
+            i.raw.dropped_text.as_ref().map(|drop| drop.pos),
+            i.raw.hovered_text,
+        )
+    });
+    let pos = dropped.or_else(|| pointer.filter(|_| hovering))?;
+    let widget_pos = ctx
+        .layer_transform_from_global(response.layer_id)
+        .map_or(pos, |t| t * pos);
+    if !response.interact_rect.contains(widget_pos) {
+        return None;
+    }
+    let hit = if Some(pos) == pointer {
+        response.contains_pointer()
+    } else {
+        ctx.widget_hits_at(pos)
+            .contains_pointer
+            .iter()
+            .any(|w| w.id == response.id)
+    };
+    if !hit {
+        return None;
+    }
+    let drop = if dropped.is_some() {
+        TextDrop::Insert(ctx.input_mut(|i| i.raw.dropped_text.take())?)
+    } else {
+        TextDrop::Preview
+    };
+    Some((widget_pos, drop))
 }
 
 fn mask_if_password(is_password: bool, text: &str) -> String {
@@ -2049,8 +2057,10 @@ fn check_for_mutating_key_press(
 /// rather than reading the laid-out text, so the result follows the font, its size and the
 /// pixels-per-point, and never moves with what is typed.
 pub fn cap_ink_rise(painter: &Painter, font: &FontId) -> f32 {
-    let job =
-        LayoutJob::single_section("H".to_owned(), TextFormat::simple(font.clone(), Color32::WHITE));
+    let job = LayoutJob::single_section(
+        "H".to_owned(),
+        TextFormat::simple(font.clone(), Color32::WHITE),
+    );
     let probe = painter.layout_job(job);
     let row = &probe.rows[0];
     row.visuals.mesh_bounds.center().y - 0.5 * row.size.y

@@ -1,56 +1,43 @@
-//! OLE text drag source: drag selected text out of the app.
-//!
-//! `DoDragDrop` runs OLE's modal drag loop on the calling thread and blocks until the user
-//! drops the text on another window or cancels. The payload is a single `CF_UNICODETEXT`
-//! item in an `HGLOBAL`, the format every Windows text editor understands.
+//! One CF_UNICODETEXT drag source for local and cross-window drops.
 
 use std::mem::{ManuallyDrop, size_of};
-use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use windows::Win32::Foundation::{
-    COLORREF, DATA_S_SAMEFORMATETC, DV_E_FORMATETC, E_INVALIDARG, E_NOTIMPL, E_OUTOFMEMORY, GlobalFree, HGLOBAL,
-    HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT as BaseRect, S_FALSE, S_OK, SIZE, STG_E_MEDIUMFULL, WPARAM,
+    COLORREF, DATA_S_SAMEFORMATETC, DV_E_FORMATETC, E_INVALIDARG, E_NOTIMPL, E_OUTOFMEMORY, GlobalFree, HGLOBAL, HWND,
+    POINT, RECT as BaseRect, S_FALSE, S_OK, SIZE, STG_E_MEDIUMFULL,
 };
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreatePen, CreateSolidBrush, DEFAULT_GUI_FONT,
-    DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, GetDC, GetStockObject, HBITMAP, HDC, NULL_BRUSH, NULL_PEN,
-    PAINTSTRUCT, PS_SOLID, ReleaseDC, RoundRect, SRCCOPY, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
-    UpdateWindow,
+    CreateCompatibleBitmap, CreateCompatibleDC, CreatePen, CreateSolidBrush, DEFAULT_GUI_FONT, DeleteDC, DeleteObject,
+    DrawTextW, FillRect, GetDC, GetStockObject, HBITMAP, HDC, NULL_BRUSH, NULL_PEN, PS_SOLID, ReleaseDC, RoundRect,
+    SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::System::Com::{
     DATADIR_GET, DVASPECT_CONTENT, FORMATETC, IAdviseSink, IDataObject, IDataObject_Impl, IEnumFORMATETC,
     IEnumFORMATETC_Impl, IEnumSTATDATA, STGMEDIUM, STGMEDIUM_0, TYMED_GDI, TYMED_HGLOBAL, TYMED_ISTREAM, TYMED_MFPICT,
 };
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::GLOBAL_ALLOC_FLAGS;
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock};
 use windows::Win32::System::Ole::{
-    CF_UNICODETEXT, CLIPBOARD_FORMAT, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_MOVE, DROPEFFECT_NONE, DoDragDrop,
-    IDropSource, IDropSource_Impl, OleDuplicateData, OleInitialize, OleUninitialize, ReleaseStgMedium,
+    CF_UNICODETEXT, CLIPBOARD_FORMAT, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_NONE, DoDragDrop, IDropSource,
+    IDropSource_Impl, OleDuplicateData, OleInitialize, OleUninitialize, ReleaseStgMedium,
 };
 use windows::Win32::System::SystemServices::{MK_LBUTTON, MODIFIERKEYS_FLAGS};
 use windows::Win32::UI::HiDpi::GetDpiForSystem;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
-use windows::Win32::UI::Shell::SHDRAGIMAGE;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetCursorPos, GetWindowLongPtrW,
-    HWND_TOPMOST, LWA_COLORKEY, MSG, PM_REMOVE, PeekMessageW, PostQuitMessage, RegisterClassW, SW_SHOWNOACTIVATE,
-    SWP_NOACTIVATE, SWP_NOSIZE, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    TranslateMessage, WM_DESTROY, WM_PAINT, WM_QUIT, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    CreateWindowExW, DestroyWindow, GetCursorPos, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
+    SetWindowPos, ShowWindow, ULW_COLORKEY, UpdateLayeredWindow, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{BOOL, HRESULT, Result as WinResult, implement};
 
-/// `DRAGDROP_S_DROP`, `DRAGDROP_S_CANCEL` and `DRAGDROP_S_USEDEFAULTCURSORS` are not generated
-/// by the `windows` crate's metadata, so they are declared here. All three are success
-/// `HRESULT`s (`0x00040100`, `0x00040101`, `0x00040102`).
 const DRAGDROP_S_DROP: HRESULT = HRESULT(0x0004_0100);
 const DRAGDROP_S_CANCEL: HRESULT = HRESULT(0x0004_0101);
 const DRAGDROP_S_USEDEFAULTCURSORS: HRESULT = HRESULT(0x0004_0102);
 
-/// Colors the drag card uses so its native copy matches the in-window egui ghost.
+/// Theme colors in 0xRRGGBB order.
 #[derive(Clone, Copy, Debug)]
 pub struct DragStyle {
     pub raised: u32,
@@ -61,7 +48,9 @@ pub struct DragStyle {
 
 /// Collapse line breaks without changing the visible spacing of the selection.
 pub fn preview_text(text: &str) -> String {
-    let text = text.trim();
+    // Bound preview work even when the selection spans a whole conversation.
+    let text = text.trim_start();
+    let text = text[..text.floor_char_boundary(1024)].trim_end();
     let mut flat = String::with_capacity(text.len());
     for (i, line) in text.lines().enumerate() {
         if i != 0 {
@@ -72,29 +61,12 @@ pub fn preview_text(text: &str) -> String {
     flat
 }
 
-impl Default for DragStyle {
-    fn default() -> Self {
-        Self {
-            raised: 0x1C_18_18,
-            ink: 0xED_ED_EF,
-            hair: 0x2D_27_27,
-            violet: 0xA4_8B_FF,
-        }
-    }
-}
-
 fn color_ref(rgb: u32) -> COLORREF {
     // COLORREF stores 0x00BBGGRR.
     COLORREF(((rgb >> 16) & 0xFF) | (rgb & 0x0000_FF00) | ((rgb & 0xFF) << 16))
 }
 
-/// Drag `text` out of the app as Unicode text.
-///
-/// This calls `DoDragDrop`, which runs OLE's modal drag loop, so it blocks the calling thread
-/// until the user drops the text on a target or cancels with Escape or by releasing the left
-/// button outside a target. It must be called on the UI thread, with a message queue, and
-/// briefly takes a single-threaded COM apartment for the drag. A cancelled drag is not an
-/// error: the text simply was not dropped anywhere.
+/// Runs OLE's modal loop on the window thread. Cancellation is not an error.
 pub fn drag_text(text: String, preview: String, style: DragStyle) -> Result<(), String> {
     if text.is_empty() {
         return Err("There is no selected text to drag.".to_owned());
@@ -107,31 +79,19 @@ pub fn drag_text(text: String, preview: String, style: DragStyle) -> Result<(), 
         .map_err(|error| format!("Text drag and drop needs a single-threaded COM apartment: {error}"))?;
     let _ole = OleSession;
 
-    // The ghost lives in its own layered window so it keeps following the pointer while the UI
-    // thread is inside OLE's modal loop. It replaces OLE's drag image, keeping one consistent
-    // card inside and outside the window.
-    let _ghost = GhostWindow::start(preview, style);
     let data_object: IDataObject = TextDataObject {
         text,
         drag_data: Mutex::new(Vec::new()),
     }
     .into();
-    let drop_source: IDropSource = TextDropSource.into();
+    let drop_source: IDropSource = TextDropSource {
+        ghost: GhostWindow::new(&preview, style),
+    }
+    .into();
     let mut effect = DROPEFFECT_NONE;
 
-    // SAFETY: both COM objects are alive for the duration of the call, the out-parameter is a
-    // valid stack slot, and DoDragDrop is called on the OLE-initialized UI thread, where it
-    // pumps its own message loop until the drag ends.
-    let outcome = unsafe {
-        DoDragDrop(
-            &data_object,
-            &drop_source,
-            DROPEFFECT_COPY | DROPEFFECT_MOVE,
-            &mut effect,
-        )
-    };
-
-    // DRAGDROP_S_DROP and DRAGDROP_S_CANCEL are both success codes; any failure is reported.
+    // Only the originating editor can safely perform a move. Other targets get a copy.
+    let outcome = unsafe { DoDragDrop(&data_object, &drop_source, DROPEFFECT_COPY, &mut effect) };
     if outcome.is_ok() {
         Ok(())
     } else {
@@ -143,22 +103,18 @@ struct DragImage {
     memory: HDC,
     bitmap: HBITMAP,
     old_bitmap: windows::Win32::Graphics::Gdi::HGDIOBJ,
-    image: SHDRAGIMAGE,
+    size: SIZE,
+    key: COLORREF,
 }
 
 impl DragImage {
-    fn new(preview: &str, style: DragStyle) -> Option<Self> {
-        let scale = unsafe { GetDpiForSystem() } as f32 / 96.0;
+    fn new(preview: &str, style: DragStyle, scale: f32) -> Option<Self> {
         if preview.is_empty() {
             return None;
         }
         let text_units = (preview.chars().count() as f32 * 7.5 + 39.0).clamp(72.0, 280.0);
-        let card_w = (text_units * scale) as i32;
-        let card_h = (32.0 * scale) as i32;
-        let offset_x = (14.0 * scale) as i32;
-        let offset_y = (18.0 * scale) as i32;
-        let image_w = card_w + offset_x + (8.0 * scale) as i32;
-        let image_h = card_h + offset_y + (8.0 * scale) as i32;
+        let image_w = (text_units * scale) as i32;
+        let image_h = (32.0 * scale) as i32;
         let radius = (8.0f32 * scale).round() as i32;
 
         // SAFETY: GDI handles are created and released symmetrically below; the image is only
@@ -195,32 +151,28 @@ impl DragImage {
                 bottom: image_h,
             };
             FillRect(memory, &full, background);
-            let card_left = offset_x;
-            let card_top = offset_y;
-            let card_right = card_left + card_w;
-            let card_bottom = card_top + card_h;
             let fill = CreateSolidBrush(color_ref(style.raised));
             let border = CreatePen(PS_SOLID, 1, color_ref(style.hair));
             SelectObject(memory, border.into());
             SelectObject(memory, fill.into());
-            let _ = RoundRect(memory, card_left, card_top, card_right, card_bottom, radius, radius);
+            let _ = RoundRect(memory, 0, 0, image_w, image_h, radius, radius);
             SelectObject(memory, GetStockObject(NULL_PEN));
             let grip = CreateSolidBrush(color_ref(style.violet));
             let grip_rect = BaseRect {
-                left: card_left + (10.0 * scale) as i32,
-                top: card_top + (12.0 * scale) as i32,
-                right: card_left + (12.0 * scale) as i32,
-                bottom: card_top + (20.0 * scale) as i32,
+                left: (10.0 * scale) as i32,
+                top: (12.0 * scale) as i32,
+                right: (12.0 * scale) as i32,
+                bottom: (20.0 * scale) as i32,
             };
             FillRect(memory, &grip_rect, grip);
             SelectObject(memory, GetStockObject(DEFAULT_GUI_FONT));
             SetBkMode(memory, TRANSPARENT);
             SetTextColor(memory, color_ref(style.ink));
             let mut text_rect = BaseRect {
-                left: card_left + (29.0 * scale) as i32,
-                top: card_top,
-                right: card_right - (10.0 * scale) as i32,
-                bottom: card_bottom,
+                left: (29.0 * scale) as i32,
+                top: 0,
+                right: image_w - (10.0 * scale) as i32,
+                bottom: image_h,
             };
             let mut units: Vec<u16> = preview.encode_utf16().collect();
             DrawTextW(
@@ -237,23 +189,15 @@ impl DragImage {
             let _ = DeleteObject(fill.into());
             let _ = DeleteObject(border.into());
             let _ = DeleteObject(grip.into());
-            // The ghost paints directly from this DC until the window is destroyed.
             Some(Self {
                 memory,
                 bitmap,
                 old_bitmap,
-                image: SHDRAGIMAGE {
-                    sizeDragImage: SIZE {
-                        cx: image_w,
-                        cy: image_h,
-                    },
-                    ptOffset: POINT {
-                        x: offset_x,
-                        y: offset_y,
-                    },
-                    hbmpDragImage: bitmap,
-                    crColorKey: key,
+                size: SIZE {
+                    cx: image_w,
+                    cy: image_h,
                 },
+                key,
             })
         }
     }
@@ -270,162 +214,80 @@ impl Drop for DragImage {
     }
 }
 
-/// The drag card shown while the pointer moves over any window.
-///
-/// It is a layered, click-through top-level window owned by a separate thread. OLE's modal loop
-/// blocks the UI thread, so an egui overlay could not follow the pointer once the drag started.
+/// Windows keeps the layered bitmap. Follow OLE feedback instead of polling
+/// the cursor on a second thread or maintaining a second in-app preview.
 struct GhostWindow {
-    stop: Arc<AtomicBool>,
-    thread: Option<std::thread::JoinHandle<()>>,
-}
-
-struct GhostPaint {
-    memory: HDC,
-    width: i32,
-    height: i32,
+    hwnd: HWND,
+    offset: POINT,
 }
 
 impl GhostWindow {
-    fn start(preview: String, style: DragStyle) -> Self {
-        let stop = Arc::new(AtomicBool::new(false));
-        let thread_stop = Arc::clone(&stop);
-        let thread = std::thread::Builder::new()
-            .name("barehand-drag-ghost".to_owned())
-            .spawn(move || ghost_thread(&preview, style, &thread_stop))
-            .ok();
-        Self { stop, thread }
+    fn new(preview: &str, style: DragStyle) -> Option<Self> {
+        let scale = unsafe { GetDpiForSystem() } as f32 / 96.0;
+        let image = DragImage::new(preview, style, scale)?;
+        let offset = POINT {
+            x: (14.0 * scale) as i32,
+            y: (18.0 * scale) as i32,
+        };
+        let ex_style = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
+        // SAFETY: the static control owns no Rust data. UpdateLayeredWindow copies
+        // the DC while it is valid, and the source destroys the window on this STA.
+        unsafe {
+            let hwnd = CreateWindowExW(
+                ex_style,
+                windows::core::w!("STATIC"),
+                None,
+                WS_POPUP,
+                0,
+                0,
+                image.size.cx,
+                image.size.cy,
+                None,
+                None,
+                None,
+                None,
+            )
+            .ok()?;
+            let ghost = Self { hwnd, offset };
+            UpdateLayeredWindow(
+                hwnd,
+                None,
+                None,
+                Some(&image.size),
+                Some(image.memory),
+                Some(&POINT::default()),
+                image.key,
+                None,
+                ULW_COLORKEY,
+            )
+            .ok()?;
+            ghost.follow();
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            Some(ghost)
+        }
+    }
+
+    fn follow(&self) {
+        let mut cursor = POINT::default();
+        unsafe {
+            if GetCursorPos(&mut cursor).is_ok() {
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    None,
+                    cursor.x + self.offset.x,
+                    cursor.y + self.offset.y,
+                    0,
+                    0,
+                    SWP_NOZORDER | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
+        }
     }
 }
 
 impl Drop for GhostWindow {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        if let Some(thread) = &self.thread {
-            thread.thread().unpark();
-        }
-        // The ghost owns its window, DC and input. Detach rather than waiting for
-        // another window thread from the UI thread at the end of OLE's modal loop.
-    }
-}
-
-fn ghost_thread(preview: &str, style: DragStyle, stop: &AtomicBool) {
-    let Some(image) = DragImage::new(preview, style) else {
-        return;
-    };
-    let size = image.image.sizeDragImage;
-    let offset = image.image.ptOffset;
-    let paint = GhostPaint {
-        memory: image.memory,
-        width: size.cx,
-        height: size.cy,
-    };
-
-    let instance = HINSTANCE(unsafe { GetModuleHandleW(None) }.unwrap_or_default().0);
-    let class_name = windows::core::w!("BarehandDragGhost");
-    let class = WNDCLASSW {
-        lpfnWndProc: Some(ghost_window_proc),
-        hInstance: instance,
-        lpszClassName: class_name,
-        ..Default::default()
-    };
-    unsafe {
-        RegisterClassW(&class);
-    }
-    let mut cursor = POINT::default();
-    if stop.load(Ordering::Relaxed) || unsafe { GetCursorPos(&mut cursor) }.is_err() {
-        return;
-    }
-    let ex_style = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
-    let Ok(window) = (unsafe {
-        CreateWindowExW(
-            ex_style,
-            class_name,
-            windows::core::w!("Barehand Drag Ghost"),
-            WS_POPUP,
-            cursor.x - offset.x,
-            cursor.y - offset.y,
-            size.cx,
-            size.cy,
-            None,
-            None,
-            Some(instance),
-            None,
-        )
-    }) else {
-        return;
-    };
-    unsafe {
-        SetWindowLongPtrW(window, GWLP_USERDATA, &paint as *const GhostPaint as isize);
-        if SetLayeredWindowAttributes(window, image.image.crColorKey, 0, LWA_COLORKEY).is_err() {
-            let _ = DestroyWindow(window);
-            return;
-        }
-        let _ = ShowWindow(window, SW_SHOWNOACTIVATE);
-        let _ = UpdateWindow(window);
-    }
-
-    let mut message = MSG::default();
-    'pump: while !stop.load(Ordering::Relaxed) {
-        unsafe {
-            while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
-                if message.message == WM_QUIT {
-                    break 'pump;
-                }
-                let _ = TranslateMessage(&message);
-                DispatchMessageW(&message);
-            }
-            let previous = cursor;
-            if GetCursorPos(&mut cursor).is_ok() && cursor != previous {
-                let _ = SetWindowPos(
-                    window,
-                    Some(HWND_TOPMOST),
-                    cursor.x - offset.x,
-                    cursor.y - offset.y,
-                    0,
-                    0,
-                    SWP_NOSIZE | SWP_NOACTIVATE,
-                );
-            }
-        }
-        std::thread::park_timeout(std::time::Duration::from_millis(8));
-    }
-    unsafe {
-        let _ = DestroyWindow(window);
-    }
-}
-
-unsafe extern "system" fn ghost_window_proc(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    match message {
-        WM_PAINT => {
-            let paint = unsafe { GetWindowLongPtrW(window, GWLP_USERDATA) } as *const GhostPaint;
-            let mut state = PAINTSTRUCT::default();
-            let device = unsafe { BeginPaint(window, &mut state) };
-            if !paint.is_null() {
-                let paint = unsafe { &*paint };
-                unsafe {
-                    let _ = BitBlt(
-                        device,
-                        0,
-                        0,
-                        paint.width,
-                        paint.height,
-                        Some(paint.memory),
-                        0,
-                        0,
-                        SRCCOPY,
-                    );
-                }
-            }
-            unsafe {
-                let _ = EndPaint(window, &state);
-            }
-            LRESULT(0)
-        }
-        WM_DESTROY => {
-            unsafe { PostQuitMessage(0) };
-            LRESULT(0)
-        }
-        _ => unsafe { DefWindowProcW(window, message, wparam, lparam) },
+        let _ = unsafe { DestroyWindow(self.hwnd) };
     }
 }
 
@@ -435,6 +297,7 @@ mod tests {
 
     #[test]
     fn drag_card_preserves_indentation_and_literal_ampersands() {
+        assert_eq!(preview_text(&"中".repeat(10000)), "中".repeat(341));
         assert_eq!(preview_text(" \r\n  a & b  \r\n\r\n  你好\t\n"), "a & b    你好");
         assert_eq!(preview_text("\r\n \t"), "");
     }
@@ -515,10 +378,16 @@ mod tests {
 
     #[test]
     fn drag_image_is_a_visible_card_bitmap() {
-        let image = DragImage::new("alpha beta gamma delta", DragStyle::default()).expect("drag image");
-        assert!(image.image.sizeDragImage.cx > 100);
-        assert!(image.image.sizeDragImage.cy > 30);
-        assert_eq!(image.image.crColorKey.0, 0x00FF_00FF);
+        let style = DragStyle {
+            raised: 0x181818,
+            ink: 0xededed,
+            hair: 0x272727,
+            violet: 0xa48bff,
+        };
+        let image = DragImage::new("alpha beta gamma delta", style, 1.0).expect("drag image");
+        assert!(image.size.cx > 100);
+        assert!(image.size.cy > 30);
+        assert_eq!(image.key.0, 0x00FF_00FF);
     }
 }
 
@@ -827,7 +696,9 @@ impl IDataObject_Impl for TextDataObject_Impl {
 /// The `IDropSource` side of the drag: the standard mouse/Escape cancellation policy and the
 /// standard OLE drop cursors.
 #[implement(IDropSource)]
-struct TextDropSource;
+struct TextDropSource {
+    ghost: Option<GhostWindow>,
+}
 
 impl IDropSource_Impl for TextDropSource_Impl {
     fn QueryContinueDrag(&self, fescapepressed: BOOL, grfkeystate: MODIFIERKEYS_FLAGS) -> HRESULT {
@@ -843,8 +714,9 @@ impl IDropSource_Impl for TextDropSource_Impl {
     }
 
     fn GiveFeedback(&self, _dweffect: DROPEFFECT) -> HRESULT {
-        // Let OLE draw its standard copy/move/no-drop cursors; overriding them would require
-        // loading and positioning custom cursors here.
+        if let Some(ghost) = &self.ghost {
+            ghost.follow();
+        }
         DRAGDROP_S_USEDEFAULTCURSORS
     }
 }

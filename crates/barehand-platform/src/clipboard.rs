@@ -46,11 +46,6 @@ fn read_text_inner() -> Result<String, String> {
     }
 }
 
-/// Put an image on the clipboard as a 24-bit device-independent bitmap.
-pub fn copy_image(bytes: &[u8]) -> Result<(), String> {
-    prepare_image(bytes)?.copy()
-}
-
 /// An owned, unlocked DIB. Dropping a cancelled copy frees it without touching the clipboard.
 pub struct PreparedImage(HGLOBAL);
 
@@ -65,36 +60,22 @@ impl Drop for PreparedImage {
 }
 
 impl PreparedImage {
-    /// Publish on the UI thread. No decoding, pixel copies or allocation under the clipboard lock.
-    pub fn copy(self) -> Result<(), String> {
-        self.publish(None).map(|_| ())
-    }
-
     /// Publish a worker result only if no newer clipboard operation or loss of focus intervened.
     pub fn copy_if_unchanged(self, expected: u32) -> Result<bool, String> {
-        self.publish(Some(expected))
-    }
-
-    fn publish(self, expected: Option<u32>) -> Result<bool, String> {
-        if expected == Some(0) {
+        if expected == 0 {
             return Ok(false);
         }
         // EmptyClipboard with a null owner would discard the old data and prevent publication.
         let owner = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow() };
-        if expected.is_some()
-            && (owner.0.is_null() || unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() } != owner)
-        {
+        if owner.0.is_null() || unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() } != owner {
             return Ok(false);
-        }
-        if owner.0.is_null() {
-            return Err("The image could not be copied without an active window.".into());
         }
         // SAFETY: this thread owns the active window and closes the clipboard on every exit.
         unsafe {
             OpenClipboard(Some(owner)).map_err(|error| format!("The clipboard could not be opened: {error}"))?;
             let _session = ClipboardSession;
             // The check and EmptyClipboard must be in the same open session.
-            if expected.is_some_and(|seq| seq != sequence_number()) {
+            if expected != sequence_number() {
                 return Ok(false);
             }
             EmptyClipboard().map_err(|error| format!("The clipboard could not be cleared: {error}"))?;
@@ -188,7 +169,63 @@ pub fn read_paste(plain: bool) -> Result<Paste, String> {
             return Ok(Paste::Wave(wav));
         }
     }
-    Ok(Paste::Text(read_text_inner().unwrap_or_default()))
+    let text = read_text_inner().unwrap_or_default();
+    // Browsers may put only the label in CF_UNICODETEXT. A plain paste must
+    // still give exactly that text, and must not request delayed HTML data.
+    if !plain && !text.is_empty() && text.len() <= 8192 && !text.contains(['\r', '\n']) {
+        // SAFETY: register a static NUL-terminated name while the session owns the clipboard.
+        let html =
+            unsafe { windows::Win32::System::DataExchange::RegisterClipboardFormatW(windows_core::w!("HTML Format")) };
+        if html != 0
+            && let Ok(bytes) = read_hglobal_bytes(html, 128 * 1024)
+            && let Some(url) = copied_link(&bytes, &text)
+        {
+            return Ok(Paste::Text(url));
+        }
+    }
+    Ok(Paste::Text(text))
+}
+
+/// Recognize a single, text-only anchor in the Windows CF_HTML fragment. Don't
+/// guess from SourceURL, surrounding HTML, mixed selections or nested markup.
+fn copied_link(bytes: &[u8], text: &str) -> Option<String> {
+    let header = bytes.get(..bytes.iter().position(|&b| b == b'<')?)?;
+    let header = std::str::from_utf8(header).ok()?;
+    let offset = |name: &str| {
+        header
+            .lines()
+            .find_map(|line| line.strip_prefix(name))?
+            .trim()
+            .parse::<usize>()
+            .ok()
+    };
+    let fragment = bytes.get(offset("StartFragment:")?..offset("EndFragment:")?)?;
+    let (tag, label) = std::str::from_utf8(fragment).ok()?.trim().split_once('>')?;
+    let label = label.strip_suffix("</a>")?.trim();
+    if label.is_empty() || label.contains('<') || label.replace("&amp;", "&") != text.trim() {
+        return None;
+    }
+    let mut attrs = tag.strip_prefix("<a")?;
+    let mut href = None;
+    while !attrs.trim().is_empty() {
+        if !attrs.starts_with(char::is_whitespace) {
+            return None;
+        }
+        let (name, value) = attrs.trim_start().split_once('=')?;
+        let value = value.trim_start();
+        let quote = value.chars().next().filter(|c| matches!(c, '\'' | '"'))?;
+        let (value, rest) = value[1..].split_once(quote)?;
+        if name.trim_end().eq_ignore_ascii_case("href") && href.replace(value).is_some() {
+            return None;
+        }
+        attrs = rest;
+    }
+    let url = href?.replace("&amp;", "&");
+    let mail = url.len() > 7 && url.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("mailto:"));
+    (url != text.trim()
+        && !url.chars().any(|c| c.is_whitespace() || c.is_control())
+        && (mail || crate::system::is_web_address(&url)))
+    .then_some(url)
 }
 
 struct ClipboardSession;
@@ -233,11 +270,6 @@ fn read_hglobal_bytes(format: u32, limit: usize) -> Result<Vec<u8>, String> {
 }
 
 /// Full paths placed on the clipboard as `CF_HDROP` (e.g. files copied in Explorer).
-pub fn read_files() -> Result<Vec<PathBuf>, String> {
-    let _session = ClipboardSession::open()?;
-    read_files_inner()
-}
-
 fn read_files_inner() -> Result<Vec<PathBuf>, String> {
     // SAFETY: session keeps clipboard open; HGLOBAL is read-only for the calls below.
     unsafe {
@@ -264,15 +296,6 @@ fn read_files_inner() -> Result<Vec<PathBuf>, String> {
     }
 }
 
-/// A PNG-encoded image on the clipboard, from native `"PNG"` or `CF_DIB`/`CF_DIBV5`.
-pub fn read_image_png() -> Result<Option<Vec<u8>>, String> {
-    let image = {
-        let _session = ClipboardSession::open()?;
-        read_native_image()
-    };
-    image_png(image)
-}
-
 fn read_native_image() -> Option<ClipboardImage> {
     // SAFETY: session keeps clipboard open while querying registered format and data.
     let png_format = unsafe { windows::Win32::System::DataExchange::RegisterClipboardFormatW(windows_core::w!("PNG")) };
@@ -290,27 +313,6 @@ fn read_native_image() -> Option<ClipboardImage> {
         }
     }
     None
-}
-
-fn image_png(image: Option<ClipboardImage>) -> Result<Option<Vec<u8>>, String> {
-    match image {
-        None => Ok(None),
-        Some(ClipboardImage::Png(bytes)) => Ok(Some(bytes)),
-        Some(ClipboardImage::Dib(bytes)) => {
-            let mut png = Vec::new();
-            dib_to_rgba(&bytes)
-                .ok_or("Invalid clipboard bitmap")?
-                .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
-                .map_err(|error| format!("The image could not be encoded: {error}"))?;
-            Ok(Some(png))
-        }
-    }
-}
-
-/// Raw WAV bytes placed on the clipboard (`CF_WAVE`).
-pub fn read_audio_wav() -> Result<Option<Vec<u8>>, String> {
-    let _session = ClipboardSession::open()?;
-    Ok(read_audio_wav_inner())
 }
 
 fn read_audio_wav_inner() -> Option<Vec<u8>> {
@@ -450,6 +452,26 @@ pub fn dib_to_rgba(dib: &[u8]) -> Option<image::RgbaImage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn composer_only_substitutes_a_single_matching_hyperlink() {
+        let paste = |fragment: &str| {
+            let header = "StartFragment:00000000\r\nEndFragment:00000000\r\n<!--StartFragment-->";
+            let n = header.len();
+            let html = format!(
+                "StartFragment:{n:08}\r\nEndFragment:{:08}\r\n<!--StartFragment-->{fragment}<!--EndFragment-->",
+                n + fragment.len()
+            );
+            copied_link(html.as_bytes(), "搜索 & docs")
+        };
+        let link = r#"<a title="hello" href="https://example.org/?a=1&amp;b=2">搜索 &amp; docs</a>"#;
+        assert_eq!(paste(link).as_deref(), Some("https://example.org/?a=1&b=2"));
+        assert!(paste(&format!("{link}{link}")).is_none());
+        assert!(paste(&link.replace("docs", "other")).is_none());
+        assert!(paste(&link.replace("https:", "file:")).is_none());
+        assert!(paste(&link.replace("title", "href")).is_none());
+        assert!(copied_link(b"StartFragment:100\nEndFragment:4\n<a>", "test").is_none());
+    }
 
     fn build_dib(image: &image::RgbaImage) -> Vec<u8> {
         let (width, height) = image.dimensions();

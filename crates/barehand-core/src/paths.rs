@@ -54,16 +54,6 @@ impl Paths {
         self.root.join("sessions")
     }
 
-    /// `themes/` for imported theme files.
-    pub fn themes_dir(&self) -> PathBuf {
-        self.root.join("themes")
-    }
-
-    /// `models.cache.json`: providers' last fetched model lists.
-    pub fn model_cache_file(&self) -> PathBuf {
-        self.root.join("models.cache.json")
-    }
-
     /// `config.json`.
     pub fn config_file(&self) -> PathBuf {
         self.root.join("config.json")
@@ -117,12 +107,12 @@ pub fn is_safe_component(name: &str) -> bool {
     })
 }
 
-// Windows reports a rename blocked by an open descendant as ACCESS_DENIED (5),
-// even with FILE_SHARE_DELETE. On open, 5 is a permissions error, not a sharing violation.
-fn retry_busy<T>(renaming: bool, mut op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+// Windows can also report ACCESS_DENIED (5) on a blocked rename or while
+// opening its replacement. Don't delay ordinary permission failures elsewhere.
+fn retry_busy<T>(retry_denied: bool, mut op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     for delay in [4, 8, 16, 32, 64, 128] {
         match op() {
-            Err(e) if matches!(e.raw_os_error(), Some(32 | 33)) || (renaming && e.raw_os_error() == Some(5)) => {
+            Err(e) if matches!(e.raw_os_error(), Some(32 | 33)) || (retry_denied && e.raw_os_error() == Some(5)) => {
                 std::thread::sleep(std::time::Duration::from_millis(delay));
             }
             result => return result,
@@ -134,6 +124,12 @@ fn retry_busy<T>(renaming: bool, mut op: impl FnMut() -> io::Result<T>) -> io::R
 /// Only retry sharing/lock violations on an operation safe to repeat.
 pub fn retry_file_busy<T>(op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     retry_busy(false, op)
+}
+
+/// Read a settings file that another instance may be atomically replacing.
+/// Retry only transient Windows errors, never a missing file or a parse error.
+pub fn read_replacing(path: &Path) -> io::Result<Vec<u8>> {
+    retry_busy(true, || std::fs::read(path))
 }
 
 pub(crate) fn rename_dir(from: &Path, to: &Path) -> Result<()> {

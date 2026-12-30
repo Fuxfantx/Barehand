@@ -958,15 +958,6 @@ pub fn load_image(files: &SessionFiles, name: &str) -> Result<Vec<u8>> {
     std::fs::read(&path).map_err(|e| Error::io(&path, e))
 }
 
-/// Load an audio clip file name from a session, refusing traversal.
-pub fn load_audio(files: &SessionFiles, name: &str) -> Result<Vec<u8>> {
-    if !is_safe_component(name) {
-        return Err(Error::invalid(format!("invalid audio name {name:?}")));
-    }
-    let path = files.audio().join(name);
-    std::fs::read(&path).map_err(|e| Error::io(&path, e))
-}
-
 /// Turn the first user message into a sidebar title.
 pub fn title_from_message(text: &str) -> String {
     let mut title = String::new();

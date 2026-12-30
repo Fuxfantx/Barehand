@@ -96,7 +96,7 @@ use crate::window::{
     CustomCursor as RootCustomCursor, CustomCursorSource, Theme, WindowId as RootWindowId,
 };
 use runner::{EventLoopRunner, EventLoopRunnerShared};
-pub(crate) use touchpad_wheel::stop_touchpad_inertia;
+pub(crate) use touchpad_wheel::{set_touchpad_deceleration, stop_touchpad_inertia};
 
 use super::dark_mode::WIN10_BUILD_VERSION;
 use super::window::set_skip_taskbar;

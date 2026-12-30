@@ -949,6 +949,7 @@ pub(super) fn draw(
     if tab.url.is_some() {
         output.surface = Some(PreviewSurface {
             rect: stage,
+            menu: None,
             id: tab.id,
             generation: tab.generation,
             action: tab.action,

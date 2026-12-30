@@ -323,6 +323,11 @@ impl ConnectionConfig {
         Self::default()
     }
 
+    /// The user-supplied display name, without a service or profile ID fallback.
+    pub fn display_name(&self) -> Option<&str> {
+        self.label.as_deref().map(str::trim).filter(|label| !label.is_empty())
+    }
+
     /// The service id this profile belongs to, given its key in the connections map.
     pub fn service_id<'a>(&'a self, key: &'a str) -> &'a str {
         self.service
@@ -1042,18 +1047,6 @@ pub const SERVICES: &[ServiceDef] = &[
 /// Look up a service by id.
 pub fn service(id: &str) -> Option<&'static ServiceDef> {
     SERVICES.iter().find(|s| s.id == id)
-}
-
-/// The API-key environment variable for a service, with an optional override.
-pub fn key_env_for(service_id: &str, connection: Option<&ConnectionConfig>) -> Option<String> {
-    service(service_id)
-        .and_then(|s| s.key_env(connection))
-        .map(str::to_owned)
-}
-
-/// True when a connection requires an API key before it can be used.
-pub fn requires_key(service_id: &str) -> bool {
-    matches!(service(service_id).map(|s| s.auth), Some(ServiceAuth::ApiKey))
 }
 
 /// The local reasoning level Codex displays as `∞` and stores as `persistent` in its config and

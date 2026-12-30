@@ -59,8 +59,6 @@ pub const SINK_TO: f32 = RISE_FROM * 2.0;
 pub const DEPARTURE_EXIT_SECONDS: f32 = SLIDE_SECONDS;
 /// How long the replacement rises and fades in after the outgoing viewport is gone.
 pub const DEPARTURE_ENTER_SECONDS: f32 = CALM_SECONDS;
-/// How far a drawer or the overlay sidebar starts from its edge, in points.
-pub const DRAWER_FROM: f32 = 18.0;
 /// How far a closing popover returns toward its anchor, as a fraction of its resting size.
 pub const POP_TO: f32 = 0.96;
 /// How far a closing sheet steps back before it is gone.
@@ -591,14 +589,6 @@ impl Entrance {
         let t = self.opacity(ctx);
         if t < 1.0 {
             transform_since(ctx, layer, mark, scale_around(t, anchor, POP_FROM));
-        }
-    }
-
-    /// The same arrival for a popup that owns its layer, frame and shadow included.
-    pub fn pop_layer(self, ctx: &Context, layer: LayerId, anchor: Pos2) {
-        let t = self.opacity(ctx);
-        if t < 1.0 {
-            ctx.transform_layer_shapes_after_rounding(layer, scale_around(t, anchor, POP_FROM));
         }
     }
 

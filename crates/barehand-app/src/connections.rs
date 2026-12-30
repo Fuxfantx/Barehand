@@ -58,6 +58,16 @@ pub struct ResolvedConnection {
 }
 
 impl ResolvedConnection {
+    /// Custom endpoints use the saved display name, never the internal profile ID.
+    pub(crate) fn provider_name(&self) -> &str {
+        if self.service.id == "custom"
+            && let Some(name) = self.config.as_ref().and_then(ConnectionConfig::display_name)
+        {
+            return name;
+        }
+        self.service.name
+    }
+
     /// Like credentials and timeouts, transport policy is live, not saved in the transcript.
     /// An old session pinned to another URL must not inherit a new endpoint's capability.
     pub(crate) fn websockets(&self, style: ApiStyle, base_url: &str) -> bool {
@@ -88,11 +98,6 @@ impl ResolvedConnection {
             "chatgpt" => "ChatGPT",
             _ => "Google Cloud",
         }
-    }
-
-    /// Whether this connection is a local runtime needing no key.
-    pub fn is_keyless(&self) -> bool {
-        self.service.auth == ServiceAuth::None
     }
 
     /// Why the connection is not usable, for a tooltip.
@@ -304,9 +309,7 @@ pub fn resolve_connections(config: &Config) -> Vec<ResolvedConnection> {
         }
         let default_model = service.default_model(connection);
         let label = connection
-            .and_then(|c| c.label.as_deref())
-            .map(str::trim)
-            .filter(|label| !label.is_empty())
+            .and_then(ConnectionConfig::display_name)
             .map(str::to_owned)
             .unwrap_or_else(|| {
                 if connection_id == service.id {

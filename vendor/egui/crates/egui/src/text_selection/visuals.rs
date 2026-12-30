@@ -39,6 +39,15 @@ pub fn paint_text_selection(
 
 /// The selected horizontal bands, one per visual row, in galley coordinates.
 pub(crate) fn selection_bands(galley: &Galley, cursor_range: &CCursorRange) -> Vec<SelectionBand> {
+    row_bands(galley, cursor_range, true)
+}
+
+/// Labels copy paragraph breaks but do not draw editable newline cells in the gaps.
+pub(crate) fn label_selection_bands(galley: &Galley, cursor_range: &CCursorRange) -> Vec<SelectionBand> {
+    row_bands(galley, cursor_range, false)
+}
+
+fn row_bands(galley: &Galley, cursor_range: &CCursorRange, include_newlines: bool) -> Vec<SelectionBand> {
     if cursor_range.is_empty() {
         return Vec::new();
     }
@@ -46,10 +55,6 @@ pub(crate) fn selection_bands(galley: &Galley, cursor_range: &CCursorRange) -> V
     let min = galley.layout_from_cursor(min);
     let max = galley.layout_from_cursor(max);
 
-    // Rows are only the line boxes of one galley, but a wrapped paragraph is one visual
-    // selection. Collect the selected span of every row first, then build a single closed
-    // outline (with rounded corners) for the whole label.
-    // Horizontal breathing room is a little smaller than the line box's vertical padding.
     let mut bands = Vec::new();
     for ri in min.row..=max.row {
         let placed_row = &galley.rows[ri];
@@ -61,20 +66,14 @@ pub(crate) fn selection_bands(galley: &Galley, cursor_range: &CCursorRange) -> V
         };
         let right = if ri == max.row {
             row.x_offset(max.column)
+        } else if include_newlines && placed_row.ends_with_newline {
+            row.size.x + row.height() * 0.5
         } else {
-            let newline_size = if placed_row.ends_with_newline {
-                row.height() * 0.5
-            } else {
-                0.0
-            };
-            row.size.x + newline_size
+            row.size.x
         };
         let origin_x = placed_row.pos.x;
         let top = placed_row.pos.y;
-        if row.size.y <= 0.5 {
-            // A zero-height row cannot own a rounded corner. Leaving it out splits the
-            // selection there, which is the one case where two rounded rectangles are clearer
-            // than one self-touching outline.
+        if row.size.y <= 0.5 || (!include_newlines && right <= left) {
             continue;
         }
         bands.push(SelectionBand {
@@ -696,6 +695,26 @@ mod tests {
             })
             .sum();
         (mesh.vertices[before..].to_vec(), area, origin_y)
+    }
+
+    #[test]
+    fn label_paragraphs_round_separately_without_a_newline_spike() {
+        let ctx = crate::Context::default();
+        ctx.run_ui(Default::default(), |ui| {
+            let galley = ui.painter().layout_no_wrap(
+                "First paragraph\n\nSecond".into(),
+                crate::FontId::default(),
+                Color32::WHITE,
+            );
+            let range = CCursorRange::two(CCursor::new(3), CCursor::new(19));
+            let bands = label_selection_bands(&galley, &range);
+            assert_eq!(bands.len(), 2);
+            assert_eq!(selection_band_groups(&bands).count(), 2);
+            assert_eq!(bands[0].right, galley.rows[0].size.x + SELECTION_PAD_X);
+            assert_eq!(bands[1].row, 2);
+            assert_eq!(selection_bands(&galley, &range).len(), 3);
+        })
+        .drop_without_applying_deltas();
     }
 
     #[test]

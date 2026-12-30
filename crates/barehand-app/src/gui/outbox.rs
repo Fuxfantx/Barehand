@@ -305,10 +305,10 @@ pub(super) struct QueueView<'a> {
 pub(super) fn backdrop(ui: &Ui, rect: Rect, gap: f32, palette: Palette) {
     let mut mask = rect.expand2(Vec2::new(0.0, gap));
     ui.interact(mask, Id::unique("outbox-mask"), Sense::click_and_drag());
-    // Paint behind the composer's top corners, without extending the hit shield
-    // into the editor. Both surfaces share the same edges and panel radius.
+    // Keep the mask's sides straight until the composer's top corners end. Its own
+    // bottom corners round off another radius below that, outside the hit shield.
     let radius = barehand_ui::theme::PANEL_RADIUS;
-    mask.max.y += f32::from(radius);
+    mask.max.y += 2.0 * f32::from(radius);
     ui.painter().add(
         egui::Shadow {
             offset: [0, 0],
@@ -816,15 +816,24 @@ mod tests {
             let ctx = Context::default();
             fonts::install(&ctx);
             motion::set_enabled(&ctx, false);
-            let messages = [WaitingMessage {
+            let mut messages = vec![WaitingMessage {
                 id: 7,
                 text: "before select after".into(),
                 mode: WaitingMode::Steer,
                 attachments: vec![],
             }];
+            if opened {
+                messages.extend((8..14).map(|id| WaitingMessage {
+                    id,
+                    text: format!("queued {id}"),
+                    mode: WaitingMode::Queue,
+                    attachments: vec![],
+                }));
+            }
             let expanded = if opened { HashSet::from([7]) } else { HashSet::new() };
             ctx.run_ui(Default::default(), |_| {}).textures_delta.clear();
-            let size = Vec2::new(360.0, height(&ctx, 360.0, &messages, &expanded, Language::English));
+            let full_height = height(&ctx, 360.0, &messages, &expanded, Language::English);
+            let size = Vec2::new(360.0, full_height.min(140.0));
             let rect = Rect::from_min_size(Pos2::new(12.0, 40.0), size);
             let frame = |events| {
                 let mut out = ctx.run_ui(
@@ -864,7 +873,8 @@ mod tests {
                     egui::Shape::Rect(panel) if panel.fill == Palette::dark().bg
                         && panel.corner_radius.nw == barehand_ui::theme::PANEL_RADIUS
                         && panel.rect.x_range() == rect.x_range()
-                        && panel.rect.bottom() >= rect.bottom() + 8.0 + f32::from(panel.corner_radius.sw)
+                        && panel.rect.bottom() - f32::from(panel.corner_radius.sw)
+                            >= rect.bottom() + 8.0 + f32::from(barehand_ui::theme::PANEL_RADIUS)
                 )),
                 "the queue must cover the composer's rounded top corners"
             );

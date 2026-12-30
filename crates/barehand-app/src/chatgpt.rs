@@ -6,7 +6,6 @@
 
 use std::io::{Read, Write};
 use std::net::TcpListener;
-use std::sync::Arc;
 use std::time::Duration;
 
 use barehand_core::CancelToken;
@@ -383,9 +382,6 @@ pub fn callback_code(listener: &TcpListener, cancel: &CancelToken, expected_stat
         }
     }
 }
-
-/// Shared sign-in state for a worker thread.
-pub type SharedTokens = Arc<std::sync::Mutex<Option<Tokens>>>;
 
 #[cfg(test)]
 mod tests {

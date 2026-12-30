@@ -6,8 +6,6 @@
 //! client, poll `login/oauth/access_token` until the person authorizes it, then exchange the GitHub
 //! token at `copilot_internal/v2/token` for a Copilot API token and base URL.
 
-use std::sync::Arc;
-
 use crate::connections::sign_in_reply as send;
 use barehand_core::CancelToken;
 use barehand_http::{HttpRequest, Transport};
@@ -206,27 +204,6 @@ fn short(text: &str) -> String {
     }
 }
 
-/// Where a sign-in is in its lifecycle, for the Settings button.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SignInState {
-    /// No stored token.
-    SignedOut,
-    /// A device code awaits the person.
-    Waiting {
-        /// The code to type.
-        user_code: String,
-        /// Where to type it.
-        verification_uri: String,
-    },
-    /// A GitHub token is stored, and a Copilot token is being checked.
-    Verifying,
-    /// A Copilot token works until `expires_at`.
-    SignedIn {
-        /// Unix time when the Copilot token lapses.
-        expires_at: u64,
-    },
-}
-
 /// The whole sign-in in one call: request a code, then poll until authorized or the grant ends.
 /// `sleep` is injected so tests do not wait.
 pub fn sign_in(
@@ -258,9 +235,6 @@ pub fn sign_in(
         sleep(wait);
     }
 }
-
-/// Shared handle for a sign-in run in a worker thread.
-pub type SharedSignIn = Arc<std::sync::Mutex<SignInState>>;
 
 #[cfg(test)]
 mod tests {

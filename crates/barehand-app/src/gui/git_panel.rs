@@ -25,7 +25,6 @@ use barehand_ui::theme::{self, Palette};
 use barehand_ui::widgets::{
     self, ButtonKind, fold_body, layout_text, paint_galley, small_button, small_button_sized, wash,
 };
-use egui::epaint::ClippedShape;
 use egui::{Color32, CursorIcon, FontId, Id, Pos2, Rect, Sense, Stroke, StrokeKind, TextEdit, Ui, Vec2};
 
 use super::{
@@ -177,45 +176,6 @@ impl PartialEq for DiffView {
 
 impl Eq for DiffView {}
 
-/// A paint-only snapshot of the last ready Git panel body, kept in egui temp data so it survives
-/// `dispatch` moving `GitState` onto the worker. Replayed inside the closing `git-content` fold so
-/// ready → busy folds the real panel out with its content instead of an empty height.
-struct RetainedGitShapes {
-    shapes: Vec<ClippedShape>,
-    origin: Pos2,
-    height: f32,
-}
-
-fn retained_git_shapes_id() -> Id {
-    Id::unique("git-retained-content-shapes")
-}
-
-fn paint_retained_git_shapes(ui: &mut Ui, width: f32) {
-    let snapshot = ui
-        .ctx()
-        .data(|data| data.get_temp::<Arc<RetainedGitShapes>>(retained_git_shapes_id()));
-    let Some(snapshot) = snapshot else {
-        return;
-    };
-    if snapshot.shapes.is_empty() || !snapshot.height.is_finite() || snapshot.height <= 0.0 {
-        return;
-    }
-    let delta = ui.cursor().min - snapshot.origin;
-    let clip_limit = ui.clip_rect();
-    let mut painter = ui.painter().clone();
-    for clipped in &snapshot.shapes {
-        let clip = clipped.clip_rect.translate(delta).intersect(clip_limit);
-        if !clip.is_positive() {
-            continue;
-        }
-        let mut shape = clipped.shape.clone();
-        shape.translate(delta);
-        painter.set_clip_rect(clip);
-        painter.add(shape);
-    }
-    ui.allocate_space(Vec2::new(width, snapshot.height));
-}
-
 #[derive(Clone, PartialEq, Eq, Debug)]
 struct CommitInfo {
     /// The full object name, used for `git show` and as the row's identity.
@@ -270,7 +230,7 @@ impl QuickAction {
 
 /// What one repository read produces. The background worker builds it and the panel publishes it;
 /// no surface runs `git` itself.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct GitCatalog {
     /// The repository's top folder, or `None` when the working folder is not inside a repository.
     pub(crate) root: Option<PathBuf>,
@@ -437,41 +397,21 @@ pub(crate) fn probe_generation() -> u64 {
 
 fn read_repository(cwd: &Path) -> GitCatalog {
     let Ok(top) = git(cwd, &["rev-parse", "--show-toplevel"]) else {
-        return absent(cwd, top_error());
+        return absent();
     };
     let root = PathBuf::from(top.trim());
     if root.as_os_str().is_empty() {
-        return absent(cwd, top_error());
+        return absent();
     }
-    repository_catalog(cwd, root)
+    repository_catalog(root)
 }
 
-/// A working folder that Git could not place in a repository.
-fn absent(_cwd: &Path, error: String) -> GitCatalog {
+fn absent() -> GitCatalog {
     GitCatalog {
-        root: None,
-        error: Some(error),
-        branch: String::new(),
-        reference_names: Vec::new(),
-        local_branches: Vec::new(),
-        commits: Vec::new(),
-        files: Vec::new(),
-        upstream: String::new(),
-        push_target: PushTarget::default(),
-        ahead: 0,
-        behind: 0,
-        remotes: Vec::new(),
-        remote: String::new(),
-        default_branch: String::new(),
-        web: None,
+        error: Some("No Git repository in this folder.".to_owned()),
         gh: gh_available(),
-        stashes: 0,
-        worktrees: Vec::new(),
+        ..Default::default()
     }
-}
-
-fn top_error() -> String {
-    "No Git repository in this folder.".to_owned()
 }
 
 /// `git for-each-ref --format=%(refname) <patterns>`, one full ref name per line, so a caller
@@ -557,17 +497,16 @@ fn push_target(branch: &str, remotes: &[String], config: &str) -> (String, PushT
     )
 }
 
-fn repository_catalog(cwd: &Path, root: PathBuf) -> GitCatalog {
-    let mut catalog = GitCatalog {
-        reference_names: Vec::new(),
-        local_branches: Vec::new(),
-        ..absent(cwd, String::new())
-    };
-    catalog.root = Some(root.clone());
+fn repository_catalog(root: PathBuf) -> GitCatalog {
     let references = reference_names(&root);
-    catalog.default_branch = default_branch(&references);
-    catalog.reference_names = references.all;
-    catalog.local_branches = references.local;
+    let mut catalog = GitCatalog {
+        root: Some(root.clone()),
+        default_branch: default_branch(&references),
+        reference_names: references.all,
+        local_branches: references.local,
+        gh: gh_available(),
+        ..Default::default()
+    };
     catalog.branch = git(&root, &["symbolic-ref", "--quiet", "--short", "HEAD"])
         .map(|text| text.trim().to_owned())
         .unwrap_or_default();
@@ -2518,156 +2457,74 @@ fn menu_open_after_click(open: bool, clicked: bool) -> bool {
     if clicked { !open } else { open }
 }
 
-/// The busy / reading placeholder text. `kind` is 1 for a write in progress, 0 for the repository
-/// read; it is remembered across frames so a closing placeholder keeps its last wording.
-fn busy_placeholder_text(kind: u8, language: Language) -> &'static str {
-    if kind == 1 {
-        t(
-            language,
-            "Git is working… You can switch tabs.",
-            "Git 正在工作…可切换到其他标签页。",
-        )
-    } else {
-        t(language, "Reading the repository…", "正在读取仓库…")
+/// These are alternate faces of the same Workbench page, not stacked disclosures.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum GitPage {
+    Reading,
+    Working,
+    Absent,
+    Repository,
+}
+
+impl GitState {
+    pub(super) fn page_face(&self) -> GitPage {
+        if self.busy() {
+            GitPage::Working
+        } else if self.root.is_some() {
+            GitPage::Repository
+        } else if self.reading.is_some() {
+            GitPage::Reading
+        } else {
+            GitPage::Absent
+        }
     }
 }
 
-/// The folders a Git panel reads: the working folder, where managed worktrees live and which
-/// worktrees an active worker is using.
-pub(crate) struct GitScope<'a> {
-    pub(crate) cwd: Option<&'a Path>,
-    pub(crate) worktrees_root: &'a Path,
-    pub(crate) in_use: &'a [barehand_core::session::SessionMeta],
-}
-
-pub(crate) fn draw(
+pub(super) fn draw(
     ui: &mut Ui,
     state: &mut GitState,
-    scope: GitScope,
+    worktrees_root: &Path,
+    in_use: &[barehand_core::session::SessionMeta],
     icons: &mut IconCache,
     palette: Palette,
     language: Language,
 ) -> Option<GitOutcome> {
-    let GitScope {
-        cwd,
-        worktrees_root,
-        in_use,
-    } = scope;
-    state.ensure_context(cwd);
-    state.collect();
-    let full_width = ui.available_width();
-    // Which placeholder is showing: 0 = reading the repository, 1 = Git is working. Remembered so
-    // the placeholder can keep its last wording while its height folds away.
-    let busy = state.busy() || (state.root.is_none() && state.reading.is_some());
-    let placeholder_kind = Id::unique("git-placeholder-kind");
-    let absent_body_id = Id::unique("git-absent-body");
-    if busy {
-        let kind = u8::from(state.busy());
-        ui.ctx().data_mut(|data| data.insert_temp(placeholder_kind, kind));
-    } else if state.root.is_none() {
-        let message = state.error.as_deref().unwrap_or_else(|| {
-            t(
-                language,
-                "No working folder for this conversation.",
-                "此对话没有工作文件夹。",
-            )
-        });
-        let absent_text = match language {
-            Language::Chinese => format!("{message} 在 Git 仓库中开始一个对话，就能在这里查看改动。"),
-            Language::English => {
-                format!("{message} Start a conversation in a Git repository to review changes here.")
+    // Workbench::begin_frame has already collected worker results. Don't change the
+    // face between choosing the page transition key and painting its contents.
+    let absent_text;
+    let message = match state.page_face() {
+        GitPage::Repository => {
+            let outcome = draw_git_body(ui, state, worktrees_root, in_use, icons, palette, language);
+            if ui.input(|input| input.pointer.any_click()) {
+                ui.ctx().request_repaint();
             }
-        };
-        ui.ctx().data_mut(|data| data.insert_temp(absent_body_id, absent_text));
-    }
-    // Every path registers all three folds every frame: the busy/reading placeholder, the absent
-    // repository message (itself an eased region, never drawn bare below a folding placeholder),
-    // and the real panel content. Outgoing bodies keep their last retained content while closing.
-    let available = ui.available_size();
-    fold_body(ui, Id::unique("git-placeholder"), busy, full_width, 0.0, true, |ui| {
-        let kind = ui.ctx().data(|data| data.get_temp::<u8>(placeholder_kind).unwrap_or(0));
-        empty_panel(
-            ui,
-            icons,
-            palette,
-            "git",
-            "Git",
-            busy_placeholder_text(kind, language),
-            available,
-        );
-    });
-    let absent_open = !busy && state.root.is_none();
-    fold_body(ui, Id::unique("git-absent"), absent_open, full_width, 0.0, true, |ui| {
-        let absent_text = ui
-            .ctx()
-            .data(|data| data.get_temp::<String>(absent_body_id).unwrap_or_default());
-        empty_panel(ui, icons, palette, "git", "Git", &absent_text, available);
-    });
-
-    // The real panel opens from the placeholder's height on the slide clock and closes back when a
-    // write starts or a read removes the repository. While closing it replays its last painted
-    // shapes (paint-only, no widgets or clicks), so the panel never vanishes in one frame.
-    let mut outcome: Option<GitOutcome> = None;
-    let content_open = !busy && state.root.is_some();
-    let layer = ui.layer_id();
-    let animate = motion::enabled(ui.ctx());
-    let content = fold_body(
-        ui,
-        Id::unique("git-content"),
-        content_open,
-        full_width,
-        0.0,
-        true,
-        |ui| {
-            if content_open {
-                let body_origin = ui.cursor().min;
-                let body_mark = animate.then(|| motion::mark(ui.ctx(), layer));
-                outcome = draw_git_body(ui, state, worktrees_root, in_use, icons, palette, language);
-                let Some(body_mark) = body_mark else { return };
-                let body_end = motion::mark(ui.ctx(), layer);
-                let measured_height = ui.min_rect().height().max(1.0);
-                let previous = ui
-                    .ctx()
-                    .data(|data| data.get_temp::<Arc<RetainedGitShapes>>(retained_git_shapes_id()));
-                let captured = ui.ctx().graphics(|graphics| {
-                    let list = graphics.get(layer)?;
-                    let live = || {
-                        list.all_entries()
-                            .skip(body_mark)
-                            .take(body_end.saturating_sub(body_mark).min(4096))
-                            .filter(|clipped| !matches!(clipped.shape, egui::Shape::Noop))
-                    };
-                    if previous.as_ref().is_some_and(|snapshot| {
-                        snapshot.origin == body_origin
-                            && snapshot.height == measured_height
-                            && motion::same_shapes(&snapshot.shapes, live())
-                    }) {
-                        return None;
-                    }
-                    Some(live().cloned().collect::<Vec<_>>())
-                });
-                if let Some(shapes) = captured {
-                    let snapshot = RetainedGitShapes {
-                        shapes,
-                        origin: body_origin,
-                        height: measured_height,
-                    };
-                    ui.ctx()
-                        .data_mut(|data| data.insert_temp(retained_git_shapes_id(), Arc::new(snapshot)));
+            return outcome;
+        }
+        GitPage::Working => t(
+            language,
+            "Git is working… You can switch tabs.",
+            "Git 正在工作…可切换到其他标签页。",
+        ),
+        GitPage::Reading => t(language, "Reading the repository…", "正在读取仓库…"),
+        GitPage::Absent => {
+            let message = state.error.as_deref().unwrap_or_else(|| {
+                t(
+                    language,
+                    "No working folder for this conversation.",
+                    "此对话没有工作文件夹。",
+                )
+            });
+            absent_text = match language {
+                Language::Chinese => format!("{message} 在 Git 仓库中开始一个对话，就能在这里查看改动。"),
+                Language::English => {
+                    format!("{message} Start a conversation in a Git repository to review changes here.")
                 }
-            } else {
-                paint_retained_git_shapes(ui, full_width);
-            }
-        },
-    );
-    if !animate || content.is_none() {
-        ui.ctx()
-            .data_mut(|data| data.remove::<Arc<RetainedGitShapes>>(retained_git_shapes_id()));
-    }
-    if ui.input(|input| input.pointer.any_click()) {
-        ui.ctx().request_repaint();
-    }
-    outcome
+            };
+            &absent_text
+        }
+    };
+    empty_panel(ui, icons, palette, "git", "Git", message, ui.available_size());
+    None
 }
 
 fn draw_git_body(
@@ -4174,18 +4031,7 @@ mod tests {
         };
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
             ui.set_width(420.0);
-            let _ = draw(
-                ui,
-                &mut state,
-                GitScope {
-                    cwd: None,
-                    worktrees_root: Path::new(""),
-                    in_use: &[],
-                },
-                &mut icons,
-                palette,
-                language,
-            );
+            let _ = draw(ui, &mut state, Path::new(""), &[], &mut icons, palette, language);
         });
         output.textures_delta.clear();
         let row_center = workbench_header::TOP_INSET + workbench_header::ROW_HEIGHT * 0.5;
@@ -4738,7 +4584,7 @@ mod tests {
     fn an_older_read_never_replaces_a_newer_answer_and_an_invalidated_one_is_not_cached() {
         assert!(Cached::Reading(7).accepts(7), "a read replaces its own marker");
         assert!(!Cached::Reading(9).accepts(7), "a newer read is still in flight");
-        assert!(!Cached::Ready(9, Arc::new(absent(Path::new("x"), String::new()))).accepts(7));
+        assert!(!Cached::Ready(9, Arc::new(GitCatalog::default())).accepts(7));
 
         let Some(root) = temp_repo("in-flight") else {
             return;
@@ -5197,10 +5043,12 @@ mod tests {
         motion::set_enabled(&ctx, false);
         let mut icons = IconCache::default();
         let mut state = GitState::default();
-        let mut catalog = absent(Path::new("."), String::new());
-        catalog.files = (0..10_000)
-            .map(|index| changed_file(&format!("file-{index}")))
-            .collect();
+        let mut catalog = GitCatalog {
+            files: (0..10_000)
+                .map(|index| changed_file(&format!("file-{index}")))
+                .collect(),
+            ..Default::default()
+        };
         catalog.files[9999].index = 'U';
         for expected in [true, false] {
             if !expected {
@@ -5260,7 +5108,7 @@ mod tests {
     }
 
     #[test]
-    fn a_clean_repository_inside_the_content_fold_uses_finite_viewport_height() {
+    fn a_clean_repository_uses_finite_viewport_height() {
         let ctx = egui::Context::default();
         fonts::install(&ctx);
         motion::set_enabled(&ctx, false);
@@ -5271,9 +5119,9 @@ mod tests {
             root: Some(cwd.to_path_buf()),
             ..Default::default()
         };
-        let (height, texts) = draw_git_page(&ctx, 0.0, &mut state, cwd, &mut icons, Palette::dark());
+        let (height, texts) = git_step_detail(&ctx, 0.0, &mut state, cwd, &mut icons, Palette::dark());
         assert!(height.is_finite() && height <= 700.0, "{height}");
-        assert!(texts.iter().any(|(text, _)| text == "Nothing to commit"));
+        assert!(texts.iter().any(|(text, _, _)| text == "Nothing to commit"));
     }
 
     #[test]
@@ -5548,130 +5396,6 @@ mod tests {
         );
     }
 
-    /// The height the Git page allocated this frame, for measuring the busy/real swap.
-    fn draw_git_page(
-        ctx: &egui::Context,
-        time: f64,
-        state: &mut GitState,
-        cwd: &Path,
-        icons: &mut IconCache,
-        palette: Palette,
-    ) -> (f32, Vec<(String, f32)>) {
-        let mut height = 0.0_f32;
-        let mut output = ctx.run_ui(
-            egui::RawInput {
-                time: Some(time),
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(520.0, 700.0))),
-                ..Default::default()
-            },
-            |ui| {
-                ui.set_width(520.0);
-                let root = Path::new(r"C:\no-such-worktree-root");
-                let _ = draw(
-                    ui,
-                    state,
-                    GitScope {
-                        cwd: Some(cwd),
-                        worktrees_root: root,
-                        in_use: &[],
-                    },
-                    icons,
-                    palette,
-                    Language::English,
-                );
-                height = ui.min_rect().height();
-            },
-        );
-        let texts = output
-            .shapes
-            .iter()
-            .filter_map(|shape| match &shape.shape {
-                egui::Shape::Text(text) => Some((text.galley.text().to_owned(), text.opacity_factor)),
-                _ => None,
-            })
-            .collect();
-        output.textures_delta.clear();
-        (height, texts)
-    }
-
-    #[test]
-    fn the_reading_placeholder_swaps_with_the_real_git_panel_by_easing_height() {
-        let ctx = egui::Context::default();
-        fonts::install(&ctx);
-        barehand_ui::motion::set_enabled(&ctx, true);
-        let cwd = Path::new(r"C:\barehand-git-swap-test");
-        let mut icons = IconCache::new();
-        let palette = Palette::dark();
-        // Reading the repository: the placeholder is on screen, the real panel is not.
-        let mut state = GitState {
-            context: cwd.to_string_lossy().into_owned(),
-            reading: Some((cwd.to_path_buf(), 0)),
-            ..GitState::default()
-        };
-        let mut now = 0.0_f64;
-        let mut step = |state: &mut GitState, icons: &mut IconCache| {
-            now += 0.02;
-            draw_git_page(&ctx, now, state, cwd, icons, palette)
-        };
-        let mut reading_height = 0.0;
-        for _ in 0..30 {
-            (reading_height, _) = step(&mut state, &mut icons);
-        }
-        let (_, reading_texts) = step(&mut state, &mut icons);
-        assert!(
-            reading_texts
-                .iter()
-                .any(|(text, _)| text.contains("Reading the repository")),
-            "the reading placeholder must be painted: {reading_texts:?}"
-        );
-        assert!(reading_height > 100.0, "the placeholder has height: {reading_height}");
-
-        // The read lands: the placeholder folds away and the real panel eases in.
-        let mut real = GitState {
-            context: cwd.to_string_lossy().into_owned(),
-            root: Some(cwd.to_path_buf()),
-            branch: "main".into(),
-            files: vec![changed_file("src/a.rs"), changed_file("src/b.rs")],
-            ..GitState::default()
-        };
-        let mut mid_heights = Vec::new();
-        let mut mid_placeholders = 0;
-        for _ in 0..4 {
-            let (height, texts) = step(&mut real, &mut icons);
-            mid_heights.push(height);
-            if texts.iter().any(|(text, _)| text.contains("Reading the repository")) {
-                mid_placeholders += 1;
-            }
-        }
-        let _ = &mut state;
-        let mut final_height = 0.0;
-        let mut final_texts = Vec::new();
-        for _ in 0..30 {
-            (final_height, final_texts) = step(&mut real, &mut icons);
-        }
-        assert!(
-            mid_placeholders > 0,
-            "the placeholder must stay painted while it folds away: {mid_heights:?}"
-        );
-        assert!(
-            mid_heights
-                .iter()
-                .any(|height| *height < reading_height - 0.5 && *height > final_height + 0.5),
-            "the swap must pass through an intermediate height, not snap: reading {reading_height}, mid {mid_heights:?}, final {final_height}"
-        );
-        assert!(
-            !final_texts
-                .iter()
-                .any(|(text, _)| text.contains("Reading the repository")),
-            "the placeholder is released once the fold ends: {final_texts:?}"
-        );
-        assert!(
-            final_texts.iter().any(|(text, _)| text == "src/a.rs")
-                && final_texts.iter().any(|(text, _)| text == "Commit message"),
-            "the real panel is painted: {final_texts:?}"
-        );
-    }
-
     #[test]
     fn an_overlong_commit_message_is_refused_before_dispatch_instead_of_cut() {
         let long = "x".repeat(MAX_COMMIT_MESSAGE_CHARS + 1);
@@ -5717,19 +5441,20 @@ mod tests {
             },
             |ui| {
                 ui.set_width(520.0);
-                let _ = draw(
-                    ui,
-                    state,
-                    GitScope {
-                        cwd: Some(cwd),
-                        worktrees_root: Path::new(r"C:\no-such-worktree-root"),
-                        in_use: &[],
-                    },
-                    icons,
-                    palette,
-                    Language::English,
-                );
-                height = ui.min_rect().height();
+                state.ensure_context(Some(cwd));
+                state.collect();
+                crate::gui::app::git_transition_frame(ui, state.page_face(), palette, |ui| {
+                    draw(
+                        ui,
+                        state,
+                        Path::new(r"C:\no-such-worktree-root"),
+                        &[],
+                        icons,
+                        palette,
+                        Language::English,
+                    );
+                    height = ui.min_rect().height();
+                });
             },
         );
         let texts = output
@@ -5757,7 +5482,7 @@ mod tests {
     }
 
     #[test]
-    fn ready_to_busy_keeps_the_outgoing_git_body_painted_while_it_folds() {
+    fn ready_to_busy_crossfades_the_outgoing_git_body_without_live_controls() {
         let ctx = egui::Context::default();
         fonts::install(&ctx);
         barehand_ui::theme::apply(&ctx, true);
@@ -5781,8 +5506,6 @@ mod tests {
         for _ in 0..30 {
             step(&mut state, &mut now, 0.02);
         }
-        let content_progress = Id::unique("git-content").with("progress");
-        assert!(barehand_ui::motion::fraction_at_rest(&ctx, content_progress, 1.0));
         let (ready_height, ready_texts) = step(&mut state, &mut now, 0.02);
         assert_eq!(git_alpha_of(&ready_texts, "src/a.rs"), Some(255));
 
@@ -5795,47 +5518,14 @@ mod tests {
         assert!(state.busy());
         assert!(state.root.is_none(), "busy shell has no repository data of its own");
 
-        let mut saw_outgoing_partial = false;
-        let mut saw_placeholder = false;
-        let mut busy_heights = Vec::new();
-        // The filename has its own row clip at y=96. Sample the start of the fade while
-        // that row still intersects the shrinking panel, then check the clipped phase.
-        for _ in 0..4 {
-            let (height, texts) = step(&mut state, &mut now, 0.005);
-            busy_heights.push(height);
-            let alpha = git_alpha_of(&texts, "src/a.rs").expect("outgoing real panel body painted on busy frame");
-            assert!(alpha > 0, "outgoing body stays visible while its fold closes");
-            if alpha < 255 {
-                saw_outgoing_partial = true;
-            }
+        step(&mut state, &mut now, 0.02);
+        let (_, mid) = step(&mut state, &mut now, 0.05);
+        for label in ["src/a.rs", "Git is working"] {
+            assert!(matches!(git_alpha_of(&mid, label), Some(1..=254)), "{label}: {mid:?}");
         }
-        assert!(
-            saw_outgoing_partial,
-            "outgoing body fades/folds rather than vanishing: {busy_heights:?}"
-        );
-        let (_, clipped) = step(&mut state, &mut now, 0.025);
-        assert!(
-            git_alpha_of(&clipped, "src/a.rs").is_none(),
-            "closed rows must leave the clip"
-        );
-        assert!(!barehand_ui::motion::fraction_at_rest(&ctx, content_progress, 0.0));
-        for _ in 0..25 {
-            let (_, texts) = step(&mut state, &mut now, 0.02);
-            if git_alpha_of(&texts, "Git is working").is_some() {
-                saw_placeholder = true;
-            }
-        }
-        assert!(saw_placeholder, "busy placeholder painted during busy state");
-        let (_, busy_settled_texts) = step(&mut state, &mut now, 0.02);
-        assert!(
-            git_alpha_of(&busy_settled_texts, "src/a.rs").is_none(),
-            "settled busy panel releases the closed git-content body"
-        );
-        assert!(barehand_ui::motion::fraction_at_rest(&ctx, content_progress, 0.0));
-        assert!(ctx.data(|data| {
-            data.get_temp::<Arc<RetainedGitShapes>>(retained_git_shapes_id())
-                .is_none()
-        }));
+        let (_, settled) = step(&mut state, &mut now, 0.5);
+        assert_eq!(git_alpha_of(&settled, "Git is working"), Some(255));
+        assert_eq!(git_alpha_of(&settled, "src/a.rs"), None);
 
         release.send(()).unwrap();
         let _ = finish_write(&mut state, cwd);
@@ -5855,77 +5545,48 @@ mod tests {
     }
 
     #[test]
-    fn reading_to_no_repository_eases_and_keeps_git_content_registered() {
-        let ctx = egui::Context::default();
-        fonts::install(&ctx);
-        barehand_ui::theme::apply(&ctx, true);
-        barehand_ui::motion::set_enabled(&ctx, true);
-        let cwd = Path::new(r"C:\barehand-git-reading-absent-test");
-        let mut icons = IconCache::new();
-        let palette = Palette::dark();
-        let mut state = GitState {
-            context: cwd.to_string_lossy().into_owned(),
-            reading: Some((cwd.to_path_buf(), 0)),
-            ..GitState::default()
-        };
-        let mut now = 0.0_f64;
-        let mut step = |state: &mut GitState, now: &mut f64| {
-            *now += 0.02;
-            git_step_detail(&ctx, *now, state, cwd, &mut icons, palette)
-        };
-        for _ in 0..30 {
-            step(&mut state, &mut now);
+    fn git_read_results_fade_in_at_their_final_position() {
+        for repository in [true, false] {
+            let ctx = egui::Context::default();
+            fonts::install(&ctx);
+            barehand_ui::theme::apply(&ctx, true);
+            motion::set_enabled(&ctx, true);
+            let cwd = Path::new(r"C:\barehand-git-reading-test");
+            let mut icons = IconCache::new();
+            let mut state = GitState {
+                context: cwd.to_string_lossy().into_owned(),
+                reading: Some((cwd.to_path_buf(), 0)),
+                ..GitState::default()
+            };
+            let mut frame =
+                |state: &mut GitState, time| git_step_detail(&ctx, time, state, cwd, &mut icons, Palette::dark()).1;
+            frame(&mut state, 0.0);
+            let reading = frame(&mut state, 0.4);
+            assert_eq!(git_alpha_of(&reading, "Reading the repository"), Some(255));
+            let label = if repository {
+                state.reading = None;
+                state.root = Some(cwd.to_owned());
+                state.branch = "main".into();
+                state.files = vec![changed_file("src/a.rs")];
+                "src/a.rs"
+            } else {
+                state.page.fill()(Ok(absent()));
+                "No Git repository"
+            };
+            frame(&mut state, 0.42);
+            let mid = frame(&mut state, 0.47);
+            let settled = frame(&mut state, 0.9);
+            assert!(matches!(git_alpha_of(&mid, "Reading the repository"), Some(1..=254)));
+            assert!(matches!(git_alpha_of(&mid, label), Some(1..=254)), "{mid:?}");
+            assert_eq!(git_alpha_of(&settled, "Reading the repository"), None);
+            assert_eq!(git_alpha_of(&settled, label), Some(255));
+            let y = |texts: &[(String, u8, f32)]| texts.iter().find(|(s, _, _)| s.contains(label)).unwrap().2;
+            assert_eq!(
+                y(&mid),
+                y(&settled),
+                "{label} must not rise with a collapsing placeholder"
+            );
         }
-        assert!(git_alpha_of(&step(&mut state, &mut now).1, "Reading the repository").is_some());
-
-        // The read finishes with no repository: the placeholder must keep folding out and the
-        // error state itself must ease in inside its fold rather than popping at full size.
-        let land = state.page.fill();
-        land(Ok(absent(cwd, top_error())));
-        let mut saw_placeholder_mid = false;
-        let mut saw_error_partial = false;
-        let mut saw_error_open_step = false;
-        let mut prev_error_y: Option<f32> = None;
-        for _ in 0..8 {
-            let (_, texts) = step(&mut state, &mut now);
-            if git_alpha_of(&texts, "Reading the repository").is_some() {
-                saw_placeholder_mid = true;
-            }
-            if let Some((_, alpha, y)) = texts.iter().find(|(text, _, _)| text.contains("No Git repository")) {
-                if *alpha > 0 && *alpha < 255 {
-                    saw_error_partial = true;
-                }
-                if prev_error_y.is_some_and(|prev| (*y - prev).abs() > 0.1) {
-                    saw_error_open_step = true;
-                }
-                prev_error_y = Some(*y);
-            }
-        }
-        assert!(
-            saw_placeholder_mid,
-            "reading placeholder stays painted while folding out"
-        );
-        assert!(
-            saw_error_partial,
-            "no-repository message eases its opacity instead of popping"
-        );
-        assert!(
-            saw_error_open_step,
-            "no-repository message eases its position/height instead of jumping"
-        );
-        let content_progress = Id::unique("git-content").with("progress");
-        for _ in 0..30 {
-            step(&mut state, &mut now);
-        }
-        assert!(barehand_ui::motion::fraction_at_rest(&ctx, content_progress, 0.0));
-        assert!(barehand_ui::motion::fraction_at_rest(
-            &ctx,
-            Id::unique("git-absent").with("progress"),
-            1.0
-        ));
-        let (_, settled) = step(&mut state, &mut now);
-        assert!(git_alpha_of(&settled, "Reading the repository").is_none());
-        assert_eq!(git_alpha_of(&settled, "No Git repository in this folder"), Some(255));
     }
 
     #[test]

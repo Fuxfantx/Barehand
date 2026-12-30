@@ -14,7 +14,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT, TrackMouseEvent, VK_RBUTTON,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallWindowProcW, DefWindowProcW, GWL_STYLE, GWLP_WNDPROC, GetClientRect, GetCursorPos, GetWindowLongPtrW,
+    CallWindowProcW, DefWindowProcW, GWL_STYLE, GWLP_WNDPROC, GetClientRect, GetWindowLongPtrW,
     GetWindowThreadProcessId, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTMAXBUTTON, HTRIGHT,
     HTTOP, HTTOPLEFT, HTTOPRIGHT, PostMessageW, SW_MAXIMIZE, SW_RESTORE, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE,
     SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_CLOSE, WM_MOUSEMOVE, WM_NCDESTROY, WM_NCHITTEST,
@@ -22,11 +22,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_NCRBUTTONUP, WNDPROC, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_SYSMENU, WS_THICKFRAME,
 };
 
+const WM_TEXT_DRAG: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 1;
+
+type PendingDrag = (HWND, Box<dyn FnOnce()>);
 type CaptionRect = (i32, i32, i32, i32);
 
 // GWLP_WNDPROC is per HWND and callbacks run on its creating thread. Do not depend
 // on the named subclass helpers, which require a common-controls v6 manifest.
 thread_local! {
+    static PENDING_DRAG: RefCell<Option<PendingDrag>> = const { RefCell::new(None) };
     static ORIGINALS: RefCell<Vec<(HWND, WNDPROC)>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -55,6 +59,26 @@ fn point_in_maximize(point: POINT) -> bool {
         .lock()
         .map(|rect| rect.is_some_and(|rect| inside(point, rect)))
         .unwrap_or(false)
+}
+
+/// Enter OLE after returning from winit's handler. Its modal loop can then
+/// deliver IDropTarget events and WM_PAINT back to the same application.
+pub fn post_text_drag(hwnd: isize, start: impl FnOnce() + 'static) -> bool {
+    let hwnd = HWND(hwnd as *mut c_void);
+    if !ORIGINALS.with_borrow(|entries| entries.iter().any(|(window, _)| *window == hwnd)) {
+        return false;
+    }
+    PENDING_DRAG.with_borrow_mut(|pending| {
+        if pending.is_some() || unsafe { PostMessageW(Some(hwnd), WM_TEXT_DRAG, WPARAM(0), LPARAM(0)) }.is_err() {
+            return false;
+        }
+        *pending = Some((hwnd, Box::new(start)));
+        true
+    })
+}
+
+fn take_text_drag(hwnd: HWND) -> Option<Box<dyn FnOnce()>> {
+    PENDING_DRAG.with_borrow_mut(|pending| pending.take_if(|(target, _)| *target == hwnd).map(|(_, run)| run))
 }
 
 /// Ask a window to close through the standard Windows `WM_CLOSE` route. This is the same request
@@ -218,21 +242,6 @@ pub fn take_titlebar_right_clicks() -> Vec<(i32, i32)> {
         .unwrap_or_default()
 }
 
-/// Physical client-relative cursor position at the time of a drop.
-pub fn client_cursor_position(hwnd: isize) -> Option<(f32, f32)> {
-    // SAFETY: the caller passes a live HWND on the UI thread.
-    unsafe {
-        let handle = HWND(hwnd as *mut c_void);
-        let mut point = POINT::default();
-        GetCursorPos(&mut point).ok()?;
-        if ScreenToClient(handle, &mut point).as_bool() {
-            Some((point.x as f32, point.y as f32))
-        } else {
-            None
-        }
-    }
-}
-
 unsafe extern "system" fn barehand_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     // Release the borrow before any Win32 call that could re-enter this procedure.
     let previous = ORIGINALS.try_with(|entries| {
@@ -243,7 +252,14 @@ unsafe extern "system" fn barehand_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM,
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     };
     match msg {
+        WM_TEXT_DRAG => {
+            if let Some(start) = take_text_drag(hwnd) {
+                start();
+            }
+            return LRESULT(0);
+        }
         WM_NCDESTROY => {
+            drop(take_text_drag(hwnd));
             // Restore the original procedure before tearing down our state: DefWindowProc and
             // window destruction can send re-entrant messages before the HWND stops being a
             // window, and those must still reach winit's procedure rather than skipping it.
@@ -399,6 +415,47 @@ mod tests {
                 DestroyWindow(window).unwrap();
                 assert!(ORIGINALS.with_borrow(Vec::is_empty));
             }
+        }
+    }
+
+    #[test]
+    fn native_drag_starts_once_outside_the_frame_and_not_after_destroy() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, DispatchMessageW, HWND_MESSAGE, MSG, PM_REMOVE, PeekMessageW,
+        };
+
+        let called = Rc::new(Cell::new(false));
+        unsafe {
+            let window = CreateWindowExW(
+                Default::default(),
+                windows_core::w!("STATIC"),
+                None,
+                Default::default(),
+                0,
+                0,
+                0,
+                0,
+                Some(HWND_MESSAGE),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let id = window.0 as isize;
+            install_custom_titlebar(id).unwrap();
+            let started = called.clone();
+            assert!(post_text_drag(id, move || started.set(true)));
+            assert!(!post_text_drag(id, || {}));
+            assert!(!called.get());
+            let mut message = MSG::default();
+            assert!(PeekMessageW(&mut message, Some(window), WM_TEXT_DRAG, WM_TEXT_DRAG, PM_REMOVE).as_bool());
+            DispatchMessageW(&message);
+            assert!(called.get());
+            assert!(post_text_drag(id, || {}));
+            DestroyWindow(window).unwrap();
+            assert!(take_text_drag(window).is_none());
         }
     }
 

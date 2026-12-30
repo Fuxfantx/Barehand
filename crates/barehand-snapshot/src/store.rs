@@ -171,18 +171,9 @@ impl Snapshot {
     pub fn id(&self) -> &SnapshotId {
         &self.id
     }
-
-    /// Whether anything was left out.
-    #[must_use]
-    pub fn has_skips(&self) -> bool {
-        !self.skipped.is_empty() || self.skipped_more > 0
-    }
 }
 
 /// A commit's tree: every path with its object id, mode and size.
-///
-/// A named type rather than the `(files, bytes, map)` tuple it used to be: the public API reads better, and
-/// a three-part tuple with a map in it is exactly the shape where a caller silently swaps two fields.
 #[derive(Clone, Debug, Default)]
 pub struct Tree {
     /// `path -> Blob`, ordered by path so a listing is stable between runs.
@@ -631,7 +622,7 @@ impl Store {
     ///
     /// # Errors
     /// Runner failures.
-    pub fn untracked(&self) -> Result<Vec<String>> {
+    fn untracked(&self) -> Result<Vec<String>> {
         let out = self.cmd(["ls-files", "--others", "--exclude-standard", "-z"]).run()?;
         out.require_complete(self.repo_dir())?;
         Ok(split_z(&out.stdout))
@@ -642,7 +633,7 @@ impl Store {
     /// no files, and then must refuse to restore over it (`snapshots.py:522-533`). Skipping them outright
     /// gives the same safety for free and leaves `git` itself in charge of those folders.
     #[must_use]
-    pub fn nested_repos(untracked: &[String]) -> Vec<String> {
+    fn nested_repos(untracked: &[String]) -> Vec<String> {
         untracked
             .iter()
             .filter(|p| p.ends_with('/'))
@@ -719,7 +710,7 @@ impl Store {
     pub fn commit_workdir(&mut self, turn: u32, label: &str) -> Result<Snapshot> {
         self.preflight()?;
         let untracked = self.untracked()?;
-        let left_out = self.left_out_over_cap_from(&untracked)?;
+        let left_out = self.exclude_oversized(&untracked)?;
         let nested = Self::nested_repos(&untracked);
         // Only nested repositories are excluded from `add -A`. An over-cap path is excluded from the
         // *snapshot* by `info/exclude`, and git refuses to add a tracked path that its ignore rules name
@@ -812,20 +803,15 @@ impl Store {
     }
 
     /// Commit the folder again at the end of a turn, so a later rewind can tell the turn's own edits from
-    /// someone else's. Upstream calls this `finish` (`snapshots.py:287-294`).
+    /// someone else's. Returns `None` when the turn was never armed.
     ///
     /// # Errors
-    /// As [`Store::commit_workdir`], plus [`Error::NoSnapshot`] when the turn was never armed.
+    /// As [`Store::commit_workdir`].
     pub fn finish_turn(&mut self, turn: u32) -> Result<Option<SnapshotId>> {
         if self.manifest.entry(turn).is_none() {
             return Ok(None);
         }
-        // Files that crossed the cap *during* the turn are left out here, and since `add -A` runs after
-        // this they never enter the end tree either — which is what keeps a later diff from reading the
-        // turn as having deleted a file it never touched.
-        let untracked = self.untracked()?;
-        let _over_cap = self.left_out_over_cap_from(&untracked)?;
-        let excluded = exclude_pathspecs(&Self::nested_repos(&untracked));
+        let excluded = self.prepare_staging()?;
         let msg = format!("turn {turn} after");
         let id = self.record_folder(&excluded, &msg)?;
         self.manifest.finish(turn, id.clone(), now_unix());
@@ -849,19 +835,13 @@ impl Store {
         Ok(Some(commit))
     }
 
-    /// Commit the folder *as it is right now*, for a diff against the working tree. Upstream does the same
-    /// for `changes_since` and `diff` (`snapshots.py:396`, `:407`).
-    ///
-    /// Reuse `HEAD` whenever the staged tree matches. The optional previous id is accepted for
-    /// compatibility; it cannot prove what is currently staged.
+    /// Capture the current folder for a diff or a backup before restoring.
     ///
     /// # Errors
     /// As [`Store::commit_workdir`].
-    pub fn commit_now(&mut self, why: &str, _known: Option<&SnapshotId>) -> Result<SnapshotId> {
+    pub(crate) fn commit_now(&mut self, why: &str) -> Result<SnapshotId> {
         self.preflight()?;
-        let untracked = self.untracked()?;
-        let _over_cap = self.left_out_over_cap_from(&untracked)?;
-        let excluded = exclude_pathspecs(&Self::nested_repos(&untracked));
+        let excluded = self.prepare_staging()?;
         let msg = format!("now: {why}");
         self.record_folder(&excluded, &msg)
     }
@@ -899,9 +879,7 @@ impl Store {
         )?;
         // The private index may differ from HEAD after a checkout. Preserve tracked/ignored status.
         std::fs::copy(original.repo_dir().join("index"), self.repo_dir().join("index"))?;
-        let untracked = self.untracked()?;
-        self.left_out_over_cap_from(&untracked)?;
-        let excluded = exclude_pathspecs(&Self::nested_repos(&untracked));
+        let excluded = self.prepare_staging()?;
         self.cmd(["add", "-A", "--", "."]).args(&excluded).run()?;
         self.object_id(self.cmd(["write-tree"]).run()?)
     }
@@ -1047,7 +1025,20 @@ impl Store {
             let mode = fields.next().unwrap_or_default();
             let kind = fields.next().unwrap_or_default();
             let oid_text = fields.next().unwrap_or_default();
-            let size = fields.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+            // `ls-tree -l` prints BAD for a missing blob (e.g. a borrowed object
+            // pruned by the project). Checkout can unlink the current file before
+            // discovering this. Fail the whole plan here, before any writes.
+            let size = if kind == "blob" {
+                fields
+                    .next()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .ok_or_else(|| Error::Repo {
+                        path: self.repo_dir().display().to_string(),
+                        detail: format!("The saved content of {path:?} is unavailable. Checkpoints were kept."),
+                    })?
+            } else {
+                0 // gitlink, no file size
+            };
             // A tree entry cannot appear with `-r`; a commit entry means a submodule we did not exclude.
             // It stays in the map so a caller can see it, and is never merged (`Blob::is_file` is false).
             if kind != "blob" && kind != "commit" {
@@ -1099,19 +1090,13 @@ impl Store {
         Ok(Some(out.stdout))
     }
 
-    /// The paths over [`MAX_FILE_BYTES`] among the currently untracked files, added to `info/exclude`
-    /// so they stay out for the rest of the session (upstream's `_leave_out_large`, `snapshots.py:220-237`).
-    ///
-    /// Returns `(path, bytes)` for each one it newly left out.
-    ///
-    /// # Errors
-    /// Runner and filesystem failures.
-    pub fn left_out_over_cap(&mut self) -> Result<Vec<(String, u64)>> {
+    fn prepare_staging(&self) -> Result<Vec<String>> {
         let untracked = self.untracked()?;
-        self.left_out_over_cap_from(&untracked)
+        self.exclude_oversized(&untracked)?;
+        Ok(exclude_pathspecs(&Self::nested_repos(&untracked)))
     }
 
-    fn left_out_over_cap_from(&self, untracked: &[String]) -> Result<Vec<(String, u64)>> {
+    fn exclude_oversized(&self, untracked: &[String]) -> Result<Vec<(String, u64)>> {
         let mut big: Vec<(String, u64)> = Vec::new();
         for path in untracked {
             if path.ends_with('/') {
@@ -1262,12 +1247,6 @@ impl Store {
             detail: format!("hash-object did not print an object id: {:?}", clip(text.trim(), 40)),
         })
     }
-}
-
-/// A raw git run's text, for callers that only have an [`Output`] at hand.
-#[must_use]
-pub fn out_text(out: &Output) -> String {
-    out.text()
 }
 
 /// Escape a path so a gitignore pattern matches exactly it. Upstream's rule, verbatim
@@ -1500,7 +1479,7 @@ mod tests {
         let mut excludes = std::fs::read_to_string(&exclude).unwrap();
         excludes.push_str("# retained comment");
         std::fs::write(&exclude, excludes).unwrap();
-        let now = reopened.commit_now("size regression", None).unwrap();
+        let now = reopened.commit_now("size regression").unwrap();
         assert!(!reopened.tree(&now).unwrap().contains("large.bin"));
         assert!(
             std::fs::read_to_string(&exclude)
@@ -1508,7 +1487,7 @@ mod tests {
                 .contains("# retained comment\n/large.bin\n")
         );
         let excluded = std::fs::read(&exclude).unwrap();
-        reopened.commit_now("repeat", None).unwrap();
+        reopened.commit_now("repeat").unwrap();
         assert_eq!(std::fs::read(&exclude).unwrap(), excluded);
         // A knowledge-only preview writes nothing: no commit, no file move, no backup to report.
         let head = reopened.head().unwrap();
@@ -1524,7 +1503,7 @@ mod tests {
             .unwrap()
             .set_len(MAX_FILE_BYTES + 1)
             .unwrap();
-        let now = reopened.commit_now("tracked growth", None).unwrap();
+        let now = reopened.commit_now("tracked growth").unwrap();
         let tree = reopened.tree(&now).unwrap();
         assert!(reopened.blob(&tree.get("file.txt").unwrap().oid).unwrap().is_none());
         drop(reopened);
@@ -1555,7 +1534,7 @@ mod tests {
         let tree = store.tree(&second.id).unwrap();
         assert_eq!(tree.files.keys().map(String::as_str).collect::<Vec<_>>(), ["keep.txt"]);
         // A folder that has not moved since the last commit answers with that commit, not a new one.
-        let third = store.commit_now("third", Some(&second.id)).unwrap();
+        let third = store.commit_now("third").unwrap();
         assert_eq!(third, second.id);
         std::fs::remove_dir_all(root).unwrap();
     }

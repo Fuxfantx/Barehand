@@ -102,6 +102,8 @@ mod user_commands;
 mod welcome_picker;
 #[path = "workbench.rs"]
 mod workbench;
+#[cfg(test)]
+pub(super) use workbench::git_transition_frame;
 
 const HEADER_HEIGHT: f32 = 64.0;
 /// The air between the queued-message list and the composer card when the list is open.
@@ -293,7 +295,6 @@ fn titlebar_regions(strip: Rect, exclusions: &[Rect], regions: &mut Vec<Rect>) {
 enum LabelDrag {
     Idle,
     Armed,
-    Dragging,
     Native,
 }
 
@@ -331,7 +332,7 @@ impl LabelDrag {
         }
     }
 
-    fn after_layout(&mut self, ctx: &Context) {
+    fn after_layout(&self, ctx: &Context) {
         if *self == Self::Armed
             && ctx.input(|i| i.pointer.moved_beyond_click())
             && !egui::DragAndDrop::has_any_payload(ctx)
@@ -340,16 +341,7 @@ impl LabelDrag {
                 .lock()
                 .selected_text()
         {
-            egui::DragAndDrop::set_payload(
-                ctx,
-                egui::text_selection::DraggedText {
-                    text,
-                    source: None,
-                    source_range: None,
-                },
-            );
-            *self = Self::Dragging;
-            ctx.request_repaint();
+            egui::DragAndDrop::set_payload(ctx, egui::text_selection::DraggedText { text, source: None });
         }
     }
 }
@@ -363,7 +355,6 @@ const SIDEBAR_NAV_GAP: f32 = 13.0;
 /// Session rows end at their rounded wash, so a section heading needs the full optical gap plus
 /// the six points its own row reserves above the label.
 const SIDEBAR_SECTION_GAP: f32 = 22.0;
-/// The fixed history header: a 32 px back row, a 30 px search field and the gaps around them.
 const SIDEBAR_HISTORY_BACK_HEIGHT: f32 = 32.0;
 const SIDEBAR_HISTORY_SEARCH_HEIGHT: f32 = widgets::SEARCH_HEIGHT;
 const SIDEBAR_HISTORY_BACK_GAP: f32 = 6.0;
@@ -373,8 +364,6 @@ const SIDEBAR_HISTORY_HEADER_HEIGHT: f32 =
 /// A View all row and a period heading use the same fixed rhythm as a project row.
 const SIDEBAR_VIEW_ALL_HEIGHT: f32 = 30.0;
 const SIDEBAR_HISTORY_PERIOD_HEIGHT: f32 = sidebar_history::PERIOD_HEIGHT;
-/// The band the session filter takes above the session list while it is open: the 6 px gap
-/// above its 30 px field and the 10 px gap between the field and the list.
 const FILTER_BAND: f32 = widgets::SEARCH_HEIGHT + 16.0;
 
 /// A localized notice prefix followed by a system detail, joined with the language's punctuation.
@@ -392,6 +381,7 @@ struct HistoryLoading {
     busy: bool,
     dirty: bool,
     cursor: Option<conversation::JournalCursor>,
+    handoff: Option<Box<CallHandoff>>,
     rows: usize,
     bytes: u64,
     optimistic: Vec<ConvItem>,
@@ -425,11 +415,42 @@ struct ViewPaths {
     worktrees: PathBuf,
 }
 
+// Hold at most the call actually on screen. Later events continue into the
+// new LiveTurn; neither a slow read nor a burst of calls clones tool output.
+struct CallHandoff {
+    through: u64,
+    displayed: LiveTurn,
+}
+
 impl HistoryLoading {
+    fn apply_live_event(&mut self, live: &mut HashMap<String, LiveTurn>, id: &str, event: AgentEvent) {
+        let Some(turn) = live.get_mut(id) else { return };
+        if let AgentEvent::TurnStarted {
+            journal_bytes: Some(through),
+            ..
+        } = event
+            && self.session.as_deref() == Some(id)
+            && self.handoff.is_none()
+            && !turn.tools.is_empty()
+            && through > self.bytes
+        {
+            self.handoff = Some(Box::new(CallHandoff {
+                through,
+                displayed: turn.take_completed_call(),
+            }));
+        }
+        turn.apply(event);
+    }
+
+    fn displayed<'a>(&'a self, live: &'a LiveTurn) -> &'a LiveTurn {
+        self.handoff.as_ref().map_or(live, |h| &h.displayed)
+    }
+
     /// Retire whatever is in flight: a new generation for the next read, and a cancellation for
     /// the one running.
     fn invalidate(&mut self) {
         self.generation = self.generation.wrapping_add(1);
+        self.handoff = None;
         self.cancel.cancel();
         self.cancel = CancelToken::new();
     }
@@ -740,7 +761,14 @@ fn focus_on_layer(ctx: &Context, id: Id, layer: egui::LayerId) -> bool {
         })
 }
 
-/// Hits on an overlay must not disarm the reading anchor underneath it.
+fn secondary_press(ctx: &Context) -> Option<Pos2> {
+    ctx.input(|input| {
+        input
+            .pointer_button_event(egui::PointerButton::Secondary, true)
+            .map(|(pos, _)| pos)
+    })
+}
+
 fn pointer_owns_main_layer(ctx: &Context, position: Pos2) -> bool {
     ctx.layer_id_at(position)
         .is_some_and(|layer| layer.order == egui::Order::Background)
@@ -905,14 +933,6 @@ fn same_target(current: &SessionMeta, sent: &SessionMeta) -> bool {
         && current.model == sent.model
         && current.effort == sent.effort
         && current.connection == sent.connection
-}
-
-/// The running session owns a single live row across model calls. TurnStarted resets
-/// its per-call contents, not its lifetime or elapsed-time origin.
-fn apply_live_event(live: &mut HashMap<String, LiveTurn>, id: &str, event: AgentEvent) {
-    if let Some(turn) = live.get_mut(id) {
-        turn.apply(event);
-    }
 }
 
 /// How long a reading jump keeps re-aiming its target before it trusts the layout.
@@ -1427,6 +1447,8 @@ impl ConversationCache {
 struct TimelineCache {
     source: Weak<Vec<ConvItem>>,
     all: Vec<timeline::Tick>,
+    indexed: usize,
+    final_outputs: u32,
 }
 
 impl TimelineCache {
@@ -1435,26 +1457,28 @@ impl TimelineCache {
         if !self.source.ptr_eq(&source) {
             self.source = source;
             self.all.clear();
-            let mut final_outputs = 0u32;
-            for (index, item) in items.iter().enumerate() {
-                match item {
-                    ConvItem::User { user_index, .. } => self.all.push(timeline::Tick {
+            self.indexed = 0;
+            self.final_outputs = 0;
+        }
+        for (index, item) in items.iter().enumerate().skip(self.indexed) {
+            match item {
+                ConvItem::User { user_index, .. } => self.all.push(timeline::Tick {
+                    index,
+                    user: true,
+                    ordinal: user_index.saturating_add(1),
+                }),
+                ConvItem::Assistant { final_reply: true, .. } => {
+                    self.final_outputs = self.final_outputs.saturating_add(1);
+                    self.all.push(timeline::Tick {
                         index,
-                        user: true,
-                        ordinal: user_index.saturating_add(1),
-                    }),
-                    ConvItem::Assistant { final_reply: true, .. } => {
-                        final_outputs = final_outputs.saturating_add(1);
-                        self.all.push(timeline::Tick {
-                            index,
-                            user: false,
-                            ordinal: final_outputs,
-                        });
-                    }
-                    _ => {}
+                        user: false,
+                        ordinal: self.final_outputs,
+                    });
                 }
+                _ => {}
             }
         }
+        self.indexed = items.len();
         &self.all
     }
 }
@@ -1551,6 +1575,8 @@ pub struct App {
     conversation_scroll_override: Option<f32>,
     /// Screen rectangle of the log viewport in the previous frame.
     conversation_viewport: Option<Rect>,
+    /// The same hit test as scroll routing, sampled at native pan start.
+    pub(super) pointer_over_log: bool,
     /// Content height of the log in the previous frame, for clamping a jump to what it can scroll.
     conversation_content_height: f32,
     reading_jump: Option<ReadingJump>,
@@ -1663,12 +1689,12 @@ pub struct App {
     /// Workers detaching a removed project's label from conversation metadata on disk. The scan
     /// and the writes are theirs; the window only takes their results.
     project_detach: Vec<super::background::Worker<(bool, Option<String>)>>,
+    reply_link: super::background::Slot<LinkMenuRequest>,
     shell_actions: Vec<super::background::Worker<Result<Option<String>, String>>>,
     menu: Option<overlays::MenuState>,
     context_menu: Option<ContextMenu>,
     context_focus_before: Option<egui::Id>,
     label_drag: LabelDrag,
-    pending_text_drop: Option<(String, Pos2)>,
     rename_dialog: Option<overlays::RenameState>,
     delete_dialog: Option<overlays::DeleteState>,
     git_quick: Option<overlays::GitQuickState>,
@@ -1788,6 +1814,7 @@ impl App {
             conversation_scroll_offset: 0.0,
             conversation_scroll_override: None,
             conversation_viewport: None,
+            pointer_over_log: false,
             conversation_content_height: 0.0,
             reading_jump: None,
             finish_anchor: None,
@@ -1878,12 +1905,12 @@ impl App {
             archived_project: None,
             archive_rows: Default::default(),
             project_detach: Vec::new(),
+            reply_link: Default::default(),
             shell_actions: Vec::new(),
             menu: None,
             context_menu: None,
             context_focus_before: None,
             label_drag: LabelDrag::Idle,
-            pending_text_drop: None,
             rename_dialog: None,
             delete_dialog: None,
             git_quick: None,
@@ -2130,7 +2157,6 @@ impl App {
             Id::unique("find-scope-hover"),
             scope_response.hovered() || scope_response.has_focus(),
         );
-        // The scope toggle is a control: it answers on the quick clock, like every other switch.
         let scope_progress = motion::toggle(&ctx, Id::unique("find-scope-progress"), find.include_work);
         let scope_color = palette.muted.lerp_to_gamma(palette.ink, scope_hover);
         paint_find_scope_glyph(
@@ -2163,7 +2189,7 @@ impl App {
                     "Searching messages and final replies… Click to include work history.",
                     "正在搜索消息与最终回复…点击可包含工作记录。",
                 )
-            } else if find.scope_matches_work(&self.view_items) {
+            } else if find.scope_matches_work() {
                 t(
                     language,
                     "Searching messages and final replies (more matches in work history — click to include)",
@@ -2176,12 +2202,16 @@ impl App {
                     "仅搜索用户消息与最终回复 — 点击搜索全部日志内容",
                 )
             });
-        let response = ui.put(
-            field,
+        let mut editor = ui.new_child(egui::UiBuilder::new().max_rect(field));
+        editor.spacing_mut().interact_size.y = field.height();
+        let response = editor.add(
             egui::TextEdit::singleline(&mut find.query)
                 .id(Id::unique("conversation-find-query"))
                 .hint_text(t(language, "Find in conversation", "在对话中查找"))
-                .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(6, 4)))
+                .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(6, 0)))
+                .align(egui::Align2::LEFT_CENTER)
+                .text_center_y(widgets::ink_center_y)
+                .min_size(field.size())
                 .desired_width(field.width())
                 .font(FontId::new(13.0, fonts::regular())),
         );
@@ -2202,7 +2232,7 @@ impl App {
             find.focus = true;
         }
         let painter = ui.painter().with_clip_rect(counter_rect.intersect(ui.clip_rect()));
-        widgets::paint_galley_text_band_centered(
+        widgets::paint_galley_ink_centered(
             &painter,
             counter_rect.center().x - count.size().x * 0.5,
             counter_rect.center().y,
@@ -2220,7 +2250,7 @@ impl App {
             let response = ui.interact(rect, Id::unique(("find-action", index)), Sense::click());
             let color = widgets::paint_button(ui, rect, &response, widgets::ButtonKind::Quiet, palette);
             self.icons
-                .paint(&ctx, ui.painter(), icon, centered_square(rect, 14.0), color);
+                .paint_optical(&ctx, ui.painter(), icon, centered_square(rect, 14.0), color);
             if response.clicked() {
                 match index {
                     0 => find.previous(),
@@ -2560,6 +2590,7 @@ impl App {
                 }
                 WorkerMessage::Event { session_id, event } => {
                     let session_id = session_id.as_ref();
+                    let refresh = matches!(event, AgentEvent::TurnStarted { .. } | AgentEvent::UserSteer { .. });
                     match &event {
                         AgentEvent::InputAccepted => {
                             self.record_input(session_id);
@@ -2577,10 +2608,6 @@ impl App {
                         AgentEvent::ContextTrimmed(result) => self.report_trim(session_id, result),
                         AgentEvent::TurnStarted { .. } => {
                             self.failed_sessions.remove(session_id);
-                            if self.view_session.as_deref() == Some(session_id) {
-                                let fresh_items = self.conversation_items(session_id);
-                                self.replace_view_items(fresh_items);
-                            }
                         }
                         AgentEvent::Notice { text } => {
                             self.notice(text);
@@ -2595,14 +2622,13 @@ impl App {
                                 }
                             }
                             self.waiting_expanded.remove(id);
-                            if self.view_session.as_deref() == Some(session_id) {
-                                let fresh_items = self.conversation_items(session_id);
-                                self.replace_view_items(fresh_items);
-                            }
                         }
                         _ => {}
                     }
-                    apply_live_event(&mut self.live, session_id, event);
+                    self.history.apply_live_event(&mut self.live, session_id, event);
+                    if refresh && self.view_session.as_deref() == Some(session_id) {
+                        self.refresh_history(session_id);
+                    }
                 }
                 WorkerMessage::Done { session_id, outcome } => self.finish_turn(ctx, session_id, outcome),
                 WorkerMessage::SideEvent { side_id, event } => {
@@ -2632,23 +2658,11 @@ impl App {
 
     /// Draw one frame.
     pub fn ui(&mut self, ui: &mut Ui) {
+        self.pointer_over_log = false;
         self.toast_obstacle = Rect::NOTHING;
         let palette = self.palette;
         let rect = ui.max_rect();
         let ctx = ui.ctx().clone();
-        if let Some((text, pos)) = self.pending_text_drop.take()
-            && !text.is_empty()
-        {
-            // Publish the drop for the TextEdit under the pointer. Any settings input, the
-            // composer, or a terminal consumes it at the exact drop position.
-            ctx.data_mut(|data| {
-                data.insert_temp(
-                    egui::text_selection::external_text_drop_id(),
-                    egui::text_selection::ExternalTextDrop { text, pos },
-                );
-            });
-            ctx.request_repaint();
-        }
         self.label_drag.before_layout(&ctx, self.context_menu.is_some());
         if self.context_menu.as_ref().is_some_and(|menu| menu.selection) {
             // The menu already owns the copied string. Preserve its highlight
@@ -2659,7 +2673,7 @@ impl App {
         }
         let mut selection_click: Option<Pos2> = None;
         if self.label_drag != LabelDrag::Native
-            && let Some((position, _)) = ctx.input(|i| i.pointer_button_event(egui::PointerButton::Secondary, true))
+            && let Some(position) = secondary_press(&ctx)
         {
             // Give the selection menu priority over the reply's own menu.
             let inside_existing = self
@@ -2717,7 +2731,17 @@ impl App {
         self.refresh_scrollbar_policy(ui.ctx());
         self.draw(ui, rect);
         if let Some(request) = super::markdown::take_link_menu_request(&ctx) {
-            self.open_link_menu(&ctx, request);
+            self.request_link_menu(&ctx, request);
+        } else if self.reply_link.pending() {
+            if self.drop_blocked()
+                || ctx.input(|i| {
+                    i.pointer.any_pressed() || i.key_pressed(egui::Key::Escape) || i.has_vertical_wheel_motion()
+                })
+            {
+                self.reply_link = Default::default();
+            } else if let Some(request) = self.reply_link.take() {
+                self.open_link_menu(&ctx, request);
+            }
         }
         if self.pick_files_requested {
             self.pick_files_requested = false;
@@ -2805,10 +2829,6 @@ impl App {
             }
         }
         self.label_drag.after_layout(&ctx);
-        // Consume drops only in the target editor; never forward unclaimed text to the composer.
-        ctx.data_mut(|data| {
-            data.remove_temp::<egui::text_selection::ExternalTextDrop>(egui::text_selection::external_text_drop_id());
-        });
         overlays::draw(self, &ctx, rect);
         rewind_dialog::draw(self, &ctx, rect);
         workbench::confirm(self, &ctx);
@@ -2844,10 +2864,6 @@ impl App {
         if close_image_viewer {
             self.image_viewer = None;
         }
-        // The text-drag ghost is a foreground surface and is painted before the sweep, like every
-        // other overlay: it arrives with `motion::appear` and its release is mirrored as an exit.
-        self.draw_drag_ghost(&ctx, rect);
-        // Capture exits after every foreground layer has painted.
         motion::sweep_foreground(&ctx, rect);
         // Informational maps to the Windows tray flash (FLASHW_TRAY | FLASHW_TIMERNOFG):
         // the taskbar button flashes until the window comes forward, then the reset below stops it.
@@ -2997,7 +3013,6 @@ impl App {
         };
         let settled_drawer_width = if drawer_open { drawer_target_width } else { 0.0 };
         let (_, settled_main_width) = main_drawer_widths(width, settled_drawer_width, sidebar_settled_width);
-        let layout_main_width = settled_main_width;
         self.slide_in_flight = !(sidebar_at_rest && workbench_at_rest);
         let (main_right, drawer_translate_x) =
             workbench_slide_geometry(rect.right(), drawer_target_width, workbench_progress, narrow);
@@ -3012,11 +3027,11 @@ impl App {
         // A full-width drawer covers every control below the header.
         if !(narrow && drawer_open && drawer_target_width >= width) {
             if !self.view_new {
-                self.draw_session(ui, main_rect, layout_main_width);
+                self.draw_session(ui, main_rect, settled_main_width);
             } else if self.has_usable_model() {
-                self.draw_ready_welcome(ui, main_rect, layout_main_width);
+                self.draw_ready_welcome(ui, main_rect, settled_main_width);
             } else {
-                self.draw_setup_welcome(ui, main_rect, layout_main_width);
+                self.draw_setup_welcome(ui, main_rect, settled_main_width);
             }
         }
         self.sidebar_brand_rect = None;
@@ -3832,13 +3847,19 @@ impl App {
             return;
         };
         let path = files.journal();
+        let through = self
+            .history
+            .handoff
+            .as_ref()
+            .map(|h| h.through)
+            .or_else(|| self.live.get(id).and_then(|turn| turn.journal_bytes));
         let Some((generation, mut cursor)) = self.history.begin() else {
             return;
         };
         let cancel = self.history.cancel.clone();
         let tx = self.worker_tx.clone();
         let spawn = thread::Builder::new().name("barehand-history".into()).spawn(move || {
-            let result = cursor.refresh_cancellable(&path, &cancel);
+            let result = cursor.refresh_cancellable(&path, &cancel, through);
             if result
                 .as_ref()
                 .is_err_and(|error| error.kind() == std::io::ErrorKind::WouldBlock)
@@ -3854,6 +3875,7 @@ impl App {
         });
         if spawn.is_err() {
             self.history.busy = false;
+            self.history.handoff = None;
             self.notice_l(
                 "Could not start the conversation history loader.",
                 "无法启动对话历史加载器。",
@@ -3871,20 +3893,42 @@ impl App {
                         // row before any existed, so ask again now that the history is here.
                         let cold = self.history.rows == 0;
                         // Remove the cache owner before make_mut: old row payloads never clone.
-                        // make_mut also disassociates Weak find/timeline identities on every edit.
                         if let Some(id) = self.history.session.as_deref() {
                             self.conv_cache.remove(id);
                         }
+                        let append = delta.append_only() && self.history.optimistic.is_empty();
+                        let previous = append.then(|| Arc::downgrade(&self.view_items));
                         apply_history_delta(
                             &mut self.view_items,
                             &mut self.history.rows,
                             &mut self.history.optimistic,
                             delta,
                         );
+                        if let Some(previous) = previous {
+                            self.extend_history_indexes(&previous);
+                        }
                         self.bump_view_items_revision();
                         if cold && self.view_session == self.history.session {
                             self.scroll_conversation_to_latest();
                         }
+                    }
+                    if let Some(handoff) = &self.history.handoff
+                        && (self.history.bytes >= handoff.through || !self.history.dirty)
+                    {
+                        if self.history.bytes == handoff.through
+                            && let Some(cursor) = &self.history.cursor
+                        {
+                            self.conversation_ui
+                                .settle_call(&handoff.displayed, cursor, &self.view_items);
+                        }
+                        self.history.handoff = None;
+                        self.history.dirty |= self
+                            .history
+                            .session
+                            .as_ref()
+                            .and_then(|id| self.live.get(id))
+                            .and_then(|turn| turn.journal_bytes)
+                            .is_some_and(|end| end > self.history.bytes);
                     }
                     self.acknowledge_optimistic_final();
                 }
@@ -3896,7 +3940,10 @@ impl App {
                 {
                     self.history.dirty = true;
                 }
-                Err(error) => self.notice_with("The conversation history could not be read", "无法读取对话历史", error),
+                Err(error) => {
+                    self.history.handoff = None;
+                    self.notice_with("The conversation history could not be read", "无法读取对话历史", error);
+                }
             }
         }
         self.start_history();
@@ -3937,6 +3984,7 @@ impl App {
     }
 
     fn clear_reading_state(&mut self) {
+        self.reply_link = Default::default();
         self.reading_jump = None;
         self.finish_anchor = None;
         self.conversation_scroll_override = None;
@@ -4123,9 +4171,8 @@ impl App {
 
     /// Cached switches are provisional: verify the entire source prefix in the background on
     /// every refresh, even for equal-length/timestamp edits. Never stat/read/parse on the UI thread.
-    fn conversation_items(&mut self, id: &str) -> Arc<Vec<ConvItem>> {
-        let switched = self.history.session.as_deref() != Some(id);
-        if switched {
+    fn refresh_history(&mut self, id: &str) {
+        if self.history.session.as_deref() != Some(id) {
             if let Some(previous) = self.history.session.take()
                 && self.history.rows == self.view_items.len()
             {
@@ -4146,14 +4193,10 @@ impl App {
                 })
                 .unwrap_or_default();
             self.history.rows = items.len();
-            self.history.dirty = true;
-            self.start_history();
-            items
-        } else {
-            self.history.dirty = true;
-            self.start_history();
-            std::mem::take(&mut self.view_items)
+            self.replace_view_items(items);
         }
+        self.history.dirty = true;
+        self.start_history();
     }
 
     fn rewind_view_history(&mut self, user_index: u32) {
@@ -4175,12 +4218,26 @@ impl App {
         self.history.dirty = true;
     }
 
+    // Arc::make_mut retires the weak snapshot identities. Only a proven append
+    // may carry their indexed prefixes forward, including an unfinished search.
+    fn extend_history_indexes(&mut self, previous: &Weak<Vec<ConvItem>>) {
+        if self.timeline_cache.source.ptr_eq(previous) {
+            self.timeline_cache.source = Arc::downgrade(&self.view_items);
+        }
+        if self.find.open && self.find_source.ptr_eq(previous) {
+            self.find_source = Arc::downgrade(&self.view_items);
+            self.find.scanning = true;
+        }
+    }
+
     fn append_view_item(&mut self, item: ConvItem) {
         if let Some(id) = self.view_session.as_deref() {
             self.conv_cache.remove(id);
         }
         self.history.optimistic.push(item.clone());
+        let previous = Arc::downgrade(&self.view_items);
         Arc::make_mut(&mut self.view_items).push(item);
+        self.extend_history_indexes(&previous);
         self.bump_view_items_revision();
     }
 
@@ -4212,8 +4269,7 @@ impl App {
         self.view_new = false;
         self.view_session = Some(id.to_owned());
         self.release_inactive_side_chats();
-        let fresh_items = self.conversation_items(id);
-        self.replace_view_items(fresh_items);
+        self.refresh_history(id);
         // Reset per-view disclosure state even when the history came from cache.
         self.conversation_ui = ConversationUiState::default();
         self.conversation_ui.open_rise = true;
@@ -4414,14 +4470,9 @@ impl App {
         self.paths.root().join("webview2")
     }
 
-    /// True while an in-window surface must cover the WebView2 child.
+    /// Full occlusion only. The Workbench selector clips the native child in place.
     pub(super) fn preview_blocked(&self) -> bool {
-        self.any_modal()
-            || self.context_menu.is_some()
-            || self.workbench.preview_covered()
-            || self.model_picker_open
-            || self.splash.is_some()
-            || self.nav_open
+        self.drop_blocked() || self.splash.is_some()
     }
 
     /// The Preview rectangle the Workbench assigned this frame, unless something covers it.
@@ -4625,6 +4676,7 @@ impl App {
             .lock()
             .clear_selection();
     }
+
     pub(super) fn drag_style(&self) -> barehand_platform::drag_out::DragStyle {
         let rgb = |color: Color32| ((u32::from(color.r())) << 16) | (u32::from(color.g()) << 8) | u32::from(color.b());
         barehand_platform::drag_out::DragStyle {
@@ -4633,77 +4685,6 @@ impl App {
             hair: rgb(self.palette.hair),
             violet: rgb(self.palette.violet),
         }
-    }
-
-    fn draw_drag_ghost(&mut self, ctx: &Context, screen: Rect) {
-        if self.any_modal() || !ctx.input(|input| input.pointer.primary_down()) {
-            return;
-        }
-        let Some(payload) = egui::DragAndDrop::payload::<egui::text_selection::DraggedText>(ctx) else {
-            return;
-        };
-        let Some(pointer) = ctx.input(|input| input.pointer.latest_pos()) else {
-            return;
-        };
-        let flat = barehand_platform::drag_out::preview_text(&payload.text);
-        if flat.is_empty() {
-            return;
-        }
-        let font = FontId::new(12.5, fonts::regular());
-        let preview = ellipsize_font(ctx, &flat, font.clone(), 220.0);
-        let galley = layout_text(ctx, &preview, font, self.palette.ink, 220.0, Some(18.0));
-        let size = Vec2::new((galley.size().x + 44.0).clamp(72.0, 280.0), 32.0);
-        let mut pos = pointer + Vec2::new(14.0, 18.0);
-        if pos.x + size.x > screen.right() - 8.0 {
-            pos.x = (pointer.x - 14.0 - size.x).max(screen.left() + 8.0);
-        }
-        if pos.y + size.y > screen.bottom() - 8.0 {
-            pos.y = (pointer.y - 18.0 - size.y).max(screen.top() + 8.0);
-        }
-        let palette = self.palette;
-        let shadow = egui::epaint::Shadow {
-            offset: [0, 4],
-            blur: 14,
-            spread: 0,
-            color: if self.dark {
-                Color32::from_black_alpha(140)
-            } else {
-                Color32::from_black_alpha(55)
-            },
-        };
-        // Foreground so the presence sweep mirrors it when the drag ends; the sweep replays the
-        // exit on the shared foreground clock. The ghost never takes pointer input.
-        egui::Area::new(Id::unique("text-drag-ghost"))
-            .order(egui::Order::Foreground)
-            .fade_in(false)
-            .fixed_pos(pos)
-            .interactable(false)
-            .show(ctx, |ui| {
-                ui.multiply_opacity(motion::appear(ctx, Id::unique("text-drag-ghost")));
-                egui::Frame::new()
-                    .fill(palette.raised)
-                    .stroke(Stroke::new(1.0, palette.hair))
-                    .corner_radius(8.0)
-                    .inner_margin(egui::Margin::symmetric(10, 6))
-                    .shadow(shadow)
-                    .show(ui, |ui| {
-                        ui.set_max_width(240.0);
-                        ui.horizontal(|ui| {
-                            let (grip, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
-                            ui.painter().rect_filled(
-                                Rect::from_center_size(grip.center(), Vec2::new(2.0, 8.0)),
-                                1.0,
-                                palette.violet,
-                            );
-                            ui.add_space(5.0);
-                            ui.label(
-                                egui::RichText::new(preview)
-                                    .font(FontId::new(12.5, fonts::regular()))
-                                    .color(palette.ink),
-                            );
-                        });
-                    });
-            });
     }
 
     fn restore_context_focus(&mut self, ctx: &Context) {
@@ -4759,6 +4740,33 @@ impl App {
             ContextAction::CloseWindow,
         );
         self.show_context_menu(ctx, menu);
+    }
+
+    // Resolve once per click, never on hover or during text layout. All menu items
+    // (including Copy path and the Files tree) then agree on the same location.
+    fn request_link_menu(&mut self, ctx: &Context, mut request: LinkMenuRequest) {
+        self.reply_link = Default::default();
+        if let LinkTarget::Local { path, explicit: false } = &request.target
+            && let Some(cwd) = self.current_folder()
+            && let Ok(relative) = path.strip_prefix(cwd)
+            && let Some(session) = self
+                .view_session
+                .as_deref()
+                .and_then(|id| self.paths.session_dir(id).ok())
+            && let Some(candidate) = super::file_links::session_candidate(relative, &session)
+            && let Some(queue) = self.workbench.queue_mut()
+        {
+            self.reply_link.request(queue, move |_| {
+                if let LinkTarget::Local { path, .. } = &mut request.target
+                    && super::file_links::session_fallback(path, &candidate, &session).is_some()
+                {
+                    *path = candidate;
+                }
+                request
+            });
+        } else {
+            self.open_link_menu(ctx, request);
+        }
     }
 
     fn open_link_menu(&mut self, ctx: &Context, request: LinkMenuRequest) {
@@ -5255,8 +5263,7 @@ impl App {
             );
         }
         self.focus_composer = true;
-        let fresh_items = self.conversation_items(&done.session);
-        self.replace_view_items(fresh_items);
+        self.refresh_history(&done.session);
         self.conversation_ui = ConversationUiState::default();
         self.scroll_conversation_to_latest();
         if done.restored_files {
@@ -5882,14 +5889,6 @@ impl App {
             return;
         }
         self.attach_paths(ctx, paths);
-        ctx.request_repaint();
-    }
-
-    pub fn dropped_text(&mut self, ctx: &Context, text: String, pos: Option<Pos2>) {
-        let pos = pos
-            .or_else(|| ctx.input(|input| input.pointer.latest_pos()))
-            .unwrap_or_else(|| ctx.input(|input| input.viewport_rect().center()));
-        self.pending_text_drop = Some((text, pos));
         ctx.request_repaint();
     }
 
@@ -6864,8 +6863,7 @@ impl App {
 
         // Right-clicking the title area opens the header's own menu. Window controls keep
         // their native left-click behaviour and are deliberately outside this rectangle.
-        if ctx.input(|input| input.pointer.secondary_pressed())
-            && let Some(position) = ctx.input(|input| input.pointer.latest_pos())
+        if let Some(position) = secondary_press(&ctx)
             && header_context_rect.contains(position)
         {
             let rename = title_hit.is_some_and(|rect| rect.contains(position));
@@ -7825,10 +7823,15 @@ impl App {
             // The log paints behind the dock and rail. Route input before the larger
             // ScrollArea consumes it, including momentum frames and end stops.
             let rail = timeline::viewport(log_rect, dock_top, self.timeline_cache.prepare(&self.view_items).len());
-            let pointer = ctx.input(|input| input.pointer.latest_pos());
-            let covered = pointer.is_some_and(|pos| dock_rect.contains(pos) || rail.contains(pos));
-            let over_log =
-                !covered && pointer.is_some_and(|pos| log_rect.contains(pos) && pointer_owns_main_layer(&ctx, pos));
+            let covered = |pos| dock_rect.contains(pos) || rail.contains(pos);
+            let on_log = |pos| log_rect.contains(pos) && pointer_owns_main_layer(&ctx, pos);
+            let (pointer, click) =
+                ctx.input(|input| (input.pointer.latest_pos(), conversation::secondary_click(input)));
+            let menu_anchor =
+                click.filter(|&pos| pos.y >= main_rect.top() + HEADER_HEIGHT && !covered(pos) && on_log(pos));
+            let covered = pointer.is_some_and(covered);
+            let over_log = !covered && pointer.is_some_and(on_log);
+            self.pointer_over_log = over_log;
             self.cancel_reading_anchors_for_input(&ctx, over_log, session_id);
             // A timeline or find jump owns the offset while it travels: one eased, clamped aim
             // recomputed from the last layout, applied before the scroll area is built.
@@ -7903,7 +7906,7 @@ impl App {
                                     self.find.last_revealed = Some((current, ordinal));
                                 }
                                 let find = find.map(|(target, ordinal)| (&self.find.compiled, target, ordinal));
-                                let live = self.live.get(session_id);
+                                let live = self.live.get(session_id).map(|turn| self.history.displayed(turn));
                                 // The optimistic user timestamp and the reply count can both change
                                 // when the journal catches up. Never publish a preview under either.
                                 self.attachment_images.defer_reply_reads = self.history.busy
@@ -7917,7 +7920,7 @@ impl App {
                                         items: &self.view_items,
                                         live,
                                         width: content_w,
-                                        content_top: main_rect.top() + HEADER_HEIGHT,
+                                        menu_anchor,
                                         style: conversation::LogStyle {
                                             palette,
                                             language: self.cfg.language,
@@ -8229,16 +8232,16 @@ impl App {
         let text_width = Self::composer_inner_text_width(width);
         let running = self.current_running();
         let modal_open = self.any_modal();
-        // A file drop must not attach behind the context menu, the model picker or the narrow
-        // navigation overlay either, so the highlight uses the same covering predicate.
         let drop_highlight = composer_drop_highlight(self.file_drag_active, self.drop_blocked());
         if modal_open {
             // A covering surface dismisses the picker, applying whatever was staged in it.
             self.dismiss_model_picker();
         }
-        let composer_focused = !modal_open
-            && !self.model_picker_open
-            && ctx.memory(|memory| memory.has_focus(Id::unique("composer-input")));
+        let input_id = Id::unique("composer-input");
+        // Gaps between controls must not hit selected log text behind the card.
+        ui.interact(card_rect, input_id.with("card"), Sense::CLICK);
+        let editor_active = !modal_open && !self.model_picker_open;
+        let composer_focused = editor_active && ctx.memory(|memory| memory.has_focus(input_id));
         let slash_active = self.slash.is_active() && composer_focused;
         let mention_active = !slash_active && self.mention.is_active() && composer_focused;
         if slash_active || mention_active {
@@ -8277,12 +8280,10 @@ impl App {
             0.0,
             palette.bg,
         );
-        let focus = motion::toggle(&ctx, Id::unique("composer-focus"), composer_focused);
-        painter.add(composer_shadow(card_rect, focus));
+        // Resolve the shadow after TextEdit has handled this frame's focus and drop hit.
+        let shadow = painter.add(egui::Shape::Noop);
         let mut submit = false;
 
-        // The drop target highlight eases in and out on the shared control clock instead of
-        // flipping the card tint and its violet ring in one frame.
         let drop_t = motion::toggle(&ctx, Id::unique("composer-drop"), drop_highlight);
         let card_fill = mix(palette.raised, palette.violet, 0.10 * drop_t);
         painter.rect_filled(card_rect, COMPOSER_RADIUS, card_fill);
@@ -8295,11 +8296,10 @@ impl App {
             );
         }
 
-        let input_id = Id::unique("composer-input");
         if self.composer_state_owner.as_deref() != Some(self.draft_id()) {
             self.adopt_draft_edit_state(&ctx, input_id, self.draft_key());
         }
-        if self.focus_composer && !self.any_modal() {
+        if self.focus_composer && !modal_open {
             ctx.memory_mut(|memory| memory.request_focus(input_id));
             self.focus_composer = false;
         }
@@ -8504,22 +8504,29 @@ impl App {
             ctx.request_repaint();
         }
         if !modal_open
-            && ctx.input(|input| input.pointer.secondary_pressed())
-            && let Some(position) = ctx.input(|input| input.pointer.latest_pos())
-            && text_rect.contains(position)
+            && let Some(position) = secondary_press(&ctx)
+            && (text_rect.contains(position) || (!self.model_picker_open && card_rect.contains(position)))
         {
             self.open_composer_context(&ctx, position);
         }
-        let has_focus = response.has_focus();
-        let caret = if has_focus {
-            egui::text_edit::TextEditState::load(&ctx, input_id)
-                .and_then(|state| state.cursor.char_range())
+        let focused = ctx.memory(|memory| memory.has_focus(input_id));
+        let owns_menu = self.context_menu.as_ref().and_then(|menu| menu.editor) == Some(input_id);
+        let highlighted = editor_active && (focused || owns_menu || editor.inner.drop_preview);
+        let focus = motion::toggle(&ctx, Id::unique("composer-focus"), highlighted);
+        painter.set(shadow, composer_shadow(card_rect, focus));
+
+        let popup_focus = editor_active && focused && ctx.input(|input| input.focused);
+        let caret = if popup_focus {
+            editor
+                .inner
+                .state
+                .cursor
+                .char_range()
                 .filter(|range| range.primary.index == range.secondary.index)
                 .map(|range| range.primary.index.0)
         } else {
             None
         };
-        let popup_focus = has_focus && !modal_open && !self.model_picker_open;
         if popup_focus && self.composer.contains('@') {
             self.refresh_view_paths();
         }
@@ -8559,7 +8566,6 @@ impl App {
             self.accept_mention(&ctx, Some(index));
         }
 
-        // Card border, focused on the faint color as the stylesheet specifies.
         painter.rect_stroke(
             card_rect,
             COMPOSER_RADIUS,
@@ -8965,17 +8971,6 @@ impl App {
             submit = true;
         }
 
-        if !modal_open
-            && !self.model_picker_open
-            && ctx.input(|input| input.pointer.secondary_pressed())
-            && let Some(position) = ctx.input(|input| input.pointer.latest_pos())
-            && card_rect.contains(position)
-            && !text_rect.contains(position)
-        {
-            self.open_composer_context(&ctx, position);
-        }
-
-        // Hint below the card.
         let hint_top = card_rect.bottom() + 6.0;
         let hint_side_running = self.current_side_chat().is_some_and(|chat| chat.is_running());
         let hint_side_empty = self.composer.trim().is_empty();
@@ -9804,6 +9799,7 @@ pub(super) fn editor_menu(
     } else {
         ContextMenu::new(anchor)
     };
+    menu.editor = Some(id);
     let entries = [
         (
             Edit::Undo,

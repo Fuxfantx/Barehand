@@ -179,7 +179,10 @@ pub enum WindowEvent {
     /// separately.
     DroppedFile(PathBuf),
 
-    /// Text was dropped onto the window from another application.
+    /// An OLE Unicode text drag entered (true) or left without dropping (false).
+    HoveredText(bool),
+
+    /// Text was dropped onto the window at the preceding `CursorMoved` position.
     DroppedText(String),
 
     /// A file is being hovered over the window.

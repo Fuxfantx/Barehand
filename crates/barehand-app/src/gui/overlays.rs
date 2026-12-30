@@ -18,8 +18,8 @@ use crate::gui::git_panel::{QuickAction, QuickKind, menu_separator};
 use crate::gui::i18n::t;
 use crate::gui::{context_menu, dropdown};
 
+use super::App;
 use super::shortcuts::{KeyBindings, ShortcutAction};
-use super::{App, with_alpha};
 use barehand_ui::widgets::{self, ButtonKind};
 
 pub struct PaletteState {
@@ -470,13 +470,53 @@ fn draw_context_menu(app: &mut App, ctx: &Context, screen: Rect) {
     }
 }
 
-fn palette_panel(screen: Rect, fixed: f32, content_height: f32) -> Rect {
-    let available = screen.shrink2(Vec2::new(
-        12.0_f32.min(screen.width() * 0.5),
-        20.0_f32.min(screen.height() * 0.5),
-    ));
-    let height = (fixed + content_height.clamp(60.0, 473.2)).min(available.height());
-    Rect::from_center_size(screen.center(), Vec2::new(available.width().min(660.0), height))
+const GROUP_HEIGHT: f32 = 28.0;
+const RESULT_INSET: f32 = 10.0;
+const MAX_RESULTS_HEIGHT: f32 = 480.0;
+
+impl Choice {
+    fn height(&self) -> f32 {
+        if self.line.is_some() { 56.0 } else { 40.0 }
+    }
+}
+
+struct PaletteLayout {
+    panel: Rect,
+    input: Rect,
+    results: Rect,
+    status: Rect,
+}
+
+impl PaletteLayout {
+    fn new(screen: Rect, content_height: f32) -> Self {
+        const PAD: f32 = 12.0;
+        const GAP: f32 = 8.0;
+        const FOOTER: f32 = 36.0;
+        const FIXED: f32 = PAD + widgets::SEARCH_HEIGHT + GAP * 2.0 + FOOTER;
+        let width = (screen.width() - 24.0).clamp(0.0, 660.0);
+        let max_height = (screen.height() - 40.0).clamp(0.0, FIXED + MAX_RESULTS_HEIGHT);
+        // Anchor the field, not the shrinking list, while filtering or publishing hits.
+        let top = screen.center().y - max_height * 0.5;
+        let height = (FIXED + content_height).min(max_height);
+        let panel = Rect::from_min_size(
+            Pos2::new(screen.center().x - width * 0.5, top),
+            Vec2::new(width, height),
+        );
+        let input = panel.shrink(PAD).with_max_y(top + PAD + widgets::SEARCH_HEIGHT);
+        let status = panel
+            .shrink2(Vec2::new(GAP + RESULT_INSET, 0.0))
+            .with_min_y(panel.bottom() - FOOTER);
+        let results = panel
+            .shrink(GAP)
+            .with_min_y(input.bottom() + GAP)
+            .with_max_y(status.top() - GAP);
+        Self {
+            panel,
+            input,
+            results,
+            status,
+        }
+    }
 }
 
 fn draw_palette(app: &mut App, ctx: &Context, screen: Rect) {
@@ -488,30 +528,19 @@ fn draw_palette(app: &mut App, ctx: &Context, screen: Rect) {
     let suppress = app.overlay_suppress;
     let input_id = Id::unique("command-palette-input");
     state.refresh(app, ctx, screen.width());
-    let title_line = 12.0 * 1.45;
-    let status_line = 12.0 * 1.45;
-    let fixed = 14.0 + title_line + 10.0 + 42.0 + 10.0 + 10.0 + status_line + 10.0;
-    let panel = palette_panel(screen, fixed, choices_height(&state.choices));
-    // 14 px above the title matches `fixed`'s leading 14, so the results viewport gets the full
-    // height the choices were measured for.
-    let title_top = panel.top() + 14.0;
-    let input_rect = Rect::from_min_size(
-        Pos2::new(panel.left() + 14.0, title_top + title_line + 10.0),
-        Vec2::new((panel.width() - 28.0).max(0.0), 42.0),
+    let height = barehand_ui::motion::scalar(
+        ctx,
+        input_id.with("results-height"),
+        choices_height(&state.choices).min(MAX_RESULTS_HEIGHT),
     );
-    let results_top = input_rect.bottom() + 10.0;
-    let status_top = panel.bottom() - 10.0 - status_line;
-    let results_rect = Rect::from_min_size(
-        Pos2::new(panel.left() + 8.0, results_top),
-        Vec2::new(
-            (panel.width() - 16.0).max(0.0),
-            (status_top - 10.0 - results_top).max(0.0),
-        ),
-    );
+    let PaletteLayout {
+        panel,
+        input,
+        results,
+        status: status_rect,
+    } = PaletteLayout::new(screen, height);
 
-    // Keys are consumed before the field is added, so its caret does not take the arrows. The
-    // arrow and Enter *intent* is recorded here and resolved after the field has taken this
-    // batch's edits and the choices have been rebuilt from the new query.
+    // Consume list navigation before the editor, but act on the edited query below.
     let input_active = state.focus || ctx.memory(|memory| memory.has_focus(input_id));
     if ctx.input_mut(|input| input.consume_key(Modifiers::NONE, egui::Key::Escape)) {
         app.command_palette = None;
@@ -541,60 +570,31 @@ fn draw_palette(app: &mut App, ctx: &Context, screen: Rect) {
             paint_panel_shadow(&painter, panel, 14.0, app.dark, palette.raised);
             painter.rect_stroke(panel, 14.0, Stroke::new(1.0, palette.hair), StrokeKind::Inside);
             let _ = ui.interact(panel, Id::unique("command-palette-panel"), Sense::CLICK);
-            let title = line(
-                ctx,
-                t(language, "Go anywhere", "快速跳转"),
-                FontId::new(12.0, fonts::named(fonts::SEMIBOLD)),
-                palette.muted,
-            );
-            painter.galley(Pos2::new(panel.left() + 14.0, title_top), title, Color32::PLACEHOLDER);
-
             if state.focus {
                 ctx.memory_mut(|memory| memory.request_focus(input_id));
             }
-            let focus_before = state.focus || ctx.memory(|memory| memory.has_focus(input_id));
-            painter.rect_filled(input_rect, 10.0, if focus_before { palette.bg } else { palette.fill });
-            let edit = egui::TextEdit::singleline(&mut state.query)
-                .id(input_id)
-                .frame(egui::Frame::NONE.inner_margin(egui::Margin {
-                    left: 14,
-                    right: 14,
-                    // A 42 px field holding a 15 px font needs 22 px of line room, so 10 top/bottom.
-                    top: 10,
-                    bottom: 10,
-                }))
-                .font(FontId::new(15.0, fonts::regular()))
-                .text_color(palette.ink)
-                .hint_text(
-                    egui::RichText::new(t(
-                        language,
-                        "Search sessions, projects and actions\u{2026}",
-                        "搜索对话、项目和操作\u{2026}",
-                    ))
-                    .color(palette.faint),
-                )
-                .desired_width(f32::INFINITY);
-            let edited = ui.put(input_rect, edit).changed();
-            if ctx.memory(|memory| memory.has_focus(input_id)) {
+            let edit = widgets::search_edit(
+                &mut state.query,
+                input_id,
+                t(
+                    language,
+                    "Search sessions, projects and actions…",
+                    "搜索对话、项目和操作…",
+                ),
+                palette,
+                widgets::SEARCH_INSET,
+            )
+            .event_filter(widgets::escape_owning_filter());
+            let response = widgets::place_search(ui, &mut app.icons, input, edit, palette);
+            if response.has_focus() {
                 state.focus = false;
-            } else if state.focus {
-                ctx.memory_mut(|memory| memory.request_focus(input_id));
             }
-            if ctx.memory(|memory| memory.has_focus(input_id)) {
-                painter.rect_stroke(input_rect, 10.0, Stroke::new(1.0, palette.muted), StrokeKind::Inside);
-                painter.rect_stroke(
-                    input_rect.expand(3.0),
-                    13.0,
-                    Stroke::new(3.0, with_alpha(palette.faint, 0.24)),
-                    StrokeKind::Inside,
-                );
-            }
-
-            if edited {
+            if response.changed() {
                 state.selected = 0;
                 state.scroll_selected = true;
                 state.invalidate();
                 state.refresh(app, ctx, screen.width());
+                ctx.request_repaint();
             }
             let choices = &state.choices;
             if choices.is_empty() {
@@ -615,12 +615,14 @@ fn draw_palette(app: &mut App, ctx: &Context, screen: Rect) {
             let pointer = ctx.pointer_interact_pos();
             ui.scope_builder(
                 egui::UiBuilder::new()
-                    .max_rect(results_rect)
+                    .max_rect(results)
                     .layout(Layout::top_down(Align::Min)),
                 |ui| {
-                    egui::ScrollArea::vertical()
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    let scroll = egui::ScrollArea::vertical()
+                        .min_scrolled_height(0.0)
                         .id_salt("command-palette-results")
-                        .max_height(results_rect.height())
+                        .max_height(results.height())
                         .auto_shrink([false, false])
                         .scroll_bar_visibility(barehand_ui::widgets::scroll_bar_visibility(ui.ctx()))
                         .show(ui, |ui| {
@@ -630,7 +632,8 @@ fn draw_palette(app: &mut App, ctx: &Context, screen: Rect) {
                             for (choice_index, choice) in choices.iter().enumerate() {
                                 if choice.group != current_group {
                                     current_group = choice.group;
-                                    let (rect, _) = ui.allocate_exact_size(Vec2::new(row_width, 28.0), Sense::hover());
+                                    let (rect, _) =
+                                        ui.allocate_exact_size(Vec2::new(row_width, GROUP_HEIGHT), Sense::hover());
                                     let heading = line(
                                         ctx,
                                         choice.group,
@@ -639,12 +642,12 @@ fn draw_palette(app: &mut App, ctx: &Context, screen: Rect) {
                                     );
                                     widgets::paint_galley_midline_centered(
                                         &row_painter,
-                                        rect.left() + 4.0,
+                                        rect.left() + RESULT_INSET,
                                         rect.center().y,
                                         heading,
                                     );
                                 }
-                                let height = if choice.line.is_some() { 56.0 } else { 40.0 };
+                                let height = choice.height();
                                 let (rect, response) =
                                     ui.allocate_exact_size(Vec2::new(row_width, height), Sense::click());
                                 if response.hovered() && pointer != state.last_pointer {
@@ -672,6 +675,7 @@ fn draw_palette(app: &mut App, ctx: &Context, screen: Rect) {
                                 }
                             }
                         });
+                    widgets::paint_scroll_fades(&painter, &scroll, palette.raised);
                 },
             );
             state.last_pointer = pointer;
@@ -691,9 +695,10 @@ fn draw_palette(app: &mut App, ctx: &Context, screen: Rect) {
                 )
                 .to_owned()
             };
-            let status_rect = Rect::from_min_max(
-                Pos2::new(panel.left() + 14.0, status_top),
-                Pos2::new(panel.right() - 14.0, status_top + status_line),
+            painter.hline(
+                panel.shrink(1.0).x_range(),
+                status_rect.top(),
+                Stroke::new(1.0, palette.hair),
             );
             let status = widgets::truncated_line(
                 ctx,
@@ -730,8 +735,8 @@ fn draw_palette(app: &mut App, ctx: &Context, screen: Rect) {
 }
 
 fn paint_choice(painter: &egui::Painter, ctx: &Context, palette: Palette, rect: Rect, choice: &Choice, selected: bool) {
-    let left = rect.left() + 10.0;
-    let right = rect.right() - 10.0;
+    let left = rect.left() + RESULT_INSET;
+    let right = rect.right() - RESULT_INSET;
     let label_font = FontId::new(13.5, fonts::regular());
     let detail_font = FontId::new(12.0, fonts::regular());
     let kbd_font = FontId::new(10.5, fonts::regular());
@@ -947,9 +952,9 @@ fn choices_height(choices: &[Choice]) -> f32 {
     for choice in choices {
         if choice.group != group {
             group = choice.group;
-            height += 28.0;
+            height += GROUP_HEIGHT;
         }
-        height += if choice.line.is_some() { 56.0 } else { 40.0 };
+        height += choice.height();
     }
     height
 }
@@ -2100,22 +2105,25 @@ fn draw_activity(app: &mut App, ctx: &Context, screen: Rect) {
         FontId::new(15.5, fonts::named(fonts::SEMIBOLD)),
         palette.ink,
     );
-    // The title's own line box height, not a nominal 15.5 * 1.4: the list below and the panel
-    // height must start exactly where the painted title ends.
-    let title_line = title.size().y;
-    let empty_line = 13.0 * 1.55;
-    let row_height = 46.0;
-    let wanted = if entries.is_empty() {
-        20.0 + title_line + 10.0 + empty_line + 20.0
-    } else {
-        20.0 + title_line + 10.0 + entries.len() as f32 * row_height + 20.0
-    };
-    let panel_h = wanted.min((screen.height() - 32.0).max(0.0));
+    let empty = entries.is_empty().then(|| {
+        line(
+            ctx,
+            t(language, "Nothing needs your attention.", "暂无待处理的活动。"),
+            FontId::new(13.0, fonts::regular()),
+            palette.muted,
+        )
+    });
+    let row_height = 50.0;
+    let list_height = empty
+        .as_ref()
+        .map_or(entries.len() as f32 * row_height, |line| line.size().y);
+    let list_top = 20.0 + title.size().y + 10.0;
+    let bottom_pad = if empty.is_some() { 20.0 } else { 10.0 };
+    let panel_h = (list_top + list_height + bottom_pad).min((screen.height() - 32.0).max(0.0));
     let panel = Rect::from_center_size(screen.center(), Vec2::new(panel_w, panel_h));
-    let title_top = panel.top() + 20.0;
-    let list_rect = Rect::from_min_max(
-        Pos2::new(panel.left() + 8.0, title_top + title_line + 10.0),
-        Pos2::new(panel.right() - 8.0, panel.bottom() - 20.0),
+    let list_rect = Rect::from_min_size(
+        panel.min + Vec2::new(8.0, list_top),
+        Vec2::new((panel_w - 16.0).max(0.0), (panel_h - list_top - bottom_pad).max(0.0)),
     );
     let mut close = false;
     let mut open = None;
@@ -2132,25 +2140,18 @@ fn draw_activity(app: &mut App, ctx: &Context, screen: Rect) {
             paint_panel_shadow(&painter, panel, 14.0, app.dark, palette.raised);
             painter.rect_stroke(panel, 14.0, Stroke::new(1.0, palette.hair), StrokeKind::Inside);
             let _ = ui.interact(panel, Id::unique("activity-panel"), Sense::CLICK);
-            painter.galley(Pos2::new(panel.left() + 20.0, title_top), title, Color32::PLACEHOLDER);
-            if entries.is_empty() {
-                let empty = line(
-                    ctx,
-                    t(language, "Nothing needs your attention.", "暂无待处理的活动。"),
-                    FontId::new(13.0, fonts::regular()),
-                    palette.muted,
-                );
-                painter.galley(
-                    Pos2::new(panel.left() + 20.0, title_top + title_line + 10.0),
-                    empty,
-                    Color32::PLACEHOLDER,
-                );
+            let text_left = panel.left() + 20.0;
+            painter.galley(Pos2::new(text_left, panel.top() + 20.0), title, Color32::PLACEHOLDER);
+            if let Some(empty) = empty {
+                painter.galley(Pos2::new(text_left, list_rect.top()), empty, Color32::PLACEHOLDER);
             } else {
                 ui.scope_builder(
                     egui::UiBuilder::new()
                         .max_rect(list_rect)
                         .layout(Layout::top_down(Align::Min)),
                     |ui| {
+                        // The virtual stride includes all the breathing room for both text bands.
+                        ui.spacing_mut().item_spacing.y = 0.0;
                         egui::ScrollArea::vertical()
                             .id_salt("activity-list")
                             .max_height(list_rect.height())
@@ -2168,13 +2169,14 @@ fn draw_activity(app: &mut App, ctx: &Context, screen: Rect) {
                                     }
                                     widgets::paint_row(ui, rect, &response, false, palette);
                                     let clicked = response.clicked();
+                                    let y = rect.center().y;
                                     ui.painter().circle_filled(
-                                        Pos2::new(rect.left() + 12.0, rect.center().y),
+                                        Pos2::new(rect.left() + 16.0, y),
                                         4.0,
                                         if entry.live { palette.violet } else { palette.ok },
                                     );
-                                    let text_x = rect.left() + 28.0;
-                                    let text_w = (rect.width() - 40.0).max(20.0);
+                                    let text_x = rect.left() + 32.0;
+                                    let text_w = (rect.right() - 12.0 - text_x).max(1.0);
                                     let title = widgets::truncated_line(
                                         ctx,
                                         &entry.title,
@@ -2189,10 +2191,6 @@ fn draw_activity(app: &mut App, ctx: &Context, screen: Rect) {
                                         palette.muted,
                                         text_w,
                                     );
-                                    // The pair is one block centred on the row; the tooltip only
-                                    // appears when something in it was actually cut off.
-                                    let content_h = title.size().y + 2.0 + detail.size().y;
-                                    let top = rect.center().y - content_h * 0.5;
                                     if (title.elided || detail.elided) && response.hovered() {
                                         let tooltip = match &entry.target {
                                             ActivityTarget::Transcript(path) => {
@@ -2205,10 +2203,8 @@ fn draw_activity(app: &mut App, ctx: &Context, screen: Rect) {
                                     if clicked {
                                         open = Some(entry.target);
                                     }
-                                    let detail_y = top + title.size().y + 2.0;
-                                    ui.painter().galley(Pos2::new(text_x, top), title, Color32::PLACEHOLDER);
-                                    ui.painter()
-                                        .galley(Pos2::new(text_x, detail_y), detail, Color32::PLACEHOLDER);
+                                    widgets::paint_galley_text_band_centered(ui.painter(), text_x, y - 9.0, title);
+                                    widgets::paint_galley_text_band_centered(ui.painter(), text_x, y + 9.0, detail);
                                 }
                             });
                     },
@@ -2374,7 +2370,7 @@ fn draw_workspace(app: &mut App, ctx: &Context, screen: Rect) {
             let provider = app
                 .connections
                 .get(choice.connection_index)
-                .map(|connection| connection.service.name)
+                .map(|connection| connection.provider_name())
                 .unwrap_or(choice.reference.provider.as_str());
             format!("{provider} \u{b7} {label}")
         })
@@ -2977,10 +2973,19 @@ mod tests {
             for height in [220.0, 280.0, 360.0, 800.0] {
                 let screen = Rect::from_min_size(Pos2::new(35.0, 60.0), Vec2::new(width, height));
                 for content in [0.0, 100.0, 900.0] {
-                    let panel = palette_panel(screen, 140.8, content);
+                    let PaletteLayout {
+                        panel,
+                        input,
+                        results,
+                        status,
+                    } = PaletteLayout::new(screen, content);
+                    assert_eq!(input, PaletteLayout::new(screen, 0.0).input);
+                    assert_eq!(input.height(), widgets::SEARCH_HEIGHT);
+                    assert!(panel.contains_rect(input) && panel.contains_rect(status));
+                    assert!(input.bottom() < results.top() && results.bottom() < status.top());
                     assert!(screen.contains_rect(panel));
                     assert!(panel.height() <= height - 40.0 + 0.001);
-                    assert_eq!(panel.center(), screen.center());
+                    assert_eq!(panel.center().x, screen.center().x);
                 }
             }
         }
@@ -3100,24 +3105,46 @@ mod tests {
     }
 
     #[test]
-    fn custom_frame_reserves_input_padding_in_the_actual_text_rect() {
+    fn search_keeps_the_shared_field_focused_and_anchored_as_results_change() {
+        let (mut app, root) = crate::gui::app::tests::test_app("search-overlay");
         let ctx = Context::default();
-        barehand_ui::fonts::install(&ctx);
-        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-            let mut text = "search".to_owned();
-            let edit = egui::TextEdit::singleline(&mut text)
-                .frame(egui::Frame::NONE.inner_margin(egui::Margin {
-                    left: 14,
-                    right: 14,
-                    top: 12,
-                    bottom: 12,
-                }))
-                .show(ui);
-            assert!(edit.text_clip_rect.left() >= edit.response.rect.left() + 13.0);
-            assert!(edit.response.rect.width() >= edit.galley.size().x + 28.0);
-        });
-        output.textures_delta.clear();
+        barehand_ui::install(&ctx, false);
+        barehand_ui::motion::set_enabled(&ctx, false);
+        app.open_command_palette();
+        let id = Id::unique("command-palette-input");
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(500.0, 680.0));
+        let expected = PaletteLayout::new(screen, 0.0).input;
+        for events in [
+            vec![],
+            vec![],
+            vec![egui::Event::Paste("no-such-fixture".into())],
+            vec![],
+        ] {
+            ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |_| {
+                    draw_palette(&mut app, &ctx, screen);
+                },
+            )
+            .drop_without_applying_deltas();
+            let field = ctx.read_response(id).expect("search input");
+            assert_eq!(field.rect, expected);
+            // Area's first sizing pass disables all its widgets.
+            if field.enabled() {
+                assert!(field.has_focus());
+            } else {
+                assert!(app.command_palette.as_ref().unwrap().focus);
+            }
+        }
+        assert_eq!(app.command_palette.as_ref().unwrap().query, "no-such-fixture");
+        drop(app);
+        let _ = std::fs::remove_dir_all(root);
     }
+
     #[test]
     fn sheet_geometry_matches_its_constraints() {
         let ctx = Context::default();

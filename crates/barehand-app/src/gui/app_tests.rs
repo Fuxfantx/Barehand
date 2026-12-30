@@ -6,6 +6,45 @@ use barehand_core::paths::Paths;
 use barehand_core::session::{append_journal, read_journal};
 
 #[test]
+fn single_line_preedit_survives_idle_frames_and_replaces_the_whole_composition() {
+    use egui::{Event, ImeEvent};
+    let ctx = Context::default();
+    let id = Id::unique("ime-address");
+    let mut text = String::new();
+    let mut frame = |events| {
+        ctx.run_ui(
+            egui::RawInput {
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                ctx.memory_mut(|m| m.request_focus(id));
+                ui.add(egui::TextEdit::singleline(&mut text).id(id).hint_text("example.com"));
+            },
+        )
+        .drop_without_applying_deltas();
+        text.clone()
+    };
+    let preedit = |s: &str| {
+        Event::Ime(ImeEvent::Preedit {
+            text: s.into(),
+            active_range_chars: Some(s.chars().count()..s.chars().count()),
+        })
+    };
+    frame(vec![]);
+    for pinyin in ["b", "ba", "bai", "bai'du"] {
+        assert_eq!(frame(vec![preedit(pinyin)]), pinyin);
+        assert_eq!(frame(vec![]), pinyin);
+    }
+    let commit = Event::Ime(ImeEvent::Commit("百度".into()));
+    assert_eq!(frame(vec![preedit(""), commit]), "百度");
+    // A real Latin prefix identical to the first preedit must survive cancellation.
+    assert_eq!(frame(vec![Event::Text("b".into()), preedit("b")]), "百度bb");
+    frame(vec![]);
+    assert_eq!(frame(vec![preedit("")]), "百度b");
+}
+
+#[test]
 fn single_line_overflow_follows_caret_motion_and_retargets_without_snapping() {
     use egui::text::{CCursor, CCursorRange};
     let ctx = Context::default();
@@ -437,6 +476,53 @@ fn find_bar_columns_fit_narrow_panes_on_one_axis() {
         }
         assert!(columns.windows(2).all(|pair| pair[0].right() < pair[1].left()));
     }
+}
+
+#[test]
+fn find_bar_ink_shares_one_axis_across_scripts_and_scales() {
+    use crate::test_support::{icon_axis, text_axis};
+    let (mut app, root) = test_app("find-bar-ink");
+    let panel = Rect::from_min_size(Pos2::new(20.0, 31.0), Vec2::new(400.0, 44.0));
+    for scale in [1.0, 1.25, 1.5, 1.75, 2.0, 2.25] {
+        for (query, language) in [
+            ("", Language::English),
+            ("", Language::Chinese),
+            ("Type gyp", Language::English),
+            ("查找内容", Language::Chinese),
+            ("查找 gyp 中文 A1", Language::English),
+        ] {
+            let ctx = Context::default();
+            barehand_ui::install(&ctx, false);
+            motion::set_enabled(&ctx, false);
+            ctx.set_pixels_per_point(scale);
+            app.icons = IconCache::default();
+            app.cfg.language = language;
+            app.find.query = query.into();
+            app.find.include_work = language == Language::Chinese;
+            let frame = ctx.run_ui(Default::default(), |ui| {
+                app.draw_find_bar_contents(ui, panel, Palette::light(), &mut false);
+            });
+            let atlas = ctx.fonts(|f| f.image());
+            let axes: Vec<_> = frame
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if !text.galley.text().is_empty() => Some(text_axis(text, &atlas, scale)),
+                    egui::Shape::Mesh(mesh) if mesh.vertices.len() == 4 => Some(icon_axis(mesh, &frame, scale)),
+                    _ => None,
+                })
+                .collect();
+            frame.drop_without_applying_deltas();
+            let center = panel.center().y * scale;
+            assert_eq!(axes.len(), 6, "{scale}x {query:?} {axes:?}");
+            assert!(
+                axes.iter().all(|y| (y - center).abs() <= 0.51),
+                "{scale}x {query:?} {language:?}: {axes:?} vs {center}"
+            );
+        }
+    }
+    drop(app);
+    let _ = std::fs::remove_dir_all(root);
 }
 
 #[test]
@@ -905,6 +991,307 @@ fn final_chinese_selection_keeps_the_rounded_end_inside_the_editor_clip() {
             );
         }
     }
+}
+
+#[test]
+fn composer_stroke_tracks_drop_preview_and_its_own_menu_without_claiming_focus() {
+    let (mut app, root) = test_app("composer-preview");
+    app.focus_composer = false;
+    let ctx = Context::default();
+    barehand_ui::install(&ctx, false);
+    motion::set_enabled(&ctx, false);
+    let card = Rect::from_min_size(Pos2::new(80., 480.), Vec2::new(620., 120.));
+    let id = Id::unique("composer-input");
+    let inside = card.min + Vec2::new(36., 28.);
+    let outside = card.left_top() - Vec2::splat(5.);
+    let palette = app.palette;
+    let frame = |app: &mut App, pos, hovered_text, secondary: Option<bool>| {
+        let output = ctx.run_ui(
+            egui::RawInput {
+                hovered_text,
+                events: std::iter::once(egui::Event::PointerMoved(pos))
+                    .chain(secondary.map(|pressed| egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Secondary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    }))
+                    .collect(),
+                ..Default::default()
+            },
+            |ui| {
+                let layout = app.composer_layout(&ctx, ui.max_rect(), card.width(), 0.0);
+                app.draw_composer(ui, card, layout, 0.0);
+            },
+        );
+        let color = output
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Rect(r) if r.rect == card && r.stroke.width > 0.0 => Some(r.stroke.color),
+                _ => None,
+            })
+            .unwrap();
+        output.drop_without_applying_deltas();
+        color
+    };
+    assert_eq!(frame(&mut app, inside, false, None), palette.hair);
+    assert_eq!(frame(&mut app, inside, true, None), palette.edge);
+    assert!(!ctx.memory(|m| m.has_focus(id)));
+    assert_eq!(frame(&mut app, outside, true, None), palette.hair);
+    ctx.memory_mut(|m| m.request_focus(id));
+    assert_eq!(frame(&mut app, inside, true, None), palette.edge);
+    assert_eq!(frame(&mut app, outside, true, None), palette.edge);
+    assert_eq!(frame(&mut app, inside, false, Some(true)), palette.edge);
+    assert!(!ctx.memory(|m| m.has_focus(id)), "the menu owns keyboard input");
+    assert_eq!(frame(&mut app, outside, false, Some(false)), palette.edge);
+    assert_eq!(frame(&mut app, outside, false, None), palette.edge);
+    app.dismiss_transient_menus(&ctx);
+    assert!(ctx.memory(|m| m.has_focus(id)));
+    app.show_context_menu(&ctx, ContextMenu::new(outside));
+    assert_eq!(frame(&mut app, outside, false, None), palette.hair);
+    app.dismiss_transient_menus(&ctx);
+    App::release_text_focus(&ctx);
+    app.open_composer_context(&ctx, inside);
+    assert_eq!(frame(&mut app, outside, false, None), palette.edge);
+    app.dismiss_transient_menus(&ctx);
+    assert_eq!(frame(&mut app, outside, false, None), palette.hair);
+    drop(app);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn composer_text_drop_previews_then_focuses_and_types_at_the_release_point() {
+    use egui::text::CCursor;
+    use egui::text_selection::ExternalTextDrop;
+    use egui::{Event, RawInput};
+
+    for focused in [false, true] {
+        let ctx = Context::default();
+        barehand_ui::install(&ctx, false);
+        motion::set_enabled(&ctx, false);
+        let id = Id::unique("composer-input");
+        let rect = Rect::from_min_size(Pos2::new(40.0, 80.0), Vec2::new(280.0, 90.0));
+        let mut text = String::from("A中B\nsecond line");
+        let frame = |text: &mut String, input: RawInput| {
+            let mut point = Pos2::ZERO;
+            let mut output = ctx.run_ui(input, |ui| {
+                let edit = composer_editor(
+                    ui,
+                    rect,
+                    id,
+                    "draft",
+                    text,
+                    egui::TextFormat::simple(FontId::new(14.0, fonts::regular()), Color32::BLACK),
+                    rect.bottom(),
+                )
+                .inner;
+                point = edit.galley.pos_from_cursor(CCursor::new(2)).center() + edit.galley_pos.to_vec2();
+                if edit.response.changed() && ctx.current_pass_index() == 0 {
+                    assert_eq!(edit.galley.text(), text);
+                    assert_eq!(
+                        edit.cursor_range.unwrap().primary.index.0,
+                        text.chars().count() - "B\nsecond line".len()
+                    );
+                    ctx.request_discard("edits must not replay");
+                }
+            });
+            output.textures_delta.clear();
+            (point, output)
+        };
+        let (pos, _) = frame(&mut text, RawInput::default());
+        let (_, preview) = frame(
+            &mut text,
+            RawInput {
+                focused,
+                hovered_text: true,
+                events: vec![Event::PointerMoved(pos)],
+                ..Default::default()
+            },
+        );
+        assert_eq!(text, "A中B\nsecond line");
+        assert!(!ctx.memory(|mem| mem.has_focus(id)));
+        let caret = ctx.global_style().visuals.text_cursor.stroke.color;
+        assert!(
+            preview.shapes.iter().any(|shape| matches!(&shape.shape,
+                egui::Shape::Rect(bar) if bar.fill == caret && bar.rect.contains(pos)
+            )),
+            "missing insertion preview at {pos:?}, focused={focused}"
+        );
+        // Current mouse position is not the insertion point, even in the same pass.
+        let (_, drop) = frame(
+            &mut text,
+            RawInput {
+                focused,
+                events: vec![Event::PointerMoved(rect.center())],
+                dropped_text: Some(ExternalTextDrop {
+                    text: "文".into(),
+                    pos,
+                    source: None,
+                }),
+                ..Default::default()
+            },
+        );
+        assert_eq!(text, "A中文B\nsecond line");
+        assert!(ctx.memory(|mem| mem.has_focus(id)));
+        assert_eq!(drop.platform_output.cursor_icon, CursorIcon::Text);
+        assert_eq!(
+            drop.viewport_output
+                .values()
+                .any(|o| o.commands.contains(&egui::ViewportCommand::Focus)),
+            !focused
+        );
+        frame(
+            &mut text,
+            RawInput {
+                events: vec![Event::Text("!".into())],
+                ..Default::default()
+            },
+        );
+        assert_eq!(text, "A中文!B\nsecond line");
+    }
+}
+
+#[test]
+fn dragging_selected_text_requests_native_transfer_but_never_exports_passwords() {
+    use egui::text::CCursor;
+    use egui::{Event, PointerButton};
+    for password in [false, true] {
+        let ctx = Context::default();
+        fonts::install(&ctx);
+        let id = Id::unique("source");
+        let mut text = String::from("one two three");
+        let mut frame = |events| {
+            let mut pos = Pos2::ZERO;
+            ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let edit = egui::TextEdit::singleline(&mut text).password(password).id(id).show(ui);
+                    pos = edit.galley.pos_from_cursor(CCursor::new(5)).center() + edit.galley_pos.to_vec2();
+                },
+            )
+            .drop_without_applying_deltas();
+            pos
+        };
+        frame(vec![]);
+        ctx.memory_mut(|m| m.request_focus(id));
+        let pos = frame(vec![]);
+        frame(vec![Event::Key {
+            key: egui::Key::A,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::COMMAND,
+        }]);
+        let range = egui::TextEdit::load_state(&ctx, id)
+            .unwrap()
+            .cursor
+            .char_range()
+            .unwrap();
+        assert!(!range.is_empty());
+        frame(vec![
+            Event::PointerMoved(pos),
+            Event::PointerButton {
+                pos,
+                pressed: true,
+                button: PointerButton::Primary,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        frame(vec![Event::PointerMoved(pos + Vec2::new(40.0, 0.0))]);
+        let payload = egui::DragAndDrop::take_payload::<egui::text_selection::DraggedText>(&ctx);
+        if password {
+            assert!(payload.is_none());
+        } else {
+            let payload = payload.unwrap();
+            assert_eq!(payload.text, "one two three");
+            let source = payload.source.unwrap();
+            assert_eq!(source.id, id);
+            assert_eq!(source.range, range);
+        }
+        frame(vec![Event::PointerCancelled(PointerButton::Primary)]);
+        assert_eq!(text, "one two three");
+    }
+}
+
+#[test]
+fn native_moves_only_remove_the_original_selection_in_the_same_editor() {
+    use egui::text::{CCursor, CCursorRange};
+    use egui::text_selection::{ExternalTextDrop, TextDragSource};
+    let id = Id::unique("drop-test");
+    let other = Id::unique("other");
+    let range = CCursorRange::two(CCursor::new(1), CCursor::new(3));
+    for (source, payload, index, expected) in [
+        (id, "文B", 4, "AC文B"),
+        (id, "文B", 0, "文BAC"),
+        (id, "文B", 2, "A文BC"),
+        (other, "文B", 4, "A文BC文B"),
+        (id, "old", 4, "A文BCold"),
+    ] {
+        let ctx = Context::default();
+        barehand_ui::install(&ctx, false);
+        let mut text = String::from("A文BC");
+        let mut pos = Pos2::ZERO;
+        for drop in [false, true] {
+            let input = egui::RawInput {
+                events: vec![egui::Event::PointerMoved(pos)],
+                dropped_text: drop.then(|| ExternalTextDrop {
+                    text: payload.into(),
+                    pos,
+                    source: Some(TextDragSource { id: source, range }),
+                }),
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| {
+                let edit = egui::TextEdit::singleline(&mut text).id(id).show(ui);
+                pos = edit.galley.pos_from_cursor(CCursor::new(index)).center() + edit.galley_pos.to_vec2();
+            })
+            .drop_without_applying_deltas();
+        }
+        assert_eq!(text, expected);
+    }
+}
+
+#[test]
+fn composer_rejects_a_text_drop_below_its_visible_viewport() {
+    let ctx = Context::default();
+    fonts::install(&ctx);
+    let id = Id::unique("composer-input");
+    let rect = Rect::from_min_size(Pos2::new(40.0, 80.0), Vec2::new(280.0, 50.0));
+    let original = "wrapped line\n".repeat(80);
+    let mut text = original.clone();
+    let pos = rect.center_bottom() + Vec2::new(0.0, 10.0);
+    for drop in [false, true] {
+        ctx.run_ui(
+            egui::RawInput {
+                events: vec![egui::Event::PointerMoved(pos)],
+                dropped_text: drop.then(|| egui::text_selection::ExternalTextDrop {
+                    text: "no".into(),
+                    pos,
+                    source: None,
+                }),
+                ..Default::default()
+            },
+            |ui| {
+                let edit = composer_editor(
+                    ui,
+                    rect,
+                    id,
+                    "draft",
+                    &mut text,
+                    egui::TextFormat::simple(FontId::new(14.0, fonts::regular()), Color32::BLACK),
+                    rect.bottom(),
+                );
+                assert!(edit.inner.response.rect.contains(pos));
+                assert!(!edit.inner.response.has_focus());
+            },
+        )
+        .drop_without_applying_deltas();
+    }
+    assert_eq!(text, original);
 }
 
 #[test]
@@ -1666,8 +2053,14 @@ fn sidebar_navigation_optical_axes() {
             let frame = draw(Pos2::ZERO);
             let atlas = ctx.fonts(|f| f.image());
             let mut reference = None;
-            for id in ["sidebar-new", "sidebar-search", "sidebar-activity"] {
+            let mut last_bottom = None;
+            let mut label_column = None;
+            for (id, gap) in [("sidebar-new", 0.0), ("sidebar-search", 3.0), ("sidebar-activity", 1.0)] {
                 let row = ctx.read_response(Id::unique(id)).unwrap().rect;
+                if let Some(bottom) = last_bottom {
+                    assert!(f32::abs((row.top() - bottom - gap) * scale) <= 0.51);
+                }
+                last_bottom = Some(row.bottom());
                 let icon = frame
                     .shapes
                     .iter()
@@ -1679,7 +2072,7 @@ fn sidebar_navigation_optical_axes() {
                     })
                     .unwrap();
                 let axis = row.center().y * scale;
-                let mut gap = f32::INFINITY;
+                let mut left = f32::INFINITY;
                 for shape in &frame.shapes {
                     if let egui::Shape::Text(t) = &shape.shape
                         && row.contains(t.pos)
@@ -1690,10 +2083,16 @@ fn sidebar_navigation_optical_axes() {
                             "{scale}x {id} {} {ink:?} vs {axis}",
                             t.galley.text()
                         );
-                        gap = gap.min(t.pos.x * scale - icon.right());
+                        left = left.min(t.pos.x * scale);
                     }
                 }
-                assert!((gap - 12.0 * scale).abs() <= 0.51, "{scale}x {id}: {gap}");
+                // The diagonal A overhangs the optical column by one point.
+                if id == "sidebar-activity" && language == Language::English {
+                    left += scale;
+                }
+                assert!(left - icon.right() >= 12.0 * scale - 0.01);
+                let column = *label_column.get_or_insert(left);
+                assert!((left - column).abs() <= 0.51, "{scale}x {id}: {left} vs {column}");
                 assert!((icon.center().y - axis).abs() < 0.01);
                 let metrics = [
                     row.left() * scale,
@@ -2424,7 +2823,166 @@ fn single_session_index_refresh_orders_replaces_and_removes_archived_rows() {
 }
 
 #[test]
+fn expanded_working_keeps_one_card_through_output_and_delayed_journal_handoff() {
+    use barehand_core::session::JournalEvent;
+    use conversation::Symbol;
+    let (mut app, root) = test_app("working-handoff");
+    let ctx = Context::default();
+    barehand_ui::install(&ctx, false);
+    motion::set_enabled(&ctx, true);
+    let id = app.store.create("work").unwrap().id;
+    let files = app.store.files(&id).unwrap();
+    let path = files.journal();
+    let mut journal = barehand_core::journal::Journal::open_protected(&path).unwrap();
+    let start = journal.byte_len().unwrap();
+    app.view_session = Some(id.clone());
+    app.view_new = false;
+    app.history.session = Some(id.clone());
+    app.live.insert(
+        id.clone(),
+        LiveTurn {
+            model_call: 1,
+            journal_bytes: Some(start),
+            ..Default::default()
+        },
+    );
+    let args = serde_json::json!({"command": "echo marker", "description": "Print marker"});
+    let tool = JournalEvent::ToolCall {
+        id: "same".into(),
+        tool: "shell".into(),
+        args: args.clone(),
+        ts: 1.0,
+    };
+    journal
+        .append(&JournalEvent::Reasoning {
+            text: "Checking".into(),
+            summary: false,
+            phases: None,
+            ts: 0.9,
+        })
+        .unwrap();
+    journal.append(&tool).unwrap();
+    let turn = app.live.get_mut(&id).unwrap();
+    turn.apply(AgentEvent::ReasoningDelta {
+        text: "Checking".into(),
+    });
+    turn.apply(AgentEvent::ToolCall {
+        id: "same".into(),
+        name: "shell".into(),
+        started_at: Instant::now(),
+        arguments: args.to_string(),
+        args,
+    });
+    let base = Id::unique(("conversation", id.as_str()));
+    let work = Id::unique((base, "live-work-header"));
+    let mut time = 1.0;
+    let mut frame = |app: &mut App, events| {
+        time += 0.05;
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1000., 780.));
+        let output = ctx.run_ui(
+            egui::RawInput {
+                time: Some(time),
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            },
+            |ui| app.draw_session(ui, screen, screen.width()),
+        );
+        let markers = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == "marker" => Some((text.pos, text.opacity_factor)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        output.drop_without_applying_deltas();
+        (app.conversation_content_height, markers)
+    };
+    for _ in 0..8 {
+        frame(&mut app, vec![]);
+    }
+    frame(&mut app, click_at(ctx.read_response(work).unwrap().rect.center()));
+    app.conversation_ui.open_tools.insert(Symbol::Live(0));
+    app.live.get_mut(&id).unwrap().apply(AgentEvent::ToolOutput {
+        id: "same".into(),
+        text: "marker\nold".into(),
+        replace_from: None,
+    });
+    for _ in 0..10 {
+        frame(&mut app, vec![]);
+    }
+    let before = frame(&mut app, vec![]);
+    assert_eq!(before.1.len(), 1, "{before:?}");
+    app.live.get_mut(&id).unwrap().apply(AgentEvent::ToolOutput {
+        id: "same".into(),
+        text: "new".into(),
+        replace_from: Some(7),
+    });
+    assert_eq!(frame(&mut app, vec![]), before);
+    journal
+        .append(&JournalEvent::ToolResult {
+            id: "same".into(),
+            tool: "shell".into(),
+            exit_code: Some(0),
+            killed: false,
+            sleep_end: None,
+            duration_s: 1.0,
+            result: "marker\nnew".into(),
+            chars: 10,
+            output_path: None,
+            ts: 2.0,
+        })
+        .unwrap();
+    app.live.get_mut(&id).unwrap().apply(AgentEvent::ToolEnd {
+        id: "same".into(),
+        name: "shell".into(),
+        exit_code: Some(0),
+        killed: false,
+        cancelled: false,
+        sleep_end: None,
+        duration_s: 1.0,
+        result: "marker\nnew".into(),
+        chars: 10,
+        output_path: None,
+    });
+    assert_eq!(frame(&mut app, vec![]), before);
+    let end = journal.byte_len().unwrap();
+    app.history.apply_live_event(
+        &mut app.live,
+        &id,
+        AgentEvent::TurnStarted {
+            model_call: 2,
+            journal_bytes: Some(end),
+        },
+    );
+    journal.append(&tool).unwrap(); // the new call has already reused the wire ID
+    for _ in 0..4 {
+        assert_eq!(frame(&mut app, vec![]), before);
+    }
+    let mut cursor = conversation::JournalCursor::default();
+    let result = cursor.refresh_cancellable(&path, &CancelToken::new(), Some(end));
+    assert_eq!(cursor.source_len(), end);
+    app.finish_history(HistoryLoaded {
+        generation: app.history.generation,
+        cursor,
+        result,
+    });
+    assert!(app.history.handoff.is_none());
+    assert_eq!(app.view_items.len(), 2);
+    assert!(app.conversation_ui.open_tools.contains(&Symbol::History(1)));
+    assert!(!app.conversation_ui.open_tools.contains(&Symbol::Live(0)));
+    for _ in 0..4 {
+        assert_eq!(frame(&mut app, vec![]), before);
+    }
+    drop(journal);
+    drop(app);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
 fn model_call_start_preserves_the_live_lane_for_subsequent_deltas() {
+    let mut history = HistoryLoading::default();
     let mut live = HashMap::from([(
         "one".to_owned(),
         LiveTurn {
@@ -2433,15 +2991,22 @@ fn model_call_start_preserves_the_live_lane_for_subsequent_deltas() {
         },
     )]);
     for model_call in 1..=2 {
-        apply_live_event(&mut live, "one", AgentEvent::TurnStarted { model_call });
-        apply_live_event(&mut live, "one", AgentEvent::ReasoningDelta { text: "step".into() });
-        apply_live_event(&mut live, "one", AgentEvent::TextDelta { text: "stream".into() });
+        history.apply_live_event(
+            &mut live,
+            "one",
+            AgentEvent::TurnStarted {
+                model_call,
+                journal_bytes: None,
+            },
+        );
+        history.apply_live_event(&mut live, "one", AgentEvent::ReasoningDelta { text: "step".into() });
+        history.apply_live_event(&mut live, "one", AgentEvent::TextDelta { text: "stream".into() });
         assert_eq!(live["one"].assistant_text, "stream");
         assert_eq!(live["one"].reasoning_text, "step");
         assert_eq!(live["one"].model_call, model_call);
         assert_eq!(live["one"].started, 2.0);
     }
-    apply_live_event(&mut live, "retired", AgentEvent::TextDelta { text: "stale".into() });
+    history.apply_live_event(&mut live, "retired", AgentEvent::TextDelta { text: "stale".into() });
     assert_eq!(live.len(), 1);
 }
 
@@ -2498,6 +3063,48 @@ fn ellipsis_is_single_line_utf8_safe_and_fits_the_available_width() {
         assert_eq!(ellipsize_font(ui.ctx(), "", font, 0.0), "");
     });
     output.textures_delta.clear();
+}
+
+#[test]
+fn appended_journal_batches_extend_partial_find_and_timeline_indexes() {
+    let (mut app, root) = test_app("find-append");
+    let batch = |app: &mut App, reset, rows: Vec<ConvItem>| {
+        let base = if reset { 0 } else { app.history.rows };
+        app.finish_history(HistoryLoaded {
+            generation: app.history.generation,
+            cursor: Default::default(),
+            result: Ok(history_batch(reset, base, 0, rows)),
+        });
+        refresh_find_snapshot(&mut app.find, &mut app.find_source, &app.view_items);
+        app.timeline_cache.prepare(&app.view_items);
+    };
+    app.find.open();
+    app.find.query = "needle".into();
+    let reply = || ConvItem::Assistant {
+        text: "needle".into(),
+        ts: 1.0,
+        final_reply: true,
+    };
+    let mut initial = vec![history_note("prefix"); FIND_ROWS_PER_FRAME * 2];
+    initial[0] = reply();
+    batch(&mut app, true, initial);
+    assert_eq!(app.find.scanned, FIND_ROWS_PER_FRAME);
+    batch(&mut app, false, vec![reply()]);
+    assert_eq!(app.find.scanned, 2 * FIND_ROWS_PER_FRAME);
+    assert!(app.find.hit().is_none());
+    batch(&mut app, false, vec![reply()]);
+    assert_eq!(app.find.hit(), Some((0, 0)));
+    assert_eq!(app.find.matches.len(), 3);
+    assert_eq!(app.timeline_cache.all.len(), 3);
+    assert_eq!(app.timeline_cache.all[2].ordinal, 3);
+    app.find.next();
+    batch(&mut app, false, vec![history_note("later")]);
+    assert_eq!(app.find.hit(), Some((2 * FIND_ROWS_PER_FRAME, 0)));
+    batch(&mut app, true, vec![history_note("replaced")]);
+    assert_eq!(app.find.hit(), None);
+    assert!(app.timeline_cache.all.is_empty());
+    drop(app);
+    let _ = std::fs::remove_dir_all(root);
 }
 
 #[test]
@@ -2860,8 +3467,12 @@ fn queued_images_restore_in_place_across_edits_navigation_and_another_take_back(
     };
     app.waiting
         .insert(meta.id.clone(), vec![queued(1), queued(2), queued(3)]);
+    app.composer = "existing draft".into();
+    app.waiting_expanded.insert(2);
     app.take_back_waiting(&meta.id, 1, &ctx);
     app.take_back_waiting(&meta.id, 2, &ctx);
+    assert_eq!(app.composer, "text 2\ntext 1\nexisting draft");
+    assert!(!app.waiting_expanded.contains(&2));
     assert!(app.attachments_pending(&meta.id));
     app.poll_imports(&ctx);
     assert!(app.draft_files.active.is_some());
@@ -2869,7 +3480,7 @@ fn queued_images_restore_in_place_across_edits_navigation_and_another_take_back(
     app.take_back_waiting(&meta.id, 3, &ctx);
     let snapshot = app.stored_drafts();
     assert_eq!(snapshot[&meta.id].files.len(), 5);
-    assert_eq!(snapshot[&meta.id].text, "text 1\ntext 2\ntext 3");
+    assert_eq!(snapshot[&meta.id].text, "text 3\ntext 2\ntext 1\nexisting draft");
     app.new_conversation();
     let deadline = Instant::now() + Duration::from_secs(10);
     while app.draft_files.active.is_some() {
@@ -2890,7 +3501,7 @@ fn queued_images_restore_in_place_across_edits_navigation_and_another_take_back(
         app.composer_attachments
             .iter()
             .map(|a| a.display_name())
-            .eq(["1.txt", "2.png", "2.txt", "3.png", "3.txt"])
+            .eq(["3.png", "3.txt", "2.txt", "1.png", "1.txt"])
     );
     let _ = std::fs::remove_dir_all(root);
 }
@@ -4059,6 +4670,47 @@ fn finish_project_check(app: &mut App, ctx: &Context) {
 }
 
 #[test]
+fn reply_menu_prefers_workspace_then_session_and_cancels_on_navigation() {
+    let (mut app, root) = test_app("relative-link");
+    let ctx = Context::default();
+    let session = app.paths.session_dir("current").unwrap();
+    std::fs::create_dir_all(&session).unwrap();
+    app.sessions.push(SessionMeta {
+        id: "current".into(),
+        cwd: root.display().to_string(),
+        ..Default::default()
+    });
+    app.view_session = Some("current".into());
+    let target = |dir: &Path| LinkTarget::Local {
+        path: dir.join("report.md"),
+        explicit: false,
+    };
+    let request = LinkMenuRequest {
+        target: target(&root),
+        anchor: Pos2::ZERO,
+    };
+    std::fs::write(session.join("report.md"), "session").unwrap();
+    for expected in [&session, &root] {
+        std::fs::write(expected.join("report.md"), "report").unwrap();
+        app.request_link_menu(&ctx, request.clone());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let reply = loop {
+            if let Some(link) = app.reply_link.take() {
+                break link;
+            }
+            assert!(app.reply_link.pending() && Instant::now() < deadline);
+            thread::yield_now();
+        };
+        assert_eq!(reply.target, target(expected));
+    }
+    app.request_link_menu(&ctx, request);
+    app.new_conversation();
+    assert!(!app.reply_link.pending());
+    drop(app);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
 fn local_file_and_directory_menus_preserve_the_target() {
     use crate::gui::context_menu::ContextRow;
     let (mut app, root) = test_app("local-link");
@@ -4282,6 +4934,65 @@ fn narrow_navigation_never_consumes_the_reading_column() {
     assert!(!dock_sidebar(1120.0, true, true));
     assert!(dock_sidebar(1600.0, true, true));
     assert!(!dock_sidebar(1600.0, false, false));
+}
+
+#[test]
+fn composer_keeps_its_context_menu_over_a_scrolled_reply() {
+    let (mut app, root) = test_app("composer-over-log");
+    let ctx = Context::default();
+    barehand_ui::install(&ctx, false);
+    fonts::install(&ctx);
+    motion::set_enabled(&ctx, false);
+    app.view_new = false;
+    app.view_session = Some("overlap".into());
+    app.replace_view_items(Arc::new(vec![assistant_reply(&"long reply ".repeat(1200), true, 1.0)]));
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 600.0));
+    let frame = |app: &mut App, events| {
+        app.conversation_scroll_override = Some(0.0);
+        ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            },
+            |ui| app.draw_session(ui, screen, screen.width()),
+        )
+        .drop_without_applying_deltas();
+    };
+    let button = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Secondary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    frame(&mut app, vec![]);
+    frame(&mut app, vec![]);
+    let editor = Id::unique("composer-input");
+    let input = ctx.read_response(editor).unwrap().rect.center();
+    let reply = screen.center();
+    frame(&mut app, vec![button(input, true)]);
+    assert_eq!(app.context_menu.as_ref().unwrap().editor, Some(editor));
+    frame(&mut app, vec![button(input, false), egui::Event::PointerMoved(reply)]);
+    assert_eq!(app.context_menu.take().unwrap().editor, Some(editor));
+
+    let card = editor.with("card");
+    let margin = ctx.read_response(card).unwrap().rect.left_center() + Vec2::new(8.0, 0.0);
+    frame(&mut app, vec![button(margin, true), button(margin, false)]);
+    assert!(ctx.read_response(card).unwrap().secondary_clicked());
+    assert_eq!(app.context_menu.take().unwrap().editor, Some(editor));
+
+    frame(
+        &mut app,
+        vec![
+            button(reply, true),
+            button(reply, false),
+            egui::Event::PointerMoved(input),
+        ],
+    );
+    let menu = app.context_menu.take().unwrap();
+    assert_eq!(menu.anchor, reply);
+    assert_eq!(menu.editor, None);
+    let _ = std::fs::remove_dir_all(root);
 }
 
 #[test]
@@ -4887,6 +5598,72 @@ fn header_tools_fade_under_the_eased_overlay_edge_instead_of_snapping() {
 
 #[cfg(windows)]
 #[test]
+fn workbench_selector_clips_the_live_page_through_entrance_and_exit() {
+    let (mut app, root) = test_app("selector-preview");
+    let ctx = Context::default();
+    barehand_ui::install(&ctx, false);
+    fonts::install(&ctx);
+    motion::set_enabled(&ctx, false);
+    app.splash = None;
+    app.splash_considered = true;
+    app.view_session = Some("preview".into());
+    app.view_new = false;
+    app.preview_context();
+    app.open_in_workbench("https://example.test/".into());
+    let mut now = 0.0;
+    let mut frame = |app: &mut App, events| {
+        now += 1.0 / 60.0;
+        ctx.run_ui(
+            egui::RawInput {
+                time: Some(now),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+                events,
+                ..Default::default()
+            },
+            |ui| app.ui(ui),
+        )
+        .drop_without_applying_deltas();
+        app.preview_surface()
+            .expect("the selector must not hide the native page")
+    };
+    frame(&mut app, vec![]);
+    let initial = frame(&mut app, vec![]);
+    assert!(initial.menu.is_none());
+    let trigger = app.workbench.selector_rect.unwrap().center();
+    motion::set_enabled(&ctx, true);
+    let mut step = |events| {
+        let page = frame(&mut app, events);
+        assert_eq!(
+            (page.id, page.generation, page.rect),
+            (initial.id, initial.generation, initial.rect)
+        );
+        page.menu
+    };
+    step(click_at(trigger));
+    let entering = step(vec![]).unwrap();
+    for _ in 0..14 {
+        step(vec![]);
+    }
+    let open = step(vec![]).unwrap();
+    assert!(entering.width() < open.width() && open.intersects(initial.rect));
+    step(click_at(trigger));
+    let exiting = step(vec![]).unwrap();
+    assert!(exiting.width() < open.width());
+    step(click_at(trigger)); // reverse mid-exit without dropping the cutout
+    assert!(step(vec![]).is_some());
+    step(click_at(initial.rect.right_bottom() - Vec2::splat(10.0)));
+    for _ in 0..14 {
+        step(vec![]);
+    }
+    assert!(step(vec![]).is_none());
+    app.activity_open = true;
+    assert!(app.preview_surface().is_none(), "full overlays still cover the page");
+    app.shutdown();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[cfg(windows)]
+#[test]
 fn docked_workbench_keeps_the_session_header_and_every_layout_can_collapse() {
     for width in [1440.0, 1100.0, 761.0, 760.0, 420.0] {
         let ctx = Context::default();
@@ -5220,6 +5997,19 @@ fn test_connection(id: &str, service_id: &str, connected: bool, models: Vec<Mode
         models,
         default_model: None,
     }
+}
+
+#[test]
+fn workspace_provider_uses_the_custom_display_name_but_not_a_profile_id() {
+    let mut connection = test_connection("profile-42", "custom", true, vec![]);
+    assert_eq!(connection.provider_name(), "Custom API");
+    connection.config = Some(barehand_core::models::ConnectionConfig {
+        label: Some("  Home Lab  ".to_owned()),
+        ..Default::default()
+    });
+    assert_eq!(connection.provider_name(), "Home Lab");
+    connection.service = barehand_core::models::service("chatgpt").unwrap();
+    assert_eq!(connection.provider_name(), "ChatGPT");
 }
 
 fn test_model(id: &str, context_window: Option<u32>, efforts: &[&str]) -> ModelEntry {
@@ -5629,7 +6419,7 @@ fn ctrl_f_scope_toggle_end_to_end_finds_unfolds_and_scrolls_to_work_matches() {
         step(&mut app, Vec::new());
     }
     assert_eq!(app.find.counter(), "0/0", "default scope hides tool output");
-    assert!(app.find.scope_matches_work(&app.view_items));
+    assert!(app.find.scope_matches_work());
     assert!(!app.conversation_ui.open_tools.contains(&tool_symbol));
 
     let scope_rect = ctx

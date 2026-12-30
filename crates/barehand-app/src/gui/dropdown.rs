@@ -18,7 +18,7 @@
 use barehand_ui::icons::IconCache;
 use barehand_ui::theme::Palette;
 use barehand_ui::{motion, theme, widgets};
-use egui::emath::{Align, TSTransform};
+use egui::emath::{Align, GuiRounding as _, TSTransform};
 use egui::{
     Align2, AreaState, Color32, Context, CursorIcon, Id, Key, LayerId, Layout, Margin, Modifiers, Order, Pos2, Rect,
     RectAlign, Response, Sense, Stroke, StrokeKind, Ui, UiBuilder, Vec2,
@@ -93,6 +93,8 @@ pub(super) struct MenuOut {
     /// True when Escape or an outside click asked an OPEN menu to close. Callers OR this with
     /// their own close actions (`if close || out.close { self.open = false; }`).
     pub close: bool,
+    /// Animated screen bounds, including the exit after the logical menu has closed.
+    pub panel: Option<Rect>,
 }
 
 pub(super) const MENU_ITEM_HEIGHT: f32 = 28.0;
@@ -374,7 +376,10 @@ pub(super) fn menu(
         // transform never lingers on the idle layer.
         ctx.set_transform_layer(layer_id, TSTransform::IDENTITY);
         ctx.data_mut(|d| d.remove::<bool>(spec.id.with("dropdown-was-open")));
-        return MenuOut { close: false };
+        return MenuOut {
+            close: false,
+            panel: None,
+        };
     }
 
     let screen = ctx.content_rect();
@@ -428,7 +433,9 @@ pub(super) fn menu(
     let actual_size = local_rect.size();
     let align = choose_align(spec.align, screen, &spec.anchor, actual_size, spec.gap);
     let target_rect = constrain_to_screen(align.align_rect(&spec.anchor, actual_size, spec.gap), screen);
-    let delta = target_rect.min - local_rect.min;
+    // A whole-pixel resting translation commutes with snapping, including when
+    // constraint or a placement flip moves the menu far from its layout origin.
+    let delta = (target_rect.min - local_rect.min).round_to_pixels(ctx.pixels_per_point());
 
     // Open/close motion around the anchor edge facing the trigger, folded into ONE local-to-screen
     // layer transform (`origin_local + delta` is the pivot's resting screen position). At rest
@@ -456,6 +463,11 @@ pub(super) fn menu(
         scaling: scale,
         translation: delta + origin_local.to_vec2() * (1.0 - scale) + Vec2::new(0.0, ty),
     };
+    // Snap in stationary menu space, then move all rows as one mesh. Snapping
+    // after scaling causes the different baselines to jump on different frames.
+    if progress < 1.0 {
+        ctx.graphics_mut(|g| g.entry(layer_id).defer_layer_transform());
+    }
     ctx.set_transform_layer(layer_id, transform);
     let panel_rect = transform * local_rect;
 
@@ -485,7 +497,10 @@ pub(super) fn menu(
     });
     ctx.data_mut(|d| d.insert_temp(was_open_key, open));
 
-    MenuOut { close }
+    MenuOut {
+        close,
+        panel: (progress > 0.0).then_some(panel_rect),
+    }
 }
 
 /// Form controls share a fixed popup limit. Compact page navigation uses its panel's height.
@@ -732,7 +747,11 @@ mod tests {
     fn panel_surface(shapes: &[egui::epaint::ClippedShape]) -> (Rect, f32) {
         let mut rects = Vec::new();
         for c in shapes {
+            let start = rects.len();
             collect_rects(&c.shape, &mut rects);
+            for (rect, _) in &mut rects[start..] {
+                *rect = c.transform_after_tessellation * *rect;
+            }
         }
         rects
             .into_iter()

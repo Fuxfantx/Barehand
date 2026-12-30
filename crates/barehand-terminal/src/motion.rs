@@ -27,8 +27,6 @@ impl Dur {
     pub const ZERO: Dur = Dur::secs(0.0);
     /// The dock's entry fade.
     pub const RISE_IN: Dur = Dur::secs(0.18);
-    /// How long the copy feedback stays visible.
-    pub const COPIED_HOLD: Dur = Dur::ms(1600.0);
 }
 
 /// Whether animation is allowed.
@@ -55,11 +53,5 @@ impl Reduced {
             Reduced::No => full,
             Reduced::Yes => Dur::ZERO,
         }
-    }
-
-    /// Whether a scroll may be smooth.
-    #[must_use]
-    pub fn scroll_smooth(self) -> bool {
-        self.animates()
     }
 }

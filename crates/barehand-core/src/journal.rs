@@ -43,6 +43,11 @@ impl Journal {
         &self.path
     }
 
+    /// Byte boundary for readers of a running turn's protected journal.
+    pub fn byte_len(&self) -> Option<u64> {
+        self.file.metadata().ok().map(|meta| meta.len())
+    }
+
     /// Append one event as one line.
     ///
     /// # Errors

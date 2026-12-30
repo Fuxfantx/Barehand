@@ -28,7 +28,6 @@ Directory layout (paths relative to `<Barehand home>`):
 | `config.invalid-<timestamp>.json` | Unreadable `config.json` preserved at startup before recovery is attempted. |
 | `ui.json` | Last open conversation, project UI state and display names keyed by folder path. Removing a project from the sidebar keeps its alias for history search. |
 | `drafts.json` | Text and file descriptions keyed by conversation ID, absolute project path for a new project chat, or an empty key for a new loose chat. Fresh image pastes are memory-only. Images returned from the queue or a rewind can refer to a stored file by its session-local name, not embedded pixels. |
-| `models.cache.json` | Cached model lists fetched from providers. |
 | `sessions\<id>\session.json` | Session metadata: title, model/effort, working folder, project label, timestamps and the connection snapshot (base URL, wire API, extra request fields — not secrets). |
 | `sessions\<id>\transcript.json` | **The model's context**: a JSON array, or an object containing an `items` array, that the model and external editors can rewrite. |
 | `sessions\<id>\log\journal.jsonl` | **The human-visible history**: append-only event log (`user`, `step`, `assistant`, `tool_call`, `tool_result`, `turn_end`, `Changes`, etc.). |

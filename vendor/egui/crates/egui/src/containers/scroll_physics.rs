@@ -11,9 +11,7 @@ use emath::Rangef;
 
 use crate::{
     MouseWheelSource,
-    scroll_kinematics::{
-        coast_is_finished, critically_damped_spring_step, integrate_exponential_decay,
-    },
+    scroll_kinematics::{coast_is_finished, critically_damped_spring_step, integrate_touch_fling},
     style::KineticScrollStyle,
 };
 
@@ -137,6 +135,7 @@ impl AxisPhysics {
     pub fn step(&self, offset: &mut f32, vel: &mut f32, dt: f32, hold: bool) -> bool {
         let KineticScrollStyle {
             decay_time,
+            touch_braking,
             stop_distance,
             rubber_band,
         } = self.style;
@@ -177,19 +176,17 @@ impl AxisPhysics {
                 *vel = if clamped == new_overscroll { new_vel } else { 0.0 };
                 true
             }
+        } else if coast_is_finished(*vel, decay_time, stop_distance) {
+            *vel = 0.0;
+            false
         } else {
-            // Kinetic scrolling, modeled after `UIScrollView` on iOS/macOS:
-            // the velocity decays exponentially, `v(t) = v₀ · exp(-t / decay_time)`,
-            // so the total coast distance is `v₀ · decay_time`.
-            if coast_is_finished(*vel, decay_time, stop_distance) {
-                *vel = 0.0;
-                false
-            } else {
-                // The exact integral of the velocity over this frame is
-                // `decay_time * (old_vel - new_vel)`, which makes the
-                // coast distance independent of frame rate.
-                *offset += integrate_exponential_decay(vel, dt, decay_time);
+            let delta = integrate_touch_fling(vel, dt, decay_time, touch_braking);
+            *offset += delta;
+            if self.is_rubber_banding(*offset) {
+                self.impact(offset, vel, delta, dt);
                 true
+            } else {
+                *vel != 0.0
             }
         }
     }
@@ -263,30 +260,8 @@ impl AxisPhysics {
             } else if self.bounds.contains(unclamped) {
                 *offset = unclamped;
             } else {
-                // We hit the edge while still inside it. Keep going out at the speed of the
-                // momentum and let `step` bounce us back, so the bounce doesn't depend on when the
-                // fingers lifted.
-                *offset = self.clamp(unclamped);
-                *vel = self.bounce_velocity(*offset, delta, dt);
-                // Apply the first spring step now. Painting the edge for one frame and only then
-                // stretching outward read as a flash at very high initial velocities.
-                //
-                // The forward step can carry the offset past the stretch ceiling. Clamping only the
-                // position would leave a velocity that still belongs to the unclamped stretch, so
-                // the spring would keep travelling outward for several frames; a clamped position
-                // starts from rest instead.
-                let edge = self.clamp(*offset);
-                let overscroll = *offset - edge;
-                let (next_overscroll, next_velocity) =
-                    critically_damped_spring_step(overscroll, *vel, dt, RUBBER_BAND_TIME);
-                let max_stretch = self.viewport_extent * TRACKPAD_MAX_STRETCH;
-                let clamped = next_overscroll.clamp(-max_stretch, max_stretch);
-                *offset = edge + clamped;
-                *vel = if clamped == next_overscroll {
-                    next_velocity
-                } else {
-                    0.0
-                };
+                *offset = unclamped;
+                self.impact(offset, vel, delta, dt);
                 *bounced_this_momentum = true;
             }
         } else if rubber_band {
@@ -339,15 +314,28 @@ impl AxisPhysics {
         edge + sign * (stretch + remaining * step / (1.0 + step / limit))
     }
 
-    /// The velocity of a bounce from `offset` when scrolling `delta` in `dt` seconds,
-    /// limited so that we don't stretch past [`TRACKPAD_MAX_STRETCH`].
-    fn bounce_velocity(&self, offset: f32, delta: f32, dt: f32) -> f32 {
-        // A critically damped spring kicked with velocity `v` from rest peaks at `v · τ / e`:
-        let room =
-            (self.viewport_extent * TRACKPAD_MAX_STRETCH - self.overscroll(offset).abs()).max(0.0);
-        let max_speed = room * core::f32::consts::E / RUBBER_BAND_TIME;
-        let speed = if 0.0 < dt { delta.abs() / dt } else { 0.0 };
-        speed.min(max_speed).copysign(delta)
+    /// Touch flings and native momentum share one impact. Only the part of this
+    /// frame beyond the edge belongs to the spring, not another full frame of travel.
+    fn impact(&self, offset: &mut f32, vel: &mut f32, delta: f32, dt: f32) {
+        let edge = self.clamp(*offset);
+        let excess = *offset - edge;
+        // A critically damped spring launched at speed v peaks at v·τ/e.
+        let limit = self.viewport_extent * TRACKPAD_MAX_STRETCH;
+        let max_speed = limit * core::f32::consts::E / RUBBER_BAND_TIME;
+        let speed = if dt > 0.0 { delta / dt } else { 0.0 };
+        let remaining = if delta != 0.0 {
+            dt * (excess / delta).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let (stretch, velocity) = critically_damped_spring_step(
+            0.0,
+            speed.clamp(-max_speed, max_speed),
+            remaining,
+            RUBBER_BAND_TIME,
+        );
+        *offset = edge + stretch;
+        *vel = velocity;
     }
 }
 
@@ -852,6 +840,32 @@ mod tests {
             &mut bounced
         ));
         assert_eq!(offset, 0.0, "a big notch still clamps at the opposite bound");
+    }
+
+    #[test]
+    fn only_the_excess_of_a_glide_kicks_the_spring_even_on_a_long_frame() {
+        let mut p = physics(true);
+        p.style.touch_braking = 240.0;
+        for sign in [-1.0, 1.0] {
+            let edge = p.clamp(sign * 1000.0);
+            let (mut offset, mut vel) = (edge - sign * 10.0, sign * 6000.0);
+            p.step(&mut offset, &mut vel, 0.1, false);
+            assert!((offset - edge) * sign > 0.0);
+            assert!((offset - edge).abs() <= p.viewport_extent * TRACKPAD_MAX_STRETCH);
+            settle(&p, &mut offset, &mut vel);
+            assert_eq!((offset, vel), (edge, 0.0));
+
+            // The last point, not the entire twenty-point OS packet, crossed the edge.
+            offset = edge - sign * 19.0;
+            let mut bounced = false;
+            p.wheel(
+                &mut offset,
+                &mut vel,
+                wheel(sign * 20.0, Some(MouseWheelSource::Momentum), false),
+                &mut bounced,
+            );
+            assert!(bounced && (0.0..=1.0).contains(&((offset - edge) * sign)));
+        }
     }
 
     #[test]

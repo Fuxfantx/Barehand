@@ -28,6 +28,7 @@ use crate::gui::i18n::t;
 
 /// Every list row (and its hover/selection wash) keeps the same 18 px inset as Git rows.
 const CHANGES_LIST_INSET: f32 = 18.0;
+const CHECKPOINT_HEIGHT: f32 = 34.0;
 /// Inner label inset inside the 18 px row wash, matching the expanded diff block so labels never
 /// touch the rounded wash edge and the wash still reads as the row boundary.
 const CHANGES_ROW_INNER_INSET: f32 = 10.0;
@@ -266,6 +267,10 @@ impl Default for ChangesState {
 }
 
 impl ChangesState {
+    pub(super) fn showing_empty_patch(&self) -> bool {
+        self.patch.as_ref().is_some_and(|patch| patch.files.is_empty())
+    }
+
     /// Mark the checkpoint list stale; the next frame reads it on the worker.
     fn request_refresh(&mut self) {
         self.needs_refresh = true;
@@ -869,6 +874,10 @@ fn checkpoint_row_rect(outer: Rect) -> Rect {
     )
 }
 
+fn changes_list_width(full_width: f32) -> f32 {
+    (full_width - 2.0 * CHANGES_LIST_INSET).max(1.0)
+}
+
 fn changes_columns(width: f32) -> [f32; 3] {
     // Preserve the wide layout. On narrow drawers release the 14px breathing room first,
     // then share the remainder without ever painting counts under the disclosure chevron.
@@ -1030,7 +1039,7 @@ pub(crate) fn draw(
         if let (Some(session), Some(workdir)) = (session, workdir)
             && let Some(turn) = state.selected
             && state.entries.last().is_some_and(|entry| entry.turn == turn)
-            && state.patch.is_some()
+            && state.patch.as_ref().is_some_and(|patch| !patch.files.is_empty())
         {
             // request_undo_latest cleared the old selection before reading. The incoming patch
             // is the live confirmation target, not a departing table.
@@ -1038,7 +1047,7 @@ pub(crate) fn draw(
         }
     }
     let full_width = ui.available_width();
-    let width = (full_width - 36.0).max(1.0);
+    let width = changes_list_width(full_width);
     let (Some(session), Some(workdir)) = (session, workdir) else {
         let available = ui.available_size();
         changes_diff::empty_panel(
@@ -1108,41 +1117,30 @@ pub(crate) fn draw(
             }
         },
     );
-    // "Reading checkpoints…" stands in for the list while the first read is on its way and folds
-    // away on the same eased height the list arrives on, so the swap is a height change rather
-    // than a frame jump.
+    // Crossfade at a fixed origin. A shrinking status row or a growing clip would
+    // move the center used by empty_panel on every frame of the transition.
     let reading = state.entries.is_empty() && (state.slot.pending() || state.needs_refresh);
-    fold_body(
-        ui,
-        Id::unique("changes-reading"),
-        reading,
-        full_width,
-        0.0,
-        true,
+    let opacity = motion::fraction(ui.ctx(), Id::unique("changes-entries"), f32::from(!reading));
+    if opacity < 1.0 {
+        let mut status = ui.new_child(egui::UiBuilder::new().id_salt("changes-reading"));
+        status.multiply_opacity(1.0 - opacity);
+        status_line(
+            &mut status,
+            width,
+            t(language, "Reading checkpoints…", "正在读取检查点…"),
+            palette.muted,
+        );
+    }
+    if opacity <= 0.0 {
+        return;
+    }
+    ui.scope_builder(
+        egui::UiBuilder::new()
+            .id_salt("changes-entries")
+            .layout(egui::Layout::top_down(egui::Align::Min)),
         |ui| {
-            status_line(
-                ui,
-                width,
-                t(language, "Reading checkpoints…", "正在读取检查点…"),
-                palette.muted,
-            );
-        },
-    );
-    // The list (or the empty state) eases in on the same clock the placeholder folds away on, so
-    // the swap between "Reading checkpoints…" and the checkpoints is a height change.
-    let entries_open = !reading;
-    let available = ui.available_size();
-    fold_body(
-        ui,
-        Id::unique("changes-entries"),
-        entries_open,
-        full_width,
-        0.0,
-        true,
-        |ui| {
+            ui.multiply_opacity(opacity);
             if state.entries.is_empty() {
-                // Keep painting the last empty state while `changes-entries` folds out so an already
-                // displayed empty state eases away with the reading placeholder instead of vanishing.
                 changes_diff::empty_panel(
                     ui,
                     icons,
@@ -1154,13 +1152,15 @@ pub(crate) fn draw(
                         "Start a turn in this conversation to record a checkpoint.",
                         "在此对话中运行一轮后就会记录检查点。",
                     ),
-                    available,
+                    ui.available_size(),
                 );
                 return;
             }
+            // Match the checkpoint row pitch across the shorter heading.
+            ui.add_space((CHECKPOINT_HEIGHT - workbench_header::ROW_HEIGHT) * 0.5);
             let mut choose_select: Option<u32> = None;
             let mut collapse = false;
-            for (index, outer) in changes_diff::visible_rows(ui, state.entries.len(), 34.0) {
+            for (index, outer) in changes_diff::visible_rows(ui, state.entries.len(), CHECKPOINT_HEIGHT) {
                 let entry = &state.entries[state.entries.len() - index - 1];
                 let selected = state.selected == Some(entry.turn);
                 // Match the file rows and header: the wash and the clickable row are inset by 18 px, not
@@ -1191,21 +1191,16 @@ pub(crate) fn draw(
             if collapse {
                 state.collapse(now);
             }
-            // The table of the turn being left replays as a ghost (it sinks while it fades) and the next
-            // turn's table arrives on the entrance clock keyed by its turn once the ghost is gone. The
-            // ghost is keyed by the turn that departed, so it does not depend on the next read landing.
             let departure_key = state.leaving.as_ref().map(|leaving| turn_departure_key(leaving.turn));
             let stage = departure_key.and_then(|key| motion::departure_progress(ui.ctx(), key));
             let Some(selected) = state.selected else {
                 // Nothing selected: the ghost (if any) is the only thing left to paint.
-                paint_changes_departure(ui, state, departure_key, stage, palette, language, width);
+                paint_changes_departure(ui, state, departure_key, stage, icons, palette, language);
                 return;
             };
             ui.add_space(10.0);
             if let Some(patch) = &state.patch {
-                // Only sample the entrance clock once a patch is here to paint, and only once the ghost
-                // has finished leaving. Keyed by turn and patch identity, so a slow (>0.18 s) diff read
-                // starts its fade on the first frame it actually paints.
+                // Start the entrance only when the diff is ready and the old table has left.
                 let ghost_leaving = stage.is_some_and(|stage| stage.leaving < 1.0);
                 let opacity = if ghost_leaving {
                     0.0
@@ -1219,11 +1214,12 @@ pub(crate) fn draw(
                     // Borrow only during the table pass; actions below may mutate the rest of the state.
                     let Some(patch) = &state.patch else { return };
                     ui.multiply_opacity(opacity);
-                    if opacity <= 0.0 || ghost_leaving || state.busy() {
-                        // An invisible incoming table under the ghost never answers a pointer.
+                    if opacity <= 0.0 || state.busy() {
                         ui.disable();
                     }
-                    table_heading(ui, patch, selected, width, palette, language);
+                    let Some(width) = begin_file_table(ui, patch, selected, icons, palette, language) else {
+                        return;
+                    };
                     let truncated_global = patch.cut || patch.over_capture_limit;
                     let mut toggle_file: Option<usize> = None;
                     let mut execute = None;
@@ -1338,7 +1334,6 @@ pub(crate) fn draw(
                         state.open_confirm(selected, session, workdir, ui.ctx());
                     }
                 });
-                // Opacity-only entrance: hit rectangles and painted positions stay identical.
                 state.table_rect = Some(table_scope.response.rect);
             }
             // The action's result line eases in and out on the slide clock, keeping its last text while
@@ -1370,7 +1365,7 @@ pub(crate) fn draw(
                     }
                 },
             );
-            paint_changes_departure(ui, state, departure_key, stage, palette, language, width);
+            paint_changes_departure(ui, state, departure_key, stage, icons, palette, language);
         },
     );
 }
@@ -1461,20 +1456,15 @@ fn turn_departure_key(turn: Option<u32>) -> Id {
     Id::unique(("changes-table-departure", turn.unwrap_or(u32::MAX)))
 }
 
-/// Replay the table of the turn that was left: the first frame paints it in place and captures it
-/// (`remember_departure`), later frames replay the capture through `paint_departure` so it sinks
-/// and fades over the next table. Paint-only: the ghost never answers a pointer. The ghost is drawn
-/// at the exact origin of the live table it replaces, and the departure viewport is that ghost's
-/// own finite bounds — never `fold_body`'s infinite `max_rect`, which would paint an opaque cover
-/// over the checkpoint list above the table.
+/// Capture once at the old origin. Constrain the replay to the table, never the list above it.
 fn paint_changes_departure(
     ui: &mut Ui,
     state: &mut ChangesState,
     key: Option<Id>,
     stage: Option<motion::DepartureStage>,
+    icons: &mut IconCache,
     palette: Palette,
     language: Language,
-    width: f32,
 ) {
     let Some(key) = key else {
         return;
@@ -1486,20 +1476,18 @@ fn paint_changes_departure(
     }
     let layer = ui.layer_id();
     if let Some(stage) = stage {
-        // The replay: `paint_departure` paints the captured table fading and sinking over the new.
         if stage.leaving < 1.0 {
             motion::paint_departure(ui.ctx(), key, layer);
         }
         return;
     }
-    // The frame the table left: paint the old table where it stood and capture it for the replay
-    // that runs from the next frame on. Once captured, later frames only replay.
-    let Some(leaving) = state.leaving.as_ref() else {
-        return;
+    let Some(leaving) = state.leaving.as_ref() else { return };
+    let Some(patch) = &leaving.patch else { return };
+    let offset = if patch.files.is_empty() {
+        Vec2::ZERO
+    } else {
+        Vec2::new(0.0, motion::SINK_TO)
     };
-    if leaving.patch.is_none() {
-        return;
-    }
     if leaving.rect.is_some_and(|rect| !rect.intersects(ui.clip_rect())) {
         state.cancel_departure();
         return;
@@ -1522,21 +1510,13 @@ fn paint_changes_departure(
     ghost_ui.set_clip_rect(ui.clip_rect());
     ghost_ui.disable();
     ghost_ui.set_opacity(ui.opacity());
-    paint_changes_table(&mut ghost_ui, leaving, width, palette, language);
+    paint_changes_table(&mut ghost_ui, leaving, icons, palette, language);
     let viewport = leaving
         .rect
         .unwrap_or_else(|| ghost_ui.min_rect())
         .intersect(ui.clip_rect());
     let end = motion::mark(ui.ctx(), layer);
-    if motion::remember_departure(
-        ui.ctx(),
-        key,
-        layer,
-        start..end,
-        viewport,
-        palette.bg,
-        Vec2::new(0.0, motion::SINK_TO),
-    ) {
+    if motion::remember_departure(ui.ctx(), key, layer, start..end, viewport, palette.bg, offset) {
         if let Some(leaving) = state.leaving.as_mut() {
             // Subsequent frames replay shapes, never the parsed patch or its wrap cache.
             leaving.patch = None;
@@ -1547,7 +1527,28 @@ fn paint_changes_departure(
     }
 }
 
-fn table_heading(ui: &mut Ui, patch: &Patch, turn: u32, width: f32, palette: Palette, language: Language) {
+/// Both the live selection and its departure show the same placeholder in place of the table.
+fn begin_file_table(
+    ui: &mut Ui,
+    patch: &Patch,
+    turn: u32,
+    icons: &mut IconCache,
+    palette: Palette,
+    language: Language,
+) -> Option<f32> {
+    if patch.files.is_empty() {
+        changes_diff::empty_panel(
+            ui,
+            icons,
+            palette,
+            "rewind",
+            t(language, "No changes", "没有改动"),
+            t(language, "This turn didn’t change any files.", "本轮没有更改任何文件。"),
+            ui.available_size(),
+        );
+        return None;
+    }
+    let width = changes_list_width(ui.available_width());
     let heading = match language {
         Language::Chinese => format!("{} 个文件 · 第 {turn} 轮", patch.files.len()),
         Language::English => format!(
@@ -1572,6 +1573,7 @@ fn table_heading(ui: &mut Ui, patch: &Patch, turn: u32, width: f32, palette: Pal
     );
     ui.add_space(6.0);
     changes_table_header(ui, width, palette, language);
+    Some(width)
 }
 
 fn file_diff(
@@ -1603,13 +1605,21 @@ fn file_diff(
 }
 
 /// Paint one leaving table from its own data (a ghost: callers disable interaction).
-fn paint_changes_table(ui: &mut Ui, leaving: &LeavingTurn, width: f32, palette: Palette, language: Language) {
+fn paint_changes_table(
+    ui: &mut Ui,
+    leaving: &LeavingTurn,
+    icons: &mut IconCache,
+    palette: Palette,
+    language: Language,
+) {
     let Some(patch) = &leaving.patch else {
         return;
     };
     let turn = leaving.turn.unwrap_or_default();
     let full_width = ui.available_width();
-    table_heading(ui, patch, turn, width, palette, language);
+    let Some(width) = begin_file_table(ui, patch, turn, icons, palette, language) else {
+        return;
+    };
     for (index, file) in patch.files.iter().enumerate() {
         let open = leaving.expanded.contains(&index);
         let _ = changes_file_row(ui, file, index, open, width, palette, language);
@@ -1783,16 +1793,7 @@ mod tests {
     }
 
     fn checkpoint_state(session: &Path, workdir: &Path, patch: Patch) -> ChangesState {
-        let commit = "a".repeat(40);
-        let end = "b".repeat(40);
-        let entry: Entry = serde_json::from_value(serde_json::json!({
-            "turn": 1,
-            "commit": commit,
-            "end": end,
-            "label": "Checkpoint",
-            "time": 1.0
-        }))
-        .unwrap();
+        let entry = entry_for_turn(1, "Checkpoint");
         let mut state = ChangesState::default();
         state.set_context(Some(session), Some(workdir));
         state.needs_refresh = false;
@@ -1801,6 +1802,88 @@ mod tests {
         state.diffs = changes_diff::parse(&patch.patch);
         state.patch = Some(patch);
         state
+    }
+
+    #[test]
+    fn an_empty_checkpoint_shows_a_placeholder_without_a_table_or_undo() {
+        let ctx = egui::Context::default();
+        fonts::install(&ctx);
+        motion::set_enabled(&ctx, false);
+        let session = Path::new("session");
+        let workdir = Path::new("work");
+        let mut state = checkpoint_state(session, workdir, empty_patch());
+        state.auto_confirm = true;
+        let mut icons = IconCache::default();
+        let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.set_width(320.0);
+            draw(
+                ui,
+                &mut state,
+                Some(session),
+                Some(workdir),
+                &mut icons,
+                Palette::dark(),
+                Language::English,
+            );
+        });
+        let texts = painted_texts(&output);
+        output.drop_without_applying_deltas();
+        assert!(texts.iter().any(|s| s == "No changes"));
+        assert!(texts.iter().any(|s| s == "This turn didn’t change any files."));
+        assert!(
+            !texts
+                .iter()
+                .any(|s| matches!(s.as_str(), "File" | "Change" | "Undo these"))
+        );
+        assert!(!state.auto_confirm && !state.confirming());
+        assert!(state.table_rect.is_some_and(|rect| rect.is_finite()));
+    }
+
+    #[test]
+    fn no_changes_stays_fixed_during_read_and_departure() {
+        let ctx = egui::Context::default();
+        fonts::install(&ctx);
+        motion::set_enabled(&ctx, true);
+        let (session, workdir) = (Path::new("session"), Path::new("work"));
+        let mut state = ChangesState::default();
+        state.set_context(Some(session), Some(workdir));
+        let mut icons = IconCache::default();
+        let mut frame = |state: &mut ChangesState, time| {
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    time: Some(time),
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(420.0, 600.0))),
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        draw(
+                            ui,
+                            state,
+                            Some(session),
+                            Some(workdir),
+                            &mut icons,
+                            Palette::dark(),
+                            Language::English,
+                        );
+                    });
+                },
+            );
+            let pos = find_text_pos(&output, "No changes");
+            output.drop_without_applying_deltas();
+            pos
+        };
+        assert_eq!(frame(&mut state, 0.0), None);
+        state = checkpoint_state(session, workdir, empty_patch());
+        let positions: Vec<_> = (1..=20).filter_map(|n| frame(&mut state, n as f64 * 0.02)).collect();
+        assert!(positions.len() > 10);
+        let settled = *positions.last().unwrap();
+        assert!(positions.iter().all(|p| *p == settled), "{positions:?}");
+        state.collapse(0.42);
+        for time in [0.42, 0.44, 0.48, 0.50] {
+            assert_eq!(frame(&mut state, time), Some(settled));
+        }
+        assert_eq!(frame(&mut state, 1.0), None);
     }
 
     #[test]
@@ -2178,6 +2261,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    fn empty_patch() -> Patch {
+        Patch {
+            files: Vec::new(),
+            patch: String::new(),
+            ..one_file_patch()
+        }
+    }
+
     fn one_file_patch() -> Patch {
         use barehand_snapshot::{FileStatus, SnapshotId};
 
@@ -2294,7 +2385,11 @@ mod tests {
                 .shapes
                 .iter()
                 .find_map(|shape| match &shape.shape {
-                    Shape::Text(text) if text.galley.job.text == "Checkpoint" => Some(text.pos),
+                    Shape::Text(text) if text.galley.job.text == "Checkpoint" => {
+                        let heading_axis = workbench_header::TOP_INSET + workbench_header::ROW_HEIGHT * 0.5;
+                        assert_eq!(shape.clip_rect.center().y - heading_axis, 38.0);
+                        Some(text.pos)
+                    }
                     _ => None,
                 })
                 .expect("checkpoint title was not painted");
@@ -2888,7 +2983,7 @@ mod tests {
     }
 
     #[test]
-    fn the_reading_placeholder_folds_away_as_the_checkpoint_list_arrives() {
+    fn the_reading_placeholder_fades_as_the_checkpoint_list_arrives() {
         let ctx = egui::Context::default();
         barehand_ui::fonts::install(&ctx);
         barehand_ui::motion::set_enabled(&ctx, true);
@@ -2898,17 +2993,12 @@ mod tests {
         state.set_context(Some(session), Some(workdir));
         state.needs_refresh = true;
         let patch = one_file_patch();
-        let commit = "a".repeat(40);
-        let end = "b".repeat(40);
-        let entry: Entry = serde_json::from_value(serde_json::json!({
-            "turn": 1, "commit": commit, "end": end, "label": "Checkpoint", "time": 1.0
-        }))
-        .unwrap();
+        let entry = entry_for_turn(1, "Checkpoint");
         let readout = Readout::Full {
             entries: vec![entry],
             selected: Some(1),
-            patch: Some(patch.clone()),
             diffs: changes_diff::parse(&patch.patch),
+            patch: Some(patch),
             error: None,
         };
         let mut icons = IconCache::default();
@@ -2950,7 +3040,6 @@ mod tests {
             before = height;
         }
         assert!(placeholders == 6, "the placeholder shows while the first read runs");
-        // The read lands: the placeholder folds out while the list arrives.
         let land = state.slot.fill();
         land(Ok(readout));
         state.collect();
@@ -2962,7 +3051,7 @@ mod tests {
         }
         assert!(
             heights.iter().any(|height| *height > before + 0.5),
-            "the list must ease in below the folding placeholder: before {before}, {heights:?}"
+            "the list must appear during the crossfade: before {before}, {heights:?}"
         );
         assert!(
             texts.iter().any(|text| text == "src/one.rs"),
@@ -3294,7 +3383,7 @@ mod tests {
     }
 
     #[test]
-    fn the_changes_empty_state_keeps_painting_while_the_entries_fold_closes() {
+    fn the_changes_empty_state_crossfades_with_the_reading_status() {
         let ctx = egui::Context::default();
         fonts::install(&ctx);
         barehand_ui::motion::set_enabled(&ctx, true);
@@ -3336,7 +3425,7 @@ mod tests {
             frame(&mut state);
         }
         assert!(frame(&mut state).iter().any(|text| text == "No checkpoints yet"));
-        let progress_id = Id::unique("changes-entries").with("progress");
+        let progress_id = Id::unique("changes-entries");
         assert!(barehand_ui::motion::fraction_at_rest(&ctx, progress_id, 1.0));
 
         state.request_refresh();
@@ -3345,13 +3434,11 @@ mod tests {
             texts.iter().any(|text| text == "No checkpoints yet"),
             "the displayed empty state stays painted as the refresh starts: {texts:?}"
         );
-        // `fold_body` opens the placeholder from stored height 0, so its text paints from the next
-        // eased frame onward; while it is arriving, the outgoing empty state is still folding out.
         let texts = frame(&mut state);
         assert!(
             texts.iter().any(|text| text == "No checkpoints yet")
                 && texts.iter().any(|text| text.contains("Reading checkpoints")),
-            "both bodies overlap mid-fold rather than cutting in one frame: {texts:?}"
+            "both bodies paint during the crossfade: {texts:?}"
         );
         assert!(!barehand_ui::motion::fraction_at_rest(&ctx, progress_id, 0.0));
     }

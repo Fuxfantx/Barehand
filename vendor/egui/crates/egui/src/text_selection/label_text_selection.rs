@@ -10,7 +10,10 @@ use crate::{
 use super::{
     motion,
     text_cursor_state::{SelectGranularity, cursor_rect, extend_granular_select, select_unit_at},
-    visuals::{RowVertexIndices, paint_selection_bands, row_at_y, selection_bands, selection_clips as target_clips},
+    visuals::{
+        RowVertexIndices, label_selection_bands, paint_selection_bands, row_at_y,
+        selection_clips as target_clips,
+    },
 };
 
 /// Input is hit-tested against the *previous* pass. Keep its visible text
@@ -509,7 +512,7 @@ impl ViewportLabelSelectionState {
             } else {
                 None
             };
-            let target = range.map(|r| selection_bands(galley, &r)).unwrap_or_default();
+            let target = range.map(|r| label_selection_bands(galley, &r)).unwrap_or_default();
             let anchor = range.filter(|r| !r.is_empty()).map(|r| r.secondary);
             let painted = motion::animate_selection(ctx, id, galley, anchor, &target, collapse);
             let settled = painted.as_ref() == target.as_slice();

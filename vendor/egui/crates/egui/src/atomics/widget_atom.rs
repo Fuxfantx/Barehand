@@ -158,7 +158,7 @@ impl<'a> SizedWidgetAtom<'a> {
         let response = ui.interact(rect, self.id, self.sense);
         let custom_rects =
             self.container
-                .paint_at_with_selection(ui, rect, self.selectable.then_some(&response));
+                .paint_at_with_selection(ui, rect, self.selectable.then_some(&response), None);
         WidgetAtomResponse {
             response,
             custom_rects,
@@ -183,11 +183,20 @@ pub struct AllocatedWidgetAtom<'a> {
 impl AllocatedWidgetAtom<'_> {
     /// Paint the [`crate::Frame`] and individual [`crate::Atom`]s at the allocated [`Response`]'s rect.
     pub fn paint(self, ui: &Ui) -> WidgetAtomResponse {
+        self.paint_with_text_center(ui, None)
+    }
+
+    pub(crate) fn paint_with_text_center(
+        self,
+        ui: &Ui,
+        text_center_y: Option<fn(&crate::Galley) -> f32>,
+    ) -> WidgetAtomResponse {
         let rect = self.response.rect;
         let custom_rects = self.container.paint_at_with_selection(
             ui,
             rect,
             self.selectable.then_some(&self.response),
+            text_center_y,
         );
         WidgetAtomResponse {
             response: self.response,

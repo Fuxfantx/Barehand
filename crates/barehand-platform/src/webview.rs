@@ -18,14 +18,17 @@ use webview2_com::{
     NavigationStartingEventHandler, NewWindowRequestedEventHandler, SourceChangedEventHandler,
 };
 use windows::Win32::Foundation::{E_POINTER, HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{CombineRgn, CreateRectRgn, CreateRoundRectRgn, RGN_DIFF, RGN_ERROR, SetWindowRgn};
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::System::Threading::GetCurrentThreadId;
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, SetFocus, VK_CONTROL, VK_MENU, VK_SHIFT};
+use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetKeyState, SetFocus, VK_CONTROL, VK_MENU, VK_SHIFT};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, GetMessageW, MSG, PM_NOREMOVE, PeekMessageW, PostThreadMessageW, TranslateMessage,
+    CreateWindowExW, DestroyWindow, DispatchMessageW, GetMessageW, MSG, PM_NOREMOVE, PeekMessageW, PostThreadMessageW,
+    SW_HIDE, SW_SHOWNA, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos, ShowWindow, TranslateMessage, WS_CHILD,
+    WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
 };
 use windows::core::Interface;
-use windows::core::{BOOL, PCWSTR, PWSTR};
+use windows::core::{BOOL, Owned, PCWSTR, PWSTR, w};
 
 const WM_APP: u32 = 0x8000;
 pub const MAX_BROWSER_TABS: usize = 8;
@@ -94,10 +97,24 @@ struct Activation {
     retained: Vec<u64>,
 }
 
+/// The selector's full rounded rectangle in physical pixels relative to the preview.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MenuCutout {
+    pub edges: [i32; 4],
+    pub radius: i32,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Layout {
+    origin: [i32; 2],
+    size: [i32; 2],
+    menu: Option<MenuCutout>,
+}
+
 #[derive(Default)]
 struct Pending {
     thread_id: u32,
-    bounds: Option<([i32; 2], [i32; 2])>,
+    layout: Option<Layout>,
     visible: Option<bool>,
     activation: Option<Activation>,
     retained: Option<Vec<u64>>,
@@ -144,7 +161,7 @@ impl Pending {
             || self.focus_parent
             || self.activation.is_some()
             || self.retained.is_some()
-            || self.bounds.is_some()
+            || self.layout.is_some()
             || self.visible.is_some()
     }
 }
@@ -152,7 +169,7 @@ impl Pending {
 #[derive(Default)]
 struct Sent {
     retained: Vec<u64>,
-    bounds: Option<([i32; 2], [i32; 2])>,
+    layout: Option<Layout>,
     visible: Option<bool>,
     activation: Option<Activation>,
 }
@@ -206,16 +223,21 @@ impl PreviewHost {
     /// A controller is a child window, which Windows cannot make larger than MAX_CONTROLLER_PIXELS
     /// in either direction; a bigger preview is shown scaled down by the same rule every frame.
     pub fn set_area(&self, origin: [i32; 2], size: [i32; 2]) {
-        let size = [
-            size[0].clamp(0, MAX_CONTROLLER_PIXELS),
-            size[1].clamp(0, MAX_CONTROLLER_PIXELS),
-        ];
-        if let Ok(mut sent) = self.sent.lock() {
-            if sent.bounds == Some((origin, size)) {
-                return;
-            }
-            sent.bounds = Some((origin, size));
-            self.post(|p| p.bounds = Some((origin, size)));
+        self.set_layout(origin, size, None);
+    }
+
+    /// Coalesce position, size and cutout as one unit, even during a drawer slide.
+    pub fn set_layout(&self, origin: [i32; 2], size: [i32; 2], menu: Option<MenuCutout>) {
+        let layout = Layout {
+            origin,
+            size: size.map(|n| n.clamp(0, MAX_CONTROLLER_PIXELS)),
+            menu,
+        };
+        if let Ok(mut sent) = self.sent.lock()
+            && sent.layout != Some(layout)
+        {
+            sent.layout = Some(layout);
+            self.post(|p| p.layout = Some(layout));
         }
     }
 
@@ -340,17 +362,126 @@ impl Drop for Apartment {
     }
 }
 
+/// WebView2 draws above the swap chain. Clip a child we own, not any private
+/// browser HWND. Its controller keeps the full viewport (no resize or reflow).
+struct Viewport(HWND);
+
+impl Viewport {
+    fn new(parent: HWND) -> windows::core::Result<Self> {
+        unsafe {
+            CreateWindowExW(
+                Default::default(),
+                w!("STATIC"),
+                w!(""),
+                WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
+                0,
+                0,
+                0,
+                0,
+                Some(parent),
+                None,
+                None,
+                None,
+            )
+            .map(Self)
+        }
+    }
+
+    fn set_menu(&self, [width, height]: [i32; 2], menu: Option<MenuCutout>) -> Result<(), String> {
+        unsafe {
+            let region = if let Some(MenuCutout {
+                edges: [left, top, right, bottom],
+                radius,
+            }) = menu
+            {
+                let full = Owned::new(CreateRectRgn(0, 0, width, height));
+                let d = radius.saturating_mul(2);
+                let panel = Owned::new(CreateRoundRectRgn(left, top, right, bottom, d, d));
+                if full.is_invalid()
+                    || panel.is_invalid()
+                    || CombineRgn(Some(*full), Some(*full), Some(*panel), RGN_DIFF) == RGN_ERROR
+                {
+                    return Err("Could not clip the browser viewport.".into());
+                }
+                Some(full)
+            } else {
+                None
+            };
+            if SetWindowRgn(self.0, region.as_deref().copied(), true) == 0 {
+                return Err("Could not apply the browser viewport region.".into());
+            }
+            // Only a successful SetWindowRgn transfers ownership to the system.
+            std::mem::forget(region);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Viewport {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DestroyWindow(self.0);
+        }
+    }
+}
+
 struct LiveView {
     id: u64,
     generation: Rc<std::cell::Cell<u64>>,
     requested_url: String,
     visible: bool,
     memory_low: bool,
-    bounds: Option<([i32; 2], [i32; 2])>,
+    layout: Option<Layout>,
+    viewport: Viewport,
     controller: ICoreWebView2Controller,
     webview: ICoreWebView2,
     office: OfficeSlot,
 }
+impl LiveView {
+    fn set_layout(&mut self, layout: Layout) -> Result<(), String> {
+        let resized = self.layout.is_none_or(|old| old.size != layout.size);
+        let moved = self.layout.is_none_or(|old| old.origin != layout.origin);
+        let old_menu = self.layout.and_then(|old| old.menu);
+        let [x, y] = layout.origin;
+        let [width, height] = layout.size;
+        unsafe {
+            if moved || resized {
+                SetWindowPos(
+                    self.viewport.0,
+                    None,
+                    x,
+                    y,
+                    width,
+                    height,
+                    SWP_NOACTIVATE | SWP_NOZORDER,
+                )
+                .map_err(|e| format!("Browser viewport: {e}"))?;
+            }
+            if resized {
+                self.controller
+                    .SetBounds(RECT {
+                        right: width,
+                        bottom: height,
+                        ..Default::default()
+                    })
+                    .map_err(|e| format!("WebView2 bounds: {e}"))?;
+            }
+            if moved {
+                let _ = self.controller.NotifyParentWindowPositionChanged();
+            }
+            if old_menu.is_some() != layout.menu.is_some() {
+                // A click outside the selector belongs to egui, not the page behind it.
+                let _ = EnableWindow(self.viewport.0, layout.menu.is_none());
+            }
+        }
+        if old_menu != layout.menu || (resized && layout.menu.is_some()) {
+            self.viewport.set_menu(layout.size, layout.menu)?;
+        }
+        self.layout = Some(layout);
+        Ok(())
+    }
+}
+
 impl Drop for LiveView {
     fn drop(&mut self) {
         self.office.take();
@@ -394,7 +525,7 @@ fn run_preview(
     let mut views: Vec<LiveView> = Vec::with_capacity(MAX_LIVE_VIEWS);
     let mut active = None;
     let mut visible = false;
-    let mut bounds: ([i32; 2], [i32; 2]) = ([0, 0], [0, 0]);
+    let mut layout = Layout::default();
     loop {
         // Nested WebView2 setup pumps can consume WM_APP. Check the mailbox before
         // sleeping, but don't reapply layout or prune snapshots for every native message.
@@ -422,8 +553,8 @@ fn run_preview(
         if commands.close {
             break;
         }
-        if let Some(area) = commands.bounds {
-            bounds = area;
+        if let Some(area) = commands.layout {
+            layout = area;
         }
         if let Some(show) = commands.visible {
             visible = show;
@@ -483,7 +614,9 @@ fn run_preview(
                 if superseded()? {
                     continue;
                 }
-                let (controller, webview) = create_controller(parent, env.clone())?;
+                let viewport =
+                    Viewport::new(HWND(parent as *mut c_void)).map_err(|e| format!("Browser viewport: {e}"))?;
+                let (controller, webview) = create_controller(viewport.0, env.clone())?;
                 // Establish the Close guard before fallible setup and navigation.
                 let view = LiveView {
                     id: request.id,
@@ -491,7 +624,8 @@ fn run_preview(
                     requested_url: request.url,
                     visible: false,
                     memory_low: false,
-                    bounds: None,
+                    layout: None,
+                    viewport,
                     controller,
                     webview,
                     office: OfficeSlot::default(),
@@ -519,17 +653,15 @@ fn run_preview(
         }
         for view in &mut views {
             let show = visible && Some(view.id) == active;
+            if Some(view.id) == active && view.layout != Some(layout) {
+                view.set_layout(layout)?;
+            }
             unsafe {
-                if Some(view.id) == active && view.bounds != Some(bounds) {
-                    view.controller
-                        .SetBounds(rect(bounds.0, bounds.1))
-                        .map_err(|e| format!("WebView2 bounds: {e}"))?;
-                    view.bounds = Some(bounds);
-                }
                 if view.visible != show {
                     view.controller
                         .SetIsVisible(show)
                         .map_err(|e| format!("WebView2 visibility: {e}"))?;
+                    let _ = ShowWindow(view.viewport.0, if show { SW_SHOWNA } else { SW_HIDE });
                     view.visible = show;
                 }
                 // A hidden controller keeps its page and state, but asks WebView2 to trim its
@@ -1119,16 +1251,6 @@ fn wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-/// The WebView2 rectangle for an origin and a size, in physical pixels.
-fn rect([left, top]: [i32; 2], [width, height]: [i32; 2]) -> RECT {
-    RECT {
-        left,
-        top,
-        right: left.saturating_add(width),
-        bottom: top.saturating_add(height),
-    }
-}
-
 /// The preview's physical-pixel geometry from the window's own physical rectangle: the
 /// top-left corner of the client area and its size. winit reports both, so no frame arithmetic
 /// (and no scale conversion) is involved.
@@ -1158,10 +1280,9 @@ fn create_environment(user_data: &Path) -> Result<ICoreWebView2Environment, Stri
 }
 
 fn create_controller(
-    parent: isize,
+    parent: HWND,
     environment: ICoreWebView2Environment,
 ) -> Result<(ICoreWebView2Controller, ICoreWebView2), String> {
-    let parent = HWND(parent as *mut c_void);
     let (tx, rx) = mpsc::channel();
     CreateCoreWebView2ControllerCompletedHandler::wait_for_async_operation(
         Box::new(move |handler| unsafe {
@@ -1246,12 +1367,16 @@ mod tests {
         for i in 0..10_000 {
             let origin = [i, 0];
             let size = [100, 100];
-            pending.bounds = Some((origin, size));
+            pending.layout = Some(Layout {
+                origin,
+                size,
+                menu: None,
+            });
             pending.visible = Some(i % 2 == 0);
             pending.retained = Some(vec![1, 2]);
         }
         assert!(pending.close);
-        assert_eq!(pending.bounds.unwrap().0[0], 9999);
+        assert_eq!(pending.layout.unwrap().origin[0], 9999);
         assert_eq!(pending.retained.unwrap(), [1, 2]);
     }
 
@@ -1309,19 +1434,45 @@ mod tests {
     }
 
     #[test]
+    fn selector_cuts_only_its_rounded_overlap_and_clears_on_close() {
+        use windows::Win32::Graphics::Gdi::{GetWindowRgn, PtInRegion};
+        use windows::Win32::UI::WindowsAndMessaging::HWND_MESSAGE;
+        let window = Viewport::new(HWND_MESSAGE).unwrap();
+        let menu = MenuCutout {
+            edges: [20, -60, 320, 160],
+            radius: 10,
+        };
+        window.set_menu([600, 400], Some(menu)).unwrap();
+        unsafe {
+            let region = Owned::new(CreateRectRgn(0, 0, 0, 0));
+            assert_ne!(GetWindowRgn(window.0, *region), RGN_ERROR);
+            assert!(!PtInRegion(*region, 21, 1).as_bool());
+            assert!(PtInRegion(*region, 21, 159).as_bool());
+            assert!(PtInRegion(*region, 480, 10).as_bool());
+            assert!(PtInRegion(*region, 60, 280).as_bool());
+            window.set_menu([600, 400], None).unwrap();
+            assert_eq!(GetWindowRgn(window.0, *region), RGN_ERROR);
+        }
+    }
+
+    #[test]
     fn a_preview_larger_than_a_child_window_can_be_is_shrunk_to_the_limit() {
         let host = unstarted_host();
         host.set_bounds(i32::MIN, i32::MAX, i32::MAX, i32::MIN);
-        assert_eq!(host.sent.lock().unwrap().bounds.unwrap().1, [MAX_CONTROLLER_PIXELS, 0]);
+        assert_eq!(
+            host.sent.lock().unwrap().layout.unwrap().size,
+            [MAX_CONTROLLER_PIXELS, 0]
+        );
         host.set_area([0, 0], [9000, 40]);
-        let sent = host.sent.lock().unwrap().bounds.unwrap();
-        assert_eq!(sent, ([0, 0], [MAX_CONTROLLER_PIXELS, 40]));
+        let sent = host.sent.lock().unwrap().layout.unwrap();
+        assert_eq!(sent.size, [MAX_CONTROLLER_PIXELS, 40]);
         host.set_area([0, 0], [5_000, 20_000]);
-        let sent = host.sent.lock().unwrap().bounds.unwrap();
-        assert_eq!(sent, ([0, 0], [5_000, MAX_CONTROLLER_PIXELS]));
+        let sent = host.sent.lock().unwrap().layout.unwrap();
+        assert_eq!(sent.size, [5_000, MAX_CONTROLLER_PIXELS]);
         // A normal window is passed through untouched, so scrolling does not change its size.
         host.set_area([10, 20], [800, 600]);
-        assert_eq!(host.sent.lock().unwrap().bounds.unwrap(), ([10, 20], [800, 600]));
+        let sent = host.sent.lock().unwrap().layout.unwrap();
+        assert_eq!((sent.origin, sent.size), ([10, 20], [800, 600]));
     }
 
     #[test]

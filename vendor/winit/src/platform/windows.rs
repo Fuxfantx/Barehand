@@ -789,6 +789,13 @@ pub fn set_touchpad_wheels(on: bool) {
     crate::platform_impl::set_touchpad_wheels(on);
 }
 
+/// Set the native translation deceleration during a precision touchpad contact.
+/// Call on the event-loop thread at `TouchPhase::Started` for each gesture;
+/// Windows retains the setting on the recognizer. Does not affect an active glide.
+pub fn set_touchpad_deceleration(window: &Window, value: f32) {
+    crate::platform_impl::set_touchpad_deceleration(window.id(), value);
+}
+
 /// Stop this window's native glide when content has reached an edge.
 pub fn stop_touchpad_inertia(window: &Window) {
     crate::platform_impl::stop_touchpad_inertia(window.id());

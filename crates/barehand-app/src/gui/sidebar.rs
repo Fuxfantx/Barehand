@@ -5,36 +5,11 @@ use barehand_ui::theme::ROW_RADIUS;
 use super::*;
 
 const NAV_ICON_X: f32 = 18.0;
+const NAV_LABEL_X: f32 = 36.5;
 const LIST_INSET: f32 = 4.0;
 const LIST_LABEL_X: f32 = 28.0;
 const ROW_LABEL_X: f32 = LIST_LABEL_X - LIST_INSET;
 const ROW_MARK_X: f32 = ROW_LABEL_X * 0.5;
-
-fn sidebar_search(
-    ui: &mut Ui,
-    icons: &mut IconCache,
-    rect: Rect,
-    edit: egui::TextEdit<'_>,
-    palette: Palette,
-) -> egui::Response {
-    let response = ui.place(rect, edit);
-    widgets::focus_ring(
-        ui,
-        response.id.with("field"),
-        rect.shrink(0.5),
-        f32::from(barehand_ui::theme::INPUT_RADIUS),
-        response.has_focus(),
-        palette,
-    );
-    icons.paint_optical(
-        ui.ctx(),
-        ui.painter(),
-        "search",
-        Rect::from_center_size(Pos2::new(rect.left() + 16.0, rect.center().y), Vec2::splat(14.0)),
-        palette.muted,
-    );
-    response
-}
 
 // Keep hit targets and drag slots contiguous. Only the surface needs a gutter,
 // including while hover and selection are fading on neighbouring rows.
@@ -50,13 +25,14 @@ fn sidebar_search_leaves_room_for_the_icon_and_centres_the_hint() {
     for hint in ["Search sessions", "搜索对话"] {
         let mut out = ctx.run_ui(Default::default(), |ui| {
             let mut query = String::new();
-            let inset = egui::Margin {
-                left: 29,
-                right: 10,
-                ..Default::default()
-            };
-            let edit = widgets::search_edit(&mut query, Id::unique("fixture"), hint, Palette::dark(), inset);
-            let response = sidebar_search(ui, &mut IconCache::new(), rect, edit, Palette::dark());
+            let edit = widgets::search_edit(
+                &mut query,
+                Id::unique("fixture"),
+                hint,
+                Palette::dark(),
+                widgets::SEARCH_INSET,
+            );
+            let response = widgets::place_search(ui, &mut IconCache::new(), rect, edit, Palette::dark());
             assert_eq!(response.rect, rect);
         });
         out.textures_delta.clear();
@@ -312,12 +288,18 @@ impl App {
         let snap = |points: f32| (points * scale).round() / scale;
         let nav_width = snap(sidebar_width - SIDEBAR_PAD) - snap(SIDEBAR_PAD);
         let row_height = snap(13.0 * BODY_LINE + 18.0);
-        let gap = snap(3.0);
-        let mut nav = Rect::from_min_size(
-            Pos2::new(snap(SIDEBAR_PAD), snap(HEADER_HEIGHT + 8.0)),
-            Vec2::new(nav_width, row_height),
-        );
-        for item in [Navigation::New, Navigation::Search, Navigation::Activity] {
+        // Leave a little more room below the permanent New plate than between plain rows.
+        let mut nav_bottom = snap(HEADER_HEIGHT + 8.0);
+        for (item, gap) in [
+            (Navigation::New, 0.0),
+            (Navigation::Search, 3.0),
+            (Navigation::Activity, 1.0),
+        ] {
+            let nav = Rect::from_min_size(
+                Pos2::new(snap(SIDEBAR_PAD), nav_bottom + snap(gap)),
+                Vec2::new(nav_width, row_height),
+            );
+            nav_bottom = nav.bottom();
             if self.nav_row(ui, nav, &item) {
                 match item {
                     Navigation::New => self.new_conversation_like_current(),
@@ -325,9 +307,7 @@ impl App {
                     Navigation::Activity => self.open_activity(),
                 }
             }
-            nav = nav.translate(Vec2::new(0.0, row_height + gap));
         }
-        let nav_bottom = nav.top() - gap;
         let filter_id = Id::unique("sidebar-session-filter");
         let mut filter_visible = self.sidebar_filter_open && !self.any_modal();
         // Read Enter and Escape before TextEdit can surrender focus or consume them.
@@ -749,6 +729,7 @@ impl App {
         let ctx = ui.ctx();
         let painter = ui.painter();
         let response = ui.interact(rect, Id::unique(id), Sense::click());
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, response.enabled(), label));
         let color = widgets::paint_row(ui, rect, &response, active || emphasised, palette);
         let center_y = rect.center().y;
         let icon_right = self.icons.paint_leading(
@@ -757,14 +738,23 @@ impl App {
             Rect::from_center_size(Pos2::new(rect.left() + NAV_ICON_X, center_y), Vec2::splat(16.0)),
             palette.muted,
         );
-        let label_x = icon_right + 12.0;
+        // Align the body, not the foot of the sloping A. Allow that foot to
+        // overhang the icon clearance, even when its rightmost pixel rounds up.
+        let column = (rect.left() + NAV_LABEL_X).max(icon_right + 12.0);
+        let label_x = if language == Language::English && matches!(navigation, Navigation::Activity) {
+            column - 1.0
+        } else {
+            column
+        };
         let family = if emphasised {
             fonts::named(fonts::SEMIBOLD)
         } else {
             fonts::regular()
         };
+        // New has a permanent press plate, even when the pointer leaves it.
+        let shortcut_ink = if emphasised { palette.muted } else { palette.faint };
         let shortcut_galley = shortcut
-            .map(|key| line(ctx, key, FontId::new(11.0, fonts::named(fonts::MONO)), palette.faint))
+            .map(|key| line(ctx, key, FontId::new(11.0, fonts::named(fonts::MONO)), shortcut_ink))
             .filter(|key| rect.width() >= key.size().x + 110.0);
         let right = rect.right() - 10.0;
         let trailing = if let Some(galley) = shortcut_galley {
@@ -1078,13 +1068,8 @@ impl App {
                 open_first_search =
                     ctx.input_mut(|input| consume_key_exact(input, egui::Modifiers::NONE, egui::Key::Enter));
             }
-            let inset = egui::Margin {
-                left: 29,
-                right: 10,
-                ..Default::default()
-            };
-            let edit = widgets::search_edit(&mut query, search_id, placeholder, palette, inset);
-            search_changed = sidebar_search(ui, &mut self.icons, field, edit, palette).changed();
+            let edit = widgets::search_edit(&mut query, search_id, placeholder, palette, widgets::SEARCH_INSET);
+            search_changed = widgets::place_search(ui, &mut self.icons, field, edit, palette).changed();
         });
         let header_end = motion::mark(ctx, layer);
         if let Some(source) = back_source
@@ -1438,7 +1423,7 @@ impl App {
             egui::Margin::symmetric(29, 0),
         )
         .event_filter(widgets::escape_owning_filter());
-        sidebar_search(&mut child, &mut self.icons, rect, edit, palette);
+        widgets::place_search(&mut child, &mut self.icons, rect, edit, palette);
         let close_rect = Rect::from_center_size(Pos2::new(rect.right() - 14.0, rect.center().y), Vec2::splat(22.0));
         let close = child
             .interact(close_rect, Id::unique("sidebar-session-filter-close"), Sense::click())
@@ -1685,6 +1670,7 @@ impl App {
         let heading_response = ui
             .interact(heading, Id::unique(("side-head", "conversations")), Sense::click())
             .on_hover_cursor(CursorIcon::PointingHand);
+        widgets::disclosure_info(&heading_response, title.text(), !self.folded_conversations);
         let heading_color = widgets::paint_row(ui, heading, &heading_response, false, palette);
         paint_galley(
             painter,
@@ -1748,18 +1734,15 @@ impl App {
             !self.folded_conversations,
             heading_color,
         );
-        let plus = Rect::from_min_size(
-            Pos2::new(head.right() - 24.0, head.center().y - 12.0),
-            Vec2::new(24.0, 24.0),
-        );
-        let plus_response = ui.interact(plus, Id::unique(("side-head-plus", "conversations")), Sense::click());
-        let plus_color = widgets::paint_button(ui, plus, &plus_response, widgets::ButtonKind::Quiet, palette);
-        self.icons
-            .paint(ctx, painter, "plus", centered_square(plus, 16.0), plus_color);
-        if plus_response.clicked() {
+        if self.side_add(
+            ui,
+            painter,
+            head,
+            "conversations",
+            t(language, "New Conversation", "新对话"),
+        ) {
             new_conversation = true;
         }
-        plus_response.on_hover_cursor(CursorIcon::PointingHand);
         if heading_response.clicked() {
             self.folded_conversations = !self.folded_conversations;
             self.ui_state.folded_conversations = self.folded_conversations;
@@ -1847,7 +1830,7 @@ impl App {
             painter,
             Rect::from_min_size(Pos2::new(content_x, *y), Vec2::new(content_w, 30.0)),
             t(language, "Projects", "项目"),
-            Some("projects"),
+            Some(("projects", t(language, "Add project", "添加项目"))),
         ) {
             add_project = true;
         }
@@ -2066,7 +2049,7 @@ impl App {
         painter: &egui::Painter,
         rect: Rect,
         title: &str,
-        plus: Option<&'static str>,
+        plus: Option<(&'static str, &str)>,
     ) -> bool {
         let palette = self.palette;
         let ctx = ui.ctx();
@@ -2083,14 +2066,18 @@ impl App {
                 Some(line_h),
             ),
         );
-        let Some(key) = plus else {
-            return false;
-        };
+        plus.is_some_and(|(key, label)| self.side_add(ui, painter, rect, key, label))
+    }
+
+    fn side_add(&mut self, ui: &Ui, painter: &egui::Painter, rect: Rect, key: &str, label: &str) -> bool {
+        let ctx = ui.ctx();
+        let palette = self.palette;
         let button = Rect::from_min_size(
             Pos2::new(rect.right() - 24.0, rect.center().y - 12.0),
             Vec2::new(24.0, 24.0),
         );
         let response = ui.interact(button, Id::unique(("side-head-plus", key)), Sense::click());
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, response.enabled(), label));
         let ink = widgets::paint_button(ui, button, &response, widgets::ButtonKind::Quiet, palette);
         self.icons
             .paint(ctx, painter, "plus", centered_square(button, 16.0), ink);

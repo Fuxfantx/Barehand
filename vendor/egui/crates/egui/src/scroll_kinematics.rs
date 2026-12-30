@@ -73,6 +73,27 @@ pub(crate) fn integrate_exponential_decay(velocity: &mut f32, dt: f32, decay_tim
     distance
 }
 
+/// For speed `v`, dv/dt = -v/τ - a. Shifting by a·τ lets us reuse the exact
+/// exponential integral. Only the last frame needs the time of the zero crossing.
+pub(crate) fn integrate_touch_fling(velocity: &mut f32, dt: f32, tau: f32, braking: f32) -> f32 {
+    let bias = braking * tau;
+    if dt <= 0.0 || tau <= 0.0 || bias <= 0.0 || !bias.is_finite() {
+        return integrate_exponential_decay(velocity, dt, tau);
+    }
+    let initial = *velocity;
+    let speed = initial.abs();
+    let mut shifted = speed + bias;
+    let step = integrate_exponential_decay(&mut shifted, dt, tau);
+    let distance = if shifted > bias {
+        step - bias * dt
+    } else {
+        // Integrating past rest would start moving back towards the finger.
+        tau * (speed - bias * (speed / bias).ln_1p())
+    };
+    *velocity = (shifted - bias).max(0.0).copysign(initial);
+    distance.max(0.0).copysign(initial)
+}
+
 /// Advance a critically damped spring towards zero, returning `(position, velocity)`.
 ///
 /// The spring pulls towards zero with time constant `time_constant`. This is the exact solution,
@@ -128,6 +149,25 @@ mod tests {
         assert!((v - v_coarse).abs() < 1e-4, "{v} vs {v_coarse}");
         let expected = 100.0 * tau * (1.0 - (-1.0 / tau).exp());
         assert!((x - expected).abs() < 1e-4, "{x} vs {expected}");
+    }
+
+    #[test]
+    fn touch_braking_lands_once_at_the_same_distance_on_slow_and_fast_displays() {
+        for hz in [30, 60, 90, 120, 144, 240] {
+            for speed in [-6000.0_f32, -1000.0, -100.0, 100.0, 1000.0, 6000.0] {
+                let mut v = speed;
+                let mut x = 0.0;
+                for _ in 0..2 * hz {
+                    let delta = integrate_touch_fling(&mut v, 1.0 / hz as f32, 0.320, 240.0);
+                    assert!(delta * speed >= 0.0 && v * speed >= 0.0);
+                    x += delta;
+                }
+                let mut one_step = speed;
+                let expected = integrate_touch_fling(&mut one_step, 2.0, 0.320, 240.0);
+                assert_eq!((v, one_step), (0.0, 0.0));
+                assert!((x - expected).abs() < 0.02, "{hz}Hz: {x} vs {expected}");
+            }
+        }
     }
 
     #[test]

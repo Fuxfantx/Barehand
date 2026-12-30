@@ -563,12 +563,13 @@ impl PreviewCache {
             } else if shell {
                 let worker_path = path.to_path_buf();
                 request(&SHELL_WORKER, "barehand-file-thumbnail", ctx, move || {
-                    let thumbnail = barehand_platform::thumbnail::thumbnail(&worker_path, 320.min(max), 180.min(max))?;
+                    let side = 320.min(max);
+                    let thumbnail = barehand_platform::thumbnail::thumbnail(&worker_path, side, side)?;
                     // Validate native provider output before passing it to egui.
                     if thumbnail.width == 0
                         || thumbnail.height == 0
-                        || thumbnail.width > 320.min(max) as usize
-                        || thumbnail.height > 180.min(max) as usize
+                        || thumbnail.width > side as usize
+                        || thumbnail.height > side as usize
                         || thumbnail
                             .width
                             .checked_mul(thumbnail.height)
@@ -1412,12 +1413,12 @@ mod tests {
     }
 
     #[test]
-    fn a_local_file_thumbnail_loads_into_a_texture_once() {
+    fn shell_preview_keeps_portrait_pixels_and_aspect_ratio() {
         let root = std::env::temp_dir().join(format!("barehand-file-thumbnail-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let path = root.join("sample.png");
-        image::RgbaImage::from_pixel(48, 48, image::Rgba([20, 120, 220, 255]))
+        image::RgbaImage::from_pixel(400, 800, image::Rgba([20, 120, 220, 255]))
             .save(&path)
             .unwrap();
         let ctx = Context::default();
@@ -1425,7 +1426,8 @@ mod tests {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
             if let Some((_, size)) = thumbnails.preview(&ctx, &path) {
-                assert!(size.x > 0.0 && size.y > 0.0);
+                assert!(size.y > 180.0 && size.y <= 320.0, "{size:?}");
+                assert!((size.x * 2.0 - size.y).abs() <= 1.0, "{size:?}");
                 break;
             }
             assert!(std::time::Instant::now() < deadline, "the Shell thumbnail did not load");

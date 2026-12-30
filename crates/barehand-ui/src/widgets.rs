@@ -77,6 +77,12 @@ pub fn paint_scroll_fades<R>(painter: &Painter, scroll: &egui::scroll_area::Scro
 /// Shared by the pickers and sidebar. Reserve icon space inside the field, not by
 /// squeezing a themed text edit into a smaller, independently painted rectangle.
 pub const SEARCH_HEIGHT: f32 = 36.0;
+pub const SEARCH_INSET: egui::Margin = egui::Margin {
+    left: 29,
+    right: 10,
+    top: 0,
+    bottom: 0,
+};
 
 pub fn search_edit<'a>(
     value: &'a mut String,
@@ -99,6 +105,32 @@ pub fn search_edit<'a>(
         .align(egui::Align2::LEFT_CENTER)
         .min_size(Vec2::new(0.0, SEARCH_HEIGHT))
         .desired_width(f32::INFINITY)
+}
+
+pub fn place_search(
+    ui: &mut Ui,
+    icons: &mut IconCache,
+    rect: Rect,
+    edit: egui::TextEdit<'_>,
+    palette: Palette,
+) -> egui::Response {
+    let response = ui.place(rect, edit);
+    focus_ring(
+        ui,
+        response.id.with("field"),
+        rect.shrink(0.5),
+        f32::from(theme::INPUT_RADIUS),
+        response.has_focus(),
+        palette,
+    );
+    icons.paint_optical(
+        ui.ctx(),
+        ui.painter(),
+        "search",
+        Rect::from_center_size(Pos2::new(rect.left() + 16.0, rect.center().y), Vec2::splat(14.0)),
+        palette.muted,
+    );
+    response
 }
 
 pub fn picker_search(ui: &mut Ui, value: &mut String, id: Id, hint: &'static str, palette: Palette) -> Response {
@@ -1128,21 +1160,6 @@ pub fn galley_baseline(galley: &Galley) -> f32 {
         .unwrap_or(galley.size().y * 0.5)
 }
 
-/// The optical centre of the first rendered row of a galley, relative to the galley top.
-/// `Glyph.pos` is row-relative, so the row's own placement has to be included.
-pub fn first_row_ink_center(galley: &Galley) -> Option<f32> {
-    let row = galley.rows.first()?;
-    let ink = row.row.visuals.mesh_bounds;
-    Some(
-        row.pos.y
-            + if ink.is_positive() {
-                ink.center().y
-            } else {
-                row.row.size.y * 0.5
-            },
-    )
-}
-
 /// Keep line numbers on the first code baseline, even if the line is just
 /// punctuation or starts with a fallback glyph. Do not centre on its ink.
 pub fn gutter_number_top(code: Option<&Galley>, number: &Galley, y: f32, line_height: f32) -> f32 {
@@ -1156,18 +1173,6 @@ pub fn gutter_number_top(code: Option<&Galley>, number: &Galley, y: f32, line_he
             galley_baseline,
         );
     y + baseline - galley_baseline(number)
-}
-
-/// The baseline that centres the font's logical line box on `center_y`.
-pub fn centered_baseline(galley: &Galley, center_y: f32) -> f32 {
-    let glyph = galley.rows.first().and_then(|row| row.glyphs.first());
-    match glyph {
-        Some(glyph) => {
-            let descent = (glyph.font_height - glyph.font_ascent).max(0.0);
-            center_y + (glyph.font_ascent - descent) * 0.5
-        }
-        None => center_y,
-    }
 }
 
 /// Mesh bounds including transparent bearings, or the logical box for whitespace.
@@ -1226,8 +1231,12 @@ pub fn paint_label(painter: &Painter, x: f32, axis: f32, galley: Arc<Galley>) {
     paint_galley(painter, label_body_top(&galley, x, axis), galley);
 }
 
+pub fn ink_center_y(galley: &Galley) -> f32 {
+    label_axis(galley, true)
+}
+
 pub fn ink_centered_top(galley: &Galley, x: f32, center_y: f32) -> Pos2 {
-    Pos2::new(x, center_y - label_axis(galley, true))
+    Pos2::new(x, center_y - ink_center_y(galley))
 }
 
 pub fn paint_galley_ink_centered(painter: &Painter, x: f32, center_y: f32, galley: Arc<Galley>) {
@@ -1271,17 +1280,6 @@ pub fn midline_centered_top(galley: &Galley, x: f32, center_y: f32) -> Pos2 {
 /// Paint a one-line interface label by its main body midline.
 pub fn paint_galley_midline_centered(painter: &Painter, x: f32, center_y: f32, galley: Arc<Galley>) {
     painter.galley(midline_centered_top(&galley, x, center_y), galley, Color32::PLACEHOLDER);
-}
-
-/// A chip rectangle around a glyph baseline, from `left` through `right`.
-pub fn inline_code_rect(baseline: f32, ascent: f32, descent: f32, left: f32, right: f32, font_size: f32) -> Rect {
-    let pad_y = (font_size * INLINE_CODE_PAD_Y_RATIO).max(1.0);
-    let height = ascent + descent + pad_y * 2.0;
-    let center = baseline - (ascent - descent) * 0.5;
-    Rect::from_min_max(
-        Pos2::new(left, center - height * 0.5),
-        Pos2::new(right, center + height * 0.5),
-    )
 }
 
 /// Keep the plate on the row axis and the text on the baseline shared by its sibling chips.

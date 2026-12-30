@@ -11,13 +11,6 @@ use crate::{
 
 pub type TextEditUndoer = crate::util::undoer::Undoer<(CCursorRange, String)>;
 
-/// The gesture a text edit drag was classified as when the primary button went down.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum TextDragMode {
-    Select,
-    Move,
-}
-
 /// The text edit state stored between frames.
 ///
 /// Attention: You also need to `store` the updated state.
@@ -73,7 +66,7 @@ pub struct TextEditState {
 
     /// Sticky classification of the current primary drag.
     #[cfg_attr(feature = "serde", serde(skip))]
-    pub(crate) drag_mode: Option<TextDragMode>,
+    pub(crate) dragging_selection: bool,
 }
 
 impl TextEditState {

@@ -1240,10 +1240,9 @@ fn connection_label(app: &App, connection_id: &str, service_name: &str) -> Strin
     app.cfg
         .connections
         .get(connection_id)
-        .and_then(|config| config.label.clone())
-        .map(|label| label.trim().to_owned())
-        .filter(|label| !label.is_empty())
-        .unwrap_or_else(|| service_name.to_owned())
+        .and_then(ConnectionConfig::display_name)
+        .unwrap_or(service_name)
+        .to_owned()
 }
 
 /// Whether a service already has a profile other than this connection.
@@ -1263,18 +1262,13 @@ fn has_sibling_profile(app: &App, service: &ServiceDef, connection_id: &str) -> 
 /// The label a saved profile effectively carries, including the service/id fallbacks.
 fn effective_profile_label(service: &ServiceDef, connection_id: &str, config: &ConnectionConfig) -> String {
     config
-        .label
-        .as_deref()
-        .map(str::trim)
-        .filter(|label| !label.is_empty())
-        .map(str::to_owned)
-        .unwrap_or_else(|| {
-            if connection_id == service.id {
-                service.name.to_owned()
-            } else {
-                connection_id.to_owned()
-            }
+        .display_name()
+        .unwrap_or(if connection_id == service.id {
+            service.name
+        } else {
+            connection_id
         })
+        .to_owned()
 }
 
 fn profile_label_taken(app: &App, service: &ServiceDef, connection_id: &str, candidate: &str) -> bool {
@@ -2532,16 +2526,6 @@ fn draw_general_page(app: &mut App, ui: &mut Ui, state: &mut SettingsState, widt
     let metrics = SegMetrics::settings();
     let specs = [
         RowSpec {
-            title: t(language, "Progress updates", "进度提示"),
-            desc: Some(t(
-                language,
-                "Remind the model to share progress when it goes quiet. On removes each reminder after use. Inject only keeps it in the conversation.",
-                "长时间没有回复时，提醒模型汇报进度。开启后，用完即移除提醒；仅注入则将提醒保留在对话中。",
-            )),
-            control_width: widgets::seg_width(ui, &updates, metrics),
-            extra_height: 0.0,
-        },
-        RowSpec {
             title: t(language, "Open files in", "用哪个编辑器打开"),
             desc: Some(t(
                 language,
@@ -2552,21 +2536,52 @@ fn draw_general_page(app: &mut App, ui: &mut Ui, state: &mut SettingsState, widt
             extra_height: 0.0,
         },
         RowSpec {
+            title: t(language, "Progress updates", "进度提示"),
+            desc: Some(t(
+                language,
+                "Remind the model to share progress when it goes quiet. On removes each reminder after use. Inject only keeps it in the conversation.",
+                "长时间没有回复时，提醒模型汇报进度。开启后，用完即移除提醒；仅注入则将提醒保留在对话中。",
+            )),
+            control_width: widgets::seg_width(ui, &updates, metrics),
+            extra_height: 0.0,
+        },
+        RowSpec {
             title: t(language, "Name conversations automatically", "自动命名对话"),
             desc: Some(t(
                 language,
-                "Use a small request to name the conversation after the first reply or after each message you send. Manual names are kept.",
-                "在首次回复后或每次发送消息后，用一次小请求为对话命名。手动命名后不再更改。",
+                "Uses the default provider's default model at its lowest reasoning effort. Manual names are kept.",
+                "将使用默认服务商的默认模型，推理强度设为最低。手动命名后不再更改。",
             )),
             control_width: widgets::seg_width(ui, &titles, metrics),
             extra_height: 0.0,
         },
     ];
     let controls = draw_rows(ui, width, &specs, palette);
+    // Keep an editor from a hand-written config selectable without allocating two lists.
+    let editors = ["code", "cursor", "windsurf", "zed"];
+    let labels = ["VS Code", "Cursor", "Windsurf", "Zed", app.cfg.editor.as_str()];
+    let selected = editors.iter().position(|id| *id == app.cfg.editor);
+    let options = if selected.is_some() {
+        &labels[..editors.len()]
+    } else {
+        &labels[..]
+    };
+    if let Some(index) = select_at(
+        ui,
+        controls[0],
+        "settings-editor",
+        labels[selected.unwrap_or(editors.len())],
+        options,
+        palette,
+    ) && let Some(editor) = editors.get(index)
+    {
+        app.cfg.editor = (*editor).to_owned();
+        app.save_config();
+    }
     if let Some(index) = seg_at(
         app,
         ui,
-        controls[0],
+        controls[1],
         SegControl {
             options: &updates,
             selected: app.cfg.progress_updates as usize,
@@ -2580,27 +2595,6 @@ fn draw_general_page(app: &mut App, ui: &mut Ui, state: &mut SettingsState, widt
             app.cfg.progress_updates = mode;
             app.save_config();
         }
-    }
-    // Keep an editor from a hand-written config selectable without allocating two lists.
-    let editors = ["code", "cursor", "windsurf", "zed"];
-    let labels = ["VS Code", "Cursor", "Windsurf", "Zed", app.cfg.editor.as_str()];
-    let selected = editors.iter().position(|id| *id == app.cfg.editor);
-    let options = if selected.is_some() {
-        &labels[..editors.len()]
-    } else {
-        &labels[..]
-    };
-    if let Some(index) = select_at(
-        ui,
-        controls[1],
-        "settings-editor",
-        labels[selected.unwrap_or(editors.len())],
-        options,
-        palette,
-    ) && let Some(editor) = editors.get(index)
-    {
-        app.cfg.editor = (*editor).to_owned();
-        app.save_config();
     }
     if let Some(index) = seg_at(
         app,
@@ -2757,8 +2751,8 @@ fn draw_general_page(app: &mut App, ui: &mut Ui, state: &mut SettingsState, widt
             title: t(language, "Retry wait budget (s)", "重试等待预算（秒）"),
             desc: Some(t(
                 language,
-                "Optional cap on accumulated retry waits per model call. Leave empty for no cap.",
-                "单次模型调用累计重试等待的上限。留空表示不限制。",
+                "Total retry wait per model call. Zero or fractional seconds are allowed. Leave empty for no cap.",
+                "单次模型调用累计重试等待的上限。可填 0 或小数，留空表示不限制。",
             )),
             control_width: 128.0,
             extra_height: 0.0,
@@ -2855,7 +2849,7 @@ fn draw_general_page(app: &mut App, ui: &mut Ui, state: &mut SettingsState, widt
         } else {
             text.parse::<f64>()
                 .ok()
-                .filter(|value| value.is_finite() && (1.0..=86_400.0).contains(value))
+                .filter(|value| value.is_finite() && *value >= 0.0)
                 .map(Some)
         };
         if let Some(next) = next

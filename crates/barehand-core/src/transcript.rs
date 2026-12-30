@@ -26,7 +26,7 @@ use serde_json::{Value, json};
 use crate::error::{Error, Result};
 use crate::models::InputType;
 use crate::paths::{atomic_write, read_utf8_no_bom};
-use crate::prompt::{AUDIO_PART_EXAMPLE, IMAGE_PART_EXAMPLE, expand_prompt_for};
+use crate::prompt::expand_prompt_for;
 
 /// One loaded transcript file.
 #[derive(Debug, Clone, PartialEq)]
@@ -623,18 +623,6 @@ pub fn images_of(item: &Value) -> Vec<(String, String)> {
         .collect()
 }
 
-/// Output text of a `function_call_output` item.
-pub fn function_output_text(item: &Value) -> Option<&str> {
-    let object = item.as_object()?;
-    if object.get("type").and_then(Value::as_str) != Some("function_call_output") {
-        return None;
-    }
-    match object.get("output") {
-        Some(Value::String(text)) => Some(text),
-        _ => None,
-    }
-}
-
 /// Identical retention policy for manual trimming and the context-full retry.
 pub fn trim_context(items: &mut Vec<Value>) -> Option<ContextTrim> {
     let tools = summarize_old_tool_calls(items, 3);
@@ -984,16 +972,6 @@ fn compact_tokens(tokens: u64) -> String {
     } else {
         tokens.to_string()
     }
-}
-
-/// The exact `{image_part}` expansion, exposed so a help screen can show it.
-pub fn image_part_example() -> &'static str {
-    IMAGE_PART_EXAMPLE
-}
-
-/// The exact `{audio_part}` expansion, exposed so a help screen can show it.
-pub fn audio_part_example() -> &'static str {
-    AUDIO_PART_EXAMPLE
 }
 
 #[cfg(test)]

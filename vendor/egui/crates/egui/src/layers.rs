@@ -110,28 +110,31 @@ pub struct ShapeIdx(pub usize);
 
 /// A list of [`Shape`]s paired with a clip rectangle.
 #[derive(Clone, Default)]
-pub struct PaintList(Vec<ClippedShape>);
+pub struct PaintList {
+    shapes: Vec<ClippedShape>,
+    defer_layer_transform: bool,
+}
 
 impl PaintList {
     #[inline(always)]
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.shapes.is_empty()
     }
 
     pub fn next_idx(&self) -> ShapeIdx {
-        ShapeIdx(self.0.len())
+        ShapeIdx(self.shapes.len())
     }
 
     /// Returns the index of the new [`Shape`] that can be used with `PaintList::set`.
     #[inline(always)]
     pub fn add(&mut self, clip_rect: Rect, shape: Shape) -> ShapeIdx {
         let idx = self.next_idx();
-        self.0.push(ClippedShape::new(clip_rect, shape));
+        self.shapes.push(ClippedShape::new(clip_rect, shape));
         idx
     }
 
     pub fn extend<I: IntoIterator<Item = Shape>>(&mut self, clip_rect: Rect, shapes: I) {
-        self.0.extend(
+        self.shapes.extend(
             shapes
                 .into_iter()
                 .map(|shape| ClippedShape::new(clip_rect, shape)),
@@ -147,23 +150,23 @@ impl PaintList {
     /// and then later setting it using `paint_list.set(idx, cr, frame);`.
     #[inline(always)]
     pub fn set(&mut self, idx: ShapeIdx, clip_rect: Rect, shape: Shape) {
-        if self.0.len() <= idx.0 {
+        if self.shapes.len() <= idx.0 {
             log::warn!("Index {} is out of bounds for PaintList", idx.0);
             return;
         }
 
-        self.0[idx.0] = ClippedShape::new(clip_rect, shape);
+        self.shapes[idx.0] = ClippedShape::new(clip_rect, shape);
     }
 
     /// Set the given shape to be empty (a `Shape::Noop`).
     #[inline(always)]
     pub fn reset_shape(&mut self, idx: ShapeIdx) {
-        self.0[idx.0].shape = Shape::Noop;
+        self.shapes[idx.0].shape = Shape::Noop;
     }
 
     /// Mutate the shape at the given index, if any.
     pub fn mutate_shape(&mut self, idx: ShapeIdx, f: impl FnOnce(&mut ClippedShape)) {
-        self.0.get_mut(idx.0).map(f);
+        self.shapes.get_mut(idx.0).map(f);
     }
 
     /// Transform each [`Shape`] and clip rectangle by this much, in-place
@@ -174,7 +177,7 @@ impl PaintList {
 
     /// Transform each [`Shape`] and clip rectangle in range by this much, in-place
     pub fn transform_range(&mut self, start: ShapeIdx, end: ShapeIdx, transform: TSTransform) {
-        for clipped_shape in &mut self.0[start.0..end.0] {
+        for clipped_shape in &mut self.shapes[start.0..end.0] {
             clipped_shape.transform(transform);
         }
     }
@@ -198,16 +201,35 @@ impl PaintList {
         end: ShapeIdx,
         transform: TSTransform,
     ) {
-        for clipped_shape in &mut self.0[start.0..end.0] {
+        for clipped_shape in &mut self.shapes[start.0..end.0] {
             clipped_shape.clip_rect = transform.mul_rect(clipped_shape.clip_rect);
             clipped_shape.transform_after_tessellation =
                 transform * clipped_shape.transform_after_tessellation;
         }
     }
 
+    /// Apply this pass's local-to-global transform after snapping to the pixel grid.
+    /// For animated popups: keep the same transform for hit testing without rounding
+    /// each moving label independently. Does not affect subsequent passes.
+    pub fn defer_layer_transform(&mut self) {
+        self.defer_layer_transform = true;
+    }
+
+    fn drain_into(&mut self, output: &mut Vec<ClippedShape>, to_global: Option<&TSTransform>) {
+        let defer = std::mem::take(&mut self.defer_layer_transform);
+        if let Some(&transform) = to_global {
+            if defer {
+                self.transform_after_rounding(transform);
+            } else {
+                self.transform(transform);
+            }
+        }
+        output.append(&mut self.shapes);
+    }
+
     /// Read-only access to all held shapes.
     pub fn all_entries(&self) -> impl ExactSizeIterator<Item = &ClippedShape> {
-        self.0.iter()
+        self.shapes.iter()
     }
 }
 
@@ -255,12 +277,7 @@ impl GraphicLayers {
                 if layer_id.order == order
                     && let Some(list) = order_map.get_mut(&layer_id.id)
                 {
-                    if let Some(to_global) = to_global.get(layer_id) {
-                        for clipped_shape in &mut list.0 {
-                            clipped_shape.transform(*to_global);
-                        }
-                    }
-                    all_shapes.append(&mut list.0);
+                    list.drain_into(&mut all_shapes, to_global.get(layer_id));
                 }
             }
 
@@ -271,13 +288,7 @@ impl GraphicLayers {
             for (id, list) in order_map {
                 let layer_id = LayerId::new(order, *id);
 
-                if let Some(to_global) = to_global.get(&layer_id) {
-                    for clipped_shape in &mut list.0 {
-                        clipped_shape.transform(*to_global);
-                    }
-                }
-
-                all_shapes.append(&mut list.0);
+                list.drain_into(&mut all_shapes, to_global.get(&layer_id));
             }
         }
 

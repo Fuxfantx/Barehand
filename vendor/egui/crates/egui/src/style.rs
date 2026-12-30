@@ -835,7 +835,7 @@ impl ScrollFadeStyle {
 /// Controls how the content keeps coasting after the user lets go (kinetic scrolling),
 /// and how it rubber-bands when dragged past the edge.
 ///
-/// The velocity decays exponentially, like it does in `UIScrollView` on iOS/macOS:
+/// By default the velocity decays exponentially, like in `UIScrollView` on iOS/macOS:
 ///
 /// ```text
 /// v(t) = v₀ · exp(-t / decay_time)
@@ -852,7 +852,7 @@ pub struct KineticScrollStyle {
     /// Time constant of the exponential velocity decay, in seconds.
     ///
     /// The velocity is reduced by a factor `e` every `decay_time` seconds,
-    /// and the total coast distance (in ui points) is `release_velocity * decay_time`,
+    /// and without additional braking the coast distance is `release_velocity * decay_time`,
     /// where `release_velocity` is in ui points per second.
     ///
     /// WinUI 3's default `ScrollInertiaDecayRate` of 0.95 retains 5 % of velocity per second,
@@ -861,6 +861,10 @@ pub struct KineticScrollStyle {
     ///
     /// Set to `0.0` to disable kinetic scrolling.
     pub decay_time: f32,
+
+    /// Additional constant braking on a touch fling, in points per second squared.
+    /// Gives slow releases a short, finite tail. Does not affect native momentum packets.
+    pub touch_braking: f32,
 
     /// Stop the kinetic scrolling when the remaining coast distance is shorter than this many ui points.
     ///
@@ -881,6 +885,7 @@ impl Default for KineticScrollStyle {
             // 90% of the throw in ~550 ms. Preserve direct manipulation, but let a
             // reading gesture settle promptly instead of creeping for another second.
             decay_time: 0.240,
+            touch_braking: 0.0,
             stop_distance: 0.75,
             rubber_band: true,
         }
@@ -899,6 +904,7 @@ impl KineticScrollStyle {
     pub fn ui(&mut self, ui: &mut Ui) {
         let Self {
             decay_time,
+            touch_braking,
             stop_distance,
             rubber_band,
         } = self;
@@ -911,10 +917,18 @@ impl KineticScrollStyle {
                     .suffix(" s"),
             );
             ui.label("Kinetic scroll decay time")
-                .on_hover_text("Velocity decays by a factor e every this many seconds.\nCoast distance = release velocity × decay time.");
+                .on_hover_text("Velocity decays by a factor e every this many seconds.\nUnbraked coast distance = release velocity × decay time.");
         });
 
         if 0.0 < *decay_time {
+            ui.horizontal(|ui| {
+                ui.add(
+                    DragValue::new(touch_braking)
+                        .range(0.0..=5000.0)
+                        .suffix(" pt/s²"),
+                );
+                ui.label("Touch fling braking");
+            });
             ui.horizontal(|ui| {
                 ui.add(
                     DragValue::new(stop_distance)

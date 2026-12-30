@@ -485,7 +485,7 @@ fn restore_with(store: &mut Store, turn: u32, policy: Policy, review: Option<&Re
     } else {
         // Legacy Force has no end: the current folder itself defines the affected set.
         let before = entry.commit.clone();
-        let backup = store.commit_now("before safe restore", None)?;
+        let backup = store.commit_now("before safe restore")?;
         let owned = owned_paths(store, &before, &backup)?;
         (backup, owned, false)
     };
@@ -525,7 +525,7 @@ pub fn restore_paths(
         }
     }
     store.verify()?;
-    let backup = store.commit_now("before file restore", None)?;
+    let backup = store.commit_now("before file restore")?;
     if wanted.is_empty() {
         return Ok((backup, Vec::new()));
     }
@@ -1380,7 +1380,7 @@ mod tests {
         assert_eq!(std::fs::read(work.join("a.txt")).unwrap(), b"agent");
         assert_eq!(std::fs::read(work.join("notes/mine.txt")).unwrap(), b"mine");
 
-        let shown = store.commit_now("shown", None).unwrap();
+        let shown = store.commit_now("shown").unwrap();
         std::fs::write(work.join("a.txt"), b"newer").unwrap();
         let error = restore_paths(&mut store, &before, &["a.txt".into()], Some(&shown)).unwrap_err();
         assert!(error.to_string().contains("changed"), "{error}");
@@ -1652,13 +1652,13 @@ mod tests {
         assert_eq!(diff.files.len(), 1);
         assert_eq!(diff.files[0].path, "new.txt");
         assert_eq!(diff.files[0].status, 'A');
-        assert_eq!(fx.store.commit_now("no-op", Some(&diff.to)).unwrap(), diff.to);
+        assert_eq!(fx.store.commit_now("no-op").unwrap(), diff.to);
 
         // A snapshot checkout changes the private index and work tree together, so a stat-only
         // refresh sees a clean index even though the folder no longer matches HEAD.
         std::fs::write(fx.work.join("tracked.txt"), b"different\n").unwrap();
         fx.store.cmd(["add", "--", "tracked.txt"]).run().unwrap();
-        let newer = fx.store.commit_now("staged", Some(&diff.to)).unwrap();
+        let newer = fx.store.commit_now("staged").unwrap();
         assert_ne!(newer, diff.to);
         let tree = fx.store.tree(&newer).unwrap();
         assert_eq!(
@@ -1819,6 +1819,25 @@ mod tests {
     }
 
     #[test]
+    fn missing_saved_blob_stops_both_kinds_of_restore_before_any_write() {
+        let mut fx = IgnoredFixture::new("missing-blob", "", &[]);
+        let before = fx.store.commit_workdir(1, "edit").unwrap().id;
+        let tree = fx.store.tree(&before).unwrap();
+        let oid = tree.get("tracked.txt").unwrap().oid.as_str();
+        std::fs::write(fx.work.join("added"), b"new").unwrap();
+        std::fs::write(fx.work.join("tracked.txt"), b"current").unwrap();
+        fx.store.finish_turn(1).unwrap();
+        let blob = fx.store.repo_dir().join("objects").join(&oid[..2]).join(&oid[2..]);
+        std::fs::rename(&blob, fx.root.join("lost")).unwrap();
+
+        assert!(paths_to_restore(&mut fx.store, &before, &["added", "tracked.txt"]).is_err());
+        assert!(restore(&mut fx.store, 1, Policy::Force).is_err());
+        assert_eq!(std::fs::read(fx.work.join("added")).unwrap(), b"new");
+        assert_eq!(std::fs::read(fx.work.join("tracked.txt")).unwrap(), b"current");
+        assert_eq!(fx.store.manifest().entry(1).unwrap().commit, before);
+    }
+
+    #[test]
     fn force_cannot_remove_an_unbacked_replacement_or_partially_apply_the_plan() {
         let mut fx = IgnoredFixture::new("force-delete", "", &[]);
         fx.store.commit_workdir(1, "add files").unwrap();
@@ -1826,7 +1845,7 @@ mod tests {
         std::fs::write(fx.work.join("z"), b"turn\n").unwrap();
         fx.store.finish_turn(1).unwrap();
         std::fs::remove_file(fx.work.join("z")).unwrap();
-        fx.store.commit_now("removed", None).unwrap();
+        fx.store.commit_now("removed").unwrap();
         std::fs::write(fx.work.join(".gitignore"), b"z\n").unwrap();
         std::fs::write(fx.work.join("z"), b"untracked replacement\n").unwrap();
         let result = restore(&mut fx.store, 1, Policy::Force).unwrap();
@@ -2205,7 +2224,7 @@ mod tests {
         assert!(!patch.patch.contains("diff --git a/secret.txt"));
 
         let mut live = fx.reopened();
-        let now = live.commit_now("for diff", Some(&before)).unwrap();
+        let now = live.commit_now("for diff").unwrap();
         check(&crate::patch::diff(&live, &before, &now).unwrap().files);
 
         // Without the record (legacy), the same diff reports `secret.txt` as `A` again.

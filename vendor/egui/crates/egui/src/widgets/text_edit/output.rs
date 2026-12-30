@@ -19,8 +19,9 @@ pub struct TextEditOutput {
     /// The state we stored after the run.
     pub state: super::TextEditState,
 
+    /// A drag is previewing an insertion caret without taking keyboard focus.
+    pub drop_preview: bool,
+
     /// Where the text cursor is.
     pub cursor_range: Option<CCursorRange>,
 }
-
-// TODO(emilk): add `output.paint` and `output.store` and split out that code from `TextEdit::show`.

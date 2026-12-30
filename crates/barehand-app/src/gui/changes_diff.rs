@@ -400,8 +400,7 @@ fn flush_hunk<'a>(hunks: &mut Vec<Hunk>, header: Option<&'a str>, raw: &mut Vec<
 
 /// The old and new starting line numbers in a `@@ -a,b +c,d @@` hunk header.
 fn hunk_starts(header: &str) -> (u32, u32) {
-    let mut fields = header.split_whitespace();
-    let _at = fields.next();
+    let mut fields = header.split_whitespace().skip(1);
     let old = fields
         .next()
         .and_then(|field| field.strip_prefix('-'))

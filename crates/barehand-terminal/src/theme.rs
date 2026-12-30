@@ -30,10 +30,6 @@ pub const TERM_INK_HOVER: Pair = Pair(Color32::from_rgb(0xff, 0xff, 0xff));
 /// White overlay with premultiplied channels (0xff at 8% would saturate to opaque white and hide
 /// the white hover ink, which is exactly what the floating capsule must never do).
 pub const TERM_HOVER_FILL: Pair = Pair(Color32::from_rgba_premultiplied(0x14, 0x14, 0x14, 0x14));
-/// Selected tab fill.
-pub const TERM_TAB_ON: Pair = Pair(Color32::from_rgba_premultiplied(0x17, 0x17, 0x17, 0x17));
-/// Status ink.
-pub const TERM_STATUS: Pair = Pair(Color32::from_rgb(0x71, 0x71, 0x7a));
 /// Focus ring and cursor.
 pub const TERM_FOCUS: Pair = Pair(Color32::from_rgb(0x61, 0x8e, 0xef));
 /// Focus outline width.
@@ -52,17 +48,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn translucent_bar_fills_are_premultiplied_white_not_opaque_white() {
-        for fill in [TERM_HOVER_FILL, TERM_TAB_ON] {
-            let color = fill.color(false);
-            assert!(
-                color.r() <= color.a() && color.g() <= color.a() && color.b() <= color.a(),
-                "a translucent white overlay must not store unmultiplied channels: {color:?}"
-            );
-        }
-        // White hover ink stays readable on the hover fill; an opaque-white hover used to hide
-        // the glyph completely in the floating capsule.
+    fn translucent_hover_fill_keeps_white_icons_visible() {
         let hover = TERM_HOVER_FILL.color(false);
+        assert!(hover.r() <= hover.a() && hover.g() <= hover.a() && hover.b() <= hover.a());
         let ink = TERM_INK_HOVER.color(false);
         assert!(hover.a() < 64);
         assert_eq!((ink.r(), ink.g(), ink.b()), (255, 255, 255));

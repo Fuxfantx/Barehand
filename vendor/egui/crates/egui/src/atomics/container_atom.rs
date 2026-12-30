@@ -521,7 +521,7 @@ impl<'atom> SizedContainerAtom<'atom> {
     /// Returns the [`CustomRects`] collected from [`crate::Atom::custom`] atoms, so the caller
     /// can build an [`crate::WidgetAtomResponse`].
     pub fn paint_at(self, ui: &Ui, rect: Rect) -> CustomRects {
-        self.paint_at_with_selection(ui, rect, None)
+        self.paint_at_with_selection(ui, rect, None, None)
     }
 
     pub(crate) fn paint_at_with_selection(
@@ -529,6 +529,7 @@ impl<'atom> SizedContainerAtom<'atom> {
         ui: &Ui,
         rect: Rect,
         selection_response: Option<&Response>,
+        text_center_y: Option<fn(&Galley) -> f32>,
     ) -> CustomRects {
         let Self {
             mut sized_atoms,
@@ -598,14 +599,12 @@ impl<'atom> SizedContainerAtom<'atom> {
 
             match sized.kind {
                 SizedAtomKind::Text(galley) => {
-                    // SolidCraft: optical vertical centring. Vertically centred single-row
-                    // text is lifted so a capital's ink reads centred in the row box rather
-                    // than low in it (see `galley_cap_ink_rise`). [`crate::TextEdit`] lifts
-                    // its own text the same way, so the hint, prefix and suffix atoms here
-                    // keep its baseline (SolidCraft #23381).
                     let mut pos = item_rect.min;
                     if sized.align.y() == Align::Center {
-                        pos.y -= galley_cap_ink_rise(ui.painter(), &galley);
+                        pos.y = text_center_y.map_or_else(
+                            || pos.y - galley_cap_ink_rise(ui.painter(), &galley),
+                            |center| item_rect.center().y - center(&galley),
+                        );
                     }
                     if let Some(response) = selection_response {
                         // Route through the label selection machinery, which also

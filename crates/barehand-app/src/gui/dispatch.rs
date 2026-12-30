@@ -768,8 +768,7 @@ impl App {
         let user_index = if send.was_new {
             self.view_new = false;
             self.view_session = Some(send.meta.id.clone());
-            let fresh_items = self.conversation_items(&send.meta.id);
-            self.replace_view_items(fresh_items);
+            self.refresh_history(&send.meta.id);
             self.conversation_ui = ConversationUiState::default();
             self.start_session_hooks(&send.meta.id, Path::new(&send.meta.cwd));
             let folder = self.pending_folder.take().unwrap_or_default();
@@ -1267,7 +1266,10 @@ impl App {
         }) {
             self.cancel_steer_preps(session_id);
         }
-        self.restore_unsent(session_id, vec![message]);
+        self.waiting_expanded.remove(&id);
+        let mut draft = ComposerDraft::default();
+        draft.append_waiting(message, &mut self.next_attachment_id);
+        self.restore_submitted_draft(session_id, draft);
         self.focus_composer = true;
         ctx.request_repaint();
     }
@@ -1432,6 +1434,9 @@ impl App {
             );
         }
         self.live.remove(&session_id);
+        if current {
+            self.history.handoff = None;
+        }
         // A steering message whose media is still being prepared cannot reach the finished
         // turn; leave it in the outbox for the normal queue handling below.
         self.cancel_steer_preps(&session_id);
@@ -1452,8 +1457,7 @@ impl App {
             self.invalidate_session_queries();
         }
         if current {
-            let fresh_items = self.conversation_items(&session_id);
-            self.replace_view_items(fresh_items);
+            self.refresh_history(&session_id);
             if let Some(text) = final_text
                 && final_reply_after_last_user(&self.view_items, text).is_none()
                 && self.pending_final.is_none()

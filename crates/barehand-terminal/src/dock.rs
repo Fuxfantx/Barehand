@@ -1,34 +1,5 @@
-//! The dock: one frame of a terminal pane, built from plain state.
-//!
-//! # The shape of a frame
-//!
-//! [`Dock::draw`] is the view. The host hands it the `egui::Ui` it has already opened (the kit's
-//! `Container` edge panel — `crates/barehand-app/src/gui/app.rs` owns the outer host), the
-//! [`bh_shterm::Terminal`] it owns, and an [`Io`] of plain values. One frame does seven things, and the
-//! order *is* the design:
-//!
-//! ```text
-//!   1 pump     read the pipe, feed the model, ANSWER it, then flush the queued keystrokes
-//!   2 measure  ask the font for the cell, ask the box for cols × rows, re-flow the model to match
-//!   3 entry    restart the `rise-in` when the pane becomes visible; reduced motion collapses it
-//!   4 bar      .term-bar: FreeHand's marks, in FreeHand's order, from barehand-terminal::theme's terminal inks
-//!   5 screen   bh_shterm::render::render — one `LayoutJob` per row, nothing laid out here
-//!   6 input    the drag, the double-click word, the wheel, the keys
-//!   7 status   .term-status: the child's title, the grid, the history, the copy feedback
-//! ```
-//!
-//! Step 1 comes first because it is the step that keeps the child alive: an unanswered `ESC [ 6 n` is a
-//! blocked program, and step 5 would paint the *previous* frame's rows. [`Dock::pump`] is public on its own
-//! so a tab that is not visible is still answered — see its documentation.
-//!
-//! # What the dock does not own
-//!
-//! Not the child (`barehand-terminal`), not the clipboard (`barehand-app`'s worker thread), not the tab list
-//! (`barehand-terminal` models one screen per `Terminal`), not the outer panel (`Container`), not the clock (egui's
-//! input time, which is why no `Instant` appears in this file). The dock owns the pointer, the keyboard,
-//! the queued input and two countdowns.
-
-use std::fmt::Write as _;
+//! Terminal input, layout and floating controls. Pump before painting: an
+//! unanswered terminal query can block the child even on a background tab.
 
 use egui::{Color32, Pos2, Rect, Response, Sense, Stroke, Ui, Vec2, WidgetInfo};
 
@@ -151,8 +122,7 @@ pub struct Outcome {
     pub rows: u16,
     /// This frame re-flowed the model and told the child.
     pub resized: bool,
-    /// Another frame is owed: the entry is running, the caret is mid-blink, or the status line still reads
-    /// "Copied". OR this into the shell's repaint decision; an idle pane asks for nothing.
+    /// An animation or queued keystrokes need another frame.
     pub repaint: bool,
     /// The title the child last set with `OSC 0`/`2`, for the host's window caption.
     pub title: Option<String>,
@@ -179,8 +149,6 @@ pub struct Bands {
     pub copy: Rect,
     /// The screen, which is the model's own grid rect.
     pub screen: Rect,
-    /// The `.term-status` band.
-    pub status: Rect,
 }
 
 /// The bar's strip and the opacity of this frame's fade-in.
@@ -234,7 +202,6 @@ impl Default for Bands {
             bottom: Rect::NOTHING,
             copy: Rect::NOTHING,
             screen: Rect::NOTHING,
-            status: Rect::NOTHING,
         }
     }
 }
@@ -272,8 +239,6 @@ pub struct Dock {
     visible: bool,
     /// FreeHand's `rise-in` on `.termdock` (§5.3): the dock fades in once when it appears.
     enter: Countdown,
-    /// The copy feedback's hold. `.act.copied` keeps the success ink for [`Dur::COPIED_HOLD`] (§4, §6.12).
-    copied: f32,
     /// The caret blink's phase, in seconds.
     blink: f32,
     /// `Screen::bells()` as of the last frame, so a bell is reported once.
@@ -354,7 +319,6 @@ impl Dock {
             painted: 0,
             visible: false,
             enter: Countdown::default(),
-            copied: 0.0,
             blink: 0.0,
             bells: 0,
             theme: true,
@@ -391,32 +355,6 @@ impl Dock {
     pub fn clear_selection(&mut self) {
         self.selection = None;
         self.anchor = None;
-    }
-
-    /// Set the selection. Public because a host with its own gesture — a shift-click that extends, a
-    /// "select all", a find bar that jumps to a match — needs the same data the drag writes, and a second
-    /// private representation is how a pane ends up highlighting one range and copying another.
-    pub fn set_selection(&mut self, sel: Selection) {
-        self.anchor = Some(sel.anchor);
-        self.selection = Some(sel);
-    }
-
-    /// Seconds left on the copy feedback, for a host that shows it somewhere other than the status band.
-    #[must_use]
-    pub fn copied_hold(&self) -> f32 {
-        self.copied
-    }
-
-    /// Whether new output pulls the pane to the prompt.
-    #[must_use]
-    pub fn follows_output(&self) -> bool {
-        self.follow
-    }
-
-    /// Set the follow rule. Typing turns it on by itself: a prompt being typed into is the live one, and
-    /// leaving the caret in history while the next character lands is how a pane looks broken.
-    pub fn set_follow(&mut self, follow: bool) {
-        self.follow = follow;
     }
 
     /// Queue bytes for the child: a paste, a command the host wants run, the interrupt button. They leave
@@ -471,46 +409,6 @@ impl Dock {
         self.wheel_rest = 0.0;
         term.screen_mut().set_scroll_top(rows);
         self.follow = term.screen().scroll_top() == 0;
-    }
-
-    /// Whether the caret should be drawn *now*: the model's rule, plus the two conditions only a view can
-    /// know — the pane has focus, and a blink cadence was supplied.
-    #[must_use]
-    pub fn caret_shown(&self, screen: &Screen, focused: bool, io: &Io<'_>) -> bool {
-        render::caret_visible(screen)
-            && caret_blink_on(screen.cursor().shape, focused, io.caret_blink, io.reduced, self.blink)
-    }
-
-    /// The status line this dock would draw, as text. Public because it is the dock's diagnosis of its own
-    /// pane, and a host that shows the meter line elsewhere should show the same one.
-    #[must_use]
-    pub fn status_line(&self, term: &Terminal) -> String {
-        let screen = term.screen();
-        let mut s = String::new();
-        if self.copied > 0.0 {
-            let _ = write!(s, "{}", translate("Copied"));
-        } else if let Some(title) = screen.title() {
-            let _ = write!(s, "{title}");
-        } else {
-            let _ = write!(s, "{}", translate("Terminal"));
-        }
-        let _ = write!(s, "  {}×{}", screen.cols(), screen.rows());
-        let hist = screen.scrollback_len();
-        if hist > 0 {
-            let _ = write!(s, "  {} {hist}", translate("History"));
-        }
-        if screen.scroll_top() > 0 {
-            let _ = write!(s, "  ↑{}", screen.scroll_top());
-        }
-        // Every counter the model keeps is one the user is owed: history that was dropped, bytes that
-        // were parsed and thrown away. Not a status line full of numbers — the two that mean something.
-        if screen.dropped_lines() > 0 {
-            let _ = write!(s, "  −{}", screen.dropped_lines());
-        }
-        if screen.ignored_bytes() > 0 {
-            let _ = write!(s, "  ?{}", screen.ignored_bytes());
-        }
-        s
     }
 
     /// The dock's geometry, as resolved for the theme the last frame used.
@@ -573,10 +471,7 @@ impl Dock {
         d
     }
 
-    /// One frame of the pane.
-    ///
-    /// Claims the whole remaining height: bar at the top, status at the bottom, the screen sized to whole
-    /// cells in between.
+    /// Lay out the screen in whole cells and overlay the floating control bar.
     #[must_use = "a frame produces actions; dropping it loses the copy, the link and the resize request"]
     pub fn draw(&mut self, ui: &mut Ui, term: &mut Terminal, io: &mut Io<'_>) -> Outcome {
         let dt = Dur::secs(ui.input(|i| i.stable_dt).max(0.0));
@@ -585,7 +480,6 @@ impl Dock {
 
         self.sync_theme(io.dark);
 
-        // 1. answer first: everything below paints the result of this read.
         let drain = self.pump(term, io.pty, io.read_limit);
         for ev in &drain.events {
             if let Some(a) = event_action(ev) {
@@ -598,7 +492,6 @@ impl Dock {
         }
         out.drain = drain;
 
-        // 2. geometry, then the model's own reflow. This crate never re-wraps a row.
         let cell = render::measure(ui, &self.style);
         self.cell = cell;
         let look = self.look;
@@ -625,7 +518,6 @@ impl Dock {
             self.clear_selection();
         }
 
-        // 3. the entry, restarted the frame the pane becomes visible and collapsed by reduced motion.
         if !self.visible {
             self.enter = Countdown::starting(io.reduced.duration(Dur::RISE_IN));
         }
@@ -633,7 +525,6 @@ impl Dock {
         self.enter.tick(dt);
         let alpha = self.fade(io.reduced);
 
-        // 4. the screen. The model's pass builds one `LayoutJob` per row; nothing here lays out a glyph.
         let blink_on = caret_blink_on(
             term.screen().cursor().shape,
             true,
@@ -646,19 +537,16 @@ impl Dock {
         self.painted = rendered.generation;
         out.bands.screen = rendered.rect;
 
-        // 5. the pointer, the wheel, the keyboard.
         let focused = self.pointer(ui, term, &rendered, &mut actions, io);
         self.wheel(ui, term, &rendered.response);
         self.type_into(ui, term, focused, &mut actions);
 
-        // 6. the wash, the caret phase, the ring, then the floating bottom control dock.
         self.paint_selection(ui, term.screen(), &self.style, &rendered);
         let animate = focused && term.screen().cursor().shape.blinks() && render::caret_visible(term.screen());
         let blinking = self.tick_blink(io, dt, animate);
         out.cursor_rect = rendered.cursor_rect;
         out.focused = focused;
         self.focus_ring(ui, &rendered, &look, focused, alpha);
-        out.bands.status = Rect::NOTHING;
         self.bar(
             ui,
             &look,
@@ -667,10 +555,9 @@ impl Dock {
             &mut actions,
             &mut out.bands,
         );
-        self.copied = (self.copied - dt.as_secs()).max(0.0);
 
         // Input is collected after pump; a one-shot event needs a frame to flush it.
-        out.repaint = self.enter.running() || blinking || self.copied > 0.0 || !self.typed.is_empty();
+        out.repaint = self.enter.running() || blinking || !self.typed.is_empty();
         if out.repaint {
             ui.ctx().request_repaint();
         }
@@ -763,7 +650,6 @@ impl Dock {
                 match id {
                     marks::COPY => {
                         if let Some(text) = self.selected_text(term) {
-                            self.copied = Dur::COPIED_HOLD.as_secs();
                             out.push(Action::Copy { text });
                         }
                     }
@@ -987,7 +873,6 @@ impl Dock {
                         && !modifiers.alt
                         && let Some(text) = self.selected_text(term)
                     {
-                        self.copied = Dur::COPIED_HOLD.as_secs();
                         out.push(Action::Copy { text });
                         return false;
                     }
@@ -1010,7 +895,6 @@ impl Dock {
                 }
                 egui::Event::Copy | egui::Event::Cut => {
                     if let Some(text) = self.selected_text(term) {
-                        self.copied = Dur::COPIED_HOLD.as_secs();
                         out.push(Action::Copy { text });
                     }
                 }
@@ -1211,12 +1095,7 @@ fn fade(c: Color32, alpha: f32) -> Color32 {
     Color32::from_rgba_unmultiplied(r, g, b, out)
 }
 
-/// The dock's measured numbers, every one read from a token.
-///
-/// The metrics follow FreeHand's terminal bar (`gap:4px; padding:4px 8px; font-size:12px`, status line
-/// `11px; padding:2px 10px 4px`) and icon boxes (`.term-tab .icon` 20×20, `.icon .i` 12×12). Colours come
-/// from `crate::theme` (`TERM_*` and the focus-ring constants); the unit tests below pin the resolved
-/// values so a token change cannot silently resize the dock.
+/// Geometry and inks for the floating terminal controls.
 #[derive(Clone, Copy, Debug)]
 pub struct Look {
     /// The bar's `gap:4px`, which is also the button's padding.
@@ -1237,47 +1116,26 @@ pub struct Look {
     pub radius_sm: f32,
     /// `.terminal-screen`'s radius: 8px (`control_radius`).
     pub radius: f32,
-    /// The 1px rule under the bar, in `TERM_BORDER`.
-    pub rule: Stroke,
     /// `TERM_INK`.
     pub ink: Color32,
     /// `TERM_INK_HOVER`.
     pub ink_hover: Color32,
     /// `TERM_HOVER_FILL`.
     pub hover: Color32,
-    /// `TERM_TAB_ON`.
-    pub tab_on: Color32,
-    /// `TERM_STATUS`.
-    pub status_ink: Color32,
     /// `TERM_BORDER`.
     pub border: Color32,
     /// `TERM_FOCUS`.
     pub focus: Color32,
-    /// `TERM_BG`.
-    pub bg: Color32,
-    /// `TERM_FG`.
-    pub fg: Color32,
     /// The focus outline's width: 2px.
     pub ring_width: f32,
     /// …and its offset: 2px.
     pub ring_offset: f32,
-    /// The bar's `font-size:12px`.
-    pub bar_font: f32,
-    /// `.term-status`'s `11px`.
-    pub status_font: f32,
-    /// The status band's `padding:2px 10px 4px`, top.
-    pub status_top: f32,
-    /// …side.
-    pub status_side: f32,
-    /// …bottom.
-    pub status_bottom: f32,
 }
 
 impl Look {
     /// Resolve the dock's numbers for a theme.
     #[must_use]
     pub fn resolve(dark: bool) -> Self {
-        let u = crate::theme::TERM_BORDER.color(dark);
         Look {
             gap: 4.0,
             pad_x: 8.0,
@@ -1288,23 +1146,13 @@ impl Look {
             button: 20.0,
             radius_sm: 6.0,
             radius: 8.0,
-            rule: Stroke::new(1.0, u),
             ink: crate::theme::TERM_INK.color(dark),
             ink_hover: crate::theme::TERM_INK_HOVER.color(dark),
             hover: crate::theme::TERM_HOVER_FILL.color(dark),
-            tab_on: crate::theme::TERM_TAB_ON.color(dark),
-            status_ink: crate::theme::TERM_STATUS.color(dark),
-            border: u,
+            border: crate::theme::TERM_BORDER.color(dark),
             focus: crate::theme::TERM_FOCUS.color(dark),
-            bg: crate::theme::TERM_BG.color(dark),
-            fg: crate::theme::TERM_FG.color(dark),
             ring_width: crate::theme::FOCUS_OUTLINE_WIDTH,
             ring_offset: crate::theme::FOCUS_OUTLINE_OFFSET,
-            bar_font: 12.0,
-            status_font: 11.0,
-            status_top: 2.0,
-            status_side: 10.0,
-            status_bottom: 4.0,
         }
     }
 
@@ -1314,12 +1162,6 @@ impl Look {
     #[must_use]
     pub fn bar_h(&self, cell: Vec2) -> f32 {
         (self.button + 2.0 * self.gap).max(cell.y)
-    }
-
-    /// The status band: its line box plus its own padding.
-    #[must_use]
-    pub fn status_h(&self) -> f32 {
-        self.status_font * bh_shterm::render::LINE_HEIGHT + self.status_top + self.status_bottom
     }
 }
 
@@ -1483,34 +1325,13 @@ mod tests {
 
     #[test]
     fn the_theme_caches_until_the_polarity_actually_flips() {
-        // `Look::resolve` reads the kit's `Tokens` and ten `unthemed` pairs, and every one of those is a
-        // hex string the kit parser decodes; `Style::from_tokens` adds a `FontId` allocation. Doing that
-        // 60 times a second for a pane whose theme has not moved is the kind of frame cost that is
-        // invisible until it is measured, so it happens once per flip — and a flip must still be honoured.
         let mut dock = Dock::new();
-        let light = Look::resolve(false);
-        let dark = Look::resolve(true);
-        assert_eq!(
-            crate::theme::hex(dark.fg),
-            crate::theme::hex(light.fg),
-            "TERM_FG is both(…)"
-        );
-        dock.sync_theme(false);
-        assert_eq!(
-            crate::theme::hex(dock.style().bg),
-            crate::theme::hex(light.bg),
-            "the cached style followed the flip"
-        );
-        dock.sync_theme(false);
-        dock.sync_theme(false);
-        assert_eq!(
-            crate::theme::hex(dock.style().bg),
-            crate::theme::hex(light.bg),
-            "and stayed put"
-        );
-        dock.sync_theme(true);
-        assert_eq!(crate::theme::hex(dock.style().bg), crate::theme::hex(dark.bg));
-        assert_eq!(dock.look().button, dark.button, "the geometry is the resolved one");
+        for dark in [false, false, true] {
+            dock.sync_theme(dark);
+            assert_eq!(dock.style().bg, crate::theme::TERM_BG.color(dark));
+            assert_eq!(dock.style().fg, crate::theme::TERM_FG.color(dark));
+            assert_eq!(dock.look().button, Look::resolve(dark).button);
+        }
     }
 
     #[test]
@@ -1599,26 +1420,6 @@ mod tests {
         assert!(
             screen.flat_line(0).is_some_and(|l| l.wrapped),
             "the flag the walk depends on is set"
-        );
-    }
-
-    #[test]
-    fn the_status_line_says_what_the_pane_is_doing() {
-        let mut term = Terminal::new(80, 24);
-        term.feed(b"\x1b]0;build log\x07");
-        let d = Dock::new();
-        let s = d.status_line(&term);
-        assert!(s.contains("build log"), "the child's own title: {s}");
-        assert!(s.contains("80×24"), "the grid: {s}");
-        assert!(!s.contains('↑'), "at the prompt there is nothing to report: {s}");
-
-        // A title the child never set falls back to the chrome word, routed through i18n.
-        let plain = Terminal::new(40, 10);
-        assert!(
-            d.status_line(&plain)
-                .contains(translate("Terminal").to_owned().as_str()),
-            "{:?}",
-            d.status_line(&plain)
         );
     }
 

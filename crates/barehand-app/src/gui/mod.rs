@@ -56,16 +56,19 @@ pub(crate) enum UserEvent {
     Agent,
     /// The web preview host finished or failed something; redraw to poll it.
     Preview,
+    TextDragEnded,
     /// An egui worker requested a future frame; the pass number discards already-serviced wakes.
-    Repaint { at: Instant, pass: u64 },
-    /// The window has painted the payload-free frame; OLE may take over the pointer now.
-    StartTextDrag,
+    Repaint {
+        at: Instant,
+        pass: u64,
+    },
 }
 
 /// The screen rectangle and navigation the Preview tab has assigned to the WebView2 child.
 #[derive(Clone, Copy)]
 pub(super) struct PreviewSurface {
     pub rect: egui::Rect,
+    pub menu: Option<egui::Rect>,
     pub generation: u64,
     /// Zero is reserved for the Files HTML/PDF surface.
     pub id: u64,
@@ -113,9 +116,9 @@ struct Shell {
     dark: bool,
     next_frame: Option<Instant>,
     pointer_held: bool,
+    drag_source: Option<egui::text_selection::TextDragSource>,
     boost_active: bool,
     boost_last_input: Instant,
-    pending_text_drag: Option<(String, String)>,
     #[cfg(debug_assertions)]
     texture_report: Option<(Instant, std::ffi::OsString)>,
     shutting_down: bool,
@@ -168,9 +171,9 @@ impl Shell {
             dark,
             next_frame: None,
             pointer_held: false,
+            drag_source: None,
             boost_active: false,
             boost_last_input: Instant::now(),
-            pending_text_drag: None,
             #[cfg(debug_assertions)]
             texture_report: std::env::var_os("BAREHAND_QA_TEX_REPORT")
                 .map(|path| (Instant::now() + Duration::from_secs(3), path)),
@@ -191,53 +194,36 @@ impl Shell {
         }
     }
 
-    /// Take the in-window text payload as the pointer leaves and queue it for OLE. The window
-    /// paints one payload-free frame first, so the egui ghost does not freeze inside the window
-    /// while the native drag image follows the cursor outside.
-    fn queue_external_text_drag(&mut self) -> bool {
-        if !self.ctx.input(|input| input.pointer.primary_down()) {
-            return false;
-        }
+    fn start_text_drag(&mut self, window: &Window) {
         let Some(payload) = egui::DragAndDrop::payload::<egui::text_selection::DraggedText>(&self.ctx) else {
-            return false;
+            return;
         };
         egui::DragAndDrop::clear_payload(&self.ctx);
-        let text = Arc::unwrap_or_clone(payload).text;
+        let (Some(hwnd), Some(app), Some(state)) = (window_hwnd(window), self.app.as_mut(), self.state.as_mut()) else {
+            return;
+        };
+        let egui::text_selection::DraggedText { text, source } = Arc::unwrap_or_clone(payload);
         let preview = App::drag_preview(&self.ctx, &text);
-        self.pending_text_drag = Some((text, preview));
-        self.ctx.request_repaint();
-        true
-    }
-
-    fn start_queued_text_drag(&mut self) {
-        let Some((text, preview)) = self.pending_text_drag.take() else {
-            return;
-        };
-        let style = self.app.as_ref().map(app::App::drag_style).unwrap_or_default();
-        if self.ctx.input(|input| input.pointer.primary_down()) {
-            if let Some(app) = self.app.as_mut() {
-                app.begin_text_drag(&self.ctx);
+        let style = app.drag_style();
+        let proxy = self.proxy.clone();
+        if !barehand_platform::window::post_text_drag(hwnd, move || {
+            if let Err(error) = barehand_platform::drag_out::drag_text(text, preview, style) {
+                log::warn!("{error}");
             }
-            let _ = barehand_platform::drag_out::drag_text(text, preview, style);
-        }
-        egui::DragAndDrop::clear_payload(&self.ctx);
-        if let Some(app) = self.app.as_mut() {
-            app.finish_text_drag(&self.ctx);
-        }
-    }
-
-    /// Clear the in-window payload, paint that frame, then hand the gesture to OLE. This avoids
-    /// leaving a frozen egui ghost over the source window while the native drag image tracks
-    /// outside of it.
-    fn trigger_text_drag(&mut self, event_loop: &ActiveEventLoop) {
-        if !self.queue_external_text_drag() {
+            let _ = proxy.send_event(UserEvent::TextDragEnded);
+        }) {
             return;
         }
-        if let Some(app) = self.app.as_mut() {
-            app.begin_text_drag(&self.ctx);
-        }
-        self.redraw(event_loop);
-        self.start_queued_text_drag();
+        app.begin_text_drag(&self.ctx);
+        self.drag_source = source;
+        // Hand capture to OLE without generating a click or a second drop.
+        state
+            .egui_input_mut()
+            .events
+            .push(egui::Event::PointerCancelled(egui::PointerButton::Primary));
+        self.pointer_held = false;
+        self.set_boost(false);
+        window.request_redraw();
     }
 
     fn pointer_input(&mut self, dragging: bool) {
@@ -448,6 +434,12 @@ impl Shell {
                             log::error!("could not post WM_CLOSE to the main window");
                         }
                     }
+                    egui::ViewportCommand::Focus => {
+                        window.focus_window();
+                        if let Some(host) = self.preview_host.as_ref() {
+                            host.focus_parent();
+                        }
+                    }
                     egui::ViewportCommand::Title(title) => window.set_title(&title),
                     egui::ViewportCommand::Visible(visible) => window.set_visible(visible),
                     egui::ViewportCommand::InnerSize(size) => {
@@ -510,6 +502,11 @@ impl Shell {
             Vec::new(),
             &window,
         );
+        // OLE pumps WM_PAINT but not winit's about_to_wait. Let an animated
+        // insertion caret settle even when the pointer has stopped moving.
+        if state.egui_input().hovered_text && earliest == Some(Duration::ZERO) {
+            window.request_redraw();
+        }
         self.next_frame = earliest.and_then(|delay| Instant::now().checked_add(delay));
         #[cfg(debug_assertions)]
         if let Some((due, path)) = &self.texture_report {
@@ -529,13 +526,8 @@ impl Shell {
             app,
             &window,
         );
-        if self.pending_text_drag.is_none() {
-            // Start OLE as soon as the pointer is decidedly dragging, even inside the window,
-            // so the whole gesture uses one drag implementation.
-            self.queue_external_text_drag();
-        }
-        if self.pending_text_drag.is_some() {
-            let _ = self.proxy.send_event(UserEvent::StartTextDrag);
+        if self.pointer_held {
+            self.start_text_drag(&window);
         }
     }
 }
@@ -772,7 +764,17 @@ fn update_preview(
         current.set_visible(false);
         return;
     };
-    current.set_bounds(left, top, right, bottom);
+    let menu = surface.menu.map(|panel| barehand_platform::webview::MenuCutout {
+        // Keep the original corners even if the panel starts above the child.
+        edges: [
+            (panel.left() * scale).floor() as i32 - left,
+            (panel.top() * scale).floor() as i32 - top,
+            (panel.right() * scale).ceil() as i32 - left,
+            (panel.bottom() * scale).ceil() as i32 - top,
+        ],
+        radius: (f32::from(barehand_ui::theme::MENU_RADIUS) * scale).round() as i32,
+    });
+    current.set_layout([left, top], [right - left, bottom - top], menu);
     current.activate(surface.id, url, surface.generation, surface.action, retained);
     *activation = Some(key);
     current.set_visible(true);
@@ -831,6 +833,18 @@ impl ApplicationHandler<UserEvent> for Shell {
             return;
         }
 
+        if let WindowEvent::MouseWheel {
+            source: Some(winit::event::TouchpadWheelSource::Touchpad),
+            phase: winit::event::TouchPhase::Started,
+            ..
+        } = &event
+        {
+            // ninput keeps this setting across gestures. Use about half the Win11
+            // translation deceleration for long reading surfaces; restore the normal
+            // rate for compact panes. Contact deltas, rails and pinch stay native.
+            let reading = self.app.as_ref().is_some_and(|app| app.pointer_over_log);
+            winit::platform::windows::set_touchpad_deceleration(&window, if reading { 0.0013 } else { 0.00264 });
+        }
         if let WindowEvent::ModifiersChanged(mods) = &event {
             self.modifiers = mods.state();
         }
@@ -915,22 +929,17 @@ impl ApplicationHandler<UserEvent> for Shell {
         match &event {
             WindowEvent::RedrawRequested => self.redraw(event_loop),
             WindowEvent::Moved(_) => self.update_display_clock(&window),
+            WindowEvent::DroppedText(_) => {
+                if let Some(state) = &mut self.state
+                    && let Some(drop) = &mut state.egui_input_mut().dropped_text
+                {
+                    drop.source = self.drag_source.take();
+                }
+            }
             WindowEvent::DroppedFile(path) => {
                 if let Some(app) = self.app.as_mut() {
                     app.set_file_drag(false);
                     app.dropped_files(&self.ctx, vec![path.clone()]);
-                }
-                window.request_redraw();
-            }
-            WindowEvent::DroppedText(text) => {
-                let pos = window_hwnd(&window)
-                    .and_then(barehand_platform::window::client_cursor_position)
-                    .map(|(x, y)| {
-                        let scale = self.ctx.pixels_per_point().max(0.1);
-                        egui::pos2(x / scale, y / scale)
-                    });
-                if let Some(app) = self.app.as_mut() {
-                    app.dropped_text(&self.ctx, text.clone(), pos);
                 }
                 window.request_redraw();
             }
@@ -1021,9 +1030,6 @@ impl ApplicationHandler<UserEvent> for Shell {
                     self.pointer_input(true);
                 }
             }
-            WindowEvent::CursorLeft { .. } => {
-                self.trigger_text_drag(event_loop);
-            }
             WindowEvent::MouseWheel { .. } => {
                 self.pointer_input(true);
             }
@@ -1039,8 +1045,11 @@ impl ApplicationHandler<UserEvent> for Shell {
                 }
                 return;
             }
-            UserEvent::StartTextDrag => {
-                self.start_queued_text_drag();
+            UserEvent::TextDragEnded => {
+                self.drag_source = None;
+                if let Some(app) = &mut self.app {
+                    app.finish_text_drag(&self.ctx);
+                }
             }
             UserEvent::Agent | UserEvent::Preview => {}
         }

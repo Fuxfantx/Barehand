@@ -232,6 +232,14 @@ impl Driver {
         (hr >= 0).then(|| self.output.take())
     }
 
+    fn set_deceleration(&self, value: f32) -> bool {
+        // SAFETY: the owning thread holds this live recognizer. A failed override
+        // must never hand an already accepted gesture back to DefWindowProc.
+        unsafe {
+            SetInertiaParameterInteractionContext(self.context, INERTIA_PARAMETER_TRANSLATION_DECELERATION, value) >= 0
+        }
+    }
+
     fn advance(&mut self) -> Option<Batch> {
         // SAFETY: called only during the inertia phase of this live context.
         if unsafe { ProcessInertiaInteractionContext(self.context) } < 0 {
@@ -439,6 +447,18 @@ pub(super) fn cancel(window: HWND, data: &WindowData, reason: Stop) -> bool {
     active
 }
 
+pub(crate) fn set_touchpad_deceleration(window: RootWindowId, value: f32) {
+    with_driver(|driver| {
+        if matches!(driver.phase, Phase::Contact(hwnd) if window == RootWindowId(WindowId(hwnd)))
+            && value.is_finite()
+            && value > 0.0
+        {
+            driver.set_deceleration(value);
+        }
+        Some(())
+    });
+}
+
 pub(crate) fn stop_touchpad_inertia(window: RootWindowId) {
     with_driver(|driver| {
         if matches!(driver.phase, Phase::Glide(hwnd) if window == RootWindowId(WindowId(hwnd))) {
@@ -571,6 +591,11 @@ mod tests {
                     .recognize(driver.contacts.len() as u32 / 2, 2)
                     .unwrap_or_else(|| panic!("history rejected in round {round}, frame {i}"));
                 driver.contacts.clear();
+                // Match the host: change the profile after recognition starts,
+                // without restarting the contacts or manufacturing momentum.
+                if i == 6 && !pinch {
+                    assert!(driver.set_deceleration(if round % 2 == 0 { 0.0013 } else { 0.00264 }));
+                }
                 for motion in batch.iter() {
                     total.flags |= motion.flags;
                     total.y += motion.y;

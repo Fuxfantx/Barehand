@@ -273,7 +273,7 @@ mod tests {
         let work = store.work_dir().to_owned();
         let index = fs::read(work.join(".git/index")).unwrap();
         let file = work.join("file");
-        let dead = store.commit_now("unused", None).unwrap();
+        let dead = store.commit_now("unused").unwrap();
         fs::write(work.join(".gitignore"), "ignored\n").unwrap();
         fs::write(work.join("ignored"), "keep").unwrap();
         fs::write(&file, "previous").unwrap();

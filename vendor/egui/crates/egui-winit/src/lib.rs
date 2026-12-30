@@ -562,10 +562,32 @@ impl State {
                 repaint: false,
                 consumed: false,
             },
-            WindowEvent::DroppedText(_) => EventResponse {
-                repaint: false,
-                consumed: false,
-            },
+            WindowEvent::HoveredText(hovering) => {
+                self.egui_input.hovered_text = *hovering;
+                // Windows owns the pointer during OLE. Re-apply our cursor when it returns.
+                self.current_cursor_icon = None;
+                EventResponse {
+                    repaint: true,
+                    consumed: false,
+                }
+            }
+            WindowEvent::DroppedText(text) => {
+                self.egui_input.hovered_text = false;
+                self.current_cursor_icon = None;
+                // winit sends the OLE drop point as CursorMoved immediately before this.
+                // Snapshot it now: the mouse may have moved again by the next frame.
+                if let Some(pos) = self.pointer_pos_in_points {
+                    self.egui_input.dropped_text = Some(egui::text_selection::ExternalTextDrop {
+                        text: text.clone(),
+                        pos,
+                        source: None,
+                    });
+                }
+                EventResponse {
+                    repaint: true,
+                    consumed: false,
+                }
+            }
             WindowEvent::ModifiersChanged(state) => {
                 let state = state.state();
 
@@ -1381,7 +1403,7 @@ impl State {
         cursor_image: Option<&egui::CustomCursorImage>,
     ) {
         let is_pointer_in_window = self.pointer_pos_in_points.is_some();
-        if !is_pointer_in_window {
+        if !is_pointer_in_window || self.egui_input.hovered_text {
             // Drop both caches so the cursor gets re-applied (and the
             // bitmap re-checked for staleness) once the pointer comes
             // back. Same contract the old `set_cursor_icon` followed.
@@ -2781,6 +2803,7 @@ pub fn short_window_event_description(event: &winit::event::WindowEvent) -> &'st
         WindowEvent::CloseRequested => "WindowEvent::CloseRequested",
         WindowEvent::Destroyed => "WindowEvent::Destroyed",
         WindowEvent::DroppedFile { .. } => "WindowEvent::DroppedFile",
+        WindowEvent::HoveredText(..) => "WindowEvent::HoveredText",
         WindowEvent::DroppedText(..) => "WindowEvent::DroppedText",
         WindowEvent::HoveredFile { .. } => "WindowEvent::HoveredFile",
         WindowEvent::HoveredFileCancelled => "WindowEvent::HoveredFileCancelled",

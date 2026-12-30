@@ -227,10 +227,6 @@ impl Workbench {
         Ok(())
     }
 
-    pub(super) fn preview_covered(&self) -> bool {
-        self.open && (self.tab_menu || (self.tab == Tab::Files && self.files.workspace_menu))
-    }
-
     /// Open the drawer on the conversation's context viewer.
     pub(super) fn show_context(&mut self) {
         self.open = true;
@@ -1808,12 +1804,15 @@ pub(super) fn draw(app: &mut App, ui: &mut Ui, rect: Rect, tabs_right: f32, laye
         egui::Stroke::new(1.0, palette.hair),
     );
     workbench.selector_rect = None;
-    if visible_tabs.is_positive() {
+    let selector_panel = if visible_tabs.is_positive() {
         ui.scope_builder(egui::UiBuilder::new().layer_id(layer).max_rect(visible_tabs), |ui| {
             ui.set_clip_rect(visible_tabs);
-            draw_selector(ui, workbench, icons, palette, tabs, language);
-        });
-    }
+            draw_selector(ui, workbench, icons, palette, tabs, language)
+        })
+        .inner
+    } else {
+        None
+    };
     // A pending launch keeps the empty face until its terminal has been attached.
     if workbench.tab == Tab::Shell {
         workbench
@@ -1821,9 +1820,6 @@ pub(super) fn draw(app: &mut App, ui: &mut Ui, rect: Rect, tabs_right: f32, laye
             .activate(context, engine, cwd.unwrap_or_else(|| Path::new(".")));
     }
     let page_key = workbench_page_body_key(workbench, context);
-    // Opacity-only page crossfade on the swift clock with a retained exit ghost: the live body's
-    // layout/hit rectangles never move away from its paint, and every content identity (browser
-    // tab, Shell face + context, permanent page) has its own key.
     draw_page_body_transition(ui, layer, body, rect, palette, &page_key, |ui| {
         if workbench.tab == Tab::Shell {
             draw_terminal(
@@ -1842,11 +1838,14 @@ pub(super) fn draw(app: &mut App, ui: &mut Ui, rect: Rect, tabs_right: f32, laye
                 icons,
                 palette,
                 language,
-                preview_interactive,
+                preview_interactive && !workbench.tab_menu,
             );
             address_menu = output.menu;
             *preview_surface = output.surface.filter(|_| !context_menu_open).map(|mut surface| {
+                // Only the drawer travels on this layer. The dropdown already reports
+                // screen coordinates from its own scale/rise transform.
                 surface.rect = surface.rect.translate(Vec2::new(slide_x, 0.0));
+                surface.menu = selector_panel;
                 surface
             });
             if output.terminal {
@@ -1898,11 +1897,8 @@ pub(super) fn draw(app: &mut App, ui: &mut Ui, rect: Rect, tabs_right: f32, laye
                             git_outcome = crate::gui::git_panel::draw(
                                 ui,
                                 &mut workbench.git,
-                                crate::gui::git_panel::GitScope {
-                                    cwd,
-                                    worktrees_root: &paths.worktrees,
-                                    in_use,
-                                },
+                                &paths.worktrees,
+                                in_use,
                                 icons,
                                 palette,
                                 language,
@@ -1912,6 +1908,11 @@ pub(super) fn draw(app: &mut App, ui: &mut Ui, rect: Rect, tabs_right: f32, laye
                     }
                     ui.add_space(24.0);
                 });
+        }
+        if workbench.tab == Tab::Changes && workbench.changes.showing_empty_patch() {
+            Vec2::ZERO
+        } else {
+            PAGE_EXIT
         }
     });
 
@@ -2051,12 +2052,14 @@ fn select_tab(workbench: &mut Workbench, tab: Tab) {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum PageBodyKey<'a> {
     Page(Tab),
+    Git(crate::gui::git_panel::GitPage),
     Browser(u64),
     Shell { context: &'a str, live: bool },
 }
 
 fn workbench_page_body_key<'a>(workbench: &Workbench, context: &'a str) -> PageBodyKey<'a> {
     match workbench.tab {
+        Tab::Git => PageBodyKey::Git(workbench.git.page_face()),
         Tab::Preview => PageBodyKey::Browser(workbench.preview.selected_id().unwrap_or(0)),
         Tab::Shell => PageBodyKey::Shell {
             context,
@@ -2064,6 +2067,21 @@ fn workbench_page_body_key<'a>(workbench: &Workbench, context: &'a str) -> PageB
         },
         other => PageBodyKey::Page(other),
     }
+}
+
+#[cfg(test)]
+pub(in crate::gui) fn git_transition_frame(
+    ui: &mut Ui,
+    face: crate::gui::git_panel::GitPage,
+    palette: Palette,
+    draw: impl FnOnce(&mut Ui),
+) {
+    let body = ui.max_rect();
+    draw_page_body_transition(ui, ui.layer_id(), body, body, palette, &PageBodyKey::Git(face), |ui| {
+        draw(ui);
+        PAGE_EXIT
+    });
+    motion::sweep_foreground(ui.ctx(), body);
 }
 
 #[derive(Clone, Copy)]
@@ -2149,23 +2167,23 @@ fn page_body_opacity(ctx: &egui::Context, key: &PageBodyKey) -> f32 {
     opacity
 }
 
-/// Paint one Workbench page body with a retargetable opacity arrival and a remembered exit ghost
-/// on the shared slide clock. Opacity-only: live interactive widgets keep their exact hit rects,
-/// while the outgoing ghost is paint-only on a foreground ghost layer.
-fn draw_page_body_transition<R>(
+const PAGE_EXIT: Vec2 = Vec2::new(0.0, -motion::RISE_FROM);
+
+/// The live page fades in place. Its paint pass chooses the offset for its exit snapshot.
+fn draw_page_body_transition(
     ui: &mut Ui,
     layer: egui::LayerId,
     body: Rect,
     clip: Rect,
     palette: Palette,
     key: &PageBodyKey,
-    draw_body: impl FnOnce(&mut Ui) -> R,
-) -> R {
+    draw_body: impl FnOnce(&mut Ui) -> Vec2,
+) {
     ui.scope_builder(egui::UiBuilder::new().layer_id(layer).max_rect(body), |ui| {
         ui.set_clip_rect(clip);
         let start = motion::mark(ui.ctx(), layer);
         let opacity = page_body_opacity(ui.ctx(), key);
-        let result = ui
+        let offset = ui
             .scope(|ui| {
                 ui.multiply_opacity(opacity);
                 // The opaque surface is the first captured shape so the exit ghost is a whole
@@ -2183,12 +2201,10 @@ fn draw_page_body_transition<R>(
             Id::unique(("workbench-page", key)),
             layer,
             start..end,
-            Vec2::new(0.0, -motion::RISE_FROM),
+            offset,
             motion::SLIDE_SECONDS,
         );
-        result
-    })
-    .inner
+    });
 }
 
 #[derive(Clone, Copy)]
@@ -2209,7 +2225,7 @@ fn draw_selector(
     palette: Palette,
     rect: Rect,
     language: Language,
-) {
+) -> Option<Rect> {
     let ctx = ui.ctx().clone();
     let painter = ui.painter().clone();
     let available = (rect.width() - 12.0).max(0.0);
@@ -2401,6 +2417,7 @@ fn draw_selector(
         "Choose a page or browser tab",
         "选择页面或浏览器标签页",
     ));
+    out.panel
 }
 
 /// Key by tab identity, not its position: closing a sibling must not transfer focus or hover.
@@ -4886,6 +4903,74 @@ mod tests {
     }
 
     #[test]
+    fn selector_glyphs_follow_the_hit_layer_without_pixel_steps() {
+        for scale in [1.0, 1.25, 1.5, 1.75, 2.0, 2.25] {
+            let ctx = egui::Context::default();
+            barehand_ui::install(&ctx, true);
+            ctx.set_pixels_per_point(scale);
+            motion::set_enabled(&ctx, true);
+            let mut wb = Workbench {
+                tab: Tab::Changes,
+                open: true,
+                tab_menu: true,
+                ..Default::default()
+            };
+            let mut icons = barehand_ui::icons::IconCache::new();
+            let layer = egui::LayerId::new(
+                egui::Order::Tooltip,
+                Id::unique("workbench-selector-menu").with("dropdown-layer"),
+            );
+            let strip = Rect::from_min_size(Pos2::new(311.0, 11.0), Vec2::new(480.0, HEADER));
+            let mut origins = None;
+            let mut animated = false;
+            for time in [0.0, 0.025, 0.050, 0.075, 0.100, 0.125, 0.35] {
+                let mut out = ctx.run_ui(
+                    egui::RawInput {
+                        time: Some(time),
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0))),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        draw_selector(ui, &mut wb, &mut icons, Palette::dark(), strip, Language::English);
+                    },
+                );
+                out.textures_delta.clear();
+                if time == 0.0 {
+                    continue;
+                }
+                let transform = ctx.layer_transform_to_global(layer).unwrap_or_default();
+                animated |= transform.scaling < 1.0;
+                // Compare actual glyph vertices in menu space, not the pre-snap text
+                // origins. The selected label is also on the chip, behind the menu.
+                let positions = ["Changes", "Context"].map(|label| {
+                    let shape = out
+                        .shapes
+                        .iter()
+                        .rev()
+                        .find(|s| {
+                            matches!(
+                                &s.shape, egui::Shape::Text(t) if t.galley.text() == label
+                            )
+                        })
+                        .unwrap();
+                    let mesh = ctx.tessellate(vec![shape.clone()], out.pixels_per_point);
+                    let egui::epaint::Primitive::Mesh(mesh) = &mesh[0].primitive else {
+                        panic!("expected glyphs")
+                    };
+                    transform.inverse() * mesh.vertices[0].pos
+                });
+                for (pos, origin) in positions.iter().zip(origins.get_or_insert(positions).iter()) {
+                    assert!(
+                        pos.distance(*origin) * scale < 0.01,
+                        "{scale}x, t={time}: {origin:?} -> {pos:?}"
+                    );
+                }
+            }
+            assert!(animated);
+        }
+    }
+
+    #[test]
     fn closing_the_drawer_clears_transient_surfaces_even_on_direct_close_and_mid_exit_reopen() {
         let mut wb = Workbench {
             open: true,
@@ -4967,7 +5052,6 @@ mod tests {
         key: &PageBodyKey,
         label: &str,
         time: f64,
-        _icons: &mut barehand_ui::icons::IconCache,
     ) -> (u8, Vec<String>) {
         let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(480.0, 520.0));
         let body = Rect::from_min_size(pos2(0.0, 40.0), vec2(480.0, 480.0));
@@ -4983,7 +5067,8 @@ mod tests {
                 draw_page_body_transition(ui, layer, body, body, Palette::dark(), key, |ui| {
                     // Paint on the exact marker rect so `ui.multiply_opacity` scales its fill alpha.
                     ui.painter().rect_filled(marker, 0.0, Color32::WHITE);
-                    ui.label(label.to_owned());
+                    ui.label(label);
+                    PAGE_EXIT
                 });
                 motion::sweep_foreground(ui.ctx(), screen);
                 ctx.graphics(|graphics| {
@@ -5017,7 +5102,6 @@ mod tests {
         barehand_ui::install(&ctx, true);
         motion::set_enabled(&ctx, true);
         let layer = egui::LayerId::new(egui::Order::Background, Id::unique("wb-browser-page-test"));
-        let mut icons = barehand_ui::icons::IconCache::new();
         let mut wb = Workbench::default();
         assert!(wb.preview.add_tab(None));
         assert!(wb.preview.add_tab(None));
@@ -5032,14 +5116,14 @@ mod tests {
         );
 
         for time in [0.0, 0.05, 0.10, 0.30] {
-            let _ = page_transition_frame(&ctx, layer, &key_a, "page-A", time, &mut icons);
+            let _ = page_transition_frame(&ctx, layer, &key_a, "page-A", time);
         }
-        let (settled_a, _) = page_transition_frame(&ctx, layer, &key_a, "page-A", 0.35, &mut icons);
+        let (settled_a, _) = page_transition_frame(&ctx, layer, &key_a, "page-A", 0.35);
         assert_eq!(settled_a, 255);
 
         // A -> B: B eases in (partial alpha), A leaves as a retained ghost.
-        let _ = page_transition_frame(&ctx, layer, &key_b, "page-B", 0.40, &mut icons);
-        let (mid_b, texts_b) = page_transition_frame(&ctx, layer, &key_b, "page-B", 0.45, &mut icons);
+        let _ = page_transition_frame(&ctx, layer, &key_b, "page-B", 0.40);
+        let (mid_b, texts_b) = page_transition_frame(&ctx, layer, &key_b, "page-B", 0.45);
         assert!(
             mid_b > 5 && mid_b < 250,
             "browser-tab switch did not ease: alpha={mid_b}"
@@ -5051,7 +5135,7 @@ mod tests {
 
         // Mid-entrance interruption B -> C (a third value before B ever settled): B must not cut out.
         let key_c = PageBodyKey::Page(Tab::Files);
-        let (mid_c, texts_c) = page_transition_frame(&ctx, layer, &key_c, "page-C", 0.50, &mut icons);
+        let (mid_c, texts_c) = page_transition_frame(&ctx, layer, &key_c, "page-C", 0.50);
         assert!(mid_c < 250, "interrupted incoming C must also fade in");
         assert!(
             texts_c.iter().any(|text| text == "page-B"),
@@ -5059,9 +5143,9 @@ mod tests {
         );
 
         // Return to A while A's ghost is still playing: A resumes above zero rather than 0.
-        let (return_a, _) = page_transition_frame(&ctx, layer, &key_a, "page-A", 0.53, &mut icons);
+        let (return_a, _) = page_transition_frame(&ctx, layer, &key_a, "page-A", 0.53);
         assert!(return_a > 0, "returning to A reset its entrance to blank opacity");
-        let (later_a, _) = page_transition_frame(&ctx, layer, &key_a, "page-A", 0.90, &mut icons);
+        let (later_a, _) = page_transition_frame(&ctx, layer, &key_a, "page-A", 0.90);
         assert_eq!(later_a, 255);
     }
 
@@ -5217,6 +5301,7 @@ mod tests {
                             "No usable PowerShell interpreter is found.",
                         );
                     }
+                    PAGE_EXIT
                 });
                 motion::sweep_foreground(ui.ctx(), screen);
                 ctx.graphics(|graphics| {

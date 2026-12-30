@@ -92,6 +92,36 @@ pub(super) fn link_outside_roots(path: &Path, roots: &[PathBuf]) -> bool {
     !inside_any(&clean, roots)
 }
 
+/// Only an unanchored relative reply can also name a file in this session.
+/// `../<session>/` is a label, not permission to walk up to other sessions.
+pub(super) fn session_candidate(relative: &Path, session: &Path) -> Option<PathBuf> {
+    let mut parts = relative.components().peekable();
+    if parts.peek() == Some(&Component::ParentDir) {
+        parts.next();
+        if parts.next()? != Component::Normal(session.file_name()?) {
+            return None;
+        }
+    }
+    let mut candidate = session.to_owned();
+    for part in parts {
+        match part {
+            Component::Normal(name) if !name.as_encoded_bytes().contains(&b':') => candidate.push(name),
+            Component::CurDir => {}
+            _ => return None,
+        }
+    }
+    (candidate != session).then_some(candidate)
+}
+
+/// Worker only. Don't substitute a different file for an inaccessible workspace
+/// path. Check canonical containment against the session alone (even in %TEMP%).
+pub(super) fn session_fallback(primary: &Path, candidate: &Path, session: &Path) -> Option<PathBuf> {
+    if !matches!(primary.try_exists(), Ok(false)) {
+        return None;
+    }
+    resolve_file(candidate, &[session.to_owned()], false).ok()
+}
+
 pub(super) fn resolve_file(path: &Path, roots: &[PathBuf], allow_external: bool) -> Result<PathBuf, RevealError> {
     let resolved = resolve(path, roots, allow_external)?;
     if !resolved.is_file() {
@@ -121,6 +151,28 @@ pub(super) fn resolve(path: &Path, roots: &[PathBuf], allow_external: bool) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_fallback_is_limited_to_the_current_session() {
+        let session = Path::new(r"C:\sessions\this");
+        for path in ["report.md", "../this/report.md", "./report.md"] {
+            assert_eq!(
+                session_candidate(Path::new(path), session),
+                Some(session.join("report.md"))
+            );
+        }
+        for path in [
+            "../other/a",
+            "../this/../other/a",
+            "a/../b",
+            "a/C:/b",
+            "C:/report",
+            "/report",
+            "",
+        ] {
+            assert!(session_candidate(Path::new(path), session).is_none(), "{path}");
+        }
+    }
 
     #[test]
     fn outside_roots_is_lexical_and_respects_folder_boundaries() {

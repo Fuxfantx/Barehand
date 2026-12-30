@@ -22,7 +22,7 @@ use egui::{
     Align, Color32, Context, CursorIcon, FontFamily, FontId, Galley, Id, Pos2, Rect, Response, Sense, Stroke,
     StrokeKind, Ui, Vec2,
 };
-use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Parser, Tag, TagEnd};
+use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Parser, Tag, TagEnd};
 
 use crate::math_render::{markdown_options, prepare_markdown, restore_code_dollars};
 
@@ -526,7 +526,6 @@ enum Block {
     },
     Quote(Vec<Block>),
     Table {
-        aligns: Vec<Alignment>,
         header: Vec<Vec<Span>>,
         rows: Vec<Vec<Vec<Span>>>,
     },
@@ -598,7 +597,7 @@ struct MathSpan {
     display: bool,
 }
 
-/// One selectable note with a hard line between summaries. Only Strong delimiters
+/// One selectable note with a paragraph break between parts. Only Strong delimiters
 /// have markup semantics here; code, links, fences and list markers stay literal.
 #[derive(Default)]
 pub(super) struct SummaryText {
@@ -612,10 +611,16 @@ impl SummaryText {
             text: String::with_capacity(raw.len()),
             bold: Vec::new(),
         };
-        for line in raw.lines().map(str::trim).filter(|line| !line.is_empty()) {
-            if !out.text.is_empty() {
-                out.text.push('\n');
+        let mut paragraph = false;
+        for line in raw.lines().map(str::trim) {
+            if line.is_empty() {
+                paragraph = true;
+                continue;
             }
+            if !out.text.is_empty() {
+                out.text.push_str(if paragraph { "\n\n" } else { "\n" });
+            }
+            paragraph = false;
             if !line.contains("**") && !line.contains("__") {
                 out.text.push_str(line);
                 continue;
@@ -637,25 +642,39 @@ impl SummaryText {
     }
 
     fn job(raw: &str, size: f32, color: Color32, line: f32) -> LayoutJob {
-        let mut body = Self::parse(raw);
+        let body = Self::parse(raw);
         let mut regular = TextFormat::simple(fonts::font_named(size, fonts::READING), color);
         regular.line_height = Some(line);
         let strong = TextFormat {
             font_id: fonts::font_named(size, fonts::BOLD),
             ..regular.clone()
         };
+        // Preserve both newlines for selection, copy and find, but use the same
+        // compact paragraph leading as other notes on the timeline.
+        let append_plain = |job: &mut LayoutJob, mut text: &str| {
+            while let Some((before, after)) = text.split_once("\n\n") {
+                if !before.is_empty() {
+                    job.append(before, 0.0, regular.clone());
+                }
+                let gap = TextFormat {
+                    line_height: Some(6.0),
+                    ..regular.clone()
+                };
+                job.append("\n\n", 0.0, gap);
+                text = after;
+            }
+            if !text.is_empty() {
+                job.append(text, 0.0, regular.clone());
+            }
+        };
         let mut job = LayoutJob::default();
         let mut last = 0;
-        for bold in body.bold.drain(..) {
-            if bold.start > last {
-                job.append(&body.text[last..bold.start], 0.0, regular.clone());
-            }
-            job.append(&body.text[bold.clone()], 0.0, strong.clone());
+        for bold in body.bold {
+            append_plain(&mut job, &body.text[last..bold.start]);
             last = bold.end;
+            job.append(&body.text[bold], 0.0, strong.clone());
         }
-        if last < body.text.len() {
-            job.append(&body.text[last..], 0.0, regular);
-        }
+        append_plain(&mut job, &body.text[last..]);
         job
     }
 }
@@ -818,9 +837,8 @@ fn blocks_bytes(blocks: &[Block]) -> usize {
                         + items.iter().map(|item| block_vec_bytes(&item.blocks)).sum::<usize>()
                 }
                 Block::Quote(inner) => block_vec_bytes(inner),
-                Block::Table { aligns, header, rows } => {
-                    aligns.capacity() * std::mem::size_of::<Alignment>()
-                        + cells_bytes(header)
+                Block::Table { header, rows } => {
+                    cells_bytes(header)
                         + rows.capacity() * std::mem::size_of::<Vec<Vec<Span>>>()
                         + rows.iter().map(cells_bytes).sum::<usize>()
                 }
@@ -1041,9 +1059,9 @@ where
                     consume_end(events, |end| matches!(end, TagEnd::BlockQuote(_)));
                     blocks.push(Block::Quote(inner));
                 }
-                Tag::Table(aligns) => {
+                Tag::Table(_) => {
                     let (header, rows) = parse_table(events);
-                    blocks.push(Block::Table { aligns, header, rows });
+                    blocks.push(Block::Table { header, rows });
                 }
                 Tag::HtmlBlock => {
                     let mut html = String::new();
@@ -1355,38 +1373,25 @@ fn is_local_link_syntax(url: &str) -> bool {
     !raw.is_empty() && !has_non_drive_scheme(raw)
 }
 
-fn local_link_path(url: &str, base: &Path) -> Option<PathBuf> {
-    local_link_target(url, base).map(|(path, _)| path)
+/// Decode just the link, never the filesystem directory it is relative to.
+fn local_link_source(url: &str) -> Option<PathBuf> {
+    let raw = url.trim();
+    if !is_local_link_syntax(raw) {
+        return None;
+    }
+    if raw.get(..5).is_some_and(|prefix| prefix.eq_ignore_ascii_case("file:")) {
+        return file_url_path(raw);
+    }
+    let decoded = percent_decode(raw.split(['#', '?']).next()?)?;
+    (!decoded.is_empty()).then(|| PathBuf::from(decoded))
 }
 
 /// Resolve a Markdown link against `base` and report whether it explicitly named an absolute
 /// location. Pure lexical work: never touches the filesystem.
 fn local_link_target(url: &str, base: &Path) -> Option<(PathBuf, bool)> {
-    let raw = url.trim();
-    if raw.is_empty() || raw.starts_with('#') {
-        return None;
-    }
-    if raw.get(..5).is_some_and(|prefix| prefix.eq_ignore_ascii_case("file:")) {
-        let path = file_url_path(raw)?;
-        let explicit = path.is_absolute() && !path.to_string_lossy().starts_with('~');
-        let path = if path.is_absolute() { path } else { base.join(path) };
-        return Some((path, explicit));
-    }
-    if !is_local_link_syntax(raw) {
-        return None;
-    }
-    let path_part = raw.split(['#', '?']).next().unwrap_or(raw);
-    if path_part.is_empty() {
-        return None;
-    }
-    let decoded = percent_decode(path_part)?;
-    if decoded.is_empty() {
-        return None;
-    }
-    let path = PathBuf::from(&decoded);
-    let explicit = path.is_absolute() && !decoded.starts_with('~');
-    let path = if path.is_absolute() { path } else { base.join(path) };
-    Some((path, explicit))
+    let path = local_link_source(url)?;
+    let explicit = path.is_absolute();
+    Some((base.join(path), explicit))
 }
 
 fn has_non_drive_scheme(url: &str) -> bool {
@@ -2067,7 +2072,7 @@ impl<'resources> Renderer<'resources> {
                 Block::Code { lang, code } => self.code(ui, lang, code, width),
                 Block::List { ordered, start, items } => self.list(ui, *ordered, *start, items, width),
                 Block::Quote(inner) => self.quote(ui, inner, width),
-                Block::Table { aligns, header, rows } => self.table(ui, aligns, header, rows, width),
+                Block::Table { header, rows } => self.table(ui, header, rows, width),
                 Block::Rule => {
                     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 1.0), Sense::hover());
                     ui.painter().rect_filled(rect, 0.0, self.palette.hair);
@@ -2093,7 +2098,7 @@ impl<'resources> Renderer<'resources> {
             self.image_text(ui, alt, src, width, link);
             return;
         };
-        let Some(path) = local_link_path(src, base) else {
+        let Some(path) = local_link_source(src) else {
             self.image_error(ui, src, width, link);
             return;
         };
@@ -2742,7 +2747,7 @@ impl<'resources> Renderer<'resources> {
         );
     }
 
-    fn table(&self, ui: &mut Ui, _aligns: &[Alignment], header: &[Vec<Span>], rows: &[Vec<Vec<Span>>], width: f32) {
+    fn table(&self, ui: &mut Ui, header: &[Vec<Span>], rows: &[Vec<Vec<Span>>], width: f32) {
         const PAD_X: f32 = 8.0;
         const PAD_Y: f32 = 6.0;
 
@@ -2855,10 +2860,12 @@ mod tests {
             let color = Color32::LIGHT_GRAY;
             let raw = "**Checking** A\r\n\r\n **确认** B\n\n\nC";
             let summary = reasoning_galley(ctx, raw, true, 550.0, color);
-            let plain = reasoning_galley(ctx, "Checking A\n确认 B\nC", false, 550.0, color);
+            let plain = reasoning_galley(ctx, "Checking A\n\n确认 B\n\nC", false, 550.0, color);
             assert_eq!(summary.text(), plain.text());
-            assert_eq!(summary.rows.len(), 3);
-            assert_eq!(summary.size().y, plain.size().y);
+            assert_eq!(summary.rows.len(), 5);
+            assert_eq!(summary.rows[1].size.y, 6.0);
+            assert_eq!(summary.rows[3].size.y, 6.0);
+            assert!(summary.size().y < plain.size().y);
             let body = &plain.job.sections[0].format;
             let bold: Vec<_> = summary
                 .job
@@ -2867,18 +2874,20 @@ mod tests {
                 .filter_map(|s| {
                     assert_eq!(s.format.color, body.color);
                     assert_eq!(s.format.font_id.size, body.font_id.size);
+                    if &summary.text()[s.byte_range.start.0..s.byte_range.end.0] == "\n\n" {
+                        assert_eq!(s.format.line_height, Some(6.0));
+                        return None;
+                    }
                     assert_eq!(s.format.line_height, body.line_height);
                     (s.format.font_id.family != body.font_id.family)
                         .then(|| &summary.text()[s.byte_range.start.0..s.byte_range.end.0])
                 })
                 .collect();
             assert_eq!(bold, ["Checking", "确认"]);
-            assert!(Arc::ptr_eq(
-                &plain,
-                &reasoning_galley(ctx, plain.text(), true, 550.0, color)
-            ));
+            assert!(Arc::ptr_eq(&summary, &reasoning_galley(ctx, raw, true, 550.0, color)));
+            assert_eq!(SummaryText::parse("\nA\nB\n  \n\nC\n").text, "A\nB\n\nC");
             assert_eq!(reasoning_galley(ctx, raw, false, 550.0, color).text(), raw);
-            assert!(reasoning_galley(ctx, raw, true, 39.0, color).rows.len() > 3);
+            assert!(reasoning_galley(ctx, raw, true, 39.0, color).rows.len() > 5);
         });
         output.textures_delta.clear();
         let raw = r"# A `**code**` and **unfinished";
@@ -3245,7 +3254,7 @@ mod tests {
     #[test]
     fn tables_keep_data_rows_with_or_without_outer_pipes() {
         let blocks = parse("| a | b |\n| - | - |\n| 1 | 2 |\n3 | 4\n");
-        let Block::Table { header, rows, .. } = &blocks[0] else {
+        let Block::Table { header, rows } = &blocks[0] else {
             panic!("expected a table");
         };
         assert_eq!(header.len(), 2);
@@ -3325,6 +3334,7 @@ mod tests {
 
     #[test]
     fn local_links_resolve_files_against_the_conversation_folder() {
+        let local_link_path = |url: &str, base: &Path| local_link_target(url, base).map(|(path, _)| path);
         let root = temp_root("local");
         let docs = root.join("docs");
         std::fs::create_dir_all(&docs).expect("docs folder");
@@ -3524,7 +3534,7 @@ mod tests {
     #[test]
     fn table_cells_keep_inline_math() {
         let blocks = parse("| Value | Comment |\n|---|---|\n| $x^2$ | \\(\\frac{1}{2}\\) |");
-        let Block::Table { header, rows, .. } = &blocks[0] else {
+        let Block::Table { header, rows } = &blocks[0] else {
             panic!("expected a table");
         };
         assert!(header.iter().flatten().all(|span| span.math.is_none()));
@@ -4182,12 +4192,12 @@ mod tests {
         let renderer = test_renderer("table-reflow", &mut icons);
         let long = "alpha beta gamma delta epsilon zeta eta theta";
         let blocks = parse(&format!("| Title |\n|---|\n| {long} |\n| `ok` |"));
-        let Block::Table { aligns, header, rows } = &blocks[0] else {
+        let Block::Table { header, rows } = &blocks[0] else {
             panic!("table");
         };
         for (width, wraps) in [(640.0, false), (112.0, true)] {
             let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-                renderer.table(ui, aligns, header, rows, width);
+                renderer.table(ui, header, rows, width);
             });
             let galley = |label: &str| {
                 output
@@ -4215,13 +4225,13 @@ mod tests {
         let mut icons = IconCache::default();
         let renderer = test_renderer("table-clip", &mut icons);
         let blocks = parse("| A | B | C | D |\n|---|---|---|---|\n| `MMMM` | `MMMM` | `MMMM` | `MMMM` |");
-        let Block::Table { aligns, header, rows } = &blocks[0] else {
+        let Block::Table { header, rows } = &blocks[0] else {
             panic!("table");
         };
         for width in [48.0, 96.0, 180.0, 360.0] {
             let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
                 let left = ui.cursor().left();
-                renderer.table(ui, aligns, header, rows, width);
+                renderer.table(ui, header, rows, width);
                 assert!(
                     ui.min_rect().right() <= left + width + 0.01,
                     "width {width}: table grew to {:?}",

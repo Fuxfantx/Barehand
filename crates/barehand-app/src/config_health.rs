@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use barehand_core::config::Config;
-use barehand_core::paths::{Paths, atomic_write};
+use barehand_core::paths::{Paths, atomic_write, read_replacing};
 
 /// What happened when the GUI tried to read `config.json`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,14 +36,19 @@ pub(crate) fn load(paths: &Paths) -> (Config, Option<Recovery>, Version) {
         Ok((config, source)) => {
             if let Some(bytes) = source.as_deref() {
                 let backup = backup_file(paths);
-                if !std::fs::read(&backup).is_ok_and(|previous| previous == bytes) {
+                if !read_replacing(&backup).is_ok_and(|previous| previous == bytes) {
                     let _ = atomic_write(&backup, bytes);
                 }
             }
             (config, None, Version(source))
         }
         Err(error) => {
-            let quarantine = preserve_unreadable(paths);
+            // Failing to open the file is not evidence that its bytes are corrupt.
+            // Never quarantine or replace a valid profile after a sharing failure.
+            let quarantine = match error {
+                barehand_core::Error::Json { .. } => preserve_unreadable(paths),
+                _ => None,
+            };
             let mut used_backup = false;
             let mut config = Config::default();
             let mut restore_error = None;
@@ -83,7 +88,7 @@ pub(crate) struct Version(Option<Vec<u8>>);
 impl Version {
     pub(crate) fn save(&mut self, config: &Config, paths: &Paths) -> barehand_core::Result<()> {
         let path = paths.config_file();
-        let current = match std::fs::read(&path) {
+        let current = match read_replacing(&path) {
             Ok(bytes) => Some(bytes),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => return Err(barehand_core::Error::io(&path, error)),
@@ -123,7 +128,7 @@ impl Version {
 }
 
 fn read_backup(paths: &Paths) -> Option<Config> {
-    let bytes = std::fs::read(backup_file(paths)).ok()?;
+    let bytes = read_replacing(&backup_file(paths)).ok()?;
     let mut config: Config = serde_json::from_slice(&bytes).ok()?;
     config.clamp();
     Some(config)
@@ -196,6 +201,29 @@ mod tests {
         assert!(version.save(&Config::default(), &paths).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), b"{unfinished");
         cleanup(&parent);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn transient_sharing_failure_does_not_trigger_recovery() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let paths = temp_paths("busy");
+        std::fs::write(paths.config_file(), br#"{"editor":"fresh"}"#).unwrap();
+        let lock = std::fs::File::options()
+            .read(true)
+            .share_mode(0)
+            .open(paths.config_file())
+            .unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(12));
+                drop(lock);
+            });
+            let (config, recovery, _) = load(&paths);
+            assert!(recovery.is_none());
+            assert_eq!(config.editor, "fresh");
+        });
+        cleanup(&paths);
     }
 
     #[test]

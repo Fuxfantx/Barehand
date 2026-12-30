@@ -78,14 +78,6 @@ pub use restore::{Blocked, Change, Conflict, ConflictKind, How, Policy, Restore,
 pub use store::{Blob, IgnoredPaths, Layout, Snapshot, Status as StoreStatus, Store, Tree, folds_case};
 pub use trim::{TrimReport, trim_snapshots};
 
-/// The turn loop's normal imports.
-pub mod prelude {
-    pub use crate::{
-        Blocked, Change, Conflict, ConflictKind, Error, Git, How, Manifest, Policy, Restore, Result, Snapshot,
-        SnapshotId, Store, Tree, patch, preview, restore as restore_turn,
-    };
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -9,14 +9,6 @@ use crate::models::InputType;
 /// The prompt before its slots are filled. Its wording is the product decision the owner made.
 pub const SYSTEM_PROMPT_TEMPLATE: &str = "You are an agent inside Barehand - minimal loop sends you the conversation, executes your tool calls, and appends their results, with no prescribing your approach - just endeavor to complete the task as efficiently and accurately as possible.\n\nTool: shell with `barehand -h`.\n\nContext {ctx_size}, transcript: {transcript_path} - keep it compact and relevant; edit it when useful without breaking prefix-cache. After each turn, Barehand appends turn-number, context-used, cost-so-far & time-elapsed. Edits are merged into the context sent next.{modality}\n\nTo finalize, reply with the deliverable and where, without calling a tool.";
 
-/// The exact content-part JSON a user message's `content` array accepts for an image.
-pub const IMAGE_PART_EXAMPLE: &str =
-    r#"{"type":"input_image","image_url":"data:<mime>;base64,<base64>","detail":"auto"}"#;
-
-/// The exact content-part JSON a user message's `content` array accepts for an audio clip.
-pub const AUDIO_PART_EXAMPLE: &str =
-    r#"{"type":"input_audio","audio_url":"data:<audio mime>;base64,<base64>","format":"wav"}"#;
-
 /// The sentence after "Edits are merged into the context sent next." for one input tier. A
 /// text-only model gets nothing; the other tiers carry the exact JSON inline, so there is no
 /// second expansion step and no placeholder the model has to resolve.

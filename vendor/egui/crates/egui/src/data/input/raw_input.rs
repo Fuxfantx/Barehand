@@ -68,6 +68,14 @@ pub struct RawInput {
     /// motion now. Defaults to `true`.
     pub repaint_on_pointer_move: bool,
 
+    /// An OS text drag is over the window. Its position follows pointer motion.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub hovered_text: bool,
+
+    /// Text released at a specific position. Only the hit editor consumes it, once.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub dropped_text: Option<crate::text_selection::ExternalTextDrop>,
+
     /// Dragged files hovering over egui.
     pub hovered_files: Vec<HoveredFile>,
 
@@ -110,6 +118,8 @@ impl Default for RawInput {
             predicted_dt: 1.0 / 60.0,
             events: vec![],
             repaint_on_pointer_move: true,
+            hovered_text: false,
+            dropped_text: None,
             hovered_files: Default::default(),
             dropped_files: Default::default(),
             focused: true, // integrations opt into global focus tracking
@@ -145,6 +155,8 @@ impl RawInput {
             predicted_dt: self.predicted_dt,
             events: core::mem::take(&mut self.events),
             repaint_on_pointer_move: self.repaint_on_pointer_move,
+            hovered_text: self.hovered_text,
+            dropped_text: self.dropped_text.take(),
             hovered_files: self.hovered_files.clone(),
             dropped_files: core::mem::take(&mut self.dropped_files),
             focused: self.focused,
@@ -163,6 +175,8 @@ impl RawInput {
             predicted_dt,
             mut events,
             repaint_on_pointer_move,
+            hovered_text,
+            dropped_text,
             mut hovered_files,
             mut dropped_files,
             focused,
@@ -178,6 +192,10 @@ impl RawInput {
         self.predicted_dt = predicted_dt; // use latest dt
         self.events.append(&mut events);
         self.repaint_on_pointer_move = repaint_on_pointer_move;
+        self.hovered_text = hovered_text;
+        if dropped_text.is_some() {
+            self.dropped_text = dropped_text;
+        }
         self.hovered_files.append(&mut hovered_files);
         self.dropped_files.append(&mut dropped_files);
         self.focused = focused;
@@ -197,6 +215,8 @@ impl RawInput {
             predicted_dt,
             events,
             repaint_on_pointer_move,
+            hovered_text,
+            dropped_text,
             hovered_files,
             dropped_files,
             focused,
@@ -229,6 +249,8 @@ impl RawInput {
             ui.label("time: None");
         }
         ui.label(format!("predicted_dt: {:.1} ms", 1e3 * predicted_dt));
+        ui.label(format!("hovered_text: {hovered_text}"));
+        ui.label(format!("dropped_text: {}", dropped_text.is_some()));
         ui.label(format!("hovered_files: {}", hovered_files.len()));
         ui.label(format!("dropped_files: {}", dropped_files.len()));
         ui.label(format!("focused: {focused}"));

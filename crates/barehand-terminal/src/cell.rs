@@ -488,12 +488,6 @@ pub fn char_width(c: char) -> u16 {
     }
 }
 
-/// Cursor advance of one codepoint, including zero for an attached mark.
-#[must_use]
-pub fn cell_advance(c: char) -> u16 {
-    char_width(c)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

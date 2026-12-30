@@ -88,6 +88,7 @@ pub struct ContextMenu {
     selected: Option<usize>,
     keyboard_selection: bool,
     pub panel: Rect,
+    pub editor: Option<Id>,
     /// The menu describes a text selection rather than the item under the pointer.
     pub selection: bool,
 }
@@ -101,6 +102,7 @@ impl ContextMenu {
             selected: None,
             keyboard_selection: false,
             panel: Rect::NOTHING,
+            editor: None,
             selection: false,
         }
     }
