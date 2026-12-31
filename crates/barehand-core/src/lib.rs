@@ -11,6 +11,7 @@ pub mod digest;
 pub mod error;
 pub mod journal;
 pub mod models;
+mod o200k;
 pub mod paths;
 pub mod prompt;
 pub mod script;

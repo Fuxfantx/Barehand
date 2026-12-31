@@ -1,4 +1,4 @@
-//! Embed the Windows icon and version resource in the executable.
+//! Link the Windows executable and embed its icon and version resource.
 
 use std::env;
 use std::path::{Path, PathBuf};
@@ -72,4 +72,13 @@ fn main() {
     let status = command.status().expect("rc.exe can be started");
     assert!(status.success(), "rc.exe failed to compile assets/barehand.rc");
     println!("cargo:rustc-link-arg-bins={}", out.display());
+
+    // Keep the MSVC startup code and VCRuntime static, but import Windows 11's UCRT.
+    // Limit this choice to the shipped EXE, not build tools or dependencies.
+    if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc")
+        && env::var("CARGO_CFG_TARGET_FEATURE").is_ok_and(|features| features.split(',').any(|f| f == "crt-static"))
+    {
+        println!("cargo:rustc-link-arg-bin=barehand=/NODEFAULTLIB:libucrt.lib");
+        println!("cargo:rustc-link-arg-bin=barehand=/DEFAULTLIB:ucrt.lib");
+    }
 }

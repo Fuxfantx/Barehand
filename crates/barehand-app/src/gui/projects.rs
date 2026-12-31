@@ -7,41 +7,77 @@ use crate::gui::search::contains_lower;
 use crate::ui_state::UiState;
 use std::collections::HashMap;
 
-/// Search both the current alias and the actual folder, including archived conversations.
-/// A hidden alias is searchable but never turns its folder back into a configured project.
-pub(super) struct SearchNames<'a>(HashMap<String, (&'a str, &'a str)>);
+/// Lexical lookup for display only. `Path` handles separators and `.` components;
+/// never canonicalize an offline project on the UI thread.
+#[derive(Default)]
+pub(super) struct FolderIndex<T> {
+    paths: HashMap<PathBuf, T>,
+    legacy: HashMap<String, (usize, T)>,
+}
 
-impl<'a> SearchNames<'a> {
-    pub fn new(projects: &'a [Project], ui: &'a UiState) -> Self {
-        let mut names = HashMap::with_capacity(projects.len());
-        for (folder, name) in projects.iter().map(|p| (p.path.as_str(), ui.project_label(p))).chain(
-            ui.project_names
-                .iter()
-                .map(|(path, name)| (path.as_str(), name.as_str())),
-        ) {
-            if let Some(key) = super::normalized_path_key(folder) {
-                names.entry(key).or_insert((name, crate::file_label(folder)));
+impl<T: Copy> FolderIndex<T> {
+    pub fn new<'a>(projects: &'a [Project], mut value: impl FnMut(usize, &'a Project) -> T) -> Self {
+        let mut paths = HashMap::with_capacity(projects.len());
+        let mut legacy = HashMap::new();
+        for (i, project) in projects.iter().enumerate() {
+            let item = value(i, project);
+            let path = project.path.trim();
+            if !path.is_empty() {
+                paths.insert(PathBuf::from(path.to_ascii_lowercase()), item);
+            }
+            // Sessions predating cwd only have a project label. Keep the same
+            // tie break as the one-off display_project_index lookup.
+            let len = path.trim_end_matches(['/', '\\']).len();
+            if legacy.get(&project.name).is_none_or(|&(old, _)| len >= old) {
+                legacy.insert(project.name.clone(), (len, item));
             }
         }
-        Self(names)
+        Self { paths, legacy }
     }
 
-    pub fn session(&self, meta: &'a super::SessionMeta, query: &str) -> (Option<&'a str>, bool) {
-        if !self.0.is_empty()
-            && let Some(path) = super::normalized_path_key(&meta.cwd)
-        {
-            for parent in Path::new(&path).ancestors() {
-                if parent.ends_with("..") {
-                    break;
-                }
-                if let Some(&(name, folder)) = parent.to_str().and_then(|key| self.0.get(key)) {
-                    return (Some(name), contains_lower(name, query) || contains_lower(folder, query));
-                }
+    pub fn session(&self, meta: &super::SessionMeta) -> Option<T> {
+        let cwd = meta.cwd.trim();
+        if cwd.is_empty() {
+            return self.legacy.get(meta.project.as_deref()?).map(|&(_, item)| item);
+        }
+        if self.paths.is_empty() {
+            return None;
+        }
+        let key = cwd
+            .bytes()
+            .any(|b| b.is_ascii_uppercase())
+            .then(|| cwd.to_ascii_lowercase());
+        for parent in Path::new(key.as_deref().unwrap_or(cwd)).ancestors() {
+            if parent.ends_with("..") {
+                break;
+            }
+            if let Some(item) = self.paths.get(parent) {
+                return Some(*item);
             }
         }
-        let name = meta.project.as_deref();
-        (name, name.is_some_and(|n| contains_lower(n, query)))
+        None
     }
+}
+
+/// Resolve alias and folder matches once per project per query, not once per session.
+/// A hidden alias remains searchable without reintroducing a removed project.
+pub(super) fn search_names<'a>(projects: &'a [Project], ui: &'a UiState, query: &str) -> FolderIndex<(&'a str, bool)> {
+    let label = |name: &'a str, folder: &str| {
+        (
+            name,
+            contains_lower(name, query) || contains_lower(crate::file_label(folder), query),
+        )
+    };
+    let mut names = FolderIndex::new(projects, |_, p| label(ui.project_label(p), &p.path));
+    for (folder, name) in &ui.project_names {
+        if !folder.trim().is_empty() {
+            names
+                .paths
+                .entry(PathBuf::from(folder.trim().to_ascii_lowercase()))
+                .or_insert_with(|| label(name, folder));
+        }
+    }
+    names
 }
 
 pub(super) fn by_path<'a>(projects: &'a [Project], path: &str) -> Option<&'a Project> {

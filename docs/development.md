@@ -26,7 +26,7 @@ To cross-build or to build both targets:
 cargo build --locked -p barehand-app --target aarch64-pc-windows-msvc --target x86_64-pc-windows-msvc
 ```
 
-With an explicit target, the output is `target/<target>/debug/barehand.exe`. Both architectures link the MSVC CRT statically. The repository leaves build concurrency to Cargo. See [local packaging](packaging-and-brand.md) for an optimized build.
+With an explicit target, the output is `target/<target>/debug/barehand.exe`. On both MSVC targets, `barehand.exe` links VCRuntime statically and imports the Windows 11 UCRT. The repository leaves build concurrency to Cargo. See [local packaging](packaging-and-brand.md) for an optimized build.
 
 ## Test the layer you changed
 

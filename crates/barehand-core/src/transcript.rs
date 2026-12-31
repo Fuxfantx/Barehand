@@ -19,10 +19,13 @@
 //! indentation level.
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
+use crate::CancelToken;
+use crate::config::TokenEstimation;
 use crate::error::{Error, Result};
 use crate::models::InputType;
 use crate::paths::{atomic_write, read_utf8_no_bom};
@@ -127,28 +130,22 @@ fn type_name(value: &Value) -> &'static str {
 /// Indentation is file formatting only; provider requests contain structured JSON and never
 /// include this whitespace.
 pub fn encode(document: &TranscriptDocument) -> String {
-    // The file format is fixed: tab indentation, sorted keys, one trailing newline. It is written
-    // directly rather than through serde_json's pretty formatter, because the file is re-encoded on
-    // every save and the generic path costs about a second per megabyte in Debug: it formats each
-    // value into a tabbed buffer and then re-scans that buffer character by character, once per
-    // nesting level, to re-indent it. Here every byte is written once, and string escaping goes
-    // through serde_json's own escape table, so the emitted bytes are identical.
     let mut text = String::with_capacity(estimate_bytes(document));
     if document.bare {
         write_items(&mut text, &document.items, 1);
         text.push('\n');
         return text;
     }
-    // Serde_json::Map writes keys in sorted order; `items` takes its place in that order.
-    let mut fields: Vec<(&str, Option<&Value>)> = document
-        .extra
-        .iter()
-        .map(|(key, value)| (key.as_str(), Some(value)))
-        .collect();
-    fields.push(("items", None));
-    fields.sort_unstable_by(|a, b| a.0.cmp(b.0));
+    // Merge the reserved key into the already sorted extension fields without a scratch Vec.
+    use std::ops::Bound::{Excluded, Unbounded};
+    let before = document.extra.range::<str, _>((Unbounded, Excluded("items")));
+    let after = document.extra.range::<str, _>((Excluded("items"), Unbounded));
+    let fields = before
+        .map(|(k, v)| (k.as_str(), Some(v)))
+        .chain([("items", None)])
+        .chain(after.map(|(k, v)| (k.as_str(), Some(v))));
     text.push('{');
-    for (index, (key, value)) in fields.iter().enumerate() {
+    for (index, (key, value)) in fields.enumerate() {
         text.push_str(if index == 0 { "\n\t" } else { ",\n\t" });
         write_string(&mut text, key);
         text.push_str(": ");
@@ -197,17 +194,7 @@ fn write_value(text: &mut String, value: &Value, depth: usize) {
             write_indent(text, depth);
             text.push('}');
         }
-        Value::Array(list) if !list.is_empty() => {
-            text.push('[');
-            for (index, member) in list.iter().enumerate() {
-                text.push_str(if index == 0 { "\n" } else { ",\n" });
-                write_indent(text, depth + 1);
-                write_value(text, member, depth + 1);
-            }
-            text.push('\n');
-            write_indent(text, depth);
-            text.push(']');
-        }
+        Value::Array(list) => write_items(text, list, depth + 1),
         other => write_scalar(text, other),
     }
 }
@@ -227,8 +214,8 @@ fn write_string(text: &mut String, raw: &str) {
 fn write_scalar(text: &mut String, value: &Value) {
     match value {
         Value::Null => text.push_str("null"),
-        // serde_json's own rendering, so numbers keep their exact spelling.
-        Value::Bool(_) | Value::Number(_) => text.push_str(&value.to_string()),
+        Value::Bool(value) => text.push_str(if *value { "true" } else { "false" }),
+        Value::Number(number) => write!(text, "{number}").unwrap(),
         Value::String(raw) => write_string(text, raw),
         // The containers reach here only when they are empty.
         Value::Object(_) => text.push_str("{}"),
@@ -239,30 +226,26 @@ fn write_scalar(text: &mut String, value: &Value) {
 /// Escape exactly as serde_json's formatter does: the two-character forms for the characters that
 /// have them, and `\u00XX` (lower-case hex) for every other control character.
 fn write_escaped(text: &mut String, raw: &str) {
-    for character in raw.chars() {
-        match character {
-            '\x08' => text.push_str("\\b"),
-            '\t' => text.push_str("\\t"),
-            '\n' => text.push_str("\\n"),
-            '\x0c' => text.push_str("\\f"),
-            '\r' => text.push_str("\\r"),
-            '"' => text.push_str("\\\""),
-            '\\' => text.push_str("\\\\"),
-            control if (control as u32) < 0x20 => {
-                let code = control as u32;
-                text.push_str("\\u00");
-                for nibble in [code >> 4 & 0xF, code & 0xF] {
-                    let digit = if nibble < 10 {
-                        b'0' + nibble as u8
-                    } else {
-                        b'a' + (nibble - 10) as u8
-                    };
-                    text.push(char::from(digit));
-                }
-            }
-            other => text.push(other),
+    // Only ASCII bytes need escaping. Copy the UTF-8 runs between them in bulk.
+    let mut start = 0;
+    for (i, byte) in raw.bytes().enumerate() {
+        if byte >= b' ' && byte != b'"' && byte != b'\\' {
+            continue;
         }
+        text.push_str(&raw[start..i]);
+        match byte {
+            8 => text.push_str("\\b"),
+            b'\t' => text.push_str("\\t"),
+            b'\n' => text.push_str("\\n"),
+            12 => text.push_str("\\f"),
+            b'\r' => text.push_str("\\r"),
+            b'"' => text.push_str("\\\""),
+            b'\\' => text.push_str("\\\\"),
+            _ => write!(text, "\\u00{byte:02x}").unwrap(),
+        }
+        start = i + 1;
     }
+    text.push_str(&raw[start..]);
 }
 
 /// A rough byte count for the destination, so the common case does not reallocate.
@@ -280,6 +263,7 @@ fn value_weight(value: &Value) -> usize {
         _ => 8,
     }
 }
+
 /// Atomically save a document.
 pub fn save(path: &Path, document: &TranscriptDocument) -> Result<()> {
     let text = encode(document);
@@ -375,7 +359,12 @@ pub fn sync_system_prompt(
         return true;
     };
     let item = &mut items[index];
-    if message_text(item) == desired && item.as_object().is_some_and(|object| object.len() == 3) {
+    if item.as_object().is_some_and(|object| object.len() == 3)
+        && let Some([part]) = item["content"].as_array().map(Vec::as_slice)
+        && part.as_object().is_some_and(|obj| obj.len() == 2)
+        && part["type"] == "input_text"
+        && part["text"] == desired
+    {
         return items.len() != original_len;
     }
     *item = system_message(&desired);
@@ -732,11 +721,15 @@ fn exit_code_of(output: &str) -> Option<i32> {
 }
 
 /// Unrounded estimate in quarter tokens. Cached prefixes and appended items must be
-/// combined before rounding, otherwise every partial token is billed once per chunk.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// combined before rounding, otherwise each chunk rounds its own partial token up.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct TokenEstimate(u64);
 
 impl TokenEstimate {
+    pub const fn whole(tokens: u64) -> Self {
+        Self(tokens.saturating_mul(4))
+    }
+
     pub fn tokens(self) -> u64 {
         self.0.div_ceil(4)
     }
@@ -756,60 +749,135 @@ impl std::ops::AddAssign for TokenEstimate {
     }
 }
 
-pub fn estimate_tokens(items: &[Value]) -> u64 {
-    token_estimate(items).tokens()
-}
-
-/// A rough context-size estimate used when a provider gives no usage numbers.
-pub fn token_estimate(items: &[Value]) -> TokenEstimate {
-    let mut chars = 0usize;
-    for item in items {
-        let Some(object) = item.as_object() else {
-            continue;
-        };
-        match object.get("type").and_then(Value::as_str) {
-            Some("message") => {
-                chars += 16;
-                if let Some(content) = object.get("content") {
-                    match content {
-                        Value::String(text) => chars += text.chars().count(),
-                        Value::Array(parts) => {
-                            for part in parts {
-                                if let Some(text) = text_part(part) {
-                                    chars += text.chars().count();
-                                } else if matches!(
-                                    part.get("type").and_then(Value::as_str),
-                                    Some("input_image" | "input_audio")
-                                ) {
-                                    chars += 4 * 1_200;
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            Some("function_call") => {
-                chars += 24;
-                chars += object.get("name").and_then(Value::as_str).map(str::len).unwrap_or(0);
-                chars += object
-                    .get("arguments")
-                    .and_then(Value::as_str)
-                    .map(|s| s.chars().count())
-                    .unwrap_or(0);
-            }
-            Some("function_call_output") => {
-                chars += 24;
-                chars += object
-                    .get("output")
-                    .and_then(Value::as_str)
-                    .map(|s| s.chars().count())
-                    .unwrap_or(0);
-            }
-            _ => chars += json_size(item),
+impl TokenEstimation {
+    /// Overlap the first index build with transcript I/O. Counting also works without this hint.
+    pub fn prewarm(self) {
+        if self == Self::Precise {
+            crate::o200k::prewarm();
         }
     }
-    TokenEstimate(chars as u64)
+
+    pub fn text(self, text: &str) -> TokenEstimate {
+        match self {
+            Self::Fast => TokenEstimate(text.chars().count() as u64),
+            Self::Precise => TokenEstimate::whole(crate::o200k::count(text)),
+        }
+    }
+
+    /// Append the shell receipt and count its own digits without re-encoding the output.
+    pub fn append_exit(self, text: &mut String, code: Option<i32>, elapsed: std::time::Duration) {
+        text.reserve(40);
+        text.push_str("[exit ");
+        if let Some(code) = code {
+            write!(text, "{code}").unwrap();
+        } else {
+            text.push_str("unknown");
+        }
+        text.push_str(", ");
+        let at = text.len();
+        let seconds = elapsed.as_secs_f64();
+        write!(text, "0 tok, {seconds:.1}s]").unwrap();
+        let base = match self {
+            Self::Fast => self.text(text),
+            Self::Precise => TokenEstimate::whole(crate::o200k::encode_len(text)),
+        };
+        let mut total = base.tokens();
+        loop {
+            let extra_digits = u64::from(total.ilog10());
+            let extra = match self {
+                Self::Fast => TokenEstimate(extra_digits),
+                // Each group of up to three ASCII digits is a single o200k token.
+                Self::Precise => TokenEstimate::whole(extra_digits / 3),
+            };
+            let next = (base + extra).tokens();
+            if total == next {
+                break;
+            }
+            total = next;
+        }
+        text.replace_range(at..=at, &total.to_string());
+        if self == Self::Precise {
+            crate::o200k::remember(text, total);
+        }
+    }
+
+    pub fn items(self, items: &[Value]) -> TokenEstimate {
+        self.item_estimates(items, None)
+            .fold(TokenEstimate::default(), std::ops::Add::add)
+    }
+
+    /// Preserve transcript order and fractional charges. Small appends and Fast
+    /// stay lazy; large histories can count independent ranges concurrently.
+    pub fn item_estimates<'a>(
+        self,
+        items: &'a [Value],
+        cancel: Option<&'a CancelToken>,
+    ) -> impl Iterator<Item = TokenEstimate> + 'a {
+        let running = move || !cancel.is_some_and(CancelToken::is_cancelled);
+        let mut batches = Vec::new();
+        if self == Self::Precise && items.len() >= 4 && running() {
+            let bytes = items.iter().map(value_weight).sum::<usize>();
+            let lanes = bytes / (128 * 1024);
+            if lanes >= 2 {
+                batches = crate::o200k::partition(items.len(), lanes, Some, |range| {
+                    items[range]
+                        .iter()
+                        .take_while(|_| running())
+                        .map(|item| self.item(item))
+                        .collect::<Vec<_>>()
+                });
+            }
+        }
+        let mut ready = batches.into_iter().flatten();
+        items
+            .iter()
+            .take_while(move |_| running())
+            .map(move |item| ready.next().unwrap_or_else(|| self.item(item)))
+    }
+
+    /// Count text with the selected method. Framing and media allowances are
+    /// independent of the text encoder and stay comparable across providers.
+    pub fn item(self, item: &Value) -> TokenEstimate {
+        let Some(object) = item.as_object() else {
+            return TokenEstimate::default();
+        };
+        let field = |key: &str| object.get(key).and_then(Value::as_str).unwrap_or_default();
+        match field("type") {
+            "message" => {
+                let mut cost = TokenEstimate::whole(4);
+                match object.get("content") {
+                    Some(Value::String(text)) => cost += self.text(text),
+                    Some(Value::Array(parts)) => {
+                        for part in parts {
+                            if let Some(text) = text_part(part) {
+                                cost += self.text(text);
+                            } else if matches!(
+                                part.get("type").and_then(Value::as_str),
+                                Some("input_image" | "input_audio")
+                            ) {
+                                cost += TokenEstimate::whole(1_200);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                cost
+            }
+            "function_call" => {
+                let name = field("name");
+                let name_cost = match self {
+                    Self::Fast => TokenEstimate(name.len() as u64),
+                    Self::Precise => self.text(name),
+                };
+                TokenEstimate::whole(6) + name_cost + self.text(field("arguments"))
+            }
+            "function_call_output" => TokenEstimate::whole(6) + self.text(field("output")),
+            _ => match self {
+                Self::Fast => TokenEstimate(json_size(item) as u64),
+                Self::Precise => self.text(&item.to_string()),
+            },
+        }
+    }
 }
 
 // Unknown provider items can contain large opaque strings. Count their JSON bytes
@@ -847,7 +915,6 @@ pub fn meter_note(
     output_tokens: u64,
     elapsed_secs: f64,
 ) -> String {
-    use std::fmt::Write as _;
     let mut note = String::with_capacity(
         80 + match kind {
             MeterKind::Turn(_) => 0,
@@ -873,6 +940,15 @@ pub fn meter_note(
         note.push_str(PROGRESS_REMINDER);
     }
     note
+}
+
+/// Retain the exact snapshot, including its original rounding and elapsed time.
+pub fn strip_progress_instruction(text: &mut String) -> bool {
+    if !is_progress_reminder(text) {
+        return false;
+    }
+    text.truncate(text.len() - 1 - PROGRESS_REMINDER.len());
+    true
 }
 
 /// An edited instruction is not ours to remove, even if it kept the heading.
@@ -934,6 +1010,14 @@ mod tests {
     use serde_json::ser::{PrettyFormatter, Serializer as JsonSerializer};
 
     #[test]
+    fn escape_all_controls_next_to_utf8_and_delimiters() {
+        let text: String = (0..32).map(char::from).chain("中\\\"🦀".chars()).collect();
+        let mut encoded = String::new();
+        write_string(&mut encoded, &text);
+        assert_eq!(encoded, serde_json::to_string(&text).unwrap());
+    }
+
+    #[test]
     fn twenty_thousand_turn_encoding_matches_tabbed_canonical_bytes() {
         let mut items = Vec::with_capacity(60_000);
         for turn in 0..20_000 {
@@ -986,13 +1070,78 @@ mod tests {
             opaque,
             function_call_output("id", "x"),
         ];
-        let mut estimate = TokenEstimate::default();
-        for (index, item) in items.iter().enumerate() {
-            estimate += token_estimate(std::slice::from_ref(item));
-            assert_eq!(estimate, token_estimate(&items[..=index]));
+        for method in [TokenEstimation::Fast, TokenEstimation::Precise] {
+            let mut estimate = TokenEstimate::default();
+            for (index, item) in items.iter().enumerate() {
+                estimate += method.item(item);
+                assert_eq!(estimate, method.items(&items[..=index]));
+            }
         }
-        assert_eq!(estimate_tokens(&items[..2]), 9);
+        assert_eq!(TokenEstimation::Fast.items(&items[..2]).tokens(), 9);
+        assert_eq!(TokenEstimation::Precise.items(&items[..2]).tokens(), 10);
         assert!(matches!(message_text(&items[0]), std::borrow::Cow::Borrowed("a")));
+    }
+
+    #[test]
+    fn batched_estimates_preserve_order_and_stop_when_cancelled() {
+        let items: Vec<_> = (1..=25)
+            .map(|i| function_call_output("id", &"abc 中 ".repeat(i * 200)))
+            .collect();
+        let method = TokenEstimation::Precise;
+        let expected: Vec<_> = items.iter().map(|item| method.item(item)).collect();
+        let cancel = CancelToken::new();
+        assert!(
+            method
+                .item_estimates(&items, Some(&cancel))
+                .eq(expected.iter().copied())
+        );
+        let mut rows = method.item_estimates(&items, Some(&cancel));
+        assert_eq!(rows.next(), Some(expected[0]));
+        cancel.cancel();
+        assert_eq!(rows.next(), None);
+        assert_eq!(method.item_estimates(&items, Some(&cancel)).count(), 0);
+    }
+
+    #[test]
+    fn precise_uses_the_same_encoder_for_each_content_shape() {
+        let precise = TokenEstimation::Precise;
+        let text = "你好，世界！";
+        let opaque = json!({"type":"reasoning", "summary":text});
+        assert_eq!(precise.item(&opaque), precise.text(&opaque.to_string()));
+        let items = [
+            user_message(text, &[("photo".into(), "auto".into())]),
+            json!({"type":"message","content":text}),
+            function_call("1", "shell", text),
+            function_call_output("1", text),
+        ];
+        assert_eq!(precise.items(&items).tokens(), 4 + 4 + 6 + 6 + 1200 + 1 + 4 * 4);
+    }
+
+    #[test]
+    fn exit_receipt_counts_the_complete_visible_output_including_its_own_digit_groups() {
+        for (body, code, duration, expected) in [
+            ("", Some(0), 0, "[exit 0, 15 tok, 0.0s]"),
+            ("abc\n", Some(0), 0, "[exit 0, 17 tok, 0.0s]"),
+            ("中文\n", None, 37100, "[exit unknown, 16 tok, 37.1s]"),
+            ("🦀\n", Some(-1), 123200, "[exit -1, 19 tok, 123.2s]"),
+        ] {
+            let mut text = body.to_owned();
+            TokenEstimation::Precise.append_exit(&mut text, code, std::time::Duration::from_millis(duration));
+            assert_eq!(text, format!("{body}{expected}"));
+        }
+        for method in [TokenEstimation::Fast, TokenEstimation::Precise] {
+            for n in (0..50).chain([370, 375, 376, 377, 378, 2946, 2949, 2952, 2955, 3975, 3976, 40000]) {
+                let mut text = "1".repeat(n);
+                text.push('\n');
+                method.append_exit(&mut text, Some(0), std::time::Duration::ZERO);
+                let total = match method {
+                    TokenEstimation::Fast => text.chars().count().div_ceil(4) as u64,
+                    TokenEstimation::Precise => crate::o200k::encode_len(&text),
+                };
+                assert_eq!(method.text(&text).tokens(), total);
+                assert!(text.ends_with(&format!("[exit 0, {total} tok, 0.0s]")));
+            }
+        }
     }
 
     #[test]
@@ -1006,7 +1155,7 @@ mod tests {
             function_call_output("1", "ok"),
         ];
         assert_eq!(
-            estimate_tokens(&items),
+            TokenEstimation::Fast.items(&items).tokens(),
             (16u64 + 3 + 24 + 5 + 2 + 24 + 2).div_ceil(4) + 1_200
         );
     }
@@ -1177,6 +1326,20 @@ mod tests {
     }
 
     #[test]
+    fn matching_text_cannot_hide_a_noncanonical_system_message() {
+        let mut items = Vec::new();
+        sync(&mut items, "128K", InputType::Text);
+        let expected = items.clone();
+        items[0]["content"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"type":"input_image","image_url":"data:"}));
+        assert!(sync(&mut items, "128K", InputType::Text));
+        assert_eq!(items, expected);
+        assert!(!sync(&mut items, "128K", InputType::Text));
+    }
+
+    #[test]
     fn sync_repairs_legacy_wording_and_removes_the_old_suffix_once() {
         let mut items = Vec::new();
         sync(&mut items, "128K", InputType::Text);
@@ -1318,8 +1481,10 @@ mod tests {
 
     #[test]
     fn token_estimate_is_positive_and_monotonic() {
-        let a = estimate_tokens(&[user_message("hello", &[])]);
-        let b = estimate_tokens(&[user_message("hello", &[]), assistant_message(&"x".repeat(400))]);
+        let a = TokenEstimation::Precise.items(&[user_message("hello", &[])]).tokens();
+        let b = TokenEstimation::Precise
+            .items(&[user_message("hello", &[]), assistant_message(&"x".repeat(400))])
+            .tokens();
         assert!(a > 0);
         assert!(b > a);
     }

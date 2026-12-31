@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::TryRecvError;
 
 use barehand_agent::history::read_context;
-use barehand_core::config::Language;
+use barehand_core::config::{Language, TokenEstimation};
 use barehand_core::transcript;
 use barehand_ui::fonts;
 use barehand_ui::icons::IconCache;
@@ -30,8 +30,6 @@ enum Kind {
 }
 
 impl Kind {
-    const ALL: [Self; 5] = [Self::User, Self::Assistant, Self::Call, Self::Result, Self::Note];
-
     fn label(self, language: Language) -> &'static str {
         match self {
             Self::User => t(language, "You", "你"),
@@ -117,6 +115,7 @@ enum TrimTarget {
 
 #[derive(Default)]
 pub(crate) struct ContextState {
+    method: TokenEstimation,
     session: Option<PathBuf>,
     watch: background::FileWatch,
     confirming: Option<TrimTarget>,
@@ -133,13 +132,19 @@ pub(crate) struct ContextState {
 }
 
 impl ContextState {
-    /// Point the viewer at this conversation. Only a real change resets it.
-    pub(crate) fn set_context(&mut self, session: Option<&Path>) {
+    /// A mode switch invalidates the counts, not the open rows or the file watch.
+    pub(crate) fn set_context(&mut self, session: Option<&Path>, method: TokenEstimation) {
         if session == self.session.as_deref() {
+            if self.method != method {
+                self.cancel_read();
+                self.method = method;
+                self.refresh = true;
+            }
             return;
         }
         self.cancel_read();
         *self = Self {
+            method,
             session: session.map(Path::to_path_buf),
             reader: self.reader.take(),
             ..Self::default()
@@ -215,11 +220,14 @@ impl ContextState {
             Err(error) => self.error = Some(error.to_string()),
         }
         if std::mem::take(&mut self.refresh) {
+            let method = self.method;
             let session = session.clone();
             let open = self.open_keys();
             let slots = self.expanded.clone();
             match background::Worker::read(ctx, "barehand-context", move |cancel| {
-                Reading::Overview(Box::new(read_transcript(&session, language, &open, &slots, cancel)))
+                Reading::Overview(Box::new(read_transcript(
+                    &session, language, method, &open, &slots, cancel,
+                )))
             }) {
                 Ok(reader) => self.reader = Some(reader),
                 Err(error) => self.error = Some(error.to_string()),
@@ -365,6 +373,7 @@ impl ContextState {
 fn read_transcript(
     session: &Path,
     language: Language,
+    method: TokenEstimation,
     expanded: &HashSet<Id>,
     slots: &HashSet<usize>,
     cancel: &barehand_core::CancelToken,
@@ -379,32 +388,30 @@ fn read_transcript(
         stamp: None,
         error: Some(error),
     };
+    method.prewarm();
     match read_context(&path) {
         Ok((doc, stamp)) => {
             let session_id = Id::unique(session);
-            let mut occurrences = HashMap::new();
+            let mut occurrences = HashMap::with_capacity(doc.items.len());
 
             let mut full = FullText::with_capacity(expanded.len());
             let mut total = transcript::TokenEstimate::default();
-            let items: Vec<_> = doc
-                .items
-                .iter()
-                .enumerate()
-                .take_while(|_| !cancel.is_cancelled())
-                .map(|(index, item)| {
-                    let text = item_text(item);
-                    let estimate = transcript::token_estimate(std::slice::from_ref(item));
-                    total += estimate;
-                    let mut summary = summarize_item(item, &text, estimate.tokens());
-                    summary.identify(session_id, &mut occurrences);
-                    // In-place rewrites are recognized when applying the overview.
-                    // Load both candidates here to avoid a second full-file parse.
-                    if expanded.contains(&summary.key) || slots.contains(&index) {
-                        full.insert(index, Body::Text(text.into_owned()));
-                    }
-                    summary
-                })
-                .collect();
+            let mut items = Vec::with_capacity(doc.items.len());
+            let estimates = method.item_estimates(&doc.items, Some(cancel));
+            for (index, (item, cost)) in doc.items.iter().zip(estimates).enumerate() {
+                let text = item_text(item);
+                // Apportion rounded prefix differences so the rows, chart and agent agree.
+                let before = total.tokens();
+                total += cost;
+                let mut summary = summarize_item(item, &text, total.tokens() - before);
+                summary.identify(session_id, &mut occurrences);
+                // In-place rewrites are recognized when applying the overview.
+                // Load both candidates here to avoid a second full-file parse.
+                if expanded.contains(&summary.key) || slots.contains(&index) {
+                    full.insert(index, Body::Text(text.into_owned()));
+                }
+                items.push(summary);
+            }
             Readout {
                 tokens: total.tokens(),
                 chart: TokenChart::new(&items),
@@ -455,11 +462,7 @@ fn item_text(item: &Value) -> Cow<'_, str> {
 
 #[cfg(test)]
 fn summarize(item: &Value) -> ContextItem {
-    summarize_item(
-        item,
-        &item_text(item),
-        transcript::estimate_tokens(std::slice::from_ref(item)),
-    )
+    summarize_item(item, &item_text(item), TokenEstimation::default().item(item).tokens())
 }
 
 fn summarize_item(item: &Value, text: &str, tokens: u64) -> ContextItem {
@@ -523,7 +526,10 @@ pub(crate) fn draw(
         title: t(language, "The model's context", "模型上下文"),
         leading_icon: None,
         subtitle: None,
-        action: Some(("copy", t(language, "Copy path", "复制路径"))),
+        action: state
+            .transcript_path
+            .as_ref()
+            .map(|_| ("copy", t(language, "Copy path", "复制路径"))),
     }
     .draw_actions(
         ui,
@@ -543,25 +549,33 @@ pub(crate) fn draw(
         paragraph(ui, width, error, palette.muted, 12.5);
         return;
     }
+    if state.transcript_path.is_none() && state.reader.is_some() {
+        paragraph(
+            ui,
+            width,
+            t(language, "Reading context…", "正在读取上下文…"),
+            palette.muted,
+            12.5,
+        );
+        return;
+    }
     let count = state.items.len();
-    let window = window.map(|window| format_tokens(u64::from(window)));
-    let (window_en, window_zh) = match &window {
-        Some(window) => (format!(" of {window}"), format!("，共 {window}")),
-        None => (String::new(), String::new()),
-    };
+    let capacity = window
+        .map(|n| format!("{}{}", t(language, " of ", "，共 "), format_tokens(u64::from(n))))
+        .unwrap_or_default();
     let lede = match language {
         Language::Chinese => format!(
             "{} 项，约 {} 个 token{}。这是模型每一步都会读取并自行编辑的记录：不再需要的内容会被它裁掉。",
             count,
             format_tokens(state.tokens),
-            window_zh
+            capacity
         ),
         Language::English => format!(
             "{} {}, about {} tokens{}. This is the transcript the model reads on every step and edits itself: when something is no longer needed, it cuts it out.",
             count,
             if count == 1 { "item" } else { "items" },
             format_tokens(state.tokens),
-            window_en
+            capacity
         ),
     };
     paragraph(ui, width, &lede, palette.soft, 12.5);
@@ -627,10 +641,13 @@ struct TokenChart {
 
 impl TokenChart {
     fn new(items: &[ContextItem]) -> Self {
-        let mut chart = Self::default();
+        let mut chart = Self {
+            ends: Vec::with_capacity(items.len()),
+            ..Default::default()
+        };
         let mut total = 0u64;
-        for item in items {
-            let weight = item.tokens.max(1);
+        for item in items.iter().filter(|item| item.tokens > 0) {
+            let weight = item.tokens;
             chart.sums[item.kind as usize] += weight;
             total += weight;
             chart.ends.push((item.kind, total));
@@ -676,41 +693,32 @@ fn draw_strip(ui: &mut Ui, chart: &TokenChart, width: f32, palette: Palette) {
 }
 
 fn draw_legend(ui: &mut Ui, chart: &TokenChart, palette: Palette, language: Language) {
-    let sums = chart.sums;
-    // Commands and their outputs are two halves of one tool interaction. Keeping them as
-    // separate legend items pushes the legend onto a second line; one `Tool a · b` group (with the
-    // call/result dots side by side) keeps the whole legend on one line and reads as a pair.
-    let mut groups: Vec<(Vec<Color32>, String)> = Vec::new();
-    for index in [0usize, 1usize] {
-        if sums[index] > 0 {
-            let kind = Kind::ALL[index];
-            groups.push((
-                vec![kind.color()],
-                format!("{} {}", kind.label(language), format_tokens(sums[index])),
-            ));
-        }
-    }
-    if sums[2] > 0 || sums[3] > 0 {
-        groups.push((
-            vec![Kind::Call.color(), Kind::Result.color()],
-            format!(
-                "{} {} \u{b7} {}",
-                t(language, "Tool", "工具"),
-                format_tokens(sums[2]),
-                format_tokens(sums[3])
-            ),
-        ));
-    }
-    if sums[4] > 0 {
-        groups.push((
-            vec![Kind::Note.color()],
-            format!("{} {}", Kind::Note.label(language), format_tokens(sums[4])),
-        ));
-    }
+    // Calls and results share a single wrap unit; neither dots nor labels need a Vec.
+    const GROUPS: [&[Kind]; 4] = [
+        &[Kind::User],
+        &[Kind::Assistant],
+        &[Kind::Call, Kind::Result],
+        &[Kind::Note],
+    ];
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
         ui.add_space(workbench_header::LEFT_INSET);
-        for (dots, label) in groups {
+        let sum = |kind: Kind| chart.sums[kind as usize];
+        for &dots in &GROUPS {
+            if dots.iter().all(|&kind| sum(kind) == 0) {
+                continue;
+            }
+            let label = if let &[call, result] = dots {
+                format!(
+                    "{} {} · {}",
+                    t(language, "Tool", "工具"),
+                    format_tokens(sum(call)),
+                    format_tokens(sum(result))
+                )
+            } else {
+                let kind = dots[0];
+                format!("{} {}", kind.label(language), format_tokens(sum(kind)))
+            };
             let galley = layout_text(
                 ui.ctx(),
                 &label,
@@ -722,18 +730,18 @@ fn draw_legend(ui: &mut Ui, chart: &TokenChart, palette: Palette, language: Lang
             let dot_pitch = 6.0;
             let label_x = 14.0 + dot_pitch * dots.len().saturating_sub(1) as f32;
             let (rect, _) = ui.allocate_exact_size(Vec2::new(label_x + galley.size().x + 8.0, 22.0), Sense::hover());
-            let painter = ui.painter().clone();
-            for (index, color) in dots.into_iter().enumerate() {
+            let painter = ui.painter();
+            for (index, kind) in dots.iter().enumerate() {
                 painter.circle_filled(
                     Pos2::new(rect.left() + 5.0 + index as f32 * dot_pitch, rect.center().y),
                     3.0,
-                    color,
+                    kind.color(),
                 );
             }
             // Dots and labels share the row's optical midline: the label's main body (ink top to
             // baseline) is centred on the same axis as the dots, so descenders hang below instead
             // of lifting one label above its neighbours.
-            widgets::paint_galley_midline_centered(&painter, rect.left() + label_x, rect.center().y, galley);
+            widgets::paint_galley_midline_centered(painter, rect.left() + label_x, rect.center().y, galley);
             ui.add_space(6.0);
         }
     });
@@ -1150,7 +1158,7 @@ mod tests {
         assert!(!first.ready());
         assert!(second.ready());
         state.confirming = Some(TrimTarget::Working(second.clone()));
-        state.set_context(Some(Path::new("another-session")));
+        state.set_context(Some(Path::new("another-session")), TokenEstimation::default());
         assert!(!state.confirming());
         assert!(second.ready());
     }
@@ -1480,6 +1488,44 @@ mod tests {
     }
 
     #[test]
+    fn switching_estimators_refreshes_the_same_file_and_preserves_open_rows() {
+        let root = crate::test_support::temp_dir("context-method");
+        let doc = TranscriptDocument::new(vec![
+            transcript::user_message("你", &[]),
+            transcript::assistant_message("好"),
+            serde_json::Value::Null,
+        ]);
+        transcript::save(&root.join("transcript.json"), &doc).unwrap();
+        let mut state = ContextState::default();
+        let ctx = egui::Context::default();
+        for (method, expected) in [
+            (TokenEstimation::Precise, 10),
+            (TokenEstimation::Fast, 9),
+            (TokenEstimation::Precise, 10),
+        ] {
+            state.set_context(Some(&root), method);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                state.update(&ctx, true, Language::English);
+                state.collect();
+                if state.tokens == expected || std::time::Instant::now() > deadline {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            assert_eq!(state.tokens, expected);
+            assert_eq!(state.chart.sums.iter().sum::<u64>(), expected);
+            assert_eq!(state.chart.ends.last().unwrap().1, expected);
+            assert_eq!(state.items.iter().map(|item| item.tokens).sum::<u64>(), expected);
+            if !state.expanded.insert(0) {
+                assert!(matches!(state.full.get(&0), Some(Body::Text(_))));
+            }
+        }
+        drop(state);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn the_viewer_loads_a_transcript_and_counts_tokens() {
         let root = crate::test_support::temp_dir("context-view");
         let doc = TranscriptDocument::new(vec![
@@ -1488,13 +1534,21 @@ mod tests {
             transcript::assistant_message("hi"),
         ]);
         transcript::save(&root.join("transcript.json"), &doc).unwrap();
-        let read =
-            |open: &HashSet<_>| read_transcript(&root, Language::English, open, &HashSet::new(), &Default::default());
+        let read = |open: &HashSet<_>| {
+            read_transcript(
+                &root,
+                Language::English,
+                TokenEstimation::default(),
+                open,
+                &HashSet::new(),
+                &Default::default(),
+            )
+        };
         let first = read(&HashSet::new());
         let readout = read(&HashSet::from([first.items[0].key, first.items[2].key]));
         assert!(readout.error.is_none(), "{:?}", readout.error);
         assert_eq!(readout.items.len(), 3);
-        assert_eq!(readout.tokens, transcript::estimate_tokens(&doc.items));
+        assert_eq!(readout.tokens, TokenEstimation::default().items(&doc.items).tokens());
         assert_eq!(readout.full.len(), 2);
         assert_eq!(readout.full[&0], Body::Text("instructions".into()));
         assert_eq!(readout.full[&2], Body::Text("hi".into()));
@@ -1583,7 +1637,7 @@ mod tests {
         transcript::save(&root.join("transcript.json"), &document).unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let mut state = ContextState::default();
-        state.set_context(Some(&root));
+        state.set_context(Some(&root), TokenEstimation::default());
         let ctx = egui::Context::default();
         while state.items.is_empty() && std::time::Instant::now() < deadline {
             state.update(&ctx, true, Language::English);
@@ -1631,7 +1685,7 @@ mod tests {
         transcript::save(&root.join("transcript.json"), &document).unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let mut state = ContextState::default();
-        state.set_context(Some(&root));
+        state.set_context(Some(&root), TokenEstimation::default());
         let ctx = egui::Context::default();
         while state.items.is_empty() && std::time::Instant::now() < deadline {
             state.update(&ctx, true, Language::English);
@@ -1653,7 +1707,7 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
         assert_eq!(state.full[&0], Body::Text(message.into()));
-        state.set_context(None);
+        state.set_context(None, TokenEstimation::default());
         assert!(state.full.is_empty() && state.reader.is_none());
         let _ = std::fs::remove_dir_all(root);
     }
@@ -1664,7 +1718,7 @@ mod tests {
         barehand_ui::fonts::install(&ctx);
         let mut icons = IconCache::new();
         let mut state = ContextState::default();
-        state.set_context(Some(Path::new(".")));
+        state.set_context(Some(Path::new(".")), TokenEstimation::default());
         let mut output = ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(520.0, 600.0))),
@@ -1964,7 +2018,7 @@ mod tests {
         let path = root.join("transcript.json");
         let ctx = egui::Context::default();
         let mut state = ContextState::default();
-        state.set_context(Some(&root));
+        state.set_context(Some(&root), TokenEstimation::default());
         let text = "abcdefg".repeat(64);
         let mut doc = TranscriptDocument::new(
             (0..8192)
@@ -2018,7 +2072,7 @@ mod tests {
         let path = root.join("transcript.json");
         let ctx = egui::Context::default();
         let mut state = ContextState::default();
-        state.set_context(Some(&root));
+        state.set_context(Some(&root), TokenEstimation::default());
         let wait = |state: &mut ContextState, expected: Option<&str>| {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
             loop {
@@ -2057,7 +2111,7 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         wait(&mut state, None);
         assert!(state.full.is_empty());
-        state.set_context(None);
+        state.set_context(None, TokenEstimation::default());
         let _ = std::fs::remove_dir_all(root);
     }
 

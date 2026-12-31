@@ -314,6 +314,9 @@ impl Connection {
                     .map_err(|error| sink.transport_error(error))?;
                 sink.decode.arrival = Some(Instant::now());
                 let value = decode_event(ApiStyle::Responses, &data)?;
+                if !value.is_object() {
+                    continue;
+                }
                 let kind = value["type"].as_str().unwrap_or("");
                 if value["stream_id"].as_str().is_some_and(|s| !s.is_empty()) {
                     return Err(malformed("unexpected named Responses stream"));
@@ -455,6 +458,17 @@ mod tests {
         req.items
             .extend([call, transcript::function_call_output("call_real", "result")]);
     }
+    #[test]
+    fn non_object_keepalives_do_not_advance_websocket_state() {
+        let peer = Peer::default();
+        peer.reply(Value::Null);
+        peer.reply(json!([]));
+        peer.reply(done(json!([transcript::assistant_message("ok")])));
+        let answer = run(&request(), &peer, &mut ResponsesTurn::default()).unwrap();
+        assert_eq!(answer.text, "ok");
+        assert_eq!(peer.0.lock().unwrap().frames.len(), 1);
+    }
+
     #[test]
     fn native_continuation_uses_real_ids_and_drops_acknowledged_update_on_reconnect() {
         let (mut req, peer, mut turn) = (request(), Peer::default(), ResponsesTurn::default());

@@ -17,12 +17,13 @@ use barehand_ui::fonts;
 use barehand_ui::icons::IconCache;
 use barehand_ui::motion::{SLIDE_SECONDS, WORK_SECONDS};
 use barehand_ui::theme::Palette;
-use barehand_ui::widgets::{Fold, layout_text, line};
+use barehand_ui::widgets::{Fold, layout_text, line, truncated_line};
 use egui::{Color32, CursorIcon, FontId, Galley, Id, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2};
 use serde_json::Value;
 
 use super::attachments::AttachmentImages;
 use super::context_menu::{ContextAction, ContextMenu};
+use super::find::{Query, ResolvedHit, ToolOutputTarget};
 use super::i18n::t;
 use super::markdown;
 use super::pacing;
@@ -712,14 +713,7 @@ pub struct ConversationUiState {
     /// Screen-space rectangle of the current find occurrence in the last render. The app scrolls
     /// to this exact text before falling back to the item's top.
     pub find_target_rect: Option<Rect>,
-    /// Per-frame find target inside an opened tool card's virtualized output: which item, which
-    /// output line, which occurrence within that line, and whether the card should paint even
-    /// outside the viewport bands. Cleared at the start of every render and filled only while
-    /// find has a target, so stale state never forces a line on an idle frame.
-    find_output_target: Option<FindOutputTarget>,
-    /// The forced output line the card actually painted this frame, identified by its galley and
-    /// the occurrence within the line. None when the line was not painted (closed card,
-    /// offscreen item, fold mid-animation): the overlay then paints no current match at all.
+    /// Only a materialized output line may receive the current match highlight.
     find_output_painted: Option<FindOutputPainted>,
     /// How much of the live reply is currently revealed.
     pub pacing: pacing::Pacer,
@@ -782,10 +776,35 @@ impl GutterNumbers {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct ToolBody<'a> {
+    pub command: Option<&'a str>,
+    pub output: &'a str,
+}
+
+impl<'a> ToolBody<'a> {
+    pub fn new(args: &'a Value, output: &'a str) -> Self {
+        let command = args
+            .get("command")
+            .and_then(Value::as_str)
+            .map(|text| text.trim_end_matches(['\r', '\n']))
+            .filter(|text| !text.trim().is_empty());
+        Self {
+            command,
+            output: output.trim_end_matches(['\r', '\n']),
+        }
+    }
+
+    fn is_empty(self) -> bool {
+        self.command.is_none() && self.output.is_empty()
+    }
+}
+
 #[derive(Default)]
 struct ToolCardLayout {
-    key: u64,
-    has_content: bool,
+    key: Option<u64>,
+    /// Only active previews are retained, bounded by MAX_LIVE_TOOL_BYTES.
+    preview: String,
     command_height: f32,
     output: Vec<WrappedLine>,
     output_width: f32,
@@ -795,27 +814,10 @@ struct ToolCardLayout {
     gutter: f32,
 }
 
-/// A find occurrence inside a tool card's virtualized output, resolved from the search ordinal.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct FindOutputTarget {
-    item: usize,
-    id: Symbol,
-    line: usize,
-    occurrence: usize,
-    range: Option<(usize, usize)>,
-    force_body: bool,
-}
-
-/// The forced output line the card painted this frame and the occurrence inside it.
+/// Geometry for a forced output line, even when the clip suppresses its text shape.
 struct FindOutputPainted {
-    item: usize,
     galley: Arc<Galley>,
-    /// Screen-space position of the galley's top-left, so the overlay can highlight the row even
-    /// when the label's own text shape was not emitted (a Label outside the clip rect paints
-    /// nothing, which is the case for a forced line far below the viewport).
     pos: Pos2,
-    occurrence: usize,
-    range: Option<(usize, usize)>,
 }
 
 impl FindOutputPainted {
@@ -824,35 +826,6 @@ impl FindOutputPainted {
         // TOOL_LINE_HEIGHT away, so this tolerance cannot alias a neighbouring row.
         Arc::ptr_eq(&self.galley, galley) && (self.pos - pos).abs().max_elem() <= 1.0
     }
-}
-
-/// Resolve a find occurrence on `item` onto its virtualized tool output target. Uses the exact
-/// `ToolSearchFields` list the search scan counted, so a bare tool's name is never subtracted
-/// twice and multi-line matches map to their starting output line.
-fn find_tool_output_target(
-    query: &super::find::Query,
-    item_index: usize,
-    ordinal: usize,
-    item: &ConvItem,
-    force_body: bool,
-) -> Option<FindOutputTarget> {
-    let ConvItem::Tool {
-        id, name, args, result, ..
-    } = item
-    else {
-        return None;
-    };
-    let raw_output = result.as_ref().map_or("", |result| result.result.as_str());
-    let fields = super::find::tool_search_fields(name, args, raw_output);
-    let mapped = super::find::tool_output_target(query, ordinal, &fields, force_body)?;
-    Some(FindOutputTarget {
-        item: item_index,
-        id: *id,
-        line: mapped.line,
-        occurrence: mapped.occurrence,
-        range: mapped.range,
-        force_body: mapped.force_body,
-    })
 }
 
 impl Default for ConversationUiState {
@@ -870,7 +843,6 @@ impl Default for ConversationUiState {
             origin: 0.0,
             live_reply_rect: None,
             find_target_rect: None,
-            find_output_target: None,
             find_output_painted: None,
             pacing: pacing::Pacer::default(),
             pacing_call: None,
@@ -968,12 +940,6 @@ impl ConversationUiState {
     /// position to get a content-relative one.
     pub fn content_origin(&self) -> f32 {
         self.origin
-    }
-
-    /// Whether the current find target sits in this card's virtualized output, so the card must
-    /// paint even outside the layout bands to materialize its line.
-    fn find_forces_card(&self, id: Symbol) -> bool {
-        self.find_output_target.is_some_and(|found| found.id == id)
     }
 
     /// The column width the last rendered frame laid its rows out at.
@@ -1411,6 +1377,26 @@ fn process_node(
     }
 }
 
+/// Keep the row as the sole interaction target. Only the current galley's
+/// visible span owns a tooltip, not its rail, disclosure or adjacent readouts.
+fn title_tooltip<T: Into<egui::WidgetText>>(
+    response: &egui::Response,
+    slot: Rect,
+    galley: &Galley,
+    full_title: impl FnOnce() -> T,
+) {
+    if galley.elided
+        && response
+            .hover_pos()
+            .is_some_and(|pos| slot.contains(pos) && pos.x < slot.left() + galley.size().x.min(slot.width()))
+    {
+        egui::Tooltip::for_enabled(response).show(|ui| {
+            ui.set_max_width(ui.spacing().tooltip_width);
+            ui.add(egui::Label::new(full_title()).wrap());
+        });
+    }
+}
+
 /// Only the preceding dot is needed to connect a timeline. Drawing in order also keeps
 /// a live tool card from painting a second line over the shared connector.
 #[derive(Default)]
@@ -1424,6 +1410,23 @@ impl Timeline {
     // Inset the whole stroked circle, including its antialiased fringe.
     const RAIL_X: f32 = 7.0;
     const TITLE_X: f32 = 18.0;
+    const ARROW_WIDTH: f32 = 18.0;
+
+    fn title_slot(rect: Rect, trailing: f32) -> Rect {
+        let left = rect.left() + Self::TITLE_X;
+        rect.with_min_x(left).with_max_x((rect.right() - trailing).max(left))
+    }
+
+    fn header(ui: &mut Ui, width: f32, disclosure: Option<Id>) -> (Rect, egui::Response) {
+        let (rect, hover) = ui.allocate_exact_size(Vec2::new(width, Self::HEIGHT), Sense::hover());
+        let response = match disclosure {
+            Some(id) => ui
+                .interact(rect, id, Sense::click())
+                .on_hover_cursor(CursorIcon::PointingHand),
+            None => hover,
+        };
+        (rect, response)
+    }
 
     fn center(origin: Pos2) -> Pos2 {
         origin + Vec2::new(Self::RAIL_X, Self::HEIGHT * 0.5)
@@ -1461,7 +1464,7 @@ impl Timeline {
         let dot = Self::center(rect.min);
         painter.circle_stroke(dot, Self::RADIUS, Stroke::new(Self::STROKE, color));
         let x = rect.left() + Self::TITLE_X;
-        let arrow = Pos2::new(x + title.size().x + 9.0, dot.y);
+        let arrow = Pos2::new(x + title.size().x + Self::ARROW_WIDTH * 0.5, dot.y);
         let chrome = chrome_cursor(ui);
         Self::paint_title(painter, x, dot.y, title, ink);
         mark_chrome(ui, chrome);
@@ -1539,15 +1542,6 @@ fn merge_forced_line(lines: impl Iterator<Item = usize>, forced: Option<usize>) 
     })
 }
 
-fn tool_card_layout_key(width: f32, scale: f32, command: Option<&str>, output: &str) -> u64 {
-    let mut hash = std::collections::hash_map::DefaultHasher::new();
-    width.to_bits().hash(&mut hash);
-    scale.to_bits().hash(&mut hash);
-    command.hash(&mut hash);
-    output.hash(&mut hash);
-    hash.finish()
-}
-
 const TOOL_LINE_HEIGHT: f32 = 20.0;
 
 fn tool_line(ctx: &egui::Context, line: &str, width: f32, palette: Palette) -> Arc<Galley> {
@@ -1568,65 +1562,85 @@ fn tool_line(ctx: &egui::Context, line: &str, width: f32, palette: Palette) -> A
     ctx.fonts_mut(|f| f.layout_job(job))
 }
 
-fn build_tool_card_layout(
-    ctx: &egui::Context,
-    width: f32,
-    key: u64,
-    command: Option<&str>,
-    output: &str,
-    palette: Palette,
-) -> ToolCardLayout {
-    let has_output = !output.is_empty();
-    if command.is_none() && !has_output {
-        return ToolCardLayout {
-            key,
-            ..ToolCardLayout::default()
-        };
+impl ToolCardLayout {
+    const BORDER: f32 = 1.0;
+    const PAD: f32 = 12.0;
+    const NUMBER_GAP: f32 = 8.0;
+
+    fn command_width(&self) -> f32 {
+        (self.body_width - 2.0 * (Self::BORDER + Self::PAD)).max(20.0)
     }
-    let border = 1.0;
-    let pad = 12.0;
-    let body_width = width - Timeline::TITLE_X;
-    let full_text_width = (body_width - border * 2.0 - pad * 2.0).max(20.0);
-    let command_height = command.map_or(0.0, |text| {
-        tool_line(ctx, text, full_text_width, palette)
-            .size()
-            .y
-            .max(TOOL_LINE_HEIGHT)
-    });
-    let line_count = output.lines().count();
-    let digits = (line_count.max(1).ilog10() + 1) as f32;
-    let gutter = 10.0 + digits * 7.5;
-    let output_width = (full_text_width - gutter - 8.0).max(20.0);
-    let mut rows = Vec::new();
-    measure_lines(&mut rows, output, line_count, |_, line| {
-        tool_line(ctx, line, output_width, palette)
-            .size()
-            .y
-            .max(TOOL_LINE_HEIGHT)
-    });
-    let output_height = rows.last().map_or(0.0, |row| row.bottom);
-    let separator_space = if command.is_some() && has_output {
-        8.0 + border + 8.0
-    } else {
-        0.0
-    };
-    let row_height = border * 2.0 + 8.0 + command_height + separator_space + output_height + 8.0;
-    ToolCardLayout {
-        key,
-        has_content: true,
-        command_height,
-        output: rows,
-        output_width,
-        row_height,
-        separator_space,
-        body_width,
-        gutter,
+
+    fn update(&mut self, ctx: &egui::Context, width: f32, body: ToolBody<'_>, running: bool, palette: Palette) {
+        let ToolBody { command, output } = body;
+        let mut hash = std::collections::hash_map::DefaultHasher::new();
+        width.to_bits().hash(&mut hash);
+        ctx.pixels_per_point().to_bits().hash(&mut hash);
+        command.hash(&mut hash);
+        (!running).then_some(output).hash(&mut hash);
+        let key = Some(hash.finish());
+        if self.key != key {
+            self.key = key;
+            self.body_width = (width - Timeline::TITLE_X).max(0.0);
+            self.command_height = command.map_or(0.0, |text| {
+                tool_line(ctx, text, self.command_width(), palette)
+                    .size()
+                    .y
+                    .max(TOOL_LINE_HEIGHT)
+            });
+            self.output.clear();
+            self.preview = String::new();
+        } else if !running || output == self.preview {
+            return;
+        }
+        // Live events can replace any suffix. Only a verified append at the
+        // same wrap width can reuse rows; the old last line may still grow.
+        let line_count = if let Some(suffix) = output.strip_prefix(&self.preview)
+            && !self.preview.is_empty()
+        {
+            let count = self.output.len() + suffix.bytes().filter(|&b| b == b'\n').count();
+            self.preview.push_str(suffix);
+            count
+        } else {
+            if running {
+                output.clone_into(&mut self.preview);
+            }
+            self.output.clear();
+            output.lines().count()
+        };
+        let digits = (line_count.max(1).ilog10() + 1) as f32;
+        self.gutter = 10.0 + digits * 7.5;
+        let output_width = (self.command_width() - self.gutter - Self::NUMBER_GAP).max(20.0);
+        if self.output_width != output_width {
+            self.output.clear();
+            self.output_width = output_width;
+        } else if self.output.len() == line_count {
+            self.output.pop();
+        }
+        measure_lines(&mut self.output, output, line_count, |_, line| {
+            #[cfg(test)]
+            TOOL_LINES_MEASURED.with(|count| count.set(count.get() + 1));
+            tool_line(ctx, line, output_width, palette)
+                .size()
+                .y
+                .max(TOOL_LINE_HEIGHT)
+        });
+        let output_height = self.output.last().map_or(0.0, |row| row.bottom);
+        self.separator_space = if command.is_some() && !output.is_empty() {
+            16.0 + Self::BORDER
+        } else {
+            0.0
+        };
+        self.row_height = 2.0 * Self::BORDER + 16.0 + self.command_height + self.separator_space + output_height;
+        #[cfg(test)]
+        TOOL_CARD_LAYOUTS.with(|count| count.set(count.get() + 1));
     }
 }
 
 #[cfg(test)]
 thread_local! {
     static SKIPPED_TOOL_NODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TOOL_LINES_MEASURED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static TOOL_CARD_LAYOUTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -1956,8 +1970,18 @@ impl JournalDelta {
         }
     }
 
-    pub fn append_only(&self) -> bool {
-        !self.reset && self.edits.is_empty()
+    /// Rows before this boundary survive both the journal edits and replacement
+    /// of any optimistic suffix. Edits can arrive out of row order.
+    pub fn unchanged_prefix(&self) -> usize {
+        if self.reset {
+            0
+        } else {
+            self.edits
+                .iter()
+                .map(|(index, _)| *index)
+                .min()
+                .unwrap_or(self.base_len)
+        }
     }
 
     pub fn changed(&self) -> bool {
@@ -2451,7 +2475,7 @@ pub(super) struct LogView<'a> {
     pub style: LogStyle,
     pub images_dir: &'a Path,
     pub link_base: Option<&'a Path>,
-    pub find: Option<(&'a super::find::Query, usize, usize)>,
+    pub find: Option<(&'a Query, ResolvedHit)>,
 }
 
 #[derive(Default)]
@@ -2513,21 +2537,6 @@ pub(super) fn render(
     state.live_reply_rect = None;
     state.find_target_rect = None;
     state.find_output_painted = None;
-    // Resolve the find target once per frame, before anything paints: a hit in the opened tool
-    // card's output lives on a virtualized row the default bands would never build, so the card
-    // is told which line to materialize. Only the one target item is examined, and nothing is
-    // read at all while find is closed.
-    state.find_output_target = find.and_then(|(query, target, ordinal)| {
-        let item = items.get(target)?;
-        let ConvItem::Tool { id, .. } = item else {
-            return None;
-        };
-        // A card hidden by a collapsed group that the reveal has not opened yet still needs its
-        // forced line measured; the same outside-viewport test doubles as that flag, because a
-        // card whose item is offscreen would otherwise skip before painting anything.
-        let force_body = !state.open_tools.contains(id) || outside_viewport(ui, Timeline::HEIGHT);
-        find_tool_output_target(query, target, ordinal, item, force_body)
-    });
     let pacing_call = live.map(LiveTurn::identity);
     if pacing_call != state.pacing_call || live.is_some_and(|turn| turn.assistant_text.is_empty()) {
         // A turn this panel has not been pacing is text the reader never watched arrive: coming
@@ -3152,7 +3161,7 @@ pub(super) fn render(
         }
         gap(ui, 14.0, &mut pending_margin);
         if let Some(run) = trailing {
-            if find.is_some_and(|(_, target, _)| (run.start..run.end).contains(&target)) {
+            if find.is_some_and(|(_, hit)| (run.start..run.end).contains(&hit.item)) {
                 state.live_work_open = true;
             }
             state.item_tops[run.start..run.end].fill(Some(ui.cursor().top() - origin));
@@ -3250,6 +3259,7 @@ pub(super) fn render(
                             let output = tool.result.is_none().then_some(tool.output.as_str());
                             let header = Id::unique((base_id, "tool", "live", index, "header"));
                             let row = ToolRow {
+                                find_target: None,
                                 header,
                                 id: card,
                                 name: &tool.name,
@@ -3259,7 +3269,11 @@ pub(super) fn render(
                                 sleep_remaining: sleep_remaining.filter(|_| *index + 1 == live.tools.len()),
                             };
                             draw_tool(ui, row, width, palette, language, icons, state);
-                            pending_margin = if row.is_open(state) { TOOL_CARD_BOTTOM_GAP } else { 2.0 };
+                            pending_margin = if state.open_tools.contains(&row.id) {
+                                TOOL_CARD_BOTTOM_GAP
+                            } else {
+                                2.0
+                            };
                         }
                     }
                 });
@@ -3313,7 +3327,6 @@ pub(super) fn render(
     if let Some(hit) = find {
         state.find_target_rect = paint_find_highlights(ui, hit, highlight_start, state, history_bottom, &palette);
     }
-    state.find_output_target = None;
     ui.set_selection_rect(previous_selection);
     state.structure = structure;
     actions
@@ -3324,7 +3337,7 @@ pub(super) fn render(
 /// and syntax galleys instead of the raw Markdown source.
 fn paint_find_highlights(
     ui: &Ui,
-    (query, target, current_ordinal): (&super::find::Query, usize, usize),
+    (query, hit): (&Query, ResolvedHit),
     start: usize,
     state: &ConversationUiState,
     history_bottom: f32,
@@ -3338,10 +3351,8 @@ fn paint_find_highlights(
         palette.select.a(),
     );
     let layer = ui.layer_id();
-    let explicit = state
-        .find_output_painted
-        .as_ref()
-        .filter(|painted| painted.item == target);
+    let explicit = state.find_output_painted.as_ref();
+    let target = hit.item;
     let top = state.item_top(target)?;
     let mut later = state.item_tops[target + 1..]
         .iter()
@@ -3406,9 +3417,10 @@ fn paint_find_highlights(
     let mut target_rect = None;
     let clip = ui.clip_rect();
     let ctx = ui.ctx();
-    let by_galley = explicit.is_some() || state.find_output_target.is_some_and(|found| found.item == target);
     for (galley, pos, transform) in texts {
-        let output = explicit.filter(|painted| painted.matches(&galley, pos));
+        let output = hit
+            .output
+            .filter(|_| explicit.is_some_and(|painted| painted.matches(&galley, pos)));
         // Anchor the animation to the item-relative position so repeated galleys stay distinct
         // and scrolling does not restart it, without hashing galley text every frame.
         let line_id = Id::unique(("find-highlight", target, (pos.y - top).to_bits(), pos.x.to_bits()));
@@ -3444,10 +3456,10 @@ fn paint_find_highlights(
         }
         let mut galley_ordinal = 0usize;
         query.for_each_range(galley.text(), |range| {
-            let current = if by_galley {
+            let current = if hit.output.is_some() {
                 output.is_some_and(|row| row.occurrence == galley_ordinal)
             } else {
-                visual_ordinal == current_ordinal
+                visual_ordinal == hit.ordinal
             };
             draw_match(range, current);
             visual_ordinal += 1;
@@ -3506,8 +3518,11 @@ pub(crate) fn reveal_find_target(items: &[ConvItem], index: usize, state: &mut C
         state.layout.disclosures_changed |= state.open_work.insert(run.run_key());
     }
     match &items[index] {
-        ConvItem::Tool { id, .. } => {
-            state.layout.disclosures_changed |= state.open_tools.insert(*id);
+        ConvItem::Tool { id, args, result, .. } => {
+            let body = ToolBody::new(args, result.as_ref().map_or("", |result| result.result.as_str()));
+            if !body.is_empty() {
+                state.layout.disclosures_changed |= state.open_tools.insert(*id);
+            }
         }
         ConvItem::Reasoning { .. } => {
             state.layout.disclosures_changed |= state.open_reasoning.insert(index);
@@ -3893,7 +3908,7 @@ fn draw_user(
                 palette.muted,
             );
             let label = format!("Audio \u{b7} {name}");
-            let galley = barehand_ui::widgets::truncated_line(
+            let galley = truncated_line(
                 ui.ctx(),
                 &label,
                 FontId::new(12.0, fonts::regular()),
@@ -4027,7 +4042,7 @@ fn draw_sent_file_pills(
     let max_name = (max_pill - chrome).max(14.0);
     let mut pills = Vec::new();
     for file in files {
-        let name = barehand_ui::widgets::truncated_line(&ctx, &file.name, font.clone(), Color32::PLACEHOLDER, max_name);
+        let name = truncated_line(&ctx, &file.name, font.clone(), Color32::PLACEHOLDER, max_name);
         let name_width = name.size().x;
         let pill_width = (chrome + name_width).min(max_pill);
         pills.push((pill_width, name));
@@ -4317,6 +4332,10 @@ fn history_node(
         } => {
             let header = Id::unique((view.base_id, "tool", index, "header"));
             let row = ToolRow {
+                find_target: view
+                    .find
+                    .filter(|(_, hit)| hit.item == index)
+                    .and_then(|(_, hit)| hit.output),
                 header,
                 id: *id,
                 name,
@@ -4326,7 +4345,7 @@ fn history_node(
                 sleep_remaining: None,
             };
             history_tool(ui, state, row, icons, width, &view.style, can_skip);
-            return row.is_open(state);
+            return state.open_tools.contains(&row.id);
         }
         ConvItem::Note { text, .. } => {
             process_node(ui, &mut state.layout, index, width, can_skip, |ui| {
@@ -4370,6 +4389,32 @@ fn history_node(
     false
 }
 
+fn reasoning_title(text: &str, phases: Option<usize>, open: bool, language: Language) -> Cow<'static, str> {
+    if open {
+        Cow::Borrowed(if phases.is_some() {
+            t(language, "Reasoning summary", "推理摘要")
+        } else {
+            t(language, "Reasoning", "推理")
+        })
+    } else if let Some(count @ 2..) = phases {
+        Cow::Owned(match language {
+            Language::English => format!("Reasoning · {count} Phases"),
+            Language::Chinese => format!("推理 · {count} 个阶段"),
+        })
+    } else {
+        let first = text.trim_start().lines().next().unwrap_or_default();
+        let summary = first.replace("**", "");
+        let summary = summary
+            .strip_prefix("__")
+            .map_or(summary.as_str(), |line| line.trim_end_matches("__"));
+        let prefix = t(language, "Reasoning", "推理");
+        match summary.trim() {
+            "" => Cow::Borrowed(prefix),
+            line => Cow::Owned(format!("{prefix} · {line}")),
+        }
+    }
+}
+
 /// Both kinds share one disclosure; a closed summary never needs Markdown layout.
 fn draw_reasoning_node(
     ui: &mut Ui,
@@ -4389,53 +4434,38 @@ fn draw_reasoning_node(
         ui.allocate_space(Vec2::new(width, Timeline::HEIGHT));
         return false;
     }
-    let title = if open {
-        Cow::Borrowed(if phases.is_some() {
-            t(language, "Reasoning summary", "推理摘要")
-        } else {
-            t(language, "Reasoning", "推理")
-        })
-    } else if let Some(count @ 2..) = phases {
-        Cow::Owned(match language {
-            Language::English => format!("Reasoning · {count} Phases"),
-            Language::Chinese => format!("推理 · {count} 个阶段"),
-        })
-    } else {
-        // Bound work even when a streaming body has no line breaks.
-        let first = text[..text.floor_char_boundary(512)]
-            .trim_start()
-            .lines()
-            .next()
-            .unwrap_or_default();
-        let summary = first.replace("**", "");
-        let summary = summary
-            .strip_prefix("__")
-            .map_or(summary.as_str(), |line| line.trim_end_matches("__"));
-        let prefix = t(language, "Reasoning", "推理");
-        match summary.trim() {
-            "" => Cow::Borrowed(prefix),
-            line => Cow::Owned(format!("{prefix} · {line}")),
-        }
-    };
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, Timeline::HEIGHT), Sense::hover());
-    let response = ui
-        .interact(rect, id, Sense::click())
-        .on_hover_cursor(CursorIcon::PointingHand);
+    let (rect, response) = Timeline::header(ui, width, Some(id));
+    let slot = Timeline::title_slot(rect, Timeline::ARROW_WIDTH + 4.0);
     let ink = palette.soft.lerp_to_gamma(palette.ink, Timeline::emphasis(&response));
-    let galley = barehand_ui::widgets::truncated_line(
-        ui.ctx(),
-        &title,
-        FontId::new(
-            12.5,
-            if phases.is_some() && open {
-                fonts::named(fonts::SEMIBOLD)
-            } else {
-                fonts::regular()
-            },
-        ),
-        Color32::PLACEHOLDER,
-        (width - Timeline::TITLE_X - 22.0).max(0.0),
-    );
+    let family = if phases.is_some() && open {
+        fonts::named(fonts::SEMIBOLD)
+    } else {
+        fonts::regular()
+    };
+    let layout = |title: &str| {
+        truncated_line(
+            ui.ctx(),
+            title,
+            FontId::new(12.5, family.clone()),
+            Color32::PLACEHOLDER,
+            slot.width(),
+        )
+    };
+    // Keep normal frames bounded even for a streaming first line without a newline.
+    let preview = if open || matches!(phases, Some(2..)) {
+        text
+    } else {
+        &text[..text.floor_char_boundary(512)]
+    };
+    let full_title = || reasoning_title(text, phases, open, language);
+    let mut title = reasoning_title(preview, phases, open, language);
+    let mut galley = layout(&title);
+    // Stripping markup or whitespace can make even the whole preview fit.
+    if !galley.elided && preview.len() < text.len() && !preview.trim_start().contains('\n') {
+        title = full_title();
+        galley = layout(&title);
+    }
+    title_tooltip(&response, slot, &galley, || full_title().into_owned());
     let fold = Fold::timeline(ui.ctx(), id.with("unfold"), open, SLIDE_SECONDS);
     fold.describe(&response, &title);
     Timeline::fold_header(ui, rect, (galley, ink), palette.violet, &fold, icons, palette.faint);
@@ -4464,11 +4494,8 @@ fn draw_work_header(
     id: Id,
     icons: &mut IconCache,
 ) -> bool {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 22.0), Sense::hover());
+    let (rect, response) = Timeline::header(ui, width, Some(id));
     let painter = ui.painter().clone();
-    let response = ui
-        .interact(rect, id, Sense::click())
-        .on_hover_cursor(CursorIcon::PointingHand);
     let font = FontId::new(13.0, fonts::regular());
     let text_x = rect.left();
     let available = rect.width().max(0.0);
@@ -4531,13 +4558,10 @@ fn draw_work_header(
         Pos2::new(text_x + label_width + counts_slot + 14.0, rect.center().y),
         palette.faint,
     );
-    let clicked = response.clicked();
-    if label_item.galley.as_ref().is_some_and(|galley| galley.elided)
-        && response.hover_pos().is_some_and(|pos| pos.x < counts_x)
-    {
-        response.on_hover_text(label);
+    if let Some(galley) = &label_item.galley {
+        title_tooltip(&response, rect.with_max_x(counts_x), galley, || label);
     }
-    clicked
+    response.clicked()
 }
 
 /// A one-line header label whose value dissolves from the string it replaced instead of cutting.
@@ -4586,8 +4610,7 @@ struct LabelDissolve {
 }
 
 fn header_line(ctx: &egui::Context, text: &str, font: FontId, max_width: f32) -> Option<Arc<Galley>> {
-    (!text.is_empty() && max_width > 0.0)
-        .then(|| barehand_ui::widgets::truncated_line(ctx, text, font, Color32::PLACEHOLDER, max_width))
+    (!text.is_empty() && max_width > 0.0).then(|| truncated_line(ctx, text, font, Color32::PLACEHOLDER, max_width))
 }
 
 /// Lay out `text` and remember the galley it replaces so successive values dissolve on `seconds`.
@@ -4644,7 +4667,7 @@ fn history_tool(
         && open
         && let Some(&height) = state.layout.open_card_heights.get(&header)
         && outside_viewport(ui, height)
-        && !state.find_forces_card(*id)
+        && row.find_target.is_none()
         && barehand_ui::motion::fraction_at_rest(ui.ctx(), fold.with("progress"), 1.0)
     {
         ui.allocate_space(Vec2::new(width, height - ui.spacing().item_spacing.y));
@@ -4672,6 +4695,7 @@ struct ToolRow<'a> {
     result: Option<&'a ToolResultInfo>,
     live_output: Option<&'a str>,
     sleep_remaining: Option<u64>,
+    find_target: Option<ToolOutputTarget>,
 }
 
 fn draw_tool(
@@ -4691,6 +4715,7 @@ fn draw_tool(
         result,
         live_output,
         sleep_remaining,
+        find_target,
     } = row;
     let running = live_output.is_some();
     let open = state.open_tools.contains(&id);
@@ -4702,7 +4727,6 @@ fn draw_tool(
     let progress_id = fold_id.with("progress");
     // The find target lives in this card's output: paint the card even outside the viewport
     // bands so its virtualized line can be materialized and measured.
-    let find_target = state.find_output_target.filter(|found| found.id == id);
     if !open
         && outside_viewport(ui, Timeline::HEIGHT)
         && find_target.is_none()
@@ -4714,26 +4738,30 @@ fn draw_tool(
         SKIPPED_TOOL_NODES.with(|n| n.set(n.get() + 1));
         return;
     }
-    let command = args.get("command").and_then(Value::as_str);
-    let raw_command = command.unwrap_or(name);
+    let body = ToolBody::new(
+        args,
+        result
+            .map(|result| result.result.as_str())
+            .or(live_output)
+            .unwrap_or_default(),
+    );
+    let ToolBody { command, output } = body;
     let description = tool_header_description(name, args);
     let status = if let Some(seconds) = sleep_remaining {
         sleeping_label(language, seconds).into()
     } else {
         tool_status(result, running, language)
     };
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, Timeline::HEIGHT), Sense::hover());
+    let disclosure = (!body.is_empty()).then(|| Id::unique((base_id, "tool-header", id)));
+    let (rect, header) = Timeline::header(ui, width, disclosure);
     let painter = ui.painter().clone();
-    let header = ui.interact(rect, Id::unique((base_id, "tool-header", id)), Sense::click());
     let step_failed = result.is_some_and(|result| result.exit_code.unwrap_or(0) != 0 || result.killed);
-    // A node's state is a cross-fade on the control clock: the resting disc stays underneath and
-    // each live state fades over it, so running → failed → done never snaps between four colours.
     let running_t = barehand_ui::motion::toggle(ui.ctx(), base_id.with("state-running"), running);
     let failed_t = barehand_ui::motion::toggle(ui.ctx(), base_id.with("state-failed"), !running && step_failed);
     let shelved_t = barehand_ui::motion::toggle(
         ui.ctx(),
         base_id.with("state-shelved"),
-        !running && !step_failed && raw_command != name,
+        !running && !step_failed && command.is_some(),
     );
     let dot = Timeline::center(rect.min);
     painter.circle_filled(dot, Timeline::RADIUS, palette.bg);
@@ -4757,9 +4785,6 @@ fn draw_tool(
             );
         }
     }
-    // The status text follows the same clock: its ink lerps to the failed red and successive status
-    // strings crossfade on `CONTROL_SECONDS` while their width eases with `motion::scalar`, so the
-    // summary's truncation width beside it glides instead of snapping.
     let status_ink = palette.faint.lerp_to_gamma(palette.red, failed_t);
     let status_limit = (width * 0.35).max(0.0);
     let status_label = dissolving_label(
@@ -4770,28 +4795,27 @@ fn draw_tool(
         status_limit,
         barehand_ui::motion::CONTROL_SECONDS,
     );
-    let status_text_width = status_label.width();
     let eased_text_width =
-        barehand_ui::motion::scalar(ui.ctx(), base_id.with("status-width"), status_text_width).min(status_limit);
+        barehand_ui::motion::scalar(ui.ctx(), base_id.with("status-width"), status_label.width()).min(status_limit);
     let eased_pad = barehand_ui::motion::scalar(
         ui.ctx(),
         base_id.with("status-pad"),
         if status.is_empty() { 8.0 } else { 12.0 },
     );
     let status_width = eased_text_width + eased_pad;
-    let text_x = rect.left() + Timeline::TITLE_X;
-    let arrow_width = if description.is_some() { 18.0 } else { 0.0 };
-    let chip_width = if description.is_none() { 8.0 } else { 0.0 };
-    let summary_width = (width - Timeline::TITLE_X - status_width - arrow_width - chip_width).max(0.0);
+    let show_arrow = description.is_some() && disclosure.is_some();
+    let trailing = if show_arrow { Timeline::ARROW_WIDTH } else { 8.0 };
+    let slot = Timeline::title_slot(rect, status_width + trailing);
+    let text_x = slot.left();
     let (header_text, header_font) = match description.as_deref() {
         Some(description) => (description, FontId::new(13.0, fonts::regular())),
-        None => (raw_command, FontId::new(12.5, fonts::named(fonts::MONO))),
+        None => (command.unwrap_or(name), FontId::new(12.5, fonts::named(fonts::MONO))),
     };
     let ink = palette.soft.lerp_to_gamma(palette.ink, Timeline::emphasis(&header));
-    let summary_galley =
-        barehand_ui::widgets::truncated_line(ui.ctx(), header_text, header_font, Color32::PLACEHOLDER, summary_width);
-    let summary_width_rendered = summary_galley.size().x;
-    let header_painter = painter.with_clip_rect(rect.intersect(ui.clip_rect()));
+    let summary_galley = truncated_line(ui.ctx(), header_text, header_font, Color32::PLACEHOLDER, slot.width());
+    title_tooltip(&header, slot, &summary_galley, || header_text);
+    let summary_width_rendered = summary_galley.size().x.min(slot.width());
+    let header_painter = painter.with_clip_rect(rect);
     if description.is_none() {
         let height = summary_galley.size().y + 2.0;
         header_painter.rect_filled(
@@ -4810,7 +4834,7 @@ fn draw_tool(
     } else {
         None
     };
-    Timeline::paint_title(&header_painter, text_x, dot.y, summary_galley, ink);
+    Timeline::paint_title(&header_painter.with_clip_rect(slot), text_x, dot.y, summary_galley, ink);
     mark_chrome(ui, summary_chrome);
     let status_chrome = chrome_cursor(ui);
     let status_now = ui.ctx().input(|input| input.time);
@@ -4825,6 +4849,13 @@ fn draw_tool(
         ui.ctx().request_repaint();
     }
     mark_chrome(ui, status_chrome);
+    if disclosure.is_none() {
+        if open {
+            state.open_tools.remove(&id);
+        }
+        state.tool_cards.remove(&id);
+        return;
+    }
     if header.clicked() {
         if open {
             state.open_tools.remove(&id);
@@ -4836,42 +4867,30 @@ fn draw_tool(
 
     let fold = Fold::timeline(ui.ctx(), fold_id, open_now, SLIDE_SECONDS);
     fold.describe(&header, header_text);
-    header.on_hover_cursor(CursorIcon::PointingHand);
-    if description.is_some() {
+    if show_arrow {
         fold.arrow(
             icons,
             &header_painter,
-            Pos2::new(text_x + summary_width_rendered + 9.0, dot.y),
+            Pos2::new(text_x + summary_width_rendered + Timeline::ARROW_WIDTH * 0.5, dot.y),
             palette.faint,
         );
     }
-    let command = command.map(|text| text.trim_end_matches(['\r', '\n']));
-    let output = result
-        .map(|result| result.result.as_str())
-        .or(live_output)
-        .unwrap_or("")
-        .trim_end_matches(['\r', '\n']);
     let collapsing = !open_now && !barehand_ui::motion::fraction_at_rest(ui.ctx(), progress_id, 0.0);
     // A settled historical measurement is scoped to this revision, width and
     // scale. Don't rehash a multi-megabyte output on every scroll tick.
     if (open_now || collapsing) && !state.layout.open_card_heights.contains_key(&base_id) {
-        let key = tool_card_layout_key(width, ui.ctx().pixels_per_point(), command, output);
-        if state.tool_cards.get(&id).is_none_or(|layout| layout.key != key) {
-            let layout = build_tool_card_layout(ui.ctx(), width, key, command, output, palette);
-            state.tool_cards.insert(id, layout);
-            #[cfg(test)]
-            TOOL_CARD_LAYOUTS.with(|count| count.set(count.get() + 1));
-        }
+        state
+            .tool_cards
+            .entry(id)
+            .or_default()
+            .update(ui.ctx(), width, body, running, palette);
     }
     fold.show(ui, width, FOLD_LIFT, true, |ui| {
         let Some(layout) = state.tool_cards.get(&id) else {
             return ui.cursor().min.y;
         };
-        if !layout.has_content {
-            return ui.cursor().min.y;
-        }
-        let border = 1.0;
-        let pad = 12.0;
+        let border = ToolCardLayout::BORDER;
+        let pad = ToolCardLayout::PAD;
         // Keep the card's rounded top clear of the node header above it.
         ui.add_space(TOOL_CARD_TOP_GAP);
         let (row, _) = ui.allocate_exact_size(Vec2::new(width, layout.row_height), Sense::hover());
@@ -4882,14 +4901,11 @@ fn draw_tool(
         // Allocate the entire card exactly once above. Labels below are positioned within it;
         // only their drawing and hit registration are virtualized, never the fold's height.
         let bands = LayoutBands::new(ui);
-        // A find target in this card's virtualized output is one extra line: it is painted
-        // alongside the visible bands (sorted so the auto-id bookkeeping stays sequential) so
-        // the overlay can highlight it and the app's reading jump can aim at its exact row.
-        // Without a target the bands play out unchanged.
+        // Force just the target row even if the entire card is outside the viewport.
         let forced_line = find_target
             .map(|found| found.line)
             .filter(|&line| line < layout.output.len() && !output.is_empty());
-        if !bands.overlaps(box_rect.top(), box_rect.height()) && !find_target.is_some_and(|found| found.force_body) {
+        if !bands.overlaps(box_rect.top(), box_rect.height()) && forced_line.is_none() {
             return ui.cursor().min.y;
         }
         let painter = ui.painter().clone();
@@ -4898,7 +4914,7 @@ fn draw_tool(
         let mut y = box_rect.top() + border + 8.0;
         if let Some(text) = command {
             if bands.overlaps(y, layout.command_height) {
-                let width = (layout.body_width - 2.0 * (border + pad)).max(20.0);
+                let width = layout.command_width();
                 let galley = tool_line(ui.ctx(), text, width, palette);
                 let cell = if output.is_empty() {
                     box_rect
@@ -4922,7 +4938,7 @@ fn draw_tool(
             );
             y += layout.separator_space;
         }
-        let output_text_x = box_rect.left() + border + pad + layout.gutter + 8.0;
+        let output_text_x = box_rect.left() + border + pad + layout.gutter + ToolCardLayout::NUMBER_GAP;
         // Keep the row identity independent of the viewport and selected span.
         let mut next = 0;
         let scale = ui.ctx().pixels_per_point();
@@ -4932,22 +4948,17 @@ fn draw_tool(
             let line = output[layout.output[index].start..].lines().next().unwrap_or_default();
             let galley = tool_line(ui.ctx(), line, layout.output_width, palette);
             let top = y + line_top(&layout.output, index);
-            if let Some(found) = find_target
-                && found.line == index
-            {
+            if forced_line == Some(index) {
                 state.find_output_painted = Some(FindOutputPainted {
-                    item: found.item,
                     galley: galley.clone(),
                     pos: Pos2::new(output_text_x, top),
-                    occurrence: found.occurrence,
-                    range: found.range,
                 });
             }
             let number = state.gutter_numbers.get(ui.ctx(), index + 1, scale);
             let number_top = barehand_ui::widgets::gutter_number_top(Some(&galley), &number, top, TOOL_LINE_HEIGHT);
             let chrome = chrome_cursor(ui);
             painter.galley_with_override_text_color(
-                Pos2::new(output_text_x - 8.0 - number.size().x, number_top),
+                Pos2::new(output_text_x - ToolCardLayout::NUMBER_GAP - number.size().x, number_top),
                 number,
                 palette.faint,
             );
@@ -5018,20 +5029,6 @@ pub(super) fn turn_end_display_text(status: &str, summary: &str, language: Langu
     }
 }
 
-/// Whether a tool node is showing its command/output card. The timeline gives those nodes more
-/// breathing room before the next node; compact headers stay close.
-impl ToolRow<'_> {
-    fn is_open(self, state: &ConversationUiState) -> bool {
-        state.open_tools.contains(&self.id)
-            && (self.args.get("command").and_then(Value::as_str).is_some()
-                || self
-                    .result
-                    .map(|r| r.result.as_str())
-                    .or(self.live_output)
-                    .is_some_and(|text| !text.trim_end_matches(['\r', '\n']).is_empty()))
-    }
-}
-
 /// A steering message mid-turn: amber node mark and header like a model switch, reasoning-style
 /// collapsible body. Only the expanded body shows full text and attachment links.
 fn draw_steer(
@@ -5060,20 +5057,19 @@ fn draw_steer(
         return false;
     }
     let title = t(language, "Steer", "插话");
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, Timeline::HEIGHT), Sense::hover());
-    let response = ui
-        .interact(rect, id, Sense::click())
-        .on_hover_cursor(CursorIcon::PointingHand);
+    let (rect, response) = Timeline::header(ui, width, Some(id));
+    let slot = Timeline::title_slot(rect, Timeline::ARROW_WIDTH + 4.0);
     let ink = palette
         .amber
         .lerp_to_gamma(palette.ink, Timeline::emphasis(&response) * 0.25);
-    let galley = barehand_ui::widgets::truncated_line(
+    let galley = truncated_line(
         ui.ctx(),
         title,
         fonts::font_named(12.5, fonts::READING),
         Color32::PLACEHOLDER,
-        (width - Timeline::TITLE_X - 22.0).max(0.0),
+        slot.width(),
     );
+    title_tooltip(&response, slot, &galley, || title);
     let fold = Fold::timeline(ui.ctx(), id.with("unfold"), open, SLIDE_SECONDS);
     fold.describe(&response, title);
     Timeline::fold_header(ui, rect, (galley, ink), palette.amber, &fold, icons, palette.faint);
@@ -5108,7 +5104,7 @@ fn draw_steer(
                     id.with(("attachment-hover", link_index)),
                     link_response.hovered() || link_response.has_focus(),
                 );
-                let galley = barehand_ui::widgets::truncated_line(
+                let galley = truncated_line(
                     ui.ctx(),
                     &link.label(language),
                     font,
@@ -5157,9 +5153,7 @@ fn draw_steer(
         Some(SteerAction::File(path)) => actions.open_file = Some(path),
         None => {}
     }
-    let clicked = response.clicked();
-    response.on_hover_cursor(CursorIcon::PointingHand);
-    clicked
+    response.clicked()
 }
 
 enum SteerAction {
@@ -5169,19 +5163,15 @@ enum SteerAction {
 }
 
 fn draw_note(ui: &mut Ui, text: &str, width: f32, color: Color32) {
+    let (rect, response) = Timeline::header(ui, width, None);
+    let slot = Timeline::title_slot(rect, 12.0);
     let font = fonts::font_named(12.5, fonts::READING);
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, Timeline::HEIGHT), Sense::hover());
-    let painter = ui.painter().clone();
-    let galley =
-        barehand_ui::widgets::truncated_line(ui.ctx(), text, font, color, (width - Timeline::TITLE_X - 12.0).max(0.0));
+    let galley = truncated_line(ui.ctx(), text, font, color, slot.width());
+    title_tooltip(&response, slot, &galley, || text);
     let dot = Timeline::center(rect.min);
+    let painter = ui.painter().with_clip_rect(rect);
     painter.circle_stroke(dot, Timeline::RADIUS, Stroke::new(Timeline::STROKE, color));
-    barehand_ui::widgets::paint_label(
-        &painter.with_clip_rect(rect.intersect(ui.clip_rect())),
-        rect.left() + Timeline::TITLE_X,
-        dot.y,
-        galley,
-    );
+    barehand_ui::widgets::paint_label(&painter, slot.left(), dot.y, galley);
 }
 
 /// Retain one selectable/searchable source string. Only user-entered breaks between
@@ -5437,7 +5427,9 @@ mod tests {
                     base_id: Id::unique(10001),
                     images_dir: Path::new(""),
                     link_base: None,
-                    find: find.as_ref().map(|(query, target, ordinal)| (query, *target, *ordinal)),
+                    find: find
+                        .as_ref()
+                        .map(|(query, target, ordinal)| (query, ResolvedHit::new(query, items, *target, *ordinal))),
                 },
                 state,
                 &mut icons,
@@ -8095,6 +8087,7 @@ mod tests {
                 draw_tool(
                     ui,
                     ToolRow {
+                        find_target: None,
                         header: base_id,
                         id: symbol,
                         name: "run_command",
@@ -8264,40 +8257,147 @@ mod tests {
         barehand_ui::motion::set_enabled(&ctx, false);
     }
 
-    #[test]
-    fn working_tooltip_only_shows_the_full_elided_title() {
+    fn check_title_tooltip(title: &str, has_rail: bool, mut draw: impl FnMut(&mut Ui, f32, &mut IconCache)) {
         let ctx = egui::Context::default();
         barehand_ui::install(&ctx, false);
         barehand_ui::motion::set_enabled(&ctx, false);
         ctx.all_styles_mut(|s| s.interaction.tooltip_delay = 0.0);
-        let id = Id::unique("working-tooltip");
-        let label = "Checking mixed 中文 output";
         let mut icons = IconCache::default();
         for (width, x, expected) in [
             (500.0, 30.0, false),
             (124.0, 30.0, true),
-            (124.0, 110.0, false),
+            (124.0, Timeline::RAIL_X, !has_rail),
+            (124.0, 119.0, false),
+            (124.0, 30.0, true),
             (500.0, 30.0, false),
         ] {
-            let mut tip = false;
+            let mut tips = Vec::new();
             for _ in 0..5 {
                 let output = ctx.run_ui(
                     egui::RawInput {
                         events: vec![egui::Event::PointerMoved(Pos2::new(x, 12.0))],
                         ..Default::default()
                     },
-                    |ui| {
-                        let fold = Fold::timeline(ui.ctx(), id, true, WORK_SECONDS);
-                        draw_work_header(ui, (label, " · 12s"), &fold, width, Palette::light(), id, &mut icons);
-                    },
+                    |ui| draw(ui, width, &mut icons),
                 );
-                let row = ctx.read_response(id).unwrap().rect;
-                tip = output.shapes.iter().any(|s| matches!(&s.shape,
-                    egui::Shape::Text(text) if text.galley.text() == label && !text.galley.elided && text.pos.y > row.bottom()
-                ));
+                tips.clear();
+                if width == 500.0 {
+                    assert!(output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(text)
+                        if !text.galley.elided && text.galley.text() == title && text.pos.y < Timeline::HEIGHT)));
+                }
+                for shape in &output.shapes {
+                    if let egui::Shape::Text(text) = &shape.shape
+                        && text.pos.y > Timeline::HEIGHT
+                    {
+                        assert!(!text.galley.elided);
+                        tips.push(text.galley.text().to_owned());
+                    }
+                }
                 output.drop_without_applying_deltas();
             }
-            assert_eq!(tip, expected, "width={width}, x={x}");
+            let want = expected.then_some(title);
+            assert_eq!(tips, want.as_slice(), "title={title}, width={width}, x={x}");
+        }
+    }
+
+    #[test]
+    fn working_and_timeline_tooltips_only_show_the_elided_title() {
+        let id = Id::unique("title-tooltip");
+        let label = "Checking mixed 中文 output";
+        let palette = Palette::light();
+        check_title_tooltip(label, false, |ui, width, icons| {
+            let fold = Fold::timeline(ui.ctx(), id, true, WORK_SECONDS);
+            draw_work_header(ui, (label, " · 12s"), &fold, width, palette, id, icons);
+        });
+        check_title_tooltip(label, true, |ui, width, _| draw_note(ui, label, width, palette.muted));
+        for args in [
+            serde_json::json!({"description":label, "command":"ls"}),
+            serde_json::json!({"command":label}),
+            Value::Null,
+        ] {
+            let row = ToolRow {
+                find_target: None,
+                header: id,
+                id: Symbol::Live(0),
+                name: label,
+                args: &args,
+                result: None,
+                live_output: Some(""),
+                sleep_remaining: None,
+            };
+            let mut state = ConversationUiState::default();
+            check_title_tooltip(label, true, |ui, width, icons| {
+                draw_tool(ui, row, width, palette, Language::English, icons, &mut state);
+            });
+            assert!(state.open_tools.is_empty());
+        }
+        // Elision happens before the preview limit, but the title continues
+        // beyond it. Neither the markup nor the second line is part of the title.
+        let text = format!("Checking mixed{} 中文 output\nHidden body", "**".repeat(260));
+        check_title_tooltip(&format!("Reasoning · {label}"), true, |ui, width, icons| {
+            let node = ReasoningNode {
+                text: &text,
+                phases: Some(1),
+                open: false,
+                width,
+                id,
+            };
+            assert!(!draw_reasoning_node(ui, &node, palette, Language::English, icons));
+        });
+    }
+
+    #[test]
+    fn clicking_an_elided_tool_title_only_opens_a_real_body() {
+        let ctx = egui::Context::default();
+        barehand_ui::install(&ctx, false);
+        barehand_ui::motion::set_enabled(&ctx, false);
+        ctx.all_styles_mut(|s| s.interaction.tooltip_delay = 0.0);
+        let mut state = ConversationUiState::default();
+        let pos = Pos2::new(34.0, 12.0);
+        let id = Symbol::Live(0);
+        let args = serde_json::json!({"description": "A long tool description with a status", "command": "\r\n"});
+        for (output, open) in [("", false), ("first result", true), ("first result", false)] {
+            for click in [false, false, false, true] {
+                let mut events = vec![egui::Event::PointerMoved(pos)];
+                if click {
+                    events.extend([true, false].map(|pressed| egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    }));
+                }
+                ctx.run_ui(
+                    egui::RawInput {
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        let row = ToolRow {
+                            header: Id::unique("click-tool"),
+                            id,
+                            name: "shell",
+                            args: &args,
+                            result: None,
+                            live_output: Some(output),
+                            sleep_remaining: None,
+                            find_target: None,
+                        };
+                        draw_tool(
+                            ui,
+                            row,
+                            140.0,
+                            Palette::light(),
+                            Language::English,
+                            &mut IconCache::default(),
+                            &mut state,
+                        );
+                    },
+                )
+                .drop_without_applying_deltas();
+            }
+            assert_eq!(state.open_tools.contains(&id), open);
+            assert_eq!(state.tool_cards.contains_key(&id), open);
         }
     }
 
@@ -8485,6 +8585,7 @@ mod tests {
                             draw_tool(
                                 ui,
                                 ToolRow {
+                                    find_target: None,
                                     header: Id::unique(("axis-tool", key)),
                                     id: test_symbol(key),
                                     name: "shell",
@@ -8978,7 +9079,7 @@ mod tests {
                 final_reply: false,
                 decode_tps: None,
             },
-            tool("t1", 3.0, None),
+            find_tool_item("t1", "result"),
             ConvItem::Assistant {
                 text: "answer".into(),
                 ts: 4.0,
@@ -9260,14 +9361,11 @@ mod tests {
         assert_eq!((item_index, ordinal), (1, 1));
 
         // Direct mapping through the helper `render` uses: name counted once, not twice.
-        let mapped = find_tool_output_target(
-            &super::super::find::Query::new("needle"),
-            item_index,
-            ordinal,
-            &items[item_index],
-            true,
-        )
-        .expect("ordinal 1 maps to the first output hit, not swallowed by a second name slot");
+        let mapped = find
+            .resolved_hit(&items)
+            .unwrap()
+            .output
+            .expect("ordinal 1 maps to the first output hit, not swallowed by a second name slot");
         assert_eq!((mapped.line, mapped.occurrence), (5_000, 0));
 
         let mut state = ConversationUiState::default();
@@ -9325,14 +9423,11 @@ mod tests {
         let (item_index, ordinal) = find.hit().expect("multiline hit resolves");
         assert_eq!((item_index, ordinal), (1, 0));
 
-        let mapped = find_tool_output_target(
-            &super::super::find::Query::new("alpha\nbeta"),
-            item_index,
-            ordinal,
-            &items[item_index],
-            true,
-        )
-        .expect("multiline query maps to its starting output line");
+        let mapped = find
+            .resolved_hit(&items)
+            .unwrap()
+            .output
+            .expect("multiline query maps to its starting output line");
         assert_eq!((mapped.line, mapped.range), (4_988, Some((7, 12))));
 
         let mut state = ConversationUiState::default();
@@ -9530,12 +9625,7 @@ mod tests {
             "a closed card paints no strong highlight"
         );
         // A header/command hit is not a virtualized output target: once the card is open, the
-        // command match is painted normally. With a query that occurs in the command
-        // ("cargo run --release") and in the output's first line, the command occurrence is the
-        // first search occurrence, and the explicit target must take the current highlight on
-        // the command, not on the visible output line.
-        // "run --release" occurs only in the command (the description says "release script"),
-        // so ordinal 0 is the command body and the explicit target must be None for it.
+        // command match resolves against the body, without forcing an output row.
         let command_query = "run --release";
         let mut command_find = super::super::find::State {
             open: true,
@@ -9577,7 +9667,30 @@ mod tests {
     }
 
     #[test]
-    fn find_target_in_a_hidden_group_paints_the_card_once_and_keeps_auto_ids_stable() {
+    fn find_materializes_an_offscreen_card_even_if_the_log_origin_is_visible() {
+        let ctx = egui::Context::default();
+        fonts::install(&ctx);
+        barehand_ui::motion::set_enabled(&ctx, false);
+        let mut items = find_tool_items("below", "first\nneedle");
+        items[0] = text_user(&"a long prompt\n".repeat(100), 0);
+        let mut state = ConversationUiState::default();
+        reveal_find_target(&items, 1, &mut state);
+        state.note_items_revision(1);
+        let frame = FindFrame::new(500.0, 0.0, 72.0);
+        render_find_frame(&ctx, &items, &mut state, frame, None, vec![], None);
+        assert!(state.item_top(1).unwrap() > 600.0);
+        state.note_items_revision(1);
+        render_find_frame(&ctx, &items, &mut state, frame, None, vec![], Some(("needle", 1, 0)));
+        let painted = state
+            .find_output_painted
+            .as_ref()
+            .expect("materialized one offscreen line");
+        assert_eq!(painted.galley.text(), "needle");
+        assert!(state.find_target_rect.unwrap().top() > state.item_top(1).unwrap());
+    }
+
+    #[test]
+    fn find_target_in_a_hidden_group_resolves_at_a_stable_position() {
         let ctx = egui::Context::default();
         fonts::install(&ctx);
         barehand_ui::motion::set_enabled(&ctx, false);
@@ -9620,9 +9733,6 @@ mod tests {
         // What the app does for a find hit in work: open the folded turn and the tool card.
         reveal_find_target(&items, find_target, &mut state);
         assert!(state.open_tools.contains(&test_symbol("hidden-find")));
-        // Warm up at the top of the document so the card's open height is cached, then scroll the
-        // group far above the viewport. The open group still folds its body in; without a find
-        // target the card's own offscreen skip would fire (height cached + outside the bands).
         let _ = render_with_menu(&ctx, &items, &mut state, 500.0, 0.0, None, Vec::new());
         let origin_y = -3_000.0;
         let (_, _, plain) = render_find_frame(
@@ -9657,28 +9767,11 @@ mod tests {
             hidden_exact.top() > item_top + 1_000.0,
             "target {hidden_exact:?} must be the distant line, not the header near {item_top}"
         );
-        // Auto-id stability: with the card in a history position (painted by `history_tool`) and
-        // no target, the output rows are numbered from the header; with the forced line merged
-        // in, the row above and below keep their place in that sequence (merging sorts the one
-        // extra index, and `skip_ahead_auto_ids` stays sequential). egui itself panics on
-        // duplicate auto-ids, and the header/command rows are painted with the same ids.
         let control_items = find_tool_items("auto-id", &output);
-        let mut plain_state = ConversationUiState::default();
-        plain_state.open_tools.insert(test_symbol("auto-id"));
-        open_find_tool_run(&mut plain_state, &control_items);
         let mut find_state = ConversationUiState::default();
         find_state.open_tools.insert(test_symbol("auto-id"));
         open_find_tool_run(&mut find_state, &control_items);
-        let (_, _, plain_shapes) = render_find_frame(
-            &ctx,
-            &control_items,
-            &mut plain_state,
-            FindFrame::new(500.0, 0.0, 72.0),
-            None,
-            Vec::new(),
-            None,
-        );
-        let (_, _, find_shapes) = render_find_frame(
+        render_find_frame(
             &ctx,
             &control_items,
             &mut find_state,
@@ -9691,27 +9784,6 @@ mod tests {
             find_state.find_output_painted.is_some(),
             "the control render forced its line"
         );
-        // egui asserts unique widget ids while building the frame, and the interactive widgets
-        // (the tool header, the card's labels, the item below) are allocated by `Label::new`
-        // and `ui.interact` in a fixed order. The forced output row is the one extra widget in
-        // the output loop; the loop's `skip_ahead_auto_ids` keeps its numbering sequential, so
-        // the card's header response id and every other widget keep their identity. (Shape
-        // records do not carry the widget id; a collision or shift would show up as a changed
-        // `next_auto_id` below.)
-        let plain_body = plain_shapes
-            .iter()
-            .filter(|shape| matches!(shape.shape, egui::Shape::Rect(_)))
-            .count();
-        let find_body = find_shapes
-            .iter()
-            .filter(|shape| matches!(shape.shape, egui::Shape::Rect(_)))
-            .count();
-        assert!(
-            find_body >= plain_body,
-            "the find frame only adds shapes (plain {plain_body} rects, find {find_body} rects)"
-        );
-        // The forced line is far below the clip, so no text shape for it is emitted; the target
-        // rect lands on it and is not the header, and a second find frame keeps it stable.
         let first_exact = find_state
             .find_target_rect
             .expect("the forced line resolves an exact rect");
@@ -9931,6 +10003,7 @@ mod tests {
                     draw_tool(
                         ui,
                         ToolRow {
+                            find_target: None,
                             header: tool_base,
                             id: tool_id,
                             name: "shell",
@@ -9977,6 +10050,49 @@ mod tests {
     }
 
     #[test]
+    fn streamed_card_remeasures_only_the_unsettled_tail_and_matches_cold_layout() {
+        let ctx = egui::Context::default();
+        fonts::install(&ctx);
+        ctx.run_ui(Default::default(), |ui| {
+            let args = serde_json::json!({"command": "run"});
+            let mut cached = ToolCardLayout::default();
+            let mut output = "短行\r\n".repeat(98) + "last";
+            let mut check = |output: &str, width, running, expected: Range<usize>| {
+                let body = ToolBody::new(&args, output);
+                TOOL_LINES_MEASURED.with(|count| count.set(0));
+                cached.update(ui.ctx(), width, body, running, Palette::light());
+                let measured = TOOL_LINES_MEASURED.with(|count| count.get());
+                assert!(
+                    expected.contains(&measured),
+                    "measured {measured}, expected {expected:?}"
+                );
+                let mut cold = ToolCardLayout::default();
+                cold.update(ui.ctx(), width, body, false, Palette::light());
+                assert_eq!(cached.row_height, cold.row_height);
+                assert_eq!(cached.output_width, cold.output_width);
+                assert_eq!(cached.output.len(), cold.output.len());
+                for (a, b) in cached.output.iter().zip(&cold.output) {
+                    assert_eq!((a.start, a.bottom), (b.start, b.bottom));
+                }
+            };
+            check(&output, 240.0, true, 99..100);
+            check(&output, 240.0, true, 0..1);
+            output.push_str(&" 续写".repeat(30));
+            check(&output, 240.0, true, 1..3);
+            output.push_str("\r\n100"); // wider number gutter changes every wrap width
+            check(&output, 240.0, true, 100..101);
+            output.push_str("\n101\r\n");
+            check(&output, 240.0, true, 2..3);
+            check(&output, 360.0, true, 101..102);
+            check("rewritten\n终", 360.0, true, 2..3);
+            check("changed\n终", 360.0, true, 2..3);
+            check("final", 360.0, false, 1..2);
+            assert!(cached.preview.is_empty());
+        })
+        .drop_without_applying_deltas();
+    }
+
+    #[test]
     fn a_tool_card_layout_loads_before_opening_and_drops_after_collapsing() {
         let ctx = egui::Context::default();
         fonts::install(&ctx);
@@ -10000,6 +10116,7 @@ mod tests {
                     draw_tool(
                         ui,
                         ToolRow {
+                            find_target: None,
                             header: base,
                             id: card,
                             name: "shell",

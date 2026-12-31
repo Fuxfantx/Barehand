@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use barehand_core::config::{
     AutoTitles, Density, FontChoice, Language, LeaveMode, McpServerConfig, ProgressUpdates, SideChatContext,
-    SideChatEffort, SideChatModel, ThemeMode,
+    SideChatEffort, SideChatModel, ThemeMode, TokenEstimation,
 };
 use barehand_core::models::{
     ApiStyle, ConnectionConfig, InputType, ModelEntry, SERVICES, ServiceAuth, ServiceDef, format_context_window,
@@ -2185,7 +2185,14 @@ fn row_layout(width: f32, spec: &RowSpec, title: Arc<egui::Galley>, desc: Option
 }
 
 /// Paint one card and its labels. Return the control slots in the same order as the specs.
-fn draw_rows(ui: &mut Ui, width: f32, specs: &[RowSpec], palette: Palette) -> Vec<Rect> {
+fn draw_rows<const N: usize>(ui: &mut Ui, width: f32, specs: &[RowSpec; N], palette: Palette) -> [Rect; N] {
+    let layouts = specs.each_ref().map(|spec| measure_row(ui, width, spec, palette));
+    let mut slots = [Rect::NOTHING; N];
+    paint_rows(ui, width, specs, layouts, palette, &mut slots);
+    slots
+}
+
+fn dynamic_rows(ui: &mut Ui, width: f32, specs: &[RowSpec], palette: Palette) -> Vec<Rect> {
     draw_measured_rows(ui, width, specs, palette, measure_row)
 }
 
@@ -2197,43 +2204,69 @@ fn draw_measured_rows(
     measure: impl Fn(&Ui, f32, &RowSpec, Palette) -> RowLayout,
 ) -> Vec<Rect> {
     let layouts: Vec<_> = specs.iter().map(|spec| measure(ui, width, spec, palette)).collect();
-    let mut slots = allocate_run(ui, width, layouts.iter().map(|layout| layout.height), palette);
-    for ((slot, spec), layout) in slots.iter_mut().zip(specs).zip(layouts) {
-        draw_row_text(ui, *slot, spec, layout);
-        *slot = text_area_rect(*slot, spec.control.x, spec.control.y, spec.extra_height);
-    }
+    let mut slots = vec![Rect::NOTHING; specs.len()];
+    paint_rows(ui, width, specs, layouts, palette, &mut slots);
     slots
 }
 
-/// Allocate a run of rows and paint its rounded card, returning each row's rect.
-fn allocate_run(
+fn paint_rows(
+    ui: &mut Ui,
+    width: f32,
+    specs: &[RowSpec],
+    layouts: impl AsRef<[RowLayout]> + IntoIterator<Item = RowLayout>,
+    palette: Palette,
+    slots: &mut [Rect],
+) {
+    let heights = layouts.as_ref().iter().map(|layout| layout.height);
+    let mut pos = allocate_card(ui, width, heights, palette);
+    for ((slot, spec), layout) in slots.iter_mut().zip(specs).zip(layouts) {
+        let row = next_row(&mut pos, width, layout.height);
+        draw_row_text(ui, row, spec, layout);
+        *slot = text_area_rect(row, spec.control.x, spec.control.y, spec.extra_height);
+    }
+}
+
+fn allocate_run<Heights: ExactSizeIterator<Item = f32> + Clone>(
+    ui: &mut Ui,
+    width: f32,
+    heights: Heights,
+    palette: Palette,
+) -> impl ExactSizeIterator<Item = Rect> + use<Heights> {
+    let mut pos = allocate_card(ui, width, heights.clone(), palette);
+    heights.map(move |height| next_row(&mut pos, width, height))
+}
+
+fn allocate_card(
     ui: &mut Ui,
     width: f32,
     heights: impl ExactSizeIterator<Item = f32> + Clone,
     palette: Palette,
-) -> Vec<Rect> {
+) -> Pos2 {
     if heights.len() == 0 {
-        return Vec::new();
+        return ui.cursor().min;
     }
     let total: f32 = heights.clone().sum();
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, total), Sense::hover());
     let painter = ui.painter();
     painter.rect_filled(rect, CARD_RADIUS, set_card(palette));
     painter.rect_stroke(rect, CARD_RADIUS, Stroke::new(1.0, palette.hair), StrokeKind::Inside);
-    let mut out = Vec::with_capacity(heights.len());
     let mut y = rect.top();
-    for (index, height) in heights.enumerate() {
-        if index != 0 {
-            painter.rect_filled(
-                Rect::from_min_size(Pos2::new(rect.left(), y - 0.5), Vec2::new(rect.width(), 1.0)),
-                0.0,
-                palette.hair,
-            );
-        }
-        out.push(Rect::from_min_size(Pos2::new(rect.left(), y), Vec2::new(width, height)));
+    let separators = heights.len() - 1;
+    for height in heights.take(separators) {
         y += height;
+        painter.rect_filled(
+            Rect::from_min_size(Pos2::new(rect.left(), y - 0.5), Vec2::new(width, 1.0)),
+            0.0,
+            palette.hair,
+        );
     }
-    out
+    rect.min
+}
+
+fn next_row(pos: &mut Pos2, width: f32, height: f32) -> Rect {
+    let rect = Rect::from_min_size(*pos, Vec2::new(width, height));
+    pos.y = rect.bottom();
+    rect
 }
 
 const FORM_FOOTER_GAP: f32 = 14.0;
@@ -2583,26 +2616,41 @@ fn text_area_at(ui: &mut Ui, rect: Rect, id: Id, value: &mut String, hint: &str,
 
 // ---- General ----------------------------------------------------------------------------------
 
-fn progress_options(language: Language) -> [SegOption<'static>; 3] {
-    [
-        text_segment(t(language, "Off", "关闭")),
-        text_segment(t(language, "Inject only", "仅注入")),
-        text_segment(t(language, "On", "开启")),
-    ]
+struct Preference<T, const N: usize> {
+    id: &'static str,
+    values: [T; N],
+    options: [SegOption<'static>; N],
 }
 
-fn title_options(language: Language) -> [SegOption<'static>; 3] {
-    [
-        text_segment(t(language, "Off", "关闭")),
-        SegOption {
-            label: t(language, "First user message only", "仅首条用户消息"),
-            glyph: Some("message-first"),
-        },
-        SegOption {
-            label: t(language, "Every user message", "每条用户消息"),
-            glyph: Some("message-each"),
-        },
-    ]
+impl<T: Copy + Eq, const N: usize> Preference<T, N> {
+    fn new(id: &'static str, choices: [(T, SegOption<'static>); N]) -> Self {
+        Self {
+            id,
+            values: choices.map(|(value, _)| value),
+            options: choices.map(|(_, option)| option),
+        }
+    }
+
+    fn size(&self, ui: &Ui) -> Vec2 {
+        control_size(widgets::seg_width(ui, &self.options, SegMetrics::settings()))
+    }
+
+    fn pick(&self, app: &mut App, ui: &Ui, rect: Rect, palette: Palette, current: T) -> Option<T> {
+        let selected = self.values.iter().position(|value| *value == current)?;
+        let index = seg_at(
+            app,
+            ui,
+            rect,
+            SegControl {
+                options: &self.options,
+                selected,
+                metrics: SegMetrics::settings(),
+                id: self.id,
+            },
+            palette,
+        )?;
+        (index != selected).then(|| self.values[index])
+    }
 }
 
 fn draw_general_page(app: &mut App, ui: &mut Ui, state: &mut SettingsState, width: f32, palette: Palette) {
@@ -2616,9 +2664,45 @@ fn draw_general_page(app: &mut App, ui: &mut Ui, state: &mut SettingsState, widt
         SectionLead::ColumnTop,
         palette,
     );
-    let updates = progress_options(language);
-    let titles = title_options(language);
-    let metrics = SegMetrics::settings();
+    let off = text_segment(t(language, "Off", "关闭"));
+    let estimates = Preference::new(
+        "settings-token-estimation",
+        [
+            (TokenEstimation::Fast, text_segment(t(language, "Fast", "快速"))),
+            (TokenEstimation::Precise, text_segment(t(language, "Precise", "精确"))),
+        ],
+    );
+    let updates = Preference::new(
+        "settings-progress-updates",
+        [
+            (ProgressUpdates::Off, off),
+            (
+                ProgressUpdates::InjectOnly,
+                text_segment(t(language, "Inject only", "仅注入")),
+            ),
+            (ProgressUpdates::On, text_segment(t(language, "On", "开启"))),
+        ],
+    );
+    let titles = Preference::new(
+        "settings-auto-titles",
+        [
+            (AutoTitles::Off, off),
+            (
+                AutoTitles::FirstMessage,
+                SegOption {
+                    label: t(language, "First user message only", "仅首条用户消息"),
+                    glyph: Some("message-first"),
+                },
+            ),
+            (
+                AutoTitles::PerMessage,
+                SegOption {
+                    label: t(language, "Every user message", "每条用户消息"),
+                    glyph: Some("message-each"),
+                },
+            ),
+        ],
+    );
     let specs = [
         RowSpec {
             title: t(language, "Open files in", "用哪个编辑器打开"),
@@ -2631,13 +2715,23 @@ fn draw_general_page(app: &mut App, ui: &mut Ui, state: &mut SettingsState, widt
             extra_height: 0.0,
         },
         RowSpec {
+            title: t(language, "Token estimation", "Token 估算方式"),
+            desc: Some(t(
+                language,
+                "Fast estimates from character counts; Precise uses o200k. Neither changes usage reported by the provider.",
+                "快速按字符数估算，精确使用 o200k 计数。两者都不影响服务商上报的用量。",
+            )),
+            control: estimates.size(ui),
+            extra_height: 0.0,
+        },
+        RowSpec {
             title: t(language, "Progress updates", "进度提示"),
             desc: Some(t(
                 language,
-                "Remind the model to share progress when it goes quiet. On removes each reminder after use. Inject only keeps it in the conversation.",
-                "长时间没有回复时，提醒模型汇报进度。开启后，用完即移除提醒；仅注入则将提醒保留在对话中。",
+                "Remind the model to share progress when it goes quiet. On keeps only the counters after use. Inject only keeps the whole reminder.",
+                "长时间没有回复时，提醒模型汇报进度。“开启”在提醒后只保留统计信息；“仅注入”保留完整提醒。",
             )),
-            control: control_size(widgets::seg_width(ui, &updates, metrics)),
+            control: updates.size(ui),
             extra_height: 0.0,
         },
         RowSpec {
@@ -2647,11 +2741,11 @@ fn draw_general_page(app: &mut App, ui: &mut Ui, state: &mut SettingsState, widt
                 "Uses the default provider's default model at its lowest reasoning effort. Manual names are kept.",
                 "将使用默认服务商的默认模型，推理强度设为最低。手动命名后不再更改。",
             )),
-            control: control_size(widgets::seg_width(ui, &titles, metrics)),
+            control: titles.size(ui),
             extra_height: 0.0,
         },
     ];
-    let controls = draw_rows(ui, width, &specs, palette);
+    let [editor_slot, estimation_slot, updates_slot, titles_slot] = draw_rows(ui, width, &specs, palette);
     // Keep an editor from a hand-written config selectable without allocating two lists.
     let editors = ["code", "cursor", "windsurf", "zed"];
     let labels = ["VS Code", "Cursor", "Windsurf", "Zed", app.cfg.editor.as_str()];
@@ -2663,7 +2757,7 @@ fn draw_general_page(app: &mut App, ui: &mut Ui, state: &mut SettingsState, widt
     };
     if let Some(index) = select_at(
         ui,
-        controls[0],
+        editor_slot,
         "settings-editor",
         labels[selected.unwrap_or(editors.len())],
         options,
@@ -2673,42 +2767,18 @@ fn draw_general_page(app: &mut App, ui: &mut Ui, state: &mut SettingsState, widt
         app.cfg.editor = (*editor).to_owned();
         app.save_config();
     }
-    if let Some(index) = seg_at(
-        app,
-        ui,
-        controls[1],
-        SegControl {
-            options: &updates,
-            selected: app.cfg.progress_updates as usize,
-            metrics,
-            id: "settings-progress-updates",
-        },
-        palette,
-    ) {
-        let mode = [ProgressUpdates::Off, ProgressUpdates::InjectOnly, ProgressUpdates::On][index];
-        if mode != app.cfg.progress_updates {
-            app.cfg.progress_updates = mode;
-            app.save_config();
-        }
+    if let Some(method) = estimates.pick(app, ui, estimation_slot, palette, app.cfg.token_estimation) {
+        app.cfg.token_estimation = method;
+        app.save_config();
     }
-    if let Some(index) = seg_at(
-        app,
-        ui,
-        controls[2],
-        SegControl {
-            options: &titles,
-            selected: app.cfg.auto_titles as usize,
-            metrics,
-            id: "settings-auto-titles",
-        },
-        palette,
-    ) {
-        let mode = [AutoTitles::Off, AutoTitles::FirstMessage, AutoTitles::PerMessage][index];
-        if mode != app.cfg.auto_titles {
-            app.cancel_titles();
-            app.cfg.auto_titles = mode;
-            app.save_config();
-        }
+    if let Some(mode) = updates.pick(app, ui, updates_slot, palette, app.cfg.progress_updates) {
+        app.cfg.progress_updates = mode;
+        app.save_config();
+    }
+    if let Some(mode) = titles.pick(app, ui, titles_slot, palette, app.cfg.auto_titles) {
+        app.cancel_titles();
+        app.cfg.auto_titles = mode;
+        app.save_config();
     }
     draw_side_chat(app, ui, state, width, palette);
 
@@ -3338,6 +3408,8 @@ fn draw_appearance_page(app: &mut App, ui: &mut Ui, width: f32, palette: Palette
         let picked = i18n::OPTIONS[index].1;
         if picked != app.cfg.language {
             app.cfg.language = picked;
+            app.menubar_filter_last_query.clear();
+            app.menubar_filter_search.invalidate();
             app.save_config();
             app.notify(
                 i18n::t(picked, "Language: English", "语言：简体中文"),
@@ -4246,7 +4318,7 @@ fn draw_connection_rows(
     });
     let row_rects = allocate_run(ui, width, heights, palette);
     let mut clicked = None;
-    for (rect, (row, (title, status_galley, model_galley))) in row_rects.into_iter().zip(rows.iter().zip(&galleys)) {
+    for (rect, (row, (title, status_galley, model_galley))) in row_rects.zip(rows.iter().zip(&galleys)) {
         let response = ui
             .interact(
                 rect,
@@ -4693,7 +4765,7 @@ fn draw_connection_form(
         });
         specs.len() - 1
     });
-    let controls = draw_rows(ui, width, &specs, palette);
+    let controls = dynamic_rows(ui, width, &specs, palette);
     if let Some(row) = name_row {
         text_input_at(
             ui,
@@ -6484,7 +6556,7 @@ fn draw_shortcuts_page(app: &mut App, ui: &mut Ui, width: f32, palette: Palette)
             extra_height: 0.0,
         })
         .collect();
-    draw_rows(ui, width, &command_specs, palette);
+    dynamic_rows(ui, width, &command_specs, palette);
 }
 
 struct ServerCopy<'a> {
@@ -7176,6 +7248,15 @@ mod tests {
             sheet.screen.max = egui::pos2(width, 900.0);
             sheet.frame(&mut app, Vec::new());
             sheet.frame(&mut app, Vec::new());
+            assert_eq!(app.cfg.token_estimation, TokenEstimation::Precise);
+            for (index, mode) in [TokenEstimation::Fast, TokenEstimation::Precise]
+                .into_iter()
+                .enumerate()
+            {
+                let id = Id::unique("settings-token-estimation").with(("seg", index));
+                sheet.click(&mut app, id);
+                assert_eq!(app.cfg.token_estimation, mode);
+            }
             for (index, mode) in [ProgressUpdates::Off, ProgressUpdates::InjectOnly, ProgressUpdates::On]
                 .into_iter()
                 .enumerate()

@@ -394,7 +394,11 @@ impl KeyBindings {
 }
 
 /// Consume and report the first exact remappable shortcut pressed this frame.
-pub fn take_pressed(input: &mut InputState, bindings: &KeyBindings) -> Option<ShortcutAction> {
+pub fn take_pressed(
+    input: &mut InputState,
+    bindings: &KeyBindings,
+    actions: &[ShortcutAction],
+) -> Option<ShortcutAction> {
     let mut pressed = None;
     input.events.retain(|event| {
         if pressed.is_some() {
@@ -404,15 +408,18 @@ pub fn take_pressed(input: &mut InputState, bindings: &KeyBindings) -> Option<Sh
             key,
             pressed: true,
             modifiers,
+            repeat,
             ..
         } = event
         else {
             return true;
         };
-        for action in ShortcutAction::ALL {
+        for &action in actions {
             let chord = bindings.chord(action);
             if *key == chord.key && modifiers.matches_exact(chord.modifiers) {
-                pressed = Some(action);
+                if !repeat {
+                    pressed = Some(action);
+                }
                 return false;
             }
         }
@@ -560,7 +567,7 @@ mod tests {
         let mut input = InputState::default();
         input.events.push(press(Key::N, Modifiers::CTRL));
         assert_eq!(
-            take_pressed(&mut input, &KeyBindings::default()),
+            take_pressed(&mut input, &KeyBindings::default(), &ShortcutAction::ALL),
             Some(ShortcutAction::New)
         );
         assert!(input.events.is_empty());
@@ -574,13 +581,16 @@ mod tests {
             },
         ));
         assert_eq!(
-            take_pressed(&mut input, &KeyBindings::default()),
+            take_pressed(&mut input, &KeyBindings::default(), &ShortcutAction::ALL),
             Some(ShortcutAction::New)
         );
 
         let mut input = InputState::default();
         input.events.push(press(Key::N, Modifiers::CTRL | Modifiers::SHIFT));
-        assert_eq!(take_pressed(&mut input, &KeyBindings::default()), None);
+        assert_eq!(
+            take_pressed(&mut input, &KeyBindings::default(), &ShortcutAction::ALL),
+            None
+        );
 
         let mut bindings = KeyBindings::default();
         bindings
@@ -588,6 +598,9 @@ mod tests {
             .unwrap();
         let mut input = InputState::default();
         input.events.push(press(Key::N, Modifiers::CTRL | Modifiers::SHIFT));
-        assert_eq!(take_pressed(&mut input, &bindings), Some(ShortcutAction::Files));
+        assert_eq!(
+            take_pressed(&mut input, &bindings, &ShortcutAction::ALL),
+            Some(ShortcutAction::Files)
+        );
     }
 }

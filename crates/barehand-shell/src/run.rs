@@ -708,12 +708,6 @@ pub fn tool_description(cwd: &Path) -> String {
     format!("Run a PS script in {} and receive its output.", cwd.display())
 }
 
-/// Decode merged output bytes as UTF-8, replacing malformed sequences and stripping a leading BOM.
-pub fn decode_output(bytes: &[u8]) -> String {
-    let text = String::from_utf8_lossy(bytes);
-    text.strip_prefix('\u{feff}').unwrap_or(&text).to_owned()
-}
-
 /// A value-only environment for tests of the block builder.
 #[cfg(test)]
 fn environment_pairs(block: &[u16]) -> Vec<String> {
@@ -839,12 +833,6 @@ mod tests {
         assert!(!pairs.iter().any(|p| p.starts_with("DROP_ME=")));
         assert!(pairs.iter().any(|p| p == "SET_BY_POLICY=5"));
         assert!(pairs.iter().any(|p| p == "OVERRIDE=4"));
-    }
-
-    #[test]
-    fn decode_output_strips_a_bom_and_replaces_bad_utf8() {
-        let bytes = [0xEF, 0xBB, 0xBF, b'o', b'k', 0xFF];
-        assert_eq!(decode_output(&bytes), "ok\u{FFFD}");
     }
 
     #[test]

@@ -1,8 +1,4 @@
 //! The shell tool's interpreter discovery and process execution.
-//!
-//! FreeHand gives the model one bash tool. Barehand gives the model one PowerShell tool instead:
-//! PowerShell 7 when installed, otherwise Windows PowerShell 5.1. The tool named `shell` runs the
-//! script in that interpreter and returns its merged output and exit code.
 
 #![allow(
     unsafe_code,
@@ -14,10 +10,8 @@ mod run;
 
 use std::path::PathBuf;
 
-pub use discover::{discover_all, find_version, host_architecture, pe_architecture, probe_path};
-pub use run::{
-    RunRequest, TerminalSetup, decode_output, terminal_args, terminal_setup, terminal_setup_file, tool_description,
-};
+pub use discover::discover_all;
+pub use run::{RunRequest, TerminalSetup, terminal_args, terminal_setup, terminal_setup_file, tool_description};
 
 /// PowerShell instances discovered at startup, ready for the shell tool and the terminal.
 pub fn registry() -> barehand_core::script::ShellRegistry {
@@ -31,18 +25,12 @@ pub fn registry() -> barehand_core::script::ShellRegistry {
 pub enum ShellError {
     /// The run was stopped before or during execution.
     Cancelled,
-    /// The interpreter or pipe could not be started.
     Spawn {
-        /// Interpreter path.
         path: PathBuf,
-        /// OS or Win32 detail.
         message: String,
     },
-    /// A filesystem operation failed.
     Io {
-        /// Path involved.
         path: PathBuf,
-        /// OS detail.
         message: String,
     },
 }
@@ -51,8 +39,7 @@ impl std::fmt::Display for ShellError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Cancelled => f.write_str("the command was stopped"),
-            Self::Spawn { path, message } => write!(f, "{}: {message}", path.display()),
-            Self::Io { path, message } => write!(f, "{}: {message}", path.display()),
+            Self::Spawn { path, message } | Self::Io { path, message } => write!(f, "{}: {message}", path.display()),
         }
     }
 }

@@ -7,13 +7,13 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use barehand_agent::{AgentEvent, Start, TurnConfig, TurnStatus, prompt_cache_key, run_turn, shell_tool};
+use barehand_agent::{AgentEvent, Start, TurnConfig, TurnStatus, run_turn, shell_tool};
 use barehand_core::CancelToken;
 use barehand_core::config::{Config, Language};
 use barehand_core::models::{ModelRef, ServiceAuth};
 use barehand_core::paths::Paths;
 use barehand_core::transcript;
-use barehand_http::{RetryPolicy, Transport, WinHttpTransport};
+use barehand_http::{Transport, WinHttpTransport};
 use barehand_platform::console::Console;
 use barehand_platform::instance_cap::{self, DelegateLease, DelegatePhase, DelegateProgress, LeaseError};
 
@@ -196,27 +196,22 @@ pub fn run(args: &DelegateArgs, config: &Config, paths: &Paths, console: &mut Co
             ),
         );
     };
-    let (cache_keepalive_s, cache_keepalive_max) = connection.cache_keepalive(config);
-    let api_key = match (connection.service.auth, connection.api_key.clone()) {
-        (ServiceAuth::ApiKey, Some(key)) => Some(key),
-        (ServiceAuth::ApiKey, None) => {
-            return fail(
-                console,
-                EXIT_CONFIG,
-                format!(
-                    "{} `{}` {}",
-                    t(language, "connection", "连接"),
-                    connection.id,
-                    t(
-                        language,
-                        "needs an API key (or an environment variable named by its settings)",
-                        "需要 API 密钥（或由其设置指定的环境变量）",
-                    )
-                ),
-            );
-        }
-        (_, key) => key,
-    };
+    if connection.service.auth == ServiceAuth::ApiKey && connection.api_key.is_none() {
+        return fail(
+            console,
+            EXIT_CONFIG,
+            format!(
+                "{} `{}` {}",
+                t(language, "connection", "连接"),
+                connection.id,
+                t(
+                    language,
+                    "needs an API key (or an environment variable named by its settings)",
+                    "需要 API 密钥（或由其设置指定的环境变量）",
+                )
+            ),
+        );
+    }
     if connection.base_url.trim().is_empty() {
         return fail(
             console,
@@ -263,16 +258,10 @@ pub fn run(args: &DelegateArgs, config: &Config, paths: &Paths, console: &mut Co
         choice.reference.model,
         transport,
     );
-    turn.service_id = connection.service.id.to_owned();
-    turn.context_window = choice.model.context_window;
-    turn.max_output_tokens = choice.model.max_output;
-    turn.input_type = choice.model.input_type();
+    connection.configure_turn(&mut turn, config, &choice.model);
     turn.first_message_context = Some(first_message_context);
-    turn.api_key = api_key;
     turn.effort = effort;
     turn.extra_body = extra_body_for(connection);
-    turn.supports_websockets = connection.websockets(turn.style, &turn.base_url);
-    turn.prompt_cache_key = Some(prompt_cache_key(&turn.session_id));
     progress.phase(DelegatePhase::Connecting);
     if let Err(error) = connection.authenticate(&mut turn, cancel) {
         return fail(
@@ -287,18 +276,7 @@ pub fn run(args: &DelegateArgs, config: &Config, paths: &Paths, console: &mut Co
     }
     turn.tools = vec![shell_tool(&turn.cwd)];
     turn.engine = Some(engine);
-    turn.retry = RetryPolicy::default();
     turn.resettable_stream = true;
-    turn.set_network_limits(
-        config.request_max_retries,
-        config.stream_max_retries,
-        config.stream_idle_timeout_ms,
-        config.retry_budget_s,
-        config.unbounded_connection_retries,
-    );
-    turn.cache_keepalive_s = cache_keepalive_s;
-    turn.cache_keepalive_max = cache_keepalive_max;
-    turn.shell_env_policy = config.shell_environment_policy.clone();
     let hook_runner = turn.attach_hooks(config.hooks.clone());
     hook_runner.on_session_start();
 

@@ -8,7 +8,6 @@
 pub mod context;
 pub mod history;
 pub mod hooks;
-mod o200k;
 mod runtime;
 mod snapshots;
 
@@ -17,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use barehand_core::CancelToken;
-use barehand_core::config::{HooksConfig, ProgressUpdates, ShellEnvironmentPolicy};
+use barehand_core::config::{HooksConfig, ProgressUpdates, ShellEnvironmentPolicy, TokenEstimation};
 use barehand_core::models::{ApiStyle, InputType};
 use barehand_core::script::ShellInstance;
 use barehand_http::{HttpTimeouts, RetryPolicy, Transport};
@@ -417,6 +416,7 @@ pub struct TurnConfig {
     pub context_window: Option<u32>,
     /// The resolved model's input tier, which chooses the system prompt's modality instructions.
     pub input_type: InputType,
+    pub token_estimation: TokenEstimation,
     /// GUI preference snapshotted for this turn; independent delegates stay quiet.
     pub progress_updates: ProgressUpdates,
     /// Native audio clips attached to this turn's new user message.
@@ -510,6 +510,7 @@ impl TurnConfig {
             model,
             context_window: None,
             input_type: InputType::TextImages,
+            token_estimation: TokenEstimation::default(),
             progress_updates: ProgressUpdates::Off,
             new_user_audio: Vec::new(),
             effort: None,

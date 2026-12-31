@@ -1,4 +1,4 @@
-# Static CRT: the portable EXE does not require a redistributable runtime DLL.
+# Keep VCRuntime static. barehand-app/build.rs imports the system UCRT for barehand.exe.
 [target.aarch64-pc-windows-msvc]
 rustflags = ["-C", "target-feature=+crt-static"]
 

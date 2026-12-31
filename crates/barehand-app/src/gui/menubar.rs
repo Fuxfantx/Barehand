@@ -277,11 +277,7 @@ impl App {
         self.icons
             .paint_optical(&ctx, &painter, "side", centered_square(hide_rect, 20.0), toggle_color);
         if clicked {
-            if !self.nav_open {
-                self.cfg.window.menubar_visible = false;
-                self.save_config();
-            }
-            self.nav_open = false;
+            self.hide_menubar();
         }
 
         let scale = ctx.pixels_per_point();
@@ -323,7 +319,7 @@ impl App {
         }
         if filter_escape {
             self.close_menubar_filter();
-            self.focus_composer = true;
+            self.focus_composer = !self.nav_open;
             filter_visible = false;
         }
         let history_visible = self.menubar_history.is_open() && !filter_visible;
@@ -1367,8 +1363,14 @@ impl App {
                 self.menubar_filter_search.invalidate();
             }
             // Search live metadata immediately; wait for the worker for archived rows and file contents.
-            self.menubar_filter_rows =
-                filter_menubar_sessions(&self.sessions, &self.cfg.projects, &[], query, &self.ui_state);
+            self.menubar_filter_rows = filter_menubar_sessions(
+                &self.sessions,
+                &self.cfg.projects,
+                &[],
+                query,
+                &self.ui_state,
+                self.cfg.language,
+            );
             self.menubar_filter_projects.clear();
         }
         if query.is_empty() {
@@ -1385,6 +1387,7 @@ impl App {
                 &result.hits,
                 query,
                 &self.ui_state,
+                self.cfg.language,
             );
             self.menubar_filter_projects = filtered_menubar_projects(&result.projects, query, &self.ui_state);
         }
@@ -1444,7 +1447,7 @@ impl App {
         );
         if close.clicked() {
             self.close_menubar_filter();
-            self.focus_composer = true;
+            self.focus_composer = !self.nav_open;
         }
     }
 
@@ -2475,39 +2478,21 @@ impl App {
             if scrim.clicked()
                 && ctx
                     .pointer_interact_pos()
-                    .is_some_and(|position| position.x >= rect.left() + width)
+                    .is_some_and(|position| position.x >= rect.left() + width * progress)
             {
                 self.nav_open = false;
             }
         }
         let layer = menubar_overlay_layer();
         let local = Rect::from_min_size(rect.min, Vec2::new(width, rect.height()));
-        let nav_row_id = if self.nav_open && progress >= 1.0 {
-            Some(overlay_nav_focus_id())
-        } else {
-            None
-        };
-        // Restore the previous widget's focus when the overlay closes.
-        if let Some(target) = nav_row_id {
+        if self.nav_open && progress >= 1.0 && !self.any_modal() {
+            let target = overlay_nav_focus_id();
             let focused = ctx.memory(|memory| memory.focused());
             if !focused.is_some_and(|id| id == target || focus_on_layer(&ctx, id, layer)) {
-                if self.nav_focus_before.is_none()
-                    && let Some(previous) = focused
-                    && previous != target
-                {
-                    self.nav_focus_before = Some(previous);
+                if self.nav_focus_before.is_none() {
+                    self.nav_focus_before = focused;
                 }
                 ctx.memory_mut(|memory| memory.request_focus(target));
-            }
-        } else if !self.nav_open
-            && let Some(previous) = self.nav_focus_before.take()
-            && !self.any_modal()
-        {
-            let focused_here = ctx
-                .memory(|memory| memory.focused())
-                .is_some_and(|id| focus_on_layer(&ctx, id, layer));
-            if focused_here {
-                ctx.memory_mut(|memory| memory.request_focus(previous));
             }
         }
         self.draw_menubar_layer(ui, layer, local, progress, self.nav_open);

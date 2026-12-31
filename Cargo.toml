@@ -20,7 +20,7 @@ exclude = [
 ]
 
 [workspace.package]
-version = "0.1.6"
+version = "0.1.7"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT"
@@ -123,7 +123,7 @@ opt-level = 2
 debug = false
 
 # Release profile: performance-oriented optimisation, fat LTO, one codegen unit,
-# abort-on-panic and stripped symbols. The static MSVC CRT is set in .cargo/config.toml.
+# abort-on-panic and stripped symbols. See .cargo/config.toml and barehand-app/build.rs for CRT linkage.
 [profile.release]
 opt-level = 3
 lto = "fat"

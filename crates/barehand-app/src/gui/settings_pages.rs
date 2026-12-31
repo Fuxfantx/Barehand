@@ -1201,7 +1201,7 @@ pub(super) fn draw_usage_page(app: &mut App, ui: &mut Ui, state: &mut SettingsSt
                 extra_height: 0.0,
             })
             .collect();
-        for (control, model) in draw_rows(ui, width, &specs, palette).into_iter().zip(models) {
+        for (control, model) in super::dynamic_rows(ui, width, &specs, palette).into_iter().zip(models) {
             draw_right_value(ui, control, &format_usage_tokens(model.tokens), palette);
         }
     }
@@ -2735,7 +2735,10 @@ pub(super) fn draw_trash_page(app: &mut App, ui: &mut Ui, state: &mut SettingsSt
         })
         .collect();
     let mut restore: Option<String> = None;
-    for (control, item) in draw_rows(ui, width, &specs, palette).into_iter().zip(items.iter()) {
+    for (control, item) in super::dynamic_rows(ui, width, &specs, palette)
+        .into_iter()
+        .zip(items.iter())
+    {
         let slots = super::section_action_rects(control, &widths, false);
         let (restore_rect, delete_rect) = (slots[0], slots[1]);
         if button_at(

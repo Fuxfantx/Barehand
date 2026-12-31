@@ -44,10 +44,15 @@ pub(crate) struct ResponsesState {
     /// Message item id to its output index, learned only from events that carry both.
     message_indices: BTreeMap<String, u64>,
     usage: Usage,
-    final_response: Option<Value>,
+    terminal: Option<Terminal>,
     // Sparse output_index values are server-controlled. Never resize a Vec to fit one.
     replay: Option<BTreeMap<u64, Value>>,
-    terminal: Option<String>,
+}
+
+#[derive(Debug)]
+struct Terminal {
+    response: Value,
+    incomplete: bool,
 }
 
 impl ResponsesState {
@@ -79,7 +84,9 @@ impl ResponsesState {
             return Err(Self::truncated());
         }
         let event = event.event.as_deref();
-        let value = crate::event_json(crate::ApiStyle::Responses, event, data)?;
+        let Some(value) = crate::event_json(crate::ApiStyle::Responses, event, data)? else {
+            return Ok(());
+        };
         self.handle_value(value, event, sink)
     }
 
@@ -159,9 +166,12 @@ impl ResponsesState {
             }
             "response.output_item.added" | "response.output_item.done" => {
                 if let Some(item) = value.get("item") {
+                    if !item.is_object() {
+                        return Err(ProviderError::unreadable("the Responses output item is not an object"));
+                    }
                     match item.get("type").and_then(Value::as_str) {
                         Some("message") if kind == "response.output_item.done" => {
-                            self.absorb_message_item(&value, item, sink);
+                            self.absorb_message_item(&value, item, sink)?;
                         }
                         Some("reasoning") if kind == "response.output_item.done" => {
                             let index = value.get("output_index").and_then(Value::as_u64).unwrap_or(0);
@@ -228,8 +238,14 @@ impl ResponsesState {
                 }
             }
             "response.completed" | "response.incomplete" | "response.done" => {
-                self.terminal = Some(kind.to_owned());
-                self.final_response = value.get_mut("response").map(Value::take);
+                let incomplete = kind == "response.incomplete";
+                let response = value.get_mut("response").filter(|v| v.is_object()).ok_or_else(|| {
+                    ProviderError::unreadable("the Responses terminal event carried no response object")
+                })?;
+                self.terminal = Some(Terminal {
+                    response: response.take(),
+                    incomplete,
+                });
             }
             "response.failed" => {
                 return Err(crate::stream_error(crate::ApiStyle::Responses, Some(kind), &value));
@@ -270,35 +286,15 @@ impl ResponsesState {
     /// a gateway did not stream as deltas. Compare the whole item with the whole displayed output
     /// for its index: some gateways stream several parts without `content_index`, and per-part
     /// comparison would then append the later parts twice.
-    fn absorb_message_item(&mut self, event: &Value, item: &Value, sink: &mut dyn StreamSink) {
+    fn absorb_message_item(
+        &mut self,
+        event: &Value,
+        item: &Value,
+        sink: &mut dyn StreamSink,
+    ) -> Result<(), ProviderError> {
         let mut text = String::new();
         let mut refusal = String::new();
-        if let Some(content) = item.get("content") {
-            match content {
-                Value::Array(parts) => {
-                    for part in parts {
-                        match part.get("type").and_then(Value::as_str) {
-                            Some("output_text" | "text") => {
-                                if let Some(part_text) = part.get("text").and_then(Value::as_str) {
-                                    text.push_str(part_text);
-                                }
-                            }
-                            Some("refusal") => {
-                                if let Some(part_text) = part.get("refusal").and_then(Value::as_str) {
-                                    refusal.push_str(part_text);
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                Value::String(part_text) => text.push_str(part_text),
-                _ => {}
-            }
-        }
-        if let Some(part_text) = item.get("text").and_then(Value::as_str) {
-            text.push_str(part_text);
-        }
+        append_message(item, &mut text, &mut refusal)?;
         if !text.is_empty()
             && let Some(output_index) = self.resolve_message_output_index(event, item, &text)
         {
@@ -307,6 +303,7 @@ impl ResponsesState {
         if !refusal.is_empty() {
             self.append_refusal_done(&refusal, sink);
         }
+        Ok(())
     }
 
     fn remember_message_item(&mut self, event: &Value, item: &Value) {
@@ -539,75 +536,75 @@ impl ResponsesState {
 
     /// Finalize; without a terminal event this is a retryable truncation.
     pub(crate) fn finish(mut self) -> Result<Completion, ProviderError> {
-        let terminal = self.terminal.take().ok_or_else(Self::truncated)?;
-        if let Some(mut response) = self.final_response.take().filter(Value::is_object) {
-            // A terminal array can be a subset, with new positions. Resolve by identity,
-            // then parse the very same ordered items that will be replayed.
-            let persistent = self.replay.is_some();
-            if !self.tools.is_empty() || self.replay.as_ref().is_some_and(|done| !done.is_empty()) {
-                let mut terminal_items = crate::persistent::output(&mut response);
-                let incomplete = terminal == "response.incomplete" || response["status"] == "incomplete";
-                let missing = self.resolve_calls(&mut terminal_items, incomplete)?;
-                response["output"] = Value::Array(crate::persistent::merge(
-                    self.replay.take().unwrap_or_default(),
-                    missing,
-                    terminal_items,
-                ));
+        let Terminal {
+            mut response,
+            incomplete,
+        } = self.terminal.take().ok_or_else(Self::truncated)?;
+        // A terminal array can be a subset, with new positions. Resolve by identity,
+        // then parse the very same ordered items that will be replayed.
+        let persistent = self.replay.is_some();
+        if !self.tools.is_empty() || self.replay.as_ref().is_some_and(|done| !done.is_empty()) {
+            if response.get("output").is_some_and(|v| !v.is_array()) {
+                return Err(ProviderError::unreadable("the Responses output is not an array"));
             }
-            let parsed = parse_response_object(&response, self.usage, true)?;
-            let replay = if persistent {
-                crate::persistent::output(&mut response)
-            } else {
-                Vec::new()
-            };
-            // Streaming gateways commonly send the text/tool deltas and item.done events, then
-            // a terminal response with an empty `output` list or an empty message. Only final
-            // text/tools that actually carry content may replace what was streamed; a final
-            // refusal still overrides both below.
-            let text = if parsed.text.is_empty() {
-                self.take_streamed_text()
-            } else {
-                parsed.text
-            };
-            let tools = parsed.tools;
-            let refusal = if !parsed.refusal.is_empty() {
-                parsed.refusal
-            } else {
-                self.refusal
-            };
-            if !refusal.trim().is_empty() {
-                return Err(ProviderError::new(
-                    ProviderErrorKind::Refusal,
-                    format!("the provider refused: {}", refusal.trim()),
-                ));
-            }
-            let finish = if terminal == "response.incomplete" || parsed.status.as_deref() == Some("incomplete") {
-                incomplete_finish(parsed.incomplete_reason.as_deref())
-            } else if tools.is_empty() {
-                FinishReason::Stop
-            } else {
-                FinishReason::ToolCalls
-            };
-            let summary = if parsed.summary.text.is_empty() {
-                self.summary
-            } else {
-                parsed.summary
-            };
-            return Ok(Completion {
-                replay,
-                text,
-                reasoning: self.reasoning,
-                reasoning_summary: summary.text,
-                summary_phases: summary.phases,
-                tool_calls: tools,
-                usage: parsed.usage,
-                finish,
-            });
+            let mut terminal_items = crate::persistent::output(&mut response);
+            let incomplete = incomplete || response["status"] == "incomplete";
+            let missing = self.resolve_calls(&mut terminal_items, incomplete)?;
+            response["output"] = Value::Array(crate::persistent::merge(
+                self.replay.take().unwrap_or_default(),
+                missing,
+                terminal_items,
+            ));
         }
-        Err(ProviderError::new(
-            ProviderErrorKind::MalformedResponse,
-            "the Responses terminal event carried no response object",
-        ))
+        let parsed = parse_response_object(&response, self.usage, true)?;
+        let replay = if persistent {
+            crate::persistent::output(&mut response)
+        } else {
+            Vec::new()
+        };
+        // Streaming gateways commonly send the text/tool deltas and item.done events, then
+        // a terminal response with an empty `output` list or an empty message. Only final
+        // text/tools that actually carry content may replace what was streamed; a final
+        // refusal still overrides both below.
+        let text = if parsed.text.is_empty() {
+            self.take_streamed_text()
+        } else {
+            parsed.text
+        };
+        let tools = parsed.tools;
+        let refusal = if !parsed.refusal.is_empty() {
+            parsed.refusal
+        } else {
+            self.refusal
+        };
+        if !refusal.trim().is_empty() {
+            return Err(ProviderError::new(
+                ProviderErrorKind::Refusal,
+                format!("the provider refused: {}", refusal.trim()),
+            ));
+        }
+        let finish = if incomplete || parsed.status.as_deref() == Some("incomplete") {
+            incomplete_finish(parsed.incomplete_reason.as_deref())
+        } else if tools.is_empty() {
+            FinishReason::Stop
+        } else {
+            FinishReason::ToolCalls
+        };
+        let summary = if parsed.summary.text.is_empty() {
+            self.summary
+        } else {
+            parsed.summary
+        };
+        Ok(Completion {
+            replay,
+            text,
+            reasoning: self.reasoning,
+            reasoning_summary: summary.text,
+            summary_phases: summary.phases,
+            tool_calls: tools,
+            usage: parsed.usage,
+            finish,
+        })
     }
 
     /// A non-streaming Responses body.
@@ -811,13 +808,45 @@ struct ParsedResponse {
     has_output: bool,
 }
 
+// Item-done events and terminal bodies must agree before anything enters replay.
+fn append_message(item: &Value, text: &mut String, refusal: &mut String) -> Result<(), ProviderError> {
+    match item.get("content") {
+        Some(Value::Array(parts)) => {
+            for part in parts {
+                if !part.is_object() {
+                    return Err(ProviderError::unreadable(
+                        "the Responses message contains a non-object part",
+                    ));
+                }
+                match part["type"].as_str() {
+                    Some("output_text" | "text") => {
+                        if let Some(s) = part["text"].as_str() {
+                            text.push_str(s);
+                        }
+                    }
+                    Some("refusal") => {
+                        if let Some(s) = part["refusal"].as_str() {
+                            refusal.push_str(s);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Some(Value::String(s)) => text.push_str(s),
+        None | Some(Value::Null) => {}
+        _ => return Err(ProviderError::unreadable("the Responses message has invalid content")),
+    }
+    if let Some(s) = item["text"].as_str() {
+        text.push_str(s);
+    }
+    Ok(())
+}
+
 fn parse_response_object(value: &Value, usage: Usage, terminal_event: bool) -> Result<ParsedResponse, ProviderError> {
-    let object = value.as_object().ok_or_else(|| {
-        ProviderError::new(
-            ProviderErrorKind::MalformedResponse,
-            "the Responses body is not a response object",
-        )
-    })?;
+    let object = value
+        .as_object()
+        .ok_or_else(|| ProviderError::unreadable("the Responses body is not a response object"))?;
     if object.get("error").is_some_and(|error| !error.is_null()) {
         return Err(crate::stream_error(crate::ApiStyle::Responses, None, value));
     }
@@ -879,36 +908,20 @@ fn parse_response_object(value: &Value, usage: Usage, terminal_event: bool) -> R
     if let Some(usage_value) = object.get("usage") {
         usage::apply_chat(&mut parsed.usage, usage_value);
     }
-    let Some(output) = object.get("output").and_then(Value::as_array) else {
+    let Some(output) = object.get("output") else {
         return Ok(parsed);
     };
+    let output = output
+        .as_array()
+        .ok_or_else(|| ProviderError::unreadable("the Responses output is not an array"))?;
     parsed.has_output = true;
     let mut tools = Vec::new();
     for item in output {
-        let kind = item.get("type").and_then(Value::as_str).unwrap_or("");
-        match kind {
-            "message" => {
-                if let Some(parts) = item.get("content").and_then(Value::as_array) {
-                    for part in parts {
-                        match part.get("type").and_then(Value::as_str).unwrap_or("") {
-                            "output_text" | "text" => {
-                                if let Some(text) = part.get("text").and_then(Value::as_str) {
-                                    parsed.text.push_str(text);
-                                }
-                            }
-                            "refusal" => {
-                                if let Some(text) = part.get("refusal").and_then(Value::as_str) {
-                                    parsed.refusal.push_str(text);
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                if let Some(text) = item.get("text").and_then(Value::as_str) {
-                    parsed.text.push_str(text);
-                }
-            }
+        if !item.is_object() {
+            return Err(ProviderError::unreadable("the Responses output item is not an object"));
+        }
+        match item["type"].as_str().unwrap_or_default() {
+            "message" => append_message(item, &mut parsed.text, &mut parsed.refusal)?,
             "reasoning" => {
                 if let Some(parts) = item.get("summary").and_then(Value::as_array) {
                     for text in parts.iter().filter_map(|part| part.get("text").and_then(Value::as_str)) {

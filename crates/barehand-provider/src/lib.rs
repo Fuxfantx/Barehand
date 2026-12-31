@@ -677,13 +677,10 @@ fn parse_complete_json(
     sink: &mut OutputTrackingSink<'_>,
 ) -> Result<Completion, ProviderError> {
     let mut value: Value = serde_json::from_slice(raw).map_err(|_| {
-        ProviderError::new(
-            ProviderErrorKind::MalformedResponse,
-            format!(
-                "the provider returned a non-JSON response: {}",
-                error::sanitize(&String::from_utf8_lossy(raw), 300)
-            ),
-        )
+        ProviderError::unreadable(format!(
+            "the {style:?} provider returned a non-JSON response: {}",
+            error::sanitize(&String::from_utf8_lossy(raw), 300)
+        ))
     })?;
     match style {
         ApiStyle::Chat => chat::ChatState::from_json(&value, sink),
@@ -1295,7 +1292,7 @@ fn extend_limited(buffer: &mut Vec<u8>, data: &[u8], limit: usize) -> bool {
 
 /// Gateways can report failure in the SSE event name, the JSON discriminator
 /// or the envelope. Never mistake one of these for an ignorable extension.
-fn event_json(style: ApiStyle, event: Option<&str>, data: &str) -> Result<Value, ProviderError> {
+fn event_json(style: ApiStyle, event: Option<&str>, data: &str) -> Result<Option<Value>, ProviderError> {
     let value = match decode_event(style, data) {
         Err(_) if style == ApiStyle::Anthropic && event == Some("error") => {
             return Err(stream_error(style, event, &serde_json::json!({"error":data})));
@@ -1303,7 +1300,8 @@ fn event_json(style: ApiStyle, event: Option<&str>, data: &str) -> Result<Value,
         result => result?,
     };
     check_event_error(style, event, &value)?;
-    Ok(value)
+    // Non-object JSON keep-alives have no event semantics, even with an SSE event name.
+    Ok(value.is_object().then_some(value))
 }
 
 fn decode_event(style: ApiStyle, data: &str) -> Result<Value, ProviderError> {
@@ -1313,13 +1311,10 @@ fn decode_event(style: ApiStyle, data: &str) -> Result<Value, ProviderError> {
             ApiStyle::Responses => "Responses",
             ApiStyle::Anthropic => "Anthropic",
         };
-        ProviderError::new(
-            ProviderErrorKind::MalformedResponse,
-            format!(
-                "the {protocol} stream carried invalid JSON: {}",
-                error::sanitize(data, 200)
-            ),
-        )
+        ProviderError::unreadable(format!(
+            "the {protocol} stream carried invalid JSON: {}",
+            error::sanitize(data, 200)
+        ))
     })
 }
 
@@ -2085,6 +2080,93 @@ mod tests {
         let mut keepalive = KeepaliveSink::default();
         assert!(keepalive.on_data(&vec![b'x'; 1024 * 1024 + 1]).is_err());
         assert_eq!(keepalive.body.len(), 1024 * 1024);
+    }
+
+    #[test]
+    fn heartbeats_and_broken_usage_do_not_erase_a_real_reply() {
+        let cases = [
+            (
+                ApiStyle::Chat,
+                "data: {\"choices\":[null]}\n\ndata: {\"choices\":[{\"delta\":null}]}\n\ndata: {\"choices\":[{\"message\":false,\"delta\":{\"content\":\"ok\"}}],\"usage\":{\"prompt_tokens\":25,\"completion_tokens\":\"wrong\",\"prompt_tokens_details\":7}}\n\ndata: [DONE]\n\n",
+            ),
+            (
+                ApiStyle::Responses,
+                "data: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"message\",\"content\":\"ok\"}],\"usage\":{\"input_tokens\":25,\"output_tokens\":false,\"input_tokens_details\":[]}}}\n\n",
+            ),
+            (
+                ApiStyle::Anthropic,
+                "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":25}}}\n\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\ndata: {\"type\":\"message_delta\",\"usage\":3}\n\ndata: {\"type\":\"message_stop\"}\n\n",
+            ),
+        ];
+        for (style, events) in cases {
+            let transport = ChunkTransport {
+                content_type: "text/event-stream",
+                chunks: vec![
+                    b"event: message_stop\ndata: null\n\nevent: response.completed\ndata: []\n\ndata: 1\n\n",
+                    events.as_bytes(),
+                ],
+                failure: None,
+            };
+            let mut req = chat_request();
+            req.style = style;
+            let out = complete(&transport, &req, &CancelToken::new(), &mut RecordingSink::default()).unwrap();
+            assert_eq!(out.text, "ok", "{style:?}");
+            assert_eq!(
+                (out.usage.input_tokens, out.usage.output_tokens, out.usage.cached_tokens),
+                (25, 0, 0)
+            );
+        }
+    }
+
+    #[test]
+    fn unreadable_replies_never_release_partial_content_or_repeat_visible_output() {
+        for (style, sse, body) in [
+            (ApiStyle::Chat, false, r#"{"choices": "wrong"}"#),
+            (
+                ApiStyle::Responses,
+                false,
+                r#"{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"first"},7]}]}"#,
+            ),
+            (
+                ApiStyle::Responses,
+                true,
+                "data: {\"type\":\"response.completed\",\"response\":\"bad\"}\n\n",
+            ),
+            (
+                ApiStyle::Responses,
+                true,
+                "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"message\",\"content\":[null]}}\n\n",
+            ),
+            (
+                ApiStyle::Anthropic,
+                true,
+                "data: {\"type\":\"message_start\",\"message\":null}\n\n",
+            ),
+            (
+                ApiStyle::Anthropic,
+                false,
+                r#"{"stop_reason":"end_turn","content":null}"#,
+            ),
+            (
+                ApiStyle::Chat,
+                true,
+                "data: {\"choices\":[{\"delta\":{\"content\":\"shown\"}}]}\n\ndata: bad\n\n",
+            ),
+        ] {
+            let transport = ChunkTransport {
+                content_type: if sse { "text/event-stream" } else { "application/json" },
+                chunks: vec![body.as_bytes()],
+                failure: None,
+            };
+            let mut req = chat_request();
+            req.style = style;
+            let mut sink = RecordingSink::default();
+            let error = complete(&transport, &req, &CancelToken::new(), &mut sink).unwrap_err();
+            assert_eq!(error.kind, ProviderErrorKind::MalformedResponse, "{body}");
+            let shown = body.contains("shown");
+            assert_eq!(sink.text, if shown { "shown" } else { "" });
+            assert_eq!(error.retryable, !shown, "{body}");
+        }
     }
 
     #[test]

@@ -37,6 +37,15 @@ where
     Ok(T::deserialize(value).unwrap_or_default())
 }
 
+/// Local estimates only. Provider usage is always authoritative for billing.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum TokenEstimation {
+    Fast,
+    #[default]
+    Precise,
+}
+
 /// How to handle a reminder after a stretch of silent tool calls.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "kebab-case")]
@@ -713,6 +722,8 @@ pub struct Config {
     #[serde(deserialize_with = "de_preference")]
     pub auto_titles: AutoTitles,
     #[serde(deserialize_with = "de_preference")]
+    pub token_estimation: TokenEstimation,
+    #[serde(deserialize_with = "de_preference")]
     pub progress_updates: ProgressUpdates,
     /// Send a background notification when a turn finishes while the window is unfocused.
     pub notify_on_finish: bool,
@@ -760,6 +771,7 @@ impl Default for Config {
             side_chat_effort: SideChatEffort::default(),
             side_chat_default_prompt: None,
             auto_titles: AutoTitles::default(),
+            token_estimation: TokenEstimation::default(),
             progress_updates: ProgressUpdates::default(),
             notify_on_finish: true,
             last_folder: None,
@@ -913,12 +925,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn token_estimation_is_optional_and_tolerates_future_methods() {
+        for method in ["fast", "precise"] {
+            let cfg: Config = serde_json::from_value(serde_json::json!({"token_estimation": method})).unwrap();
+            assert_eq!(serde_json::to_value(cfg).unwrap()["token_estimation"], method);
+        }
+        for raw in [
+            r#"{}"#,
+            r#"{"token_estimation":"future"}"#,
+            r#"{"token_estimation":17}"#,
+        ] {
+            let cfg: Config = serde_json::from_str(raw).unwrap();
+            assert_eq!(cfg.token_estimation, TokenEstimation::Precise);
+        }
+    }
+
+    #[test]
     fn defaults_match_the_decisions() {
         let c = Config::default();
         assert_eq!(c.headless_max_instances, 8);
         assert!(c.shortcuts.is_empty());
         assert_eq!(c.window.menubar_width, 264.0);
         assert_eq!(c.auto_titles, AutoTitles::FirstMessage);
+        assert_eq!(c.token_estimation, TokenEstimation::Precise);
         assert_eq!(c.progress_updates, ProgressUpdates::On);
         assert!(c.notifications.toast && c.notifications.taskbar_flash);
         assert_eq!(c.request_max_retries, 4);

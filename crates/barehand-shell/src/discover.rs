@@ -84,13 +84,6 @@ pub fn discover_all() -> Vec<ShellInstance> {
     })
 }
 
-/// Probe one explicit executable. Return `None` when it is missing, fails to start, or has no
-/// readable version.
-pub fn probe_path(path: &Path) -> Option<ShellInstance> {
-    Candidate::inspect(path.to_path_buf())?;
-    describe(path)
-}
-
 fn describe(path: &Path) -> Option<ShellInstance> {
     let text = probe_output(path)?;
     let version = find_version(&text)?;
@@ -201,7 +194,7 @@ fn version_output(output: std::process::Output) -> Option<String> {
 }
 
 /// The first dotted numeric version in the text.
-pub fn find_version(text: &str) -> Option<String> {
+fn find_version(text: &str) -> Option<String> {
     text.split(|c: char| !c.is_ascii_digit() && c != '.')
         .map(|candidate| candidate.trim_matches('.'))
         .find(|version| version.contains('.') && !version.contains(".."))
@@ -227,7 +220,7 @@ fn product_name(path: &Path, version: &str) -> String {
 }
 
 /// Read the `Machine` field from a PE image without loading it.
-pub fn pe_architecture(path: &Path) -> Option<String> {
+fn pe_architecture(path: &Path) -> Option<String> {
     pe_machine(std::fs::File::open(path).ok()?).map(str::to_owned)
 }
 
@@ -264,7 +257,7 @@ fn machine_name(machine: u16) -> Option<&'static str> {
 }
 
 /// The machine's real processor architecture, not the architecture this process is emulated as.
-pub fn host_architecture() -> &'static str {
+fn host_architecture() -> &'static str {
     static HOST: OnceLock<String> = OnceLock::new();
     HOST.get_or_init(compute_host_architecture).as_str()
 }

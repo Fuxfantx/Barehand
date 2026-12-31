@@ -1,17 +1,9 @@
-//! Every failure this crate can produce, as a value the shell can print.
-//!
-//! Nothing here panics: a missing `git`, a repository that is not ours to read, a snapshot that was
-//! never taken — all of them are answers with a message, and
-//! `Display` is written for a person in the UI, not for a log scraper. Git's own stderr is carried
-//! verbatim (truncated) because it is the only text that explains a refused `add`.
+//! Snapshot failures, with bounded Git diagnostics for the UI and transcript.
 
 use std::fmt;
 
-/// Shorthand for this crate's results.
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// How many characters of git's stderr we keep. Upstream truncates at 500 (`snapshots.py:170`); the
-/// number matters less than doing it at all, so a 2 MB libgcrypt dump cannot ride into the transcript.
 pub const STDERR_CAP: usize = 500;
 
 /// Why a snapshot operation did not happen.
@@ -157,18 +149,16 @@ impl fmt::Display for Error {
                 }
                 Ok(())
             }
-            Self::Git { argv, code, stderr } => match code {
-                Some(c) => write!(
-                    f,
-                    "`{argv}` failed ({c}){stderr_sep}{stderr}",
-                    stderr_sep = sep(*c, stderr)
-                ),
-                None => write!(
-                    f,
-                    "`{argv}` failed without an exit code{stderr_sep}{stderr}",
-                    stderr_sep = sep(0, stderr)
-                ),
-            },
+            Self::Git { argv, code, stderr } => {
+                match code {
+                    Some(code) => write!(f, "`{argv}` failed ({code})")?,
+                    None => write!(f, "`{argv}` failed without an exit code")?,
+                }
+                if !stderr.is_empty() {
+                    write!(f, ": {stderr}")?;
+                }
+                Ok(())
+            }
             Self::GitTimeout { argv, seconds } => {
                 write!(f, "`{argv}` took longer than {seconds}s and was killed")
             }
@@ -188,11 +178,6 @@ impl fmt::Display for Error {
             Self::FileRestore(message) => f.write_str(message),
         }
     }
-}
-
-/// `: ` when there is stderr text to show, nothing when there is not.
-fn sep(_code: i32, stderr: &str) -> &'static str {
-    if stderr.is_empty() { "" } else { ": " }
 }
 
 impl std::error::Error for Error {}

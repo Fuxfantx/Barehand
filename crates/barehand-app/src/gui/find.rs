@@ -10,7 +10,7 @@ use std::ops::Range;
 use barehand_core::config::Language;
 use serde_json::Value;
 
-use crate::gui::conversation::{ConvItem, tool_header_description, turn_end_display_text};
+use crate::gui::conversation::{ConvItem, ToolBody, tool_header_description, turn_end_display_text};
 
 use super::markdown;
 
@@ -37,13 +37,13 @@ pub struct State {
     /// keystroke never waits for the whole transcript.
     pub scanned: usize,
     pub(super) compiled: Query,
+    pub(super) resolved: Option<ResolvedHit>,
     pub(super) jump_on_finish: bool,
     /// Whether a scan is still under way, so the counter can say so instead of showing a stale count.
     pub scanning: bool,
-    /// Whether the rows scanned so far for `built_for` contain the query in work items (tools,
-    /// reasoning, notes and intermediate text). The find bar asks for this hint every frame, so
-    /// it is recorded by the budgeted scan instead of rescanning the whole history per frame.
-    pub(super) work_matches: bool,
+    /// Remember the first witness so a suffix edit can invalidate the scope hint
+    /// without rechecking earlier, potentially very large tool outputs.
+    pub(super) first_work_match: Option<usize>,
     /// A message index to scroll to on the next frame.
     pub scroll_to: Option<usize>,
     /// Ask the text field for keyboard focus on the next frame.
@@ -77,8 +77,9 @@ impl State {
         self.jump_on_finish = false;
         self.include_work = false;
         self.matches = Vec::new();
+        self.resolved = None;
         self.scanning = false;
-        self.work_matches = false;
+        self.first_work_match = None;
         self.last_revealed = None;
     }
 
@@ -102,16 +103,26 @@ impl State {
         }
     }
     pub fn scope_matches_work(&self) -> bool {
-        self.work_matches && self.built_for == self.query
+        self.first_work_match.is_some() && self.built_for == self.query
     }
 
     pub fn invalidate(&mut self) {
-        self.scanned = 0;
-        self.matches.clear();
-        self.scroll_to = None;
+        self.retain_prefix(0);
+    }
+
+    pub(super) fn retain_prefix(&mut self, unchanged: usize) {
         self.scanning = true;
-        self.work_matches = false;
-        self.last_revealed = None;
+        self.scanned = self.scanned.min(unchanged);
+        if unchanged == 0 {
+            self.matches.clear();
+        } else if self.matches.last().is_some_and(|hit| hit.item >= unchanged) {
+            self.matches
+                .truncate(self.matches.partition_point(|hit| hit.item < unchanged));
+        }
+        self.first_work_match = self.first_work_match.filter(|&item| item < unchanged);
+        self.scroll_to = self.scroll_to.filter(|&item| item < unchanged);
+        self.resolved = self.resolved.filter(|hit| hit.item < unchanged);
+        self.last_revealed = self.last_revealed.filter(|&(item, _)| item < unchanged);
     }
 
     fn total(&self) -> usize {
@@ -131,6 +142,22 @@ impl State {
         let hit = self.matches.get(row)?;
         let start = if row == 0 { 0 } else { self.matches[row - 1].end };
         Some((hit.item, self.current - start))
+    }
+
+    /// Mapping a late hit can scan megabytes. Its line depends on the same
+    /// immutable prefix as the count, not the scroll position or wrap width.
+    pub(super) fn resolved_hit(&mut self, items: &[ConvItem]) -> Option<ResolvedHit> {
+        if !self.open {
+            return None;
+        }
+        let (item, ordinal) = self.hit()?;
+        if self
+            .resolved
+            .is_none_or(|hit| (hit.item, hit.ordinal) != (item, ordinal))
+        {
+            self.resolved = Some(ResolvedHit::new(&self.compiled, items, item, ordinal));
+        }
+        self.resolved
     }
 
     /// Examine at most `budget` more rows. A snapshot change invalidates both
@@ -164,7 +191,7 @@ impl State {
         for (index, item) in items.iter().enumerate().take(end).skip(self.scanned) {
             let work = !in_conversation(item);
             let hint_only = work && !self.include_work;
-            if hint_only && self.work_matches {
+            if hint_only && self.first_work_match.is_some() {
                 continue;
             }
             if budget != usize::MAX && bytes >= 256 * 1024 {
@@ -175,15 +202,17 @@ impl State {
             visit_item_fields(item, self.language, |field| {
                 bytes = bytes.saturating_add(field.len());
                 if hint_only {
-                    if !self.work_matches && self.compiled.contains(field) {
-                        self.work_matches = true;
+                    if self.first_work_match.is_none() && self.compiled.contains(field) {
+                        self.first_work_match = Some(index);
                     }
                 } else {
                     count += self.compiled.count(field);
                 }
             });
             if count != 0 {
-                self.work_matches |= work;
+                if work {
+                    self.first_work_match.get_or_insert(index);
+                }
                 total += count;
                 self.matches.push(HitRow {
                     item: index,
@@ -443,29 +472,25 @@ fn visit_item_fields(item: &ConvItem, language: Language, mut visit: impl FnMut(
 /// The tool card's painted fields in paint order, built once for both the search scan and the
 /// output target mapper so a field cannot be counted twice (such as a bare tool's name) and
 /// header/command ordinals cannot diverge from output ordinals.
-pub(super) struct ToolSearchFields<'a> {
+struct ToolSearchFields<'a> {
     /// Header line text: the single-lined description when non-empty, else the command, else the
     /// bare tool name. When it is the command (or bare name), that same string is also the command
     /// or header galley text.
-    pub(super) header: Cow<'a, str>,
+    header: Cow<'a, str>,
     /// Command galley in the opened body when it is a separate galley from the header (a card with
     /// a description header). When the header already shows the command, this is `None` so the
     /// command text is counted once rather than twice.
-    pub(super) command: Option<&'a str>,
+    command: Option<&'a str>,
     /// Output text as laid out by the card (`draw_tool` trims trailing CR/LF). Output lines are
     /// individual galleys; single-line queries cannot cross a line break, and multi-line matches
     /// are mapped to their starting line rather than a cross-field join.
-    pub(super) output: &'a str,
+    output: &'a str,
 }
 
-pub(super) fn tool_search_fields<'a>(name: &'a str, args: &'a Value, raw_output: &'a str) -> ToolSearchFields<'a> {
-    let command = args.get("command").and_then(Value::as_str);
+fn tool_search_fields<'a>(name: &'a str, args: &'a Value, raw_output: &'a str) -> ToolSearchFields<'a> {
+    let ToolBody { command, output } = ToolBody::new(args, raw_output);
     let description = tool_header_description(name, args);
-    let command_body = if description.is_some() {
-        command.map(|text| text.trim_end_matches(['\r', '\n']))
-    } else {
-        None
-    };
+    let command_body = if description.is_some() { command } else { None };
     let header = match description {
         Some(text) => text,
         // With no description the header is the command (or bare name); the command text is also
@@ -475,12 +500,32 @@ pub(super) fn tool_search_fields<'a>(name: &'a str, args: &'a Value, raw_output:
     ToolSearchFields {
         header,
         command: command_body,
-        output: raw_output.trim_end_matches(['\r', '\n']),
+        output,
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct ResolvedHit {
+    pub item: usize,
+    pub ordinal: usize,
+    pub output: Option<ToolOutputTarget>,
+}
+
+impl ResolvedHit {
+    pub(super) fn new(query: &Query, items: &[ConvItem], item: usize, ordinal: usize) -> Self {
+        let output = match items.get(item) {
+            Some(ConvItem::Tool { name, args, result, .. }) => {
+                let raw = result.as_ref().map_or("", |result| result.result.as_str());
+                tool_output_target(query, ordinal, &tool_search_fields(name, args, raw))
+            }
+            _ => None,
+        };
+        Self { item, ordinal, output }
     }
 }
 
 /// Where a find occurrence inside a tool item lands in the opened card's output.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct ToolOutputTarget {
     /// Zero-based output line, in the same split order the card lays out (`ToolCardLayout`).
     pub(super) line: usize,
@@ -490,9 +535,6 @@ pub(super) struct ToolOutputTarget {
     /// portion on its starting line, relative to that line's galley text. `None` for single-line
     /// occurrences, which locate by `occurrence` ordinal.
     pub(super) range: Option<(usize, usize)>,
-    /// Paint the card at least somewhere in the layout bands so the line can be materialized
-    /// even while the item is outside the viewport.
-    pub(super) force_body: bool,
 }
 
 /// Map the `ordinal`-th occurrence of `query` within one tool item onto an output line and the
@@ -500,12 +542,7 @@ pub(super) struct ToolOutputTarget {
 /// range of the match's portion on that line). Both this mapper and `item_occurrences` consume
 /// `ToolSearchFields` built by `tool_search_fields` and count with the same `Query`, so the
 /// ordinal maps identically. Returns `None` for header/command hits (painted normally).
-pub(super) fn tool_output_target(
-    query: &Query,
-    ordinal: usize,
-    fields: &ToolSearchFields<'_>,
-    force_body: bool,
-) -> Option<ToolOutputTarget> {
+fn tool_output_target(query: &Query, ordinal: usize, fields: &ToolSearchFields<'_>) -> Option<ToolOutputTarget> {
     if query.text.is_empty() {
         return None;
     }
@@ -527,7 +564,6 @@ pub(super) fn tool_output_target(
                     line,
                     occurrence: remaining,
                     range: None,
-                    force_body,
                 });
             }
             remaining -= count;
@@ -569,7 +605,6 @@ pub(super) fn tool_output_target(
         line,
         occurrence: 0,
         range: Some((local_start, local_end)),
-        force_body,
     })
 }
 
@@ -1083,61 +1118,88 @@ mod tests {
     }
 
     #[test]
+    fn resolved_tool_line_follows_navigation_query_and_edits() {
+        let mut state = State {
+            open: true,
+            include_work: true,
+            query: "hit".into(),
+            ..Default::default()
+        };
+        let mut items = [tool("shell", "", "hit\nother\nhit")];
+        let line = |state: &mut State, items: &[ConvItem]| {
+            while state.refresh_budgeted(items, usize::MAX) {}
+            state.resolved_hit(items).unwrap().output.unwrap().line
+        };
+        assert_eq!(line(&mut state, &items), 0);
+        state.next();
+        assert_eq!(line(&mut state, &items), 2);
+        state.retain_prefix(1);
+        assert!(state.resolved.is_some());
+        assert!(state.resolved_hit(&items).is_none());
+        assert_eq!(line(&mut state, &items), 2);
+        state.query = "other".into();
+        assert_eq!(line(&mut state, &items), 1);
+        items[0] = tool("shell", "", "other\nhit\nhit");
+        state.invalidate();
+        assert_eq!(line(&mut state, &items), 0);
+        state.close();
+        assert!(state.resolved.is_none());
+    }
+
+    #[test]
     fn tool_output_target_maps_the_search_ordinal_onto_output_lines() {
         let query = Query::new("needle");
         let described = json!({ "description": "Run needle job", "command": "echo needle" });
         let fields = tool_search_fields("shell", &described, "first\nneedle here\nlast needle too");
         // Header (description), command body and then the output lines, in card order.
-        let target = tool_output_target(&query, 2, &fields, false).expect("the third occurrence is in the output");
+        let target = tool_output_target(&query, 2, &fields).expect("the third occurrence is in the output");
         assert_eq!((target.line, target.occurrence), (1, 0));
         assert_eq!(target.range, None);
-        let target =
-            tool_output_target(&query, 3, &fields, true).expect("the fourth occurrence is the last output line");
+        let target = tool_output_target(&query, 3, &fields).expect("the fourth occurrence is the last output line");
         assert_eq!((target.line, target.occurrence), (2, 0));
-        assert!(target.force_body);
         // Header and command hits are painted normally and need no forced output line.
-        assert_eq!(tool_output_target(&query, 0, &fields, false), None);
-        assert_eq!(tool_output_target(&query, 1, &fields, false), None);
+        assert_eq!(tool_output_target(&query, 0, &fields), None);
+        assert_eq!(tool_output_target(&query, 1, &fields), None);
         // A bare tool shows its name as the header only once, never in two slots.
         let empty_args = json!({});
         let bare_fields = tool_search_fields("needle", &empty_args, "needle out");
-        assert_eq!(tool_output_target(&query, 0, &bare_fields, false), None);
-        let second = tool_output_target(&query, 1, &bare_fields, false).expect("the second occurrence is the output");
+        assert_eq!(tool_output_target(&query, 0, &bare_fields), None);
+        let second = tool_output_target(&query, 1, &bare_fields).expect("the second occurrence is the output");
         assert_eq!((second.line, second.occurrence), (0, 0));
         // Several occurrences within one line keep their local ordinal.
         let plain = tool_search_fields("shell", &empty_args, "needle and NEEDLE");
-        let repeated = tool_output_target(&query, 1, &plain, false).expect("the second output occurrence");
+        let repeated = tool_output_target(&query, 1, &plain).expect("the second output occurrence");
         assert_eq!((repeated.line, repeated.occurrence), (0, 1));
         // A multiline query within output maps to its starting line and local portion range.
         let multiline = Query::new("a\nb");
         let cross = tool_search_fields("shell", &empty_args, "a\nb");
-        let mapped = tool_output_target(&multiline, 0, &cross, false).expect("cross-line match in output maps");
+        let mapped = tool_output_target(&multiline, 0, &cross).expect("cross-line match in output maps");
         assert_eq!((mapped.line, mapped.range), (0, Some((0, 1))));
         // Trailing line breaks are trimmed by the card, and both the scan and the mapper use the
         // same trimmed `ToolSearchFields.output`, so their counts agree.
         let trailing_nl = tool_search_fields("shell", &empty_args, "needle\n");
         assert_eq!(
-            tool_output_target(&query, 0, &trailing_nl, false).map(|target| (target.line, target.occurrence)),
+            tool_output_target(&query, 0, &trailing_nl).map(|target| (target.line, target.occurrence)),
             Some((0, 0))
         );
         let two_nl = tool_search_fields("shell", &empty_args, "needle\nneedle");
         assert_eq!(
-            tool_output_target(&query, 1, &two_nl, false).map(|target| (target.line, target.occurrence)),
+            tool_output_target(&query, 1, &two_nl).map(|target| (target.line, target.occurrence)),
             Some((1, 0))
         );
         // A multiline match starting on the first of two lines clamps its range to that line.
         let trailing = Query::new("needle\nneedle");
-        let mapped = tool_output_target(&trailing, 0, &two_nl, false).expect("cross-line output match maps");
+        let mapped = tool_output_target(&trailing, 0, &two_nl).expect("cross-line output match maps");
         assert_eq!((mapped.line, mapped.range), (0, Some((0, 6))));
         // Beyond the last occurrence.
-        assert_eq!(tool_output_target(&query, 9, &plain, false), None);
+        assert_eq!(tool_output_target(&query, 9, &plain), None);
         // Whitespace at either end is trimmed; an internal CRLF is searchable.
         assert!(Query::new("\nneedle\r\n").is_single_line());
         // CRLF output strips `\r` for galley text while preserving line indices.
         let crlf_two = Query::new("needle\r\nlast");
         let crlf_fields = tool_search_fields("shell", &empty_args, "alpha\r\nneedle\r\nlast");
         assert_eq!(
-            tool_output_target(&crlf_two, 0, &crlf_fields, false).map(|t| (t.line, t.range)),
+            tool_output_target(&crlf_two, 0, &crlf_fields).map(|t| (t.line, t.range)),
             Some((1, Some((0, 6))))
         );
     }
@@ -1280,9 +1342,8 @@ mod tests {
             item_occurrences(&bare_named, &Query::new("grep"), true, Language::English),
             2
         );
-        assert_eq!(tool_output_target(&Query::new("grep"), 0, &fields, false), None);
-        let target =
-            tool_output_target(&Query::new("grep"), 1, &fields, false).expect("ordinal 1 is the first output hit");
+        assert_eq!(tool_output_target(&Query::new("grep"), 0, &fields), None);
+        let target = tool_output_target(&Query::new("grep"), 1, &fields).expect("ordinal 1 is the first output hit");
         assert_eq!((target.line, target.occurrence), (1, 0));
     }
 
@@ -1324,6 +1385,30 @@ mod tests {
             "scroll target published once the wider scan finishes"
         );
         assert_eq!(state.counter(), "1/4", "2 in user + 2 in tool args/result");
+    }
+
+    #[test]
+    fn suffix_edits_keep_the_scanned_prefix_but_drop_stale_counts_hints_and_targets() {
+        let mut state = State {
+            query: "needle".into(),
+            ..State::default()
+        };
+        let mut items = [user("needle"), intermediate("needle"), user("needle needle")];
+        assert!(state.refresh_budgeted(&items, 2));
+        state.retain_prefix(2);
+        assert!(!state.refresh_budgeted(&items, 1));
+        assert!(state.scope_matches_work());
+        state.previous();
+        assert_eq!(state.hit(), Some((2, 1)));
+        state.last_revealed = state.hit();
+        items[1] = assistant("other");
+        items[2] = user("other");
+        state.retain_prefix(1);
+        assert!(state.last_revealed.is_none() && state.scroll_to.is_none());
+        assert!(!state.scope_matches_work());
+        assert!(!state.refresh_budgeted(&items, 2));
+        assert_eq!(state.hit(), Some((0, 0)));
+        assert_eq!(state.counter(), "1/1");
     }
 
     #[test]

@@ -75,6 +75,12 @@ impl ProviderError {
         }
     }
 
+    /// An unreadable gateway reply, not a protocol or tool-integrity violation.
+    /// The turn grants one request retry, and only before any model output.
+    pub(crate) fn unreadable(message: impl Into<String>) -> Self {
+        Self::new(ProviderErrorKind::MalformedResponse, message).retryable()
+    }
+
     /// Mark it retryable.
     pub fn retryable(mut self) -> Self {
         self.retryable = true;

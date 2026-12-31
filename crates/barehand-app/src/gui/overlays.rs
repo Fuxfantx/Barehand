@@ -1,7 +1,6 @@
 //! Quick switcher, activity, workspace, session menus and the small management dialogs.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use barehand_core::config::{Language, Project};
@@ -26,7 +25,8 @@ pub struct PaletteState {
     query: String,
     choices: Vec<Choice>,
     source: Option<(u64, Language, bool, bool)>,
-    selected: usize,
+    // None follows the first result until the user explicitly chooses a row.
+    selected: Option<usize>,
     focus: bool,
     last_pointer: Option<Pos2>,
     scroll_selected: bool,
@@ -38,10 +38,10 @@ impl PaletteState {
             query: String::new(),
             choices: Vec::new(),
             source: None,
-            selected: 0,
+            selected: None,
             focus: true,
             last_pointer: None,
-            scroll_selected: false,
+            scroll_selected: true,
         }
     }
 
@@ -54,11 +54,7 @@ impl PaletteState {
     }
 
     fn refresh(&mut self, app: &mut App, ctx: &Context, width: f32) {
-        let menubar = if width <= 760.0 {
-            app.nav_open
-        } else {
-            app.menubar_docked(width)
-        };
+        let menubar = app.menubar_visible(width);
         let published = app
             .palette_search
             .update(ctx, &app.store, &self.query, &app.cfg.projects);
@@ -69,9 +65,19 @@ impl PaletteState {
             app.palette_search.result.is_some(),
         );
         if published || self.source != Some(key) {
-            self.choices = palette_choices(app, &self.query, menubar);
+            self.replace_choices(palette_choices(app, &self.query, menubar));
             self.source = Some(key);
         }
+    }
+
+    fn replace_choices(&mut self, choices: Vec<Choice>) {
+        // A history hit can insert a whole group above a keyboard or pointer selection.
+        self.selected = self.selected.and_then(|index| {
+            let action = &self.choices[index].action;
+            choices.iter().position(|choice| choice.action == *action)
+        });
+        self.choices = choices;
+        self.scroll_selected = true;
     }
 }
 
@@ -381,7 +387,7 @@ impl MenuState {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum PaletteAction {
     OpenSession(String),
     OpenArchived(String),
@@ -592,26 +598,22 @@ fn draw_palette(app: &mut App, ctx: &Context, screen: Rect) {
                 state.focus = false;
             }
             if response.changed() {
-                state.selected = 0;
-                state.scroll_selected = true;
+                state.selected = None;
                 state.invalidate();
                 state.refresh(app, ctx, screen.width());
                 ctx.request_repaint();
             }
             let choices = &state.choices;
-            if choices.is_empty() {
-                state.selected = 0;
-            } else {
+            if !choices.is_empty() {
                 // Arrows and Enter act on the list the current query just produced, so a paste and
                 // Enter in one batch opens the new query's match instead of the old highlight.
                 if step != 0 {
-                    let next = state.selected as i32 + step;
-                    state.selected = next.clamp(0, choices.len() as i32 - 1) as usize;
+                    let next = state.selected.unwrap_or_default() as i32 + step;
+                    state.selected = Some(next.clamp(0, choices.len() as i32 - 1) as usize);
                     state.scroll_selected = true;
                 }
-                state.selected = state.selected.min(choices.len() - 1);
                 if enter {
-                    action = Some(choices[state.selected].action.clone());
+                    action = Some(choices[state.selected.unwrap_or_default()].action.clone());
                 }
             }
             let pointer = ctx.pointer_interact_pos();
@@ -650,12 +652,12 @@ fn draw_palette(app: &mut App, ctx: &Context, screen: Rect) {
                                     );
                                 }
                                 let height = choice.height();
-                                let (rect, response) =
-                                    ui.allocate_exact_size(Vec2::new(row_width, height), Sense::click());
-                                if response.hovered() && pointer != state.last_pointer {
-                                    state.selected = choice_index;
+                                let (_, rect) = ui.allocate_space(Vec2::new(row_width, height));
+                                let response = ui.interact(rect, ui.make_persistent_id(&choice.action), Sense::click());
+                                if response.hovered() && pointer != state.last_pointer && step == 0 {
+                                    state.selected = Some(choice_index);
                                 }
-                                let selected = state.selected == choice_index;
+                                let selected = state.selected.unwrap_or_default() == choice_index;
                                 if selected && state.scroll_selected {
                                     // Keyboard selection reveals the row immediately; travel is
                                     // only for the log jump, which uses `motion::travel`.
@@ -786,40 +788,17 @@ fn paint_choice(painter: &egui::Painter, ctx: &Context, palette: Palette, rect: 
 }
 
 fn palette_choices(app: &App, query: &str, menubar_visible: bool) -> Vec<Choice> {
-    use crate::gui::search::{contains_lower, newest_first};
+    use crate::gui::search::contains_lower;
     let language = app.cfg.language;
     let query = query.trim().to_lowercase();
-    let hits: HashMap<&str, &str> = app
-        .palette_search
-        .result
-        .as_ref()
-        .into_iter()
-        .flat_map(|result| &result.hits)
-        .map(|hit| (hit.session_id.as_str(), hit.line.as_str()))
-        .collect();
     let mut choices = Vec::new();
-
-    let catalogue = if query.is_empty() {
-        &app.sessions[..]
-    } else {
-        app.palette_search
-            .result
-            .as_ref()
-            .map_or(&app.sessions[..], |result| &result.sessions)
-    };
-    let names = super::projects::SearchNames::new(&app.cfg.projects, &app.ui_state);
-    for session in newest_first(catalogue) {
-        let title = if session.title.trim().is_empty() {
-            t(language, "(no title)", "（无标题）")
-        } else {
-            session.title.as_str()
-        };
-        let line = hits.get(session.id.as_str()).map(|line| (*line).to_owned());
-        let (project, project_matches) = names.session(session, &query);
-        if line.is_none() && !contains_lower(title, &query) && !project_matches {
-            continue;
-        }
-        let mut detail = project.unwrap_or(t(language, "No project", "无项目")).to_owned();
+    let result = app.palette_search.result.as_ref().filter(|_| !query.is_empty());
+    let (catalogue, hits) = result.map_or((&app.sessions[..], &[][..]), |result| {
+        (&result.sessions[..], &result.hits[..])
+    });
+    for hit in super::matching_sessions(catalogue, &app.cfg.projects, hits, &query, &app.ui_state, language).take(40) {
+        let session = hit.meta;
+        let mut detail = hit.project.to_owned();
         if session.archived {
             detail.push_str(match language {
                 barehand_core::config::Language::Chinese => " \u{b7} 已归档",
@@ -828,9 +807,9 @@ fn palette_choices(app: &App, query: &str, menubar_visible: bool) -> Vec<Choice>
         }
         choices.push(Choice {
             group: t(language, "Sessions", "对话"),
-            label: title.to_owned(),
+            label: hit.title.to_owned(),
             detail,
-            line,
+            line: hit.line.map(str::to_owned),
             hint: None,
             action: if session.archived {
                 PaletteAction::OpenArchived(session.id.clone())
@@ -838,9 +817,6 @@ fn palette_choices(app: &App, query: &str, menubar_visible: bool) -> Vec<Choice>
                 PaletteAction::OpenSession(session.id.clone())
             },
         });
-        if choices.len() >= 40 {
-            break;
-        }
     }
     let project_limit = choices.len() + 20;
     for project in app
@@ -976,20 +952,10 @@ fn apply_palette_action(app: &mut App, action: &PaletteAction, screen_width: f32
         }
         PaletteAction::Activity => app.open_activity(),
         PaletteAction::Workspace => app.open_workspace(),
-        PaletteAction::ToggleMenubar => {
-            if screen_width <= 760.0 {
-                app.nav_open = !app.nav_open;
-            } else {
-                app.toggle_menubar(screen_width);
-            }
-        }
+        PaletteAction::ToggleMenubar => app.toggle_menubar(screen_width),
         PaletteAction::Archived => app.open_archived(),
         PaletteAction::FilterSessions => {
-            if screen_width <= 760.0 {
-                app.nav_open = true;
-            } else {
-                app.show_menubar(screen_width);
-            }
+            app.show_menubar(screen_width);
             app.open_menubar_filter();
         }
     }
@@ -3092,6 +3058,32 @@ mod tests {
             "review / transcript.json"
         );
         assert_eq!(delegate_transcript_label("transcript.json"), "transcript.json");
+    }
+
+    #[test]
+    fn palette_selection_tracks_actions_not_slots_when_history_arrives() {
+        let choices = |names: &[&str]| {
+            names
+                .iter()
+                .map(|name| Choice {
+                    group: "Sessions",
+                    label: "Same title".into(),
+                    detail: String::new(),
+                    hint: None,
+                    line: None,
+                    action: PaletteAction::OpenSession((*name).into()),
+                })
+                .collect()
+        };
+        let mut state = PaletteState::new();
+        state.replace_choices(choices(&["b"]));
+        state.replace_choices(choices(&["a", "b"]));
+        assert_eq!(state.selected, None);
+        state.selected = Some(0);
+        state.replace_choices(choices(&["new", "a", "b"]));
+        assert_eq!(state.selected, Some(1));
+        state.replace_choices(choices(&["new", "b"]));
+        assert_eq!(state.selected, None);
     }
 
     #[test]

@@ -44,7 +44,9 @@ impl AnthropicState {
         if data.is_empty() || data == "[DONE]" {
             return Ok(());
         }
-        let value = crate::event_json(crate::ApiStyle::Anthropic, event.event.as_deref(), data)?;
+        let Some(value) = crate::event_json(crate::ApiStyle::Anthropic, event.event.as_deref(), data)? else {
+            return Ok(());
+        };
         let kind = value
             .get("type")
             .and_then(Value::as_str)
@@ -52,9 +54,10 @@ impl AnthropicState {
             .unwrap_or("");
         match kind {
             "message_start" => {
-                if let Some(message) = value.get("message")
-                    && let Some(usage_value) = message.get("usage")
-                {
+                let message = value["message"]
+                    .as_object()
+                    .ok_or_else(|| ProviderError::unreadable("the Anthropic message_start has no message object"))?;
+                if let Some(usage_value) = message.get("usage") {
                     self.usage.update(usage_value);
                 }
             }
@@ -171,12 +174,9 @@ impl AnthropicState {
 
     /// A complete, non-streaming Messages body.
     pub(crate) fn from_json(value: &Value, sink: &mut dyn StreamSink) -> Result<Completion, ProviderError> {
-        let object = value.as_object().ok_or_else(|| {
-            ProviderError::new(
-                ProviderErrorKind::MalformedResponse,
-                "the Anthropic body is not an object",
-            )
-        })?;
+        let object = value
+            .as_object()
+            .ok_or_else(|| ProviderError::unreadable("the Anthropic body is not an object"))?;
         if object.get("type").and_then(Value::as_str) == Some("error")
             || object.get("error").is_some_and(|error| !error.is_null())
         {
@@ -197,35 +197,42 @@ impl AnthropicState {
         let mut text = String::new();
         let mut reasoning = String::new();
         let mut tools = Vec::new();
-        if let Some(blocks) = object.get("content").and_then(Value::as_array) {
-            for block in blocks {
-                match block.get("type").and_then(Value::as_str).unwrap_or("") {
-                    "text" => {
-                        if let Some(part) = block.get("text").and_then(Value::as_str) {
-                            text.push_str(part);
-                        }
+        let blocks = object
+            .get("content")
+            .and_then(Value::as_array)
+            .ok_or_else(|| ProviderError::unreadable("the Anthropic message has no content array"))?;
+        for block in blocks {
+            if !block.is_object() {
+                return Err(ProviderError::unreadable(
+                    "the Anthropic message contains a non-object block",
+                ));
+            }
+            match block.get("type").and_then(Value::as_str).unwrap_or("") {
+                "text" => {
+                    if let Some(part) = block.get("text").and_then(Value::as_str) {
+                        text.push_str(part);
                     }
-                    "thinking" => {
-                        if let Some(part) = block.get("thinking").and_then(Value::as_str) {
-                            reasoning.push_str(part);
-                        }
-                    }
-                    "tool_use" => {
-                        let id = block
-                            .get("id")
-                            .and_then(Value::as_str)
-                            .filter(|id| !id.is_empty())
-                            .map(str::to_owned)
-                            .unwrap_or_else(crate::fallback_call_id);
-                        let name = block.get("name").and_then(Value::as_str).unwrap_or("").to_owned();
-                        let arguments = match block.get("input") {
-                            Some(input) if input.is_object() => input.to_string(),
-                            _ => "{}".into(),
-                        };
-                        tools.push(ToolCall { id, name, arguments });
-                    }
-                    _ => {}
                 }
+                "thinking" => {
+                    if let Some(part) = block.get("thinking").and_then(Value::as_str) {
+                        reasoning.push_str(part);
+                    }
+                }
+                "tool_use" => {
+                    let id = block
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .filter(|id| !id.is_empty())
+                        .map(str::to_owned)
+                        .unwrap_or_else(crate::fallback_call_id);
+                    let name = block.get("name").and_then(Value::as_str).unwrap_or("").to_owned();
+                    let arguments = match block.get("input") {
+                        Some(input) if input.is_object() => input.to_string(),
+                        _ => "{}".into(),
+                    };
+                    tools.push(ToolCall { id, name, arguments });
+                }
+                _ => {}
             }
         }
         let usage = object.get("usage").map(usage::anthropic).unwrap_or_default();

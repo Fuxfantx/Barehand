@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 
 use crate::gui::markdown::{LinkMenuRequest, LinkTarget};
 use barehand_agent::{
-    AgentEvent, ModelUpdate, Start, SteerMessage, SteerQueue, TurnConfig, TurnOutcome, TurnStatus, prompt_cache_key,
-    run_turn, run_turn_with_steer, shell_tool,
+    AgentEvent, ModelUpdate, Start, SteerMessage, SteerQueue, TurnConfig, TurnOutcome, TurnStatus, run_turn,
+    run_turn_with_steer, shell_tool,
 };
 use barehand_core::CancelToken;
 use barehand_core::config::{
@@ -701,8 +701,11 @@ fn toast_pose(toast: &Toast, now: Instant, center: Pos2, animate: bool) -> (f32,
     (alpha.clamp(0.0, 1.0), pose, Duration::ZERO)
 }
 
+const OVERLAY_WIDTH: f32 = 760.0;
+const SINGLE_DOCK_WIDTH: f32 = 1320.0;
+
 fn dock_menubar(width: f32, preferred: bool, workbench_open: bool) -> bool {
-    preferred && width > 760.0 && !(workbench_open && width <= 1320.0)
+    preferred && width > OVERLAY_WIDTH && (!workbench_open || width > SINGLE_DOCK_WIDTH)
 }
 
 /// Slide-ghost group for content inside the menu. When the menu withdraws as a whole, the
@@ -746,20 +749,8 @@ fn overlay_nav_focus_id() -> Id {
     Id::unique("menubar-new")
 }
 
-/// Resolve focus on the translated layer, not at the widget's settled position.
 fn focus_on_layer(ctx: &Context, id: Id, layer: egui::LayerId) -> bool {
-    let Some(response) = ctx.read_response(id) else {
-        return false;
-    };
-    ctx.widget_hits_at(response.rect.center())
-        .close
-        .iter()
-        .any(|widget| widget.id == id && widget.layer_id == layer)
-        || ctx.memory(|memory| {
-            memory
-                .area_rect(layer.id)
-                .is_some_and(|rect| rect.contains(response.rect.center()))
-        })
+    ctx.read_response(id).is_some_and(|response| response.layer_id == layer)
 }
 
 fn secondary_press(ctx: &Context) -> Option<Pos2> {
@@ -783,7 +774,7 @@ fn workbench_width_limit(window: f32, menubar: f32) -> f32 {
 }
 
 fn workbench_settled_width(window: f32, menubar: f32, preferred: f32) -> f32 {
-    if window <= 760.0 {
+    if window <= OVERLAY_WIDTH {
         window.min(640.0)
     } else {
         preferred.clamp(WindowState::MIN_WORKBENCH_WIDTH, workbench_width_limit(window, menubar))
@@ -791,7 +782,7 @@ fn workbench_settled_width(window: f32, menubar: f32, preferred: f32) -> f32 {
 }
 
 fn main_settled_width(window: f32, workbench: f32, menubar: f32) -> f32 {
-    let docked = if window <= 760.0 { 0.0 } else { workbench };
+    let docked = if window <= OVERLAY_WIDTH { 0.0 } else { workbench };
     (window - docked - menubar).max(0.0)
 }
 
@@ -1225,6 +1216,7 @@ struct MenubarRows {
     /// matches without mistaking a background refresh for a search result replacement.
     generation: u64,
     compact: menubar_order::Compact,
+    folders: projects::FolderIndex<usize>,
     projects: Vec<Project>,
     pinned: Vec<MenubarSession>,
     loose: Vec<MenubarSession>,
@@ -1302,7 +1294,7 @@ impl MenubarRows {
     fn group(&mut self, meta: &SessionMeta) -> &mut Vec<MenubarSession> {
         if meta.pinned {
             &mut self.pinned
-        } else if let Some(index) = display_project_index(meta, &self.projects) {
+        } else if let Some(index) = self.folders.session(meta) {
             &mut self.project_rows[index]
         } else {
             &mut self.loose
@@ -1338,16 +1330,20 @@ impl MenubarRows {
     }
 
     fn prepare(&mut self, sessions: &[SessionMeta], projects: &[Project], badges_changed: bool) {
-        let rebuild = !self.valid || self.projects != projects;
-        if rebuild {
+        if self.projects != projects {
             projects.clone_into(&mut self.projects);
+            self.folders = projects::FolderIndex::new(projects, |index, _| index);
+            self.valid = false;
+        }
+        let rebuild = !self.valid;
+        if rebuild {
             self.pinned.clear();
             self.loose.clear();
             self.project_rows.resize_with(projects.len(), Vec::new);
             for group in &mut self.project_rows {
                 group.clear();
             }
-            for session in sessions {
+            for session in sessions.iter().filter(|session| !session.archived) {
                 let mut row = MenubarSession::default();
                 row.update(session, self.status.get(&session.id).copied().unwrap_or_default());
                 self.group(session).push(row);
@@ -1377,7 +1373,7 @@ impl MenubarRows {
         }
         self.compact.invalidate();
         self.selected = current.map(|meta| meta.id.clone());
-        self.selected_project = current.and_then(|meta| display_project_index(meta, &self.projects));
+        self.selected_project = current.and_then(|meta| self.folders.session(meta));
         self.selected_row = current.filter(|meta| !meta.pinned).and_then(|meta| {
             let group = self
                 .selected_project
@@ -1449,13 +1445,23 @@ struct TimelineCache {
 }
 
 impl TimelineCache {
+    fn retain_prefix(&mut self, unchanged: usize) {
+        self.indexed = self.indexed.min(unchanged);
+        if unchanged == 0 {
+            self.all.clear();
+            self.final_outputs = 0;
+        } else {
+            while let Some(tick) = self.all.pop_if(|tick| tick.index >= unchanged) {
+                self.final_outputs -= u32::from(!tick.user);
+            }
+        }
+    }
+
     fn prepare(&mut self, items: &Arc<Vec<ConvItem>>) -> &[timeline::Tick] {
         let source = Arc::downgrade(items);
         if !self.source.ptr_eq(&source) {
             self.source = source;
-            self.all.clear();
-            self.indexed = 0;
-            self.final_outputs = 0;
+            self.retain_prefix(0);
         }
         for (index, item) in items.iter().enumerate().skip(self.indexed) {
             match item {
@@ -2007,8 +2013,16 @@ impl App {
                 return None;
             }
             let bindings = shortcuts::KeyBindings::from_config(&self.cfg.shortcuts);
+            use shortcuts::ShortcutAction;
+            if self.nav_open {
+                return Some((
+                    shortcuts::take_pressed(input, &bindings, &[ShortcutAction::Menubar]),
+                    false,
+                    false,
+                ));
+            }
             Some((
-                shortcuts::take_pressed(input, &bindings),
+                shortcuts::take_pressed(input, &bindings, &ShortcutAction::ALL),
                 input.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::Slash)),
                 input.consume_key(egui::Modifiers::NONE, egui::Key::F2),
             ))
@@ -2044,29 +2058,37 @@ impl App {
         }
     }
 
-    /// Whether the docked menubar is on screen at `width`. The preference alone is not the answer
-    /// while the workbench forces the menu into an overlay.
-    pub(super) fn menubar_docked(&self, width: f32) -> bool {
-        dock_menubar(width, self.cfg.window.menubar_visible, self.workbench.open)
+    pub(super) fn menubar_visible(&self, width: f32) -> bool {
+        self.nav_open || dock_menubar(width, self.cfg.window.menubar_visible, self.workbench.open)
     }
 
-    /// At intermediate widths, showing a menubar requires closing the workbench first.
+    /// Overlays never change the desktop preference. At intermediate widths
+    /// the menu and workbench share a single dock slot.
     pub(super) fn show_menubar(&mut self, width: f32) {
-        if self.menubar_docked(width) {
-            return;
-        }
-        if self.workbench.open && width <= 1320.0 {
+        if width <= SINGLE_DOCK_WIDTH && self.workbench.open {
             self.workbench.close();
         }
-        self.cfg.window.menubar_visible = true;
-        self.save_config();
+        self.nav_open = width <= OVERLAY_WIDTH;
+        if self.nav_open {
+            self.focus_composer = false;
+        } else if !self.cfg.window.menubar_visible {
+            self.cfg.window.menubar_visible = true;
+            self.save_config();
+        }
     }
 
-    /// "Toggle the menu", by what is on screen rather than by the preference.
-    pub(super) fn toggle_menubar(&mut self, width: f32) {
-        if self.menubar_docked(width) {
+    fn hide_menubar(&mut self) {
+        if self.nav_open {
+            self.nav_open = false;
+        } else if self.cfg.window.menubar_visible {
             self.cfg.window.menubar_visible = false;
             self.save_config();
+        }
+    }
+
+    pub(super) fn toggle_menubar(&mut self, width: f32) {
+        if self.menubar_visible(width) {
+            self.hide_menubar();
         } else {
             self.show_menubar(width);
         }
@@ -2082,20 +2104,11 @@ impl App {
             }
             shortcuts::ShortcutAction::Find => {
                 if self.view_session.is_some() {
+                    self.focus_composer = false;
                     self.find.open();
                 }
             }
-            shortcuts::ShortcutAction::Menubar => {
-                if width <= 760.0 {
-                    self.nav_open = !self.nav_open;
-                    if self.nav_open {
-                        // The overlay takes focus off the composer so Enter cannot submit behind it.
-                        self.focus_composer = false;
-                    }
-                } else {
-                    self.toggle_menubar(width);
-                }
-            }
+            shortcuts::ShortcutAction::Menubar => self.toggle_menubar(width),
             shortcuts::ShortcutAction::Files => self.workbench.show(workbench::Tab::Files),
             shortcuts::ShortcutAction::Git => self.workbench.show(workbench::Tab::Git),
             shortcuts::ShortcutAction::Terminal => self.workbench.show(workbench::Tab::Shell),
@@ -2129,13 +2142,7 @@ impl App {
         if let Some(layer) = layer {
             arrival.settle_layer(ctx, layer, Vec2::new(0.0, motion::RISE_FROM));
         }
-        // A modal (Settings, the command palette, a dialog) owns Escape; the find bar sitting
-        // under it must not close behind it.
-        if close
-            || (!self.any_modal()
-                && self.context_menu.is_none()
-                && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)))
-        {
+        if close {
             self.find.close();
         }
     }
@@ -2713,9 +2720,8 @@ impl App {
             self.queue_attachments(&ctx, images.into_iter());
         }
         ui.painter().rect_filled(rect, 0.0, palette.bg);
-        // The overlay menubar owns keyboard focus while it is open; global shortcuts stay off
-        // until it is dismissed.
-        if !self.any_modal() && !self.nav_open && !splash_gate.blocks_input && !self.workbench.terminal_focused() {
+        // While the overlay owns focus only its own toggle is global.
+        if !self.any_modal() && !splash_gate.blocks_input && (self.nav_open || !self.workbench.terminal_focused()) {
             self.handle_shortcuts(&ctx, rect.width());
         }
         self.refresh_scrollbar_policy(ui.ctx());
@@ -2874,16 +2880,22 @@ impl App {
         }
         self.draw_toasts(&ctx, rect);
         splash::draw(self, &ctx, rect);
-        // Stop is the last Escape handler. Give completions, menus, IME and text
-        // fields the first chance to consume it, regardless of draw order.
-        if (self.current_running() || self.current_preparing())
+        // Resolve Escape after foreground menus, completions and IME have had
+        // their turn, independent of whether the log or composer was drawn first.
+        if ctx.input(|input| input.key_pressed(egui::Key::Escape))
             && !self.any_modal()
+            && !self.preview_menu_open()
             && !self.model_picker_open
+            && !self.nav_open
             && !self.slash.is_active()
             && !self.mention.is_active()
-            && ctx.input(|input| input.key_pressed(egui::Key::Escape))
         {
-            self.stop_current();
+            if self.find.open && self.view_session.is_some() {
+                self.find.close();
+                ctx.request_repaint();
+            } else if self.current_running() || self.current_preparing() {
+                self.stop_current();
+            }
         }
         self.brand.maintain(&ctx);
         self.flush_profile(&ctx);
@@ -2952,7 +2964,7 @@ impl App {
         }
         let width = rect.width();
         let ctx = ui.ctx().clone();
-        let narrow = width <= 760.0;
+        let narrow = width <= OVERLAY_WIDTH;
         let workbench_open = self.workbench.open;
         let menubar_visible = dock_menubar(width, self.cfg.window.menubar_visible, workbench_open);
         // Share one clock between the menu edge and the main page's left gutter.
@@ -2971,15 +2983,13 @@ impl App {
         let menubar_layout_width = menubar_target_width * menubar_progress;
         // Wrap text at the settled width from the first frame of a slide.
         let menubar_settled_width = if menubar_visible { menubar_target_width } else { 0.0 };
-        // A newly docked menubar must release overlay focus and caption suppression.
-        if menubar_visible {
+        if !narrow {
             self.nav_open = false;
         }
-        let overlay_target = self.nav_open && !menubar_visible;
         let overlay_progress = motion::fraction_with(
             &ctx,
             Id::unique("menubar-overlay-open"),
-            if overlay_target { 1.0 } else { 0.0 },
+            if self.nav_open { 1.0 } else { 0.0 },
             motion::CALM_SECONDS,
         );
         self.menubar_overlay_progress = overlay_progress;
@@ -3139,6 +3149,16 @@ impl App {
             self.draw_menubar_overlay(ui, rect, overlay_progress);
         } else {
             hide_menubar_layer(&ctx, menubar_overlay_layer(), rect);
+        }
+        // With motion disabled there is no exiting overlay frame to return focus.
+        if !self.nav_open
+            && let Some(previous) = self.nav_focus_before.take()
+            && !self.any_modal()
+            && ctx
+                .memory(|memory| memory.focused())
+                .is_none_or(|id| focus_on_layer(&ctx, id, menubar_overlay_layer()))
+        {
+            ctx.memory_mut(|memory| memory.request_focus(previous));
         }
         self.finish_titlebar(&ctx, rect);
         if !menubar_visible && !self.nav_open {
@@ -3979,22 +3999,9 @@ impl App {
                         // A cold load is the session opening: the first frame asked for the latest
                         // row before any existed, so ask again now that the history is here.
                         let cold = self.history.rows == 0;
-                        // Remove the cache owner before make_mut: old row payloads never clone.
-                        if let Some(id) = self.history.session.as_deref() {
-                            self.conv_cache.remove(id);
-                        }
-                        let append = delta.append_only() && self.history.optimistic.is_empty();
-                        let previous = append.then(|| Arc::downgrade(&self.view_items));
-                        apply_history_delta(
-                            &mut self.view_items,
-                            &mut self.history.rows,
-                            &mut self.history.optimistic,
-                            delta,
-                        );
-                        if let Some(previous) = previous {
-                            self.extend_history_indexes(&previous);
-                        }
-                        self.bump_view_items_revision();
+                        self.edit_history(delta.unchanged_prefix(), |items, history| {
+                            apply_history_delta(items, &mut history.rows, &mut history.optimistic, delta);
+                        });
                         if cold && self.view_session == self.history.session {
                             self.scroll_conversation_to_latest();
                         }
@@ -4045,29 +4052,15 @@ impl App {
         if now <= pending.persisted_finals_before {
             return;
         }
-        remove_optimistic_final(
-            &mut self.view_items,
-            self.history.rows,
-            &mut self.history.optimistic,
-            &pending.text,
-        );
-        self.bump_view_items_revision();
-        self.pending_final = None;
+        self.discard_pending_final();
     }
 
-    /// Leaving the conversation drops the provisional final row; the history loader will deliver
-    /// the persisted one when this session is reopened.
     fn discard_pending_final(&mut self) {
-        let Some(pending) = self.pending_final.take() else {
-            return;
-        };
-        remove_optimistic_final(
-            &mut self.view_items,
-            self.history.rows,
-            &mut self.history.optimistic,
-            &pending.text,
-        );
-        self.bump_view_items_revision();
+        if let Some(pending) = self.pending_final.take() {
+            self.edit_history(self.history.rows, |items, history| {
+                remove_optimistic_final(items, history.rows, &mut history.optimistic, &pending.text);
+            });
+        }
     }
 
     fn clear_reading_state(&mut self) {
@@ -4299,33 +4292,37 @@ impl App {
             ConvItem::User { user_index: index, .. } if *index >= user_index)
             })
             .unwrap_or(self.view_items.len());
-        Arc::make_mut(&mut self.view_items).truncate(cut);
-        self.bump_view_items_revision();
-        self.history.rows = cut;
-        self.history.dirty = true;
+        self.edit_history(cut, |items, history| {
+            Arc::make_mut(items).truncate(cut);
+            history.rows = cut;
+            history.dirty = true;
+        });
     }
 
-    // Arc::make_mut retires the weak snapshot identities. Only a proven append
-    // may carry their indexed prefixes forward, including an unfinished search.
-    fn extend_history_indexes(&mut self, previous: &Weak<Vec<ConvItem>>) {
-        if self.timeline_cache.source.ptr_eq(previous) {
+    // make_mut retires weak identities. Transfer only indexes of this exact
+    // snapshot, and only as far as the first row that might change.
+    fn edit_history(&mut self, unchanged: usize, edit: impl FnOnce(&mut Arc<Vec<ConvItem>>, &mut HistoryLoading)) {
+        if let Some(id) = self.history.session.as_deref().or(self.view_session.as_deref()) {
+            self.conv_cache.remove(id);
+        }
+        let previous = Arc::downgrade(&self.view_items);
+        edit(&mut self.view_items, &mut self.history);
+        if self.timeline_cache.source.ptr_eq(&previous) {
+            self.timeline_cache.retain_prefix(unchanged);
             self.timeline_cache.source = Arc::downgrade(&self.view_items);
         }
-        if self.find.open && self.find_source.ptr_eq(previous) {
+        if self.find.open && self.find_source.ptr_eq(&previous) {
+            self.find.retain_prefix(unchanged);
             self.find_source = Arc::downgrade(&self.view_items);
-            self.find.scanning = true;
         }
+        self.bump_view_items_revision();
     }
 
     fn append_view_item(&mut self, item: ConvItem) {
-        if let Some(id) = self.view_session.as_deref() {
-            self.conv_cache.remove(id);
-        }
-        self.history.optimistic.push(item.clone());
-        let previous = Arc::downgrade(&self.view_items);
-        Arc::make_mut(&mut self.view_items).push(item);
-        self.extend_history_indexes(&previous);
-        self.bump_view_items_revision();
+        self.edit_history(self.view_items.len(), |items, history| {
+            history.optimistic.push(item.clone());
+            Arc::make_mut(items).push(item);
+        });
     }
 
     fn open_session(&mut self, id: &str) {
@@ -6057,27 +6054,12 @@ impl App {
             choice.reference.model.clone(),
             Arc::new(WinHttpTransport::default()),
         );
-        turn.service_id = connection.service.id.to_owned();
-        turn.context_window = choice.model.context_window;
-        turn.input_type = choice.model.input_type();
-        turn.max_output_tokens = choice.model.max_output;
-        turn.api_key = connection.api_key.clone();
+        connection.configure_turn(&mut turn, &self.cfg, &choice.model);
         turn.effort = effort;
         turn.extra_body = extra_body;
-        turn.supports_websockets = connection.websockets(style, &turn.base_url);
-        turn.prompt_cache_key = Some(prompt_cache_key(&turn.session_id));
         turn.setup = connection.setup();
         turn.engine = self.engine.clone();
         turn.resettable_stream = true;
-        turn.set_network_limits(
-            self.cfg.request_max_retries,
-            self.cfg.stream_max_retries,
-            self.cfg.stream_idle_timeout_ms,
-            self.cfg.retry_budget_s,
-            self.cfg.unbounded_connection_retries,
-        );
-        (turn.cache_keepalive_s, turn.cache_keepalive_max) = connection.cache_keepalive(&self.cfg);
-        turn.shell_env_policy = self.cfg.shell_environment_policy.clone();
         Ok(turn)
     }
 
@@ -6090,30 +6072,29 @@ impl App {
         state.store(ctx, id);
     }
 
-    fn accept_mention(&mut self, ctx: &Context, index: Option<usize>) -> bool {
+    fn accept_mention(&mut self, ctx: &Context, index: Option<usize>) {
         let caret = match index {
             Some(index) => self.mention.accept(&mut self.composer, index),
             None => self.mention.accept_selected(&mut self.composer),
         };
         let Some(caret) = caret else {
-            return false;
+            return;
         };
         self.set_composer_caret(ctx, caret);
         self.history_nav = None;
         ctx.request_repaint();
-        true
     }
 
-    fn accept_slash(&mut self, ctx: &Context, index: Option<usize>) -> bool {
+    fn accept_slash(&mut self, ctx: &Context, index: Option<usize>) {
         if self.draft_in_flight() {
-            return true;
+            return;
         }
         let accepted = match index {
             Some(index) => self.slash.accept(&mut self.composer, index),
             None => self.slash.accept_selected(&mut self.composer),
         };
         let Some(accepted) = accepted else {
-            return false;
+            return;
         };
         let (caret, command) = match accepted {
             slash::Accepted::Builtin(command) => (0, Some(command)),
@@ -6127,7 +6108,6 @@ impl App {
             self.execute_slash(ctx, command, "");
         }
         ctx.request_repaint();
-        true
     }
 
     fn edit_completion_folders(&mut self, ctx: &Context, add: bool, argument: &str) {
@@ -6663,21 +6643,7 @@ impl App {
                 ));
             }
             if menu.clicked() {
-                if window_right <= 760.0 {
-                    self.nav_open = !self.nav_open;
-                    if self.nav_open {
-                        // The overlay owns the keyboard: the composer underneath must not
-                        // submit a covered draft while navigation is open.
-                        self.focus_composer = false;
-                    }
-                } else {
-                    self.cfg.window.menubar_visible = true;
-                    self.save_config();
-                    self.nav_open = false;
-                }
-                if window_right <= 1320.0 {
-                    self.workbench.close();
-                }
+                self.show_menubar(ctx.content_rect().width());
             }
         }
 
@@ -8021,8 +7987,10 @@ impl App {
                             ui.vertical(|ui| {
                                 ui.set_width(content_w);
                                 self.conversation_ui.note_items_revision(self.view_items_revision);
-                                let find = self.find.hit().filter(|_| self.find.open);
-                                if let Some((current, ordinal)) = find
+                                let find = self.find.resolved_hit(&self.view_items);
+                                if let Some(find::ResolvedHit {
+                                    item: current, ordinal, ..
+                                }) = find
                                     && (self.find.last_revealed != Some((current, ordinal))
                                         || self.find.scroll_to.is_some())
                                 {
@@ -8033,7 +8001,7 @@ impl App {
                                     );
                                     self.find.last_revealed = Some((current, ordinal));
                                 }
-                                let find = find.map(|(target, ordinal)| (&self.find.compiled, target, ordinal));
+                                let find = find.map(|hit| (&self.find.compiled, hit));
                                 let live = self.live.get(session_id).map(|turn| self.history.displayed(turn));
                                 // The optimistic user timestamp and the reply count can both change
                                 // when the journal catches up. Never publish a preview under either.
@@ -8373,28 +8341,9 @@ impl App {
         let composer_focused = editor_active && !owns_menu && ctx.memory(|memory| memory.has_focus(input_id));
         let slash_active = self.slash.is_active() && composer_focused;
         let mention_active = !slash_active && self.mention.is_active() && composer_focused;
-        if slash_active || mention_active {
-            use egui::Key;
-            let (step, key) = ctx.input_mut(completion_keys);
-            if step != 0 {
-                if slash_active {
-                    self.slash.move_selection(step);
-                } else {
-                    self.mention.move_selection(step);
-                }
-            }
-            match key {
-                Some(Key::Escape) if slash_active => self.slash.dismiss(),
-                Some(Key::Escape) => self.mention.dismiss(),
-                Some(_) if slash_active => {
-                    self.accept_slash(&ctx, None);
-                }
-                Some(_) => {
-                    self.accept_mention(&ctx, None);
-                }
-                None => {}
-            }
-        }
+        // Reserve completion keys before TextEdit and send see them, but apply
+        // them only after this batch's text and caret changes have been indexed.
+        let completion = (slash_active || mention_active).then(|| ctx.input_mut(completion_keys));
         let text_height = layout.text_height;
         self.toast_obstacle = self.toast_obstacle.union(card_rect);
         // Keep the controls at the bottom while the editor grows upward.
@@ -8645,8 +8594,8 @@ impl App {
         if popup_focus && self.composer.contains('@') {
             self.refresh_view_paths();
         }
-        let commands = self.user_commands.value.as_deref().map_or(&[][..], Vec::as_slice);
-        self.slash.refresh(&self.composer, caret, popup_focus, commands);
+        self.slash
+            .refresh(&self.composer, caret, popup_focus, self.user_commands.value.as_ref());
         self.mention.refresh(
             &ctx,
             &self.composer,
@@ -8655,8 +8604,25 @@ impl App {
             self.view_paths.cwd.as_deref().and_then(Path::to_str),
             &self.cfg.completion_folders,
         );
-        // A list that opened on this very frame still owns an Escape pressed along with its
-        // trigger: the handlers above only see a list that was already open.
+        if let Some((step, action)) = completion
+            && ((slash_active && self.slash.is_active()) || (mention_active && self.mention.is_active()))
+        {
+            if step != 0 {
+                if slash_active {
+                    self.slash.move_selection(step);
+                } else {
+                    self.mention.move_selection(step);
+                }
+            }
+            match action {
+                Some(egui::Key::Escape) if slash_active => self.slash.dismiss(),
+                Some(egui::Key::Escape) => self.mention.dismiss(),
+                Some(_) if slash_active => self.accept_slash(&ctx, None),
+                Some(_) => self.accept_mention(&ctx, None),
+                None => {}
+            }
+        }
+        // A list that just opened also owns Escape.
         let opened_with_escape = (self.slash.is_active() || self.mention.is_active())
             && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
         if opened_with_escape {
@@ -10663,22 +10629,44 @@ fn display_project_index(session: &SessionMeta, projects: &[Project]) -> Option<
         .map(|(index, _)| index)
 }
 
-/// A lower-cased, separator-normalized spelling of a path for comparing metadata without touching
-/// the disk. Trailing separators are dropped; a non-RootDir empty result means "no path".
-fn normalized_path_key(path: &str) -> Option<String> {
-    let mut key: String = path
-        .trim()
-        .chars()
-        .filter(|character| !character.is_control())
-        .map(|character| match character {
-            '\\' => '/',
-            other => other.to_ascii_lowercase(),
-        })
+struct SessionMatch<'a> {
+    meta: &'a SessionMeta,
+    title: &'a str,
+    project: &'a str,
+    line: Option<&'a str>,
+}
+
+fn matching_sessions<'a>(
+    sessions: &'a [SessionMeta],
+    projects: &'a [Project],
+    hits: &'a [ContentHit],
+    query: &'a str,
+    labels: &'a crate::ui_state::UiState,
+    language: Language,
+) -> impl Iterator<Item = SessionMatch<'a>> {
+    let names = projects::search_names(projects, labels, query);
+    let lines: HashMap<_, _> = hits
+        .iter()
+        .map(|hit| (hit.session_id.as_str(), hit.line.as_str()))
         .collect();
-    while key.len() > 3 && key.ends_with('/') {
-        key.pop();
-    }
-    (!key.is_empty()).then_some(key)
+    super::search::newest_first(sessions).filter_map(move |meta| {
+        let title = if meta.title.trim().is_empty() {
+            t(language, "(no title)", "（无标题）")
+        } else {
+            &meta.title
+        };
+        let (project, project_matches) = names.session(meta).unwrap_or_else(|| {
+            let label = meta.project.as_deref().unwrap_or(t(language, "No project", "无项目"));
+            (label, super::search::contains_lower(label, query))
+        });
+        let line = lines.get(meta.id.as_str()).copied();
+        (line.is_some() || project_matches || super::search::contains_lower(title, query)).then_some(SessionMatch {
+            meta,
+            title,
+            project,
+            line,
+        })
+    })
 }
 
 fn filter_menubar_sessions(
@@ -10687,54 +10675,26 @@ fn filter_menubar_sessions(
     hits: &[ContentHit],
     query: &str,
     labels: &crate::ui_state::UiState,
+    language: Language,
 ) -> Vec<MenubarFilterSession> {
     let query = query.trim().to_lowercase();
     if query.is_empty() {
         return Vec::new();
     }
-    let projects = projects::SearchNames::new(projects, labels);
-    let hit_lines: HashMap<&str, &str> = hits
-        .iter()
-        .map(|hit| (hit.session_id.as_str(), hit.line.as_str()))
-        .collect();
-    let mut rows = Vec::new();
-    for session in super::search::newest_first(sessions) {
-        let (project, project_matches) = projects.session(session, &query);
-        let title_matches = super::search::contains_lower(&session.title, &query);
-        let hit = hit_lines.get(session.id.as_str()).copied();
-        if !title_matches && !project_matches && hit.is_none() {
-            continue;
-        }
-        let title = if session.title.trim().is_empty() {
-            "(no title)".to_owned()
-        } else {
-            session.title.clone()
-        };
-        let detail = if let Some(line) = hit {
-            if session.archived {
-                format!("archived \u{b7} {line}")
-            } else {
-                line.to_owned()
-            }
-        } else {
-            let project = project.unwrap_or("No project");
-            if session.archived {
-                format!("{project} \u{b7} archived")
-            } else {
-                project.to_owned()
-            }
-        };
-        rows.push(MenubarFilterSession {
-            id: session.id.clone(),
-            title,
-            detail,
-            archived: session.archived,
-        });
-        if rows.len() >= 60 {
-            break;
-        }
-    }
-    rows
+    let archived = t(language, "archived", "已归档");
+    matching_sessions(sessions, projects, hits, &query, labels, language)
+        .take(60)
+        .map(|hit| MenubarFilterSession {
+            id: hit.meta.id.clone(),
+            title: hit.title.to_owned(),
+            detail: match (hit.meta.archived, hit.line) {
+                (true, Some(line)) => format!("{archived} · {line}"),
+                (true, None) => format!("{} · {archived}", hit.project),
+                (false, line) => line.unwrap_or(hit.project).to_owned(),
+            },
+            archived: hit.meta.archived,
+        })
+        .collect()
 }
 
 /// Record an unexpected turn failure in the journal, unless the turn already wrote its end.

@@ -134,35 +134,34 @@ impl ChatState {
         if data.is_empty() {
             return Ok(());
         }
-        let value = crate::event_json(crate::ApiStyle::Chat, event.event.as_deref(), data)?;
+        let Some(value) = crate::event_json(crate::ApiStyle::Chat, event.event.as_deref(), data)? else {
+            return Ok(());
+        };
         self.absorb(&value, sink)
     }
 
     fn absorb(&mut self, value: &Value, sink: &mut dyn StreamSink) -> Result<(), ProviderError> {
-        if let Some(object) = value.as_object() {
-            if let Some(usage_value) = object.get("usage") {
-                usage::apply_chat(&mut self.usage, usage_value);
-            }
-            let Some(choice) = object
-                .get("choices")
-                .and_then(Value::as_array)
-                .and_then(|choices| choices.first())
-            else {
-                return Ok(());
-            };
-            if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
-                self.finish_reason = Some(reason.to_owned());
-            }
-            // Streaming chunks use `delta`; a complete JSON body (or a few gateways) uses `message`.
-            let body = choice
-                .get("delta")
-                .filter(|value| !value.is_null())
-                .or_else(|| choice.get("message").filter(|value| !value.is_null()));
-            if let Some(body) = body {
-                self.absorb_message(body, sink)?;
-            }
+        if let Some(usage) = value.get("usage") {
+            usage::apply_chat(&mut self.usage, usage);
+        }
+        let Some(choice) = value["choices"].as_array().and_then(|choices| choices.first()) else {
+            return Ok(());
+        };
+        if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
+            self.finish_reason = Some(reason.to_owned());
+        }
+        if let Some(body) = Self::body(choice) {
+            self.absorb_message(body, sink)?;
         }
         Ok(())
+    }
+
+    // Check refusals and consume content from the very same object. A gateway can
+    // include a null or non-object placeholder next to the real message.
+    fn body(choice: &Value) -> Option<&Value> {
+        ["message", "delta"]
+            .into_iter()
+            .find_map(|key| choice.get(key).filter(|v| v.is_object()))
     }
 
     fn absorb_message(&mut self, body: &Value, sink: &mut dyn StreamSink) -> Result<(), ProviderError> {
@@ -309,38 +308,22 @@ impl ChatState {
 
     /// Parse a complete, non-streaming Chat Completions response.
     pub(crate) fn from_json(value: &Value, sink: &mut dyn StreamSink) -> Result<Completion, ProviderError> {
-        let object = value.as_object().ok_or_else(|| {
-            ProviderError::new(
-                ProviderErrorKind::MalformedResponse,
-                "the Chat Completions body is not an object",
-            )
-        })?;
+        let object = value
+            .as_object()
+            .ok_or_else(|| ProviderError::unreadable("the Chat Completions body is not an object"))?;
         if let Some(error) = object.get("error")
             && !error.is_null()
         {
             return Err(crate::stream_error(crate::ApiStyle::Chat, None, value));
         }
-        let Some(choices) = object.get("choices").and_then(Value::as_array) else {
-            return Err(ProviderError::new(
-                ProviderErrorKind::MalformedResponse,
-                "the Chat Completions body has no choices array",
-            ));
-        };
-        let choice = choices.first().and_then(Value::as_object).ok_or_else(|| {
-            ProviderError::new(
-                ProviderErrorKind::MalformedResponse,
-                "the Chat Completions body has no choice object",
-            )
-        })?;
-        if !["message", "delta"]
-            .iter()
-            .any(|key| choice.get(*key).is_some_and(Value::is_object))
-        {
-            return Err(ProviderError::new(
-                ProviderErrorKind::MalformedResponse,
-                "the Chat Completions choice has no message or delta object",
-            ));
-        }
+        let choice = object
+            .get("choices")
+            .and_then(Value::as_array)
+            .and_then(|choices| choices.first())
+            .filter(|v| v.is_object())
+            .ok_or_else(|| ProviderError::unreadable("the Chat Completions body has no choice object"))?;
+        let body = Self::body(choice)
+            .ok_or_else(|| ProviderError::unreadable("the Chat Completions choice has no message or delta object"))?;
         match choice.get("finish_reason") {
             Some(Value::String(_)) => {}
             Some(Value::Null) | None => {
@@ -359,13 +342,7 @@ impl ChatState {
         }
         // Validate refusal before emitting text or tool callbacks from a complete body,
         // matching the Responses and Anthropic non-streaming paths.
-        let refusal = choice
-            .get("message")
-            .filter(|body| !body.is_null())
-            .or_else(|| choice.get("delta").filter(|body| !body.is_null()))
-            .and_then(|body| body.get("refusal"))
-            .and_then(Value::as_str)
-            .unwrap_or("");
+        let refusal = body.get("refusal").and_then(Value::as_str).unwrap_or("");
         if !refusal.trim().is_empty() {
             return Err(ProviderError::new(
                 ProviderErrorKind::Refusal,
@@ -664,7 +641,7 @@ mod tests {
     }
 
     #[test]
-    fn malformed_choice_structures_are_not_retried() {
+    fn unreadable_choices_are_distinct_from_a_bad_finish_reason() {
         let mut sink = Collect::default();
         for body in [
             json!({}),
@@ -674,14 +651,16 @@ mod tests {
             json!({"choices": []}),
             json!({"choices": [null]}),
             json!({"choices": ["not an object"]}),
-            json!({"choices": [{"message": {"content": "partial"}, "finish_reason": 7}]}),
             json!({"choices": [{"finish_reason": "stop"}]}),
             json!({"choices": [{}]}),
         ] {
             let error = ChatState::from_json(&body, &mut sink).unwrap_err();
             assert_eq!(error.kind, ProviderErrorKind::MalformedResponse, "{body}");
-            assert!(!error.is_retryable(), "{body}");
+            assert!(error.is_retryable(), "{body}");
             assert!(sink.text.is_empty(), "{body}");
         }
+        let invalid = json!({"choices": [{"message": {"content": "partial"}, "finish_reason": 7}]});
+        assert!(!ChatState::from_json(&invalid, &mut sink).unwrap_err().is_retryable());
+        assert!(sink.text.is_empty());
     }
 }

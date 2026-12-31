@@ -4,7 +4,7 @@
 //! CLI help, `-m` resolution and the GUI model picker all read the same answer, so they cannot
 //! disagree about what is connected.
 
-use barehand_agent::{ConnectionSetup, TurnConfig};
+use barehand_agent::{ConnectionSetup, TurnConfig, prompt_cache_key};
 use barehand_core::CancelToken;
 use barehand_core::config::Config;
 use barehand_core::models::{ApiStyle, ConnectionConfig, ModelEntry, ModelRef, SERVICES, ServiceAuth, ServiceDef};
@@ -59,6 +59,27 @@ pub struct ResolvedConnection {
 }
 
 impl ResolvedConnection {
+    /// Snapshot the same model and local policies for GUI, ACP and delegate turns.
+    pub fn configure_turn(&self, turn: &mut TurnConfig, config: &Config, model: &ModelEntry) {
+        turn.service_id = self.service.id.to_owned();
+        turn.context_window = model.context_window;
+        turn.input_type = model.input_type();
+        turn.max_output_tokens = model.max_output;
+        turn.api_key = self.api_key.clone();
+        turn.supports_websockets = self.websockets(turn.style, &turn.base_url);
+        turn.prompt_cache_key = Some(prompt_cache_key(&turn.session_id));
+        turn.set_network_limits(
+            config.request_max_retries,
+            config.stream_max_retries,
+            config.stream_idle_timeout_ms,
+            config.retry_budget_s,
+            config.unbounded_connection_retries,
+        );
+        (turn.cache_keepalive_s, turn.cache_keepalive_max) = self.cache_keepalive(config);
+        turn.shell_env_policy = config.shell_environment_policy.clone();
+        turn.token_estimation = config.token_estimation;
+    }
+
     /// Custom endpoints use the saved display name, never the internal profile ID.
     pub(crate) fn provider_name(&self) -> &str {
         if self.service.id == "custom"

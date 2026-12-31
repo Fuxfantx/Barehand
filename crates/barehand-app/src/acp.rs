@@ -15,14 +15,14 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use barehand_agent::{AgentEvent, Start, TurnConfig, TurnStatus, UserImage, prompt_cache_key, run_turn, shell_tool};
+use barehand_agent::{AgentEvent, Start, TurnConfig, TurnStatus, UserImage, run_turn, shell_tool};
 use barehand_core::CancelToken;
 use barehand_core::config::{Config, McpServerConfig};
 use barehand_core::models::{ApiStyle, ModelRef, efforts_for_model, fit_effort_choice};
 use barehand_core::paths::Paths;
 use barehand_core::session::{MediaFolder, SessionMeta, SessionStore, TitleSource, title_from_message};
 use barehand_core::transcript;
-use barehand_http::{RetryPolicy, Transport, WinHttpTransport};
+use barehand_http::{Transport, WinHttpTransport};
 use barehand_mcp::{Client, result_text};
 use barehand_platform::console::Console;
 use barehand_provider::ToolSpec;
@@ -704,7 +704,6 @@ impl Runtime {
         });
         let update_title =
             meta.is_some_and(|meta| meta.title_source == TitleSource::Fallback && meta.title == NEW_SESSION_TITLE);
-        let (cache_keepalive_s, cache_keepalive_max) = connection.cache_keepalive(&self.config);
         let mut turn = TurnConfig::base(
             session.transcript.clone(),
             session.cwd.clone(),
@@ -714,15 +713,9 @@ impl Runtime {
             choice.reference.model.clone(),
             self.transport.clone(),
         );
-        turn.service_id = connection.service.id.to_owned();
-        turn.context_window = choice.model.context_window;
-        turn.input_type = choice.model.input_type();
-        turn.api_key = connection.api_key.clone();
+        connection.configure_turn(&mut turn, &self.config, &choice.model);
         turn.effort = effort;
         turn.extra_body = extra_body;
-        turn.supports_websockets = connection.websockets(style, &turn.base_url);
-        turn.max_output_tokens = choice.model.max_output;
-        turn.prompt_cache_key = Some(prompt_cache_key(&session.id));
         if let Err(error) = connection.authenticate(&mut turn, &cancel) {
             if cancel.is_cancelled() {
                 self.ok(id, json!({"stopReason": "cancelled"}));
@@ -797,17 +790,6 @@ impl Runtime {
             }));
         }
         turn.engine = Some(engine);
-        turn.retry = RetryPolicy::default();
-        turn.set_network_limits(
-            self.config.request_max_retries,
-            self.config.stream_max_retries,
-            self.config.stream_idle_timeout_ms,
-            self.config.retry_budget_s,
-            self.config.unbounded_connection_retries,
-        );
-        turn.cache_keepalive_s = cache_keepalive_s;
-        turn.cache_keepalive_max = cache_keepalive_max;
-        turn.shell_env_policy = self.config.shell_environment_policy.clone();
 
         let hook_permissions = permissions.clone();
         turn.pre_bash_hook = Some(Arc::new(move |_: &str| {

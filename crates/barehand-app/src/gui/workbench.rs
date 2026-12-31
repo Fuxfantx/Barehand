@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::TryRecvError;
 
-use barehand_core::config::Language;
+use barehand_core::config::{Language, TokenEstimation};
 use barehand_core::script::ShellInstance;
 use barehand_terminal::pipe::Pty as PtyTrait;
 use barehand_terminal::{Dock, FRAME_BYTES, Io, Reduced, Terminal};
@@ -145,10 +145,11 @@ impl Workbench {
         session: Option<&Path>,
         cwd: Option<&Path>,
         language: Language,
+        method: TokenEstimation,
     ) {
         self.git.ensure_context(cwd);
         self.changes.set_context(session, cwd);
-        self.context.set_context(session);
+        self.context.set_context(session, method);
         // Landed reads first: every view draws what its worker stored since the last frame.
         self.changes.collect();
         self.git.collect();
@@ -983,10 +984,7 @@ struct FilesState {
     script_slot: background::Slot<ProjectScripts>,
     rows: Vec<Row>,
     rows_recent: Option<bool>,
-    /// Set when the watched folders must be read on the next frame.
     requested: bool,
-
-    /// Where a queued listing is stored; empty while nothing is running.
     slot: background::Slot<Listing>,
 }
 
@@ -1212,6 +1210,7 @@ impl FilesState {
     }
 
     fn toggle_folder(&mut self, path: PathBuf) {
+        self.reveal_scroll = false;
         let open = !self.expanded.remove(&path);
         if open {
             self.requested |= !self.tree.folders.contains_key(&path);
@@ -1278,6 +1277,7 @@ impl FilesState {
 
     fn refresh_filter(&mut self) {
         self.folds.clear();
+        self.reveal_scroll = false;
         self.rows_recent = None;
         self.row_menu = FileMenu::default();
         self.cancel_listing();
@@ -1294,7 +1294,14 @@ impl FilesState {
         let root = self
             .roots
             .iter()
-            .filter(|root| path.starts_with(&root.path))
+            .filter(|root| {
+                path.strip_prefix(&root.path).is_ok_and(|relative| {
+                    !relative.as_os_str().is_empty()
+                        && relative
+                            .components()
+                            .all(|part| matches!(part, std::path::Component::Normal(_)))
+                })
+            })
             .max_by_key(|root| root.path.as_os_str().len())
             .map(|root| root.path.clone());
         let Some(root) = root else {
@@ -1307,7 +1314,6 @@ impl FilesState {
         self.selected = Some(path.to_path_buf());
         self.folds.clear();
         self.refresh_tree();
-        self.reveal_scroll = true;
         let mut parent = path.parent();
         while let Some(dir) = parent {
             if dir == root || !dir.starts_with(&root) {
@@ -1321,6 +1327,23 @@ impl FilesState {
             self.refresh_filter();
         }
         self.rows_recent = None;
+        self.reveal_scroll = true;
+    }
+
+    /// Only resolve against the requested listing. A stale hit would scroll to the
+    /// wrong offset; scanning a missing path on every paint would never finish.
+    fn take_reveal_row(&mut self) -> Option<usize> {
+        if !self.reveal_scroll || self.requested || self.slot.pending() {
+            return None;
+        }
+        self.reveal_scroll = false;
+        let selected = self.selected.as_ref()?;
+        let entries = &self.listing().entries;
+        let index = self.rows.iter().position(|row| entries[row.entry].path == *selected);
+        if index.is_none() {
+            self.selected = None;
+        }
+        index
     }
 }
 
@@ -1725,7 +1748,7 @@ pub(super) fn draw(app: &mut App, ui: &mut Ui, rect: Rect, tabs_right: f32, laye
     let palette = *palette;
     let dark = *dark;
     let engine = engine.as_ref();
-    workbench.begin_frame(ui.ctx(), session, cwd, language);
+    workbench.begin_frame(ui.ctx(), session, cwd, language, app.cfg.token_estimation);
     // Every background shell must keep draining or a child blocked on a terminal query freezes.
     if workbench.tab == Tab::Shell {
         workbench.terminal.pump_hidden(context);
@@ -1944,25 +1967,17 @@ pub(super) fn draw(app: &mut App, ui: &mut Ui, rect: Rect, tabs_right: f32, laye
 /// The destination half of "Save a copy": the native picker is modal and runs on the UI thread;
 /// the bytes are copied by the worker started in [`Workbench::start_save_copy`].
 fn choose_copy_destination(path: &Path) -> Result<Option<PathBuf>, String> {
-    let name = path
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "file".to_owned());
+    let name = path.file_name().unwrap_or_else(|| "file".as_ref()).to_string_lossy();
     let extension = path
         .extension()
         .and_then(|extension| extension.to_str())
-        .unwrap_or("")
-        .to_owned();
+        .unwrap_or_default();
     let (filter, pattern) = if extension.is_empty() {
         ("All files".to_owned(), "*.*".to_owned())
     } else {
         ("File".to_owned(), format!("*.{extension}"))
     };
-    let Some(destination) = barehand_platform::dialog::save_file("Save a copy", &name, &filter, &pattern, &extension)?
-    else {
-        return Ok(None);
-    };
-    Ok(Some(destination))
+    barehand_platform::dialog::save_file("Save a copy", &name, &filter, &pattern, extension)
 }
 
 const SELECTOR_WIDTH: f32 = 236.0;
@@ -2838,8 +2853,6 @@ fn draw_tree(
                 )
             })
             .inner;
-        // The accent ring fades on the control clock through the shared helper; called every frame
-        // so losing focus eases it out too.
         widgets::focus_ring(
             ui,
             Id::unique(("workbench-filter", &files.context)),
@@ -2883,6 +2896,7 @@ fn draw_tree(
     let recent = files.recent;
     files.advance_folds(&ctx);
     files.prepare_rows();
+    let reveal = files.take_reveal_row();
     let rows = &files.rows;
     let entries = if filter_active {
         &files.matches.entries
@@ -2923,14 +2937,7 @@ fn draw_tree(
         folds: &files.folds,
     };
     let height = tree.clone().height();
-    let reveal_line = files
-        .reveal_scroll
-        .then(|| {
-            let selected = files.selected.as_deref()?;
-            let index = rows.iter().position(|row| entries[row.entry].path == selected)?;
-            Some(index + 1 + usize::from(second_header.is_some_and(|_| index >= split)))
-        })
-        .flatten();
+    let reveal_line = reveal.map(|index| index + 1 + usize::from(index >= split));
     let mut toggle: Option<PathBuf> = None;
     let mut early_action: Option<FileAction> = None;
     let status = files.status(filter_active, language).map(|text| {
@@ -2952,14 +2959,11 @@ fn draw_tree(
             .max_height(tree_max)
             .auto_shrink([false, true])
             .scroll_bar_visibility(barehand_ui::widgets::scroll_bar_visibility(ui.ctx()));
-        if files.reveal_scroll
-            && let Some(line) = reveal_line
-        {
+        if let Some(line) = reveal_line {
             let viewport_h = tree_max.min(ui.available_height()).max(TREE_ROW_HEIGHT);
             let offset = (line as f32 * TREE_PITCH - (viewport_h - TREE_ROW_HEIGHT) * 0.5)
                 .clamp(0.0, (height * TREE_PITCH - TREE_ROW_GAP - viewport_h).max(0.0));
             scroll = scroll.vertical_scroll_offset(offset);
-            files.reveal_scroll = false;
         }
         scroll.show_viewport(ui, |ui, viewport| {
             let origin = ui.max_rect().min;
@@ -3192,11 +3196,11 @@ fn draw_tree(
                         .on_hover_text(&row.name);
                     match row_action(row.is_dir, filter_active, clicked, double_clicked) {
                         RowAction::None => {}
-                        RowAction::Select => files.selected = Some(row.path.clone()),
                         RowAction::ToggleFolder => toggle = Some(row.path.clone()),
-                        RowAction::OpenDefault => {
-                            if early_action.is_none() {
-                                files.selected = Some(row.path.clone());
+                        action @ (RowAction::Select | RowAction::OpenDefault) => {
+                            files.reveal_scroll = false;
+                            files.selected = Some(row.path.clone());
+                            if action == RowAction::OpenDefault && early_action.is_none() {
                                 early_action = Some(FileAction::OpenDefault(row.path.clone()));
                             }
                         }
@@ -3213,6 +3217,7 @@ fn draw_tree(
         return Some(action);
     }
     if blank.clicked() {
+        files.reveal_scroll = false;
         files.selected = None;
     }
     if let Some(path) = toggle {
@@ -3484,17 +3489,20 @@ mod tests {
     #[test]
     fn a_hidden_workbench_starts_no_git_read_and_keeps_the_request_for_when_it_opens() {
         let mut workbench = Workbench::with_waker(Arc::new(|| {}));
+        let ctx = egui::Context::default();
+        let frame =
+            |view: &mut Workbench| view.begin_frame(&ctx, None, None, Language::English, TokenEstimation::default());
         workbench.git.request_refresh();
-        workbench.begin_frame(&egui::Context::default(), None, None, Language::English);
+        frame(&mut workbench);
         assert!(workbench.git.needs_refresh, "a hidden workbench reads nothing");
         workbench.open = true;
-        workbench.begin_frame(&egui::Context::default(), None, None, Language::English);
+        frame(&mut workbench);
         assert!(
             workbench.git.needs_refresh,
             "opening Files does not queue Git ahead of it"
         );
         workbench.show(Tab::Git);
-        workbench.begin_frame(&egui::Context::default(), None, None, Language::English);
+        frame(&mut workbench);
         assert!(!workbench.git.needs_refresh, "the read starts when Git opens");
     }
 
@@ -4648,6 +4656,11 @@ mod tests {
 
         files.reveal(&target);
         assert!(files.reveal_scroll);
+        assert!(
+            files.take_reveal_row().is_none(),
+            "the previous listing is not authoritative"
+        );
+        files.requested = false;
         let (revealed, _) = files_frame(&ctx, &mut files, &mut icons, Vec::new(), Some(0.05));
         assert!(!files.reveal_scroll, "reveal flag must clear once the row scrolled");
         assert!(
@@ -4771,9 +4784,22 @@ mod tests {
             }],
         );
         files.rows_recent = None;
+        files.requested = false;
         let (shapes, _) = files_frame(&ctx, &mut files, &mut icons, Vec::new(), Some(0.05));
         assert!(!files.reveal_scroll);
         assert!(has_text(&shapes, "deep.txt"));
+
+        files.reveal(&root.join("missing.txt"));
+        files.requested = false;
+        files.prepare_rows();
+        assert!(files.take_reveal_row().is_none());
+        assert!(!files.reveal_scroll && files.selected.is_none());
+        files.reveal(&target);
+        files.filter = "another".into();
+        files.refresh_filter();
+        assert!(!files.reveal_scroll);
+        files.reveal(&root.join("..").join("other").join("outside.txt"));
+        assert!(!files.reveal_scroll && files.selected.is_none());
 
         // A target outside every root must not leave a stale selection or pending scroll.
         files.selected = Some(root.join("other.txt"));

@@ -201,22 +201,31 @@ impl State {
     pub fn accept(&mut self, text: &mut String, index: usize) -> Option<usize> {
         let token = self.token.as_ref()?;
         let candidate = &self.files[*self.candidates.get(index)?].original;
-        if text.get(token.start..token.end).and_then(|s| s.strip_prefix('@')) != Some(token.query.as_str()) {
+        let current = completion_parts(text, token.end)
+            .and_then(|(before, _)| before.get(token.start..))
+            .and_then(|word| word.strip_prefix('@'));
+        if current != Some(&token.query) {
             self.clear();
             return None;
         }
         let caret = text[..token.start].chars().count() + candidate.chars().count() + 1;
-        let replacement = format!("{candidate} ");
-        text.replace_range(token.start..token.end, &replacement);
+        let end = token.end + usize::from(text[token.end..].starts_with(' '));
+        text.replace_range(token.start..end, &format!("{candidate} "));
         self.clear();
         Some(caret)
     }
 }
 
+/// A completion may replace a whole token, never the first half of a path.
+pub(super) fn completion_parts(text: &str, end: usize) -> Option<(&str, &str)> {
+    let (before, after) = text.split_at_checked(end)?;
+    (after.is_empty() || after.starts_with(char::is_whitespace)).then_some((before, after))
+}
+
 /// The `@query` token immediately before the caret, if there is one.
 fn token_slice(text: &str, caret_char: usize) -> Option<(usize, usize, &str)> {
     let caret = char_to_byte(text, caret_char);
-    let before = &text[..caret];
+    let (before, _) = completion_parts(text, caret)?;
     let mut start = before.len();
     for (index, ch) in before.char_indices().rev() {
         if ch.is_whitespace() {
@@ -548,13 +557,16 @@ pub(super) fn completion_popup(
                         .min_scrolled_height(0.0)
                         .auto_shrink([false, true])
                         .scroll_bar_visibility(barehand_ui::widgets::scroll_bar_visibility(ui.ctx()))
-                        .show(ui, |ui| {
-                            for index in 0..count {
+                        .show_rows(ui, ROW_HEIGHT, count, |ui, visible| {
+                            // The selected row need not have a widget in this viewport yet.
+                            if scroll_to_selected && selected < count {
+                                let top = ui.max_rect().top() + (selected as f32 - visible.start as f32) * ROW_HEIGHT;
+                                let target = Rect::from_x_y_ranges(ui.max_rect().x_range(), top..=top + ROW_HEIGHT);
+                                ui.scroll_to_rect_animation(target, None, egui::style::ScrollAnimation::none());
+                            }
+                            for index in visible {
                                 let (row, response) =
                                     ui.allocate_exact_size(Vec2::new(ui.available_width(), ROW_HEIGHT), Sense::click());
-                                if scroll_to_selected && index == selected {
-                                    response.scroll_to_me_animation(None, egui::style::ScrollAnimation::none());
-                                }
                                 if !ui.is_rect_visible(row) {
                                     continue;
                                 }
@@ -744,6 +756,7 @@ mod tests {
         assert!(token_at("hello", 5).is_none());
         assert!(token_at("foo@bar", 7).is_none());
         assert!(token_at("@a@b", 4).is_none());
+        assert!(token_at("@src/main.rs", 4).is_none());
         assert_eq!(token_at("@", 1).unwrap().query, "");
     }
 
@@ -871,8 +884,9 @@ mod tests {
         assert!(state.accept_selected(&mut changed).is_none());
         assert_eq!(changed, "这个文本已经变了");
         refresh(&mut state);
+        text.push_str(" here");
         let caret = state.accept_selected(&mut text).unwrap();
-        assert_eq!(text, "look main.rs ");
+        assert_eq!(text, "look main.rs here");
         assert_eq!(caret, "look main.rs ".chars().count());
         assert!(!state.is_active());
         let _ = std::fs::remove_dir_all(root);

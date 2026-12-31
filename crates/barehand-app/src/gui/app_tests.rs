@@ -585,6 +585,53 @@ fn welcome_dock_stays_on_screen_while_short_body_scrolls() {
 }
 
 #[test]
+fn composer_applies_same_frame_typing_before_accepting_a_completion() {
+    let (mut app, root) = test_app("completion-order");
+    let ctx = Context::default();
+    barehand_ui::install(&ctx, false);
+    motion::set_enabled(&ctx, false);
+    app.user_commands.value = Some(Arc::new(vec![user_commands::Command {
+        name: "review".into(),
+        description: "Review".into(),
+        body: "Review".into(),
+    }]));
+    let card = Rect::from_min_size(Pos2::new(80., 480.), Vec2::new(620., 120.));
+    let frame = |app: &mut App, events| {
+        ctx.run_ui(
+            egui::RawInput {
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                let layout = app.composer_layout(&ctx, ui.max_rect(), card.width(), 0.0);
+                app.draw_composer(ui, card, layout, 0.0);
+            },
+        )
+        .drop_without_applying_deltas();
+    };
+    frame(&mut app, vec![]);
+    frame(&mut app, vec![egui::Event::Text("/re".into())]);
+    assert!(app.slash.is_active());
+    frame(
+        &mut app,
+        vec![
+            egui::Event::Text("v".into()),
+            egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+    );
+    assert_eq!(app.composer, "/review ");
+    assert!(!app.slash.is_active());
+    drop(app);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
 fn rapid_completion_keys_do_not_submit_the_composer_in_the_same_frame() {
     use egui::{Event, Key, Modifiers};
     let key = |key, modifiers| Event::Key {
@@ -3174,6 +3221,58 @@ fn appended_journal_batches_extend_partial_find_and_timeline_indexes() {
 }
 
 #[test]
+fn journal_finalization_replaces_only_the_edited_suffix_of_both_indexes() {
+    let (mut app, root) = test_app("find-finalization");
+    let path = root.join("journal.jsonl");
+    let mut journal = barehand_core::journal::Journal::open(&path).unwrap();
+    let mut events = vec![event_user("prefix"); FIND_ROWS_PER_FRAME * 2];
+    events.extend([event_assistant("needle"), event_end(), event_assistant("needle later")]);
+    journal.append_batch(&events).unwrap();
+    let load = |app: &mut App| {
+        let mut cursor = app.history.cursor.take().unwrap_or_default();
+        let result = cursor.refresh(&path);
+        app.finish_history(HistoryLoaded {
+            generation: app.history.generation,
+            cursor,
+            result,
+        });
+    };
+    let scan = |app: &mut App| refresh_find_snapshot(&mut app.find, &mut app.find_source, &app.view_items);
+    load(&mut app);
+    let suffix = app.history.rows - 1;
+    app.find.open();
+    app.find.query = "needle".into();
+    while scan(&mut app) {}
+    assert!(app.find.scope_matches_work());
+    assert_eq!(app.find.counter(), "1/1");
+    app.find.last_revealed = app.find.hit();
+    app.append_view_item(ConvItem::Assistant {
+        text: "needle pending".into(),
+        ts: 2.0,
+        final_reply: true,
+        decode_tps: None,
+    });
+    assert!(!scan(&mut app));
+    assert_eq!(app.find.counter(), "1/2");
+    assert_eq!(app.timeline_cache.prepare(&app.view_items).last().unwrap().ordinal, 2);
+
+    journal.append(&event_end()).unwrap();
+    load(&mut app);
+    assert_eq!(app.find.scanned, suffix);
+    assert_eq!(app.timeline_cache.indexed, suffix);
+    assert_eq!(app.find.last_revealed, Some((suffix - 1, 0)));
+    assert!(!scan(&mut app));
+    assert!(!app.find.scope_matches_work());
+    assert_eq!(app.find.counter(), "1/3");
+    let ticks = app.timeline_cache.prepare(&app.view_items);
+    assert_eq!(ticks[ticks.len() - 2].index, suffix);
+    assert_eq!(ticks.last().unwrap().ordinal, 3);
+    drop(journal);
+    drop(app);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
 fn find_snapshot_cache_invalidates_equal_length_replacements_and_append() {
     let mut find = find::State {
         query: "needle".into(),
@@ -4714,7 +4813,14 @@ fn project_rename_is_searchable_without_rewriting_history_or_another_folder() {
             1
         );
         for projects in [&app.cfg.projects[..], &[]] {
-            let rows = filter_menubar_sessions(std::slice::from_ref(&session), projects, &[], query, &app.ui_state);
+            let rows = filter_menubar_sessions(
+                std::slice::from_ref(&session),
+                projects,
+                &[],
+                query,
+                &app.ui_state,
+                Language::English,
+            );
             assert_eq!(rows[0].id, session.id);
             assert!(rows[0].detail.contains("新名字"));
         }
@@ -4988,6 +5094,7 @@ fn menubar_filter_matches_titles_projects_and_archived_content() {
             if query == "needle" { &hits } else { &[] },
             query,
             &labels,
+            Language::English,
         )
         .into_iter()
         .map(|row| row.id)
@@ -4998,15 +5105,25 @@ fn menubar_filter_matches_titles_projects_and_archived_content() {
     assert_eq!(titles("site"), vec!["2"]);
     assert_eq!(titles("needle"), vec!["3"]);
     assert!(titles("missing").is_empty());
-    let archived = filter_menubar_sessions(&sessions, &projects, &hits, "needle", &labels);
+    let archived = filter_menubar_sessions(&sessions, &projects, &hits, "needle", &labels, Language::English);
     assert!(archived[0].detail.contains("archived"));
     assert!(archived[0].detail.contains("the needle appears"));
+    let chinese = filter_menubar_sessions(&sessions, &projects, &hits, "needle", &labels, Language::Chinese);
+    assert_eq!(chinese[0].detail, "已归档 · the needle appears");
     let clipped = [ContentHit {
         session_id: "3".into(),
         line: "a clipped preview…".into(),
     }];
     assert_eq!(
-        filter_menubar_sessions(&sessions, &projects, &clipped, "a very long search query", &labels)[0].id,
+        filter_menubar_sessions(
+            &sessions,
+            &projects,
+            &clipped,
+            "a very long search query",
+            &labels,
+            Language::English
+        )[0]
+        .id,
         "3"
     );
     assert_eq!(
@@ -5017,6 +5134,75 @@ fn menubar_filter_matches_titles_projects_and_archived_content() {
         vec!["Work"]
     );
     assert!(filtered_menubar_projects(&projects, "gone", &labels).is_empty());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn overlay_focus_depends_on_layer_not_on_the_covered_rectangle() {
+    let ctx = Context::default();
+    let id = Id::unique("underlay");
+    let layer = menubar_overlay_layer();
+    let rect = Rect::from_min_size(Pos2::ZERO, Vec2::splat(100.0));
+    ctx.run_ui(Default::default(), |ui| {
+        ui.interact(rect, id, Sense::click());
+        ctx.memory_mut(|m| {
+            m.areas_mut().set_state(
+                layer,
+                egui::AreaState {
+                    pivot_pos: Some(rect.min),
+                    pivot: egui::Align2::LEFT_TOP,
+                    size: Some(rect.size()),
+                    interactable: true,
+                    last_became_visible_at: Some(0.0),
+                },
+            )
+        });
+        assert!(!focus_on_layer(&ctx, id, layer));
+        assert!(focus_on_layer(&ctx, id, ui.layer_id()));
+    })
+    .drop_without_applying_deltas();
+}
+
+#[test]
+fn overlay_menu_owns_its_remapped_toggle_but_not_other_shortcuts_or_desktop_preferences() {
+    let (mut app, root) = test_app("menu-remap");
+    let ctx = Context::default();
+    app.cfg.shortcuts.insert("menubar".into(), "Ctrl+Shift+B".into());
+    app.cfg.window.menubar_visible = false;
+    app.focus_composer = true;
+    app.workbench.open = true;
+    let press = |app: &mut App, key, repeat| {
+        ctx.input_mut(|input| {
+            input.events = vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat,
+                modifiers: if key == egui::Key::B {
+                    egui::Modifiers::CTRL | egui::Modifiers::SHIFT
+                } else {
+                    egui::Modifiers::CTRL
+                },
+            }]
+        });
+        app.handle_shortcuts(&ctx, OVERLAY_WIDTH);
+    };
+    press(&mut app, egui::Key::B, false);
+    assert!(app.nav_open && !app.focus_composer && !app.workbench.open);
+    press(&mut app, egui::Key::B, true);
+    assert!(app.nav_open);
+    press(&mut app, egui::Key::N, false);
+    assert!(ctx.input(|input| input.key_pressed(egui::Key::N)));
+    press(&mut app, egui::Key::B, false);
+    assert!(!app.nav_open && !app.cfg.window.menubar_visible);
+    app.cfg.window.menubar_visible = true;
+    app.workbench.open = true;
+    app.toggle_menubar(SINGLE_DOCK_WIDTH);
+    assert!(!app.workbench.open && app.cfg.window.menubar_visible);
+    app.workbench.open = true;
+    app.show_menubar(SINGLE_DOCK_WIDTH + 1.0);
+    assert!(app.workbench.open);
+    drop(app);
     let _ = std::fs::remove_dir_all(root);
 }
 
@@ -6611,6 +6797,27 @@ fn ctrl_f_scope_toggle_end_to_end_finds_unfolds_and_scrolls_to_work_matches() {
     }
     assert!(!app.find.include_work);
     assert_eq!(app.find.counter(), "0/0");
+
+    ctx.memory_mut(|memory| memory.request_focus(Id::unique("composer-input")));
+    step(&mut app, vec![]);
+    step(&mut app, vec![egui::Event::Text("/re".into())]);
+    assert!(app.slash.is_active());
+    let escape = || {
+        [true, false]
+            .map(|pressed| egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            })
+            .to_vec()
+    };
+    step(&mut app, escape());
+    assert!(!app.slash.is_active());
+    assert!(app.find.open, "the foreground completion owns the first Escape");
+    step(&mut app, escape());
+    assert!(!app.find.open);
     let _ = std::fs::remove_dir_all(root);
 }
 
@@ -8104,6 +8311,37 @@ fn the_context_menu_and_overlays_block_file_drops() {
 }
 
 #[test]
+fn indexed_grouping_agrees_with_individual_lookups_across_reorders() {
+    let mut projects = [r"C:\Work", r"c:\work\sub", r"D:\different\sub"].map(|path| Project {
+        path: path.into(),
+        name: crate::file_label(path).into(),
+    });
+    let mut rows = MenubarRows::default();
+    for _ in 0..2 {
+        rows.prepare(&[], &projects, false);
+        for cwd in [
+            r"c:/WORK//sub/./dir",
+            r"C:\WORK\submarine",
+            r"c:/work/sub/../outer",
+            r"D:\different\sub\",
+            "",
+        ] {
+            let meta = SessionMeta {
+                cwd: cwd.into(),
+                project: Some("sub".into()),
+                ..Default::default()
+            };
+            assert_eq!(
+                rows.folders.session(&meta),
+                display_project_index(&meta, &projects),
+                "{cwd}"
+            );
+        }
+        projects.reverse();
+    }
+}
+
+#[test]
 fn the_immediate_menubar_filter_never_requires_project_folders_to_exist() {
     let projects = vec![Project {
         name: "Work".to_owned(),
@@ -8126,16 +8364,22 @@ fn the_immediate_menubar_filter_never_requires_project_folders_to_exist() {
         },
     ];
     // The project folder does not exist, yet matching works from the normalized path map.
-    let rows = filter_menubar_sessions(&sessions, &projects, &[], "work", &Default::default());
+    let rows = filter_menubar_sessions(
+        &sessions,
+        &projects,
+        &[],
+        "work",
+        &Default::default(),
+        Language::English,
+    );
     assert_eq!(
         rows.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(),
         ["by-folder", "labelled"]
     );
     assert_eq!(rows[0].detail, "Work");
-    assert_eq!(
-        normalized_path_key(&projects[0].path).as_deref(),
-        Some("z:/barehand/missing-project-folder")
-    );
+    let mut rows = MenubarRows::default();
+    rows.prepare(&sessions, &projects, false);
+    assert_eq!(rows.project_rows[0].len(), 2);
 }
 
 #[test]

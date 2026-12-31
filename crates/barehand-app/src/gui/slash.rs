@@ -3,11 +3,13 @@
 use barehand_ui::fonts;
 use barehand_ui::theme::Palette;
 use std::cell::Cell;
+use std::sync::{Arc, Weak};
 
 use barehand_ui::widgets::line;
 use egui::{Context, FontId, Id, Rect};
 
 use super::char_to_byte;
+use super::mentions::completion_parts;
 use super::user_commands::Command as UserCommand;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -229,12 +231,12 @@ pub enum Accepted {
 #[derive(Default)]
 pub struct State {
     prefix: String,
-    caret: usize,
     candidates: Vec<Candidate>,
     selected: usize,
     dismissed: Option<String>,
     scroll_to_selected: Cell<bool>,
-    message_labels: Vec<(String, String)>,
+    catalogue: Weak<Vec<UserCommand>>,
+    name_width: Cell<Option<(f32, f32)>>,
 }
 
 impl State {
@@ -243,16 +245,12 @@ impl State {
     }
 
     pub fn clear(&mut self) {
-        self.prefix.clear();
-        self.caret = 0;
-        self.candidates.clear();
-        self.selected = 0;
+        self.clear_active();
         self.dismissed = None;
     }
 
     fn clear_active(&mut self) {
         self.prefix.clear();
-        self.caret = 0;
         self.candidates.clear();
         self.selected = 0;
     }
@@ -274,46 +272,44 @@ impl State {
     }
 
     /// Refresh from the text before the caret. A command only completes from the start of the draft.
-    pub fn refresh(&mut self, text: &str, caret: Option<usize>, focused: bool, messages: &[UserCommand]) {
+    pub fn refresh(
+        &mut self,
+        text: &str,
+        caret: Option<usize>,
+        focused: bool,
+        messages: Option<&Arc<Vec<UserCommand>>>,
+    ) {
         if !focused || !text.starts_with('/') {
             self.clear();
             return;
         }
-        let Some(caret) = caret.map(|caret| char_to_byte(text, caret)) else {
+        let Some((before, _)) = caret
+            .and_then(|caret| completion_parts(text, char_to_byte(text, caret)))
+            .filter(|(before, _)| command_prefix(before))
+        else {
             self.clear();
             return;
         };
-        let before = &text[..caret];
-        if !command_prefix(before) {
-            self.clear();
-            return;
-        }
         if self.dismissed.as_deref() == Some(before) {
             return;
         }
         self.dismissed = None;
-        // Bodies do not affect completion. Idle frames allocate no candidates.
-        let messages_changed = self.message_labels.len() != messages.len()
-            || self
-                .message_labels
-                .iter()
-                .zip(messages)
-                .any(|((name, detail), message)| name != &message.name || detail != &message.description);
-        if self.prefix == before && !messages_changed {
-            self.caret = caret;
+        let same_prefix = self.prefix == before;
+        let catalogue = messages.map(Arc::downgrade).unwrap_or_default();
+        if same_prefix && self.catalogue.ptr_eq(&catalogue) {
             return;
         }
-        if messages_changed {
-            self.message_labels = messages
-                .iter()
-                .map(|message| (message.name.clone(), message.description.clone()))
-                .collect();
-        }
-        // An empty list is a valid cached result too, particularly while typing a path.
-        self.candidates = matching(before, messages);
+        let candidates = matching(before, messages.map_or(&[], |entries| entries.as_slice()));
+        self.selected = self
+            .candidates
+            .get(self.selected)
+            .filter(|_| same_prefix)
+            .and_then(|old| candidates.iter().position(|entry| entry.name() == old.name()))
+            .unwrap_or(0);
+        self.candidates = candidates;
+        self.catalogue = catalogue;
+        self.name_width.set(None);
         before.clone_into(&mut self.prefix);
-        self.caret = caret;
-        self.selected = 0;
         self.scroll_to_selected.set(true);
     }
 
@@ -323,11 +319,12 @@ impl State {
 
     pub fn accept(&mut self, text: &mut String, index: usize) -> Option<Accepted> {
         let candidate = self.candidates.get(index)?;
-        if text.get(..self.caret) != Some(self.prefix.as_str()) {
+        let Some((_, rest)) = completion_parts(text, self.prefix.len()).filter(|(before, _)| *before == self.prefix)
+        else {
             self.clear();
             return None;
-        }
-        let rest_start = text.len() - text[self.caret..].trim_start().len();
+        };
+        let rest_start = text.len() - rest.trim_start().len();
         let accepted = match candidate {
             Candidate::Builtin(info) => {
                 text.drain(..rest_start);
@@ -357,12 +354,20 @@ pub fn draw(ctx: &Context, anchor: Rect, state: &State, palette: Palette) -> Opt
     if !state.is_active() {
         return None;
     }
-    let name_font = FontId::new(13.0, fonts::named(fonts::SEMIBOLD));
-    let preferred_name_width = state
-        .candidates
-        .iter()
-        .map(|candidate| line(ctx, candidate.name(), name_font.clone(), palette.ink).size().x)
-        .fold(86.0_f32, f32::max);
+    let scale = ctx.pixels_per_point();
+    let preferred_name_width = match state.name_width.get() {
+        Some((cached_scale, width)) if cached_scale == scale => width,
+        _ => {
+            let font = FontId::new(13.0, fonts::named(fonts::SEMIBOLD));
+            let width = state
+                .candidates
+                .iter()
+                .map(|candidate| line(ctx, candidate.name(), font.clone(), egui::Color32::WHITE).size().x)
+                .fold(86.0_f32, f32::max);
+            state.name_width.set(Some((scale, width)));
+            width
+        }
+    };
     super::mentions::completion_popup(
         ctx,
         anchor,
@@ -396,11 +401,11 @@ mod tests {
     #[test]
     fn idle_refresh_reuses_candidates_and_keeps_keyboard_selection() {
         let mut state = State::default();
-        state.refresh("/", Some(1), true, &[]);
+        state.refresh("/", Some(1), true, None);
         state.move_selection(-1);
         let pointer = state.candidates.as_ptr();
         let selected = state.selected;
-        state.refresh("/", Some(1), true, &[]);
+        state.refresh("/", Some(1), true, None);
         assert_eq!(state.candidates.as_ptr(), pointer);
         assert_eq!(state.selected, selected);
         assert!(state.scroll_to_selected.replace(false));
@@ -424,6 +429,41 @@ mod tests {
     }
 
     #[test]
+    fn refreshing_the_catalogue_keeps_the_selected_command_not_its_slot() {
+        let catalogue = |names: &[&str]| {
+            Arc::new(
+                names
+                    .iter()
+                    .map(|&name| UserCommand {
+                        name: name.into(),
+                        description: String::new(),
+                        body: String::new(),
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let mut state = State::default();
+        let first = catalogue(&["xyz"]);
+        state.refresh("/x", Some(2), true, Some(&first));
+        let updated = catalogue(&["xx", "xyz"]);
+        state.refresh("/x", Some(2), true, Some(&updated));
+        let mut draft = "/x".to_owned();
+        assert_eq!(state.accept_selected(&mut draft), Some(Accepted::Message { caret: 5 }));
+        assert_eq!(draft, "/xyz ");
+    }
+
+    #[test]
+    fn a_prefix_in_the_middle_of_a_path_is_not_a_command() {
+        let mut state = State::default();
+        let mut text = "/new/project".to_owned();
+        state.refresh(&text, Some(4), true, None);
+        assert!(!state.is_active());
+        state.refresh("/new", Some(4), true, None);
+        assert!(state.accept_selected(&mut text).is_none());
+        assert_eq!(text, "/new/project");
+    }
+
+    #[test]
     fn completion_matches_command_prefixes() {
         assert_eq!(matching("/", &[]).len(), COMMANDS.len());
         let names: Vec<_> = matching("/co", &[])
@@ -438,7 +478,7 @@ mod tests {
     fn accepting_a_command_removes_its_word_and_keeps_text_after_the_caret() {
         let mut state = State::default();
         let mut text = "/ne hello".to_owned();
-        state.refresh(&text, Some(3), true, &[]);
+        state.refresh(&text, Some(3), true, None);
         assert!(state.is_active());
         assert_eq!(state.accept_selected(&mut text), Some(Accepted::Builtin(Command::New)));
         assert_eq!(text, "hello");
@@ -448,15 +488,15 @@ mod tests {
     fn dismissal_sticks_until_the_prefix_changes() {
         let mut state = State::default();
         let mut text = "/ne".to_owned();
-        state.refresh(&text, Some(3), true, &[]);
+        state.refresh(&text, Some(3), true, None);
         state.dismiss();
-        state.refresh(&text, Some(3), true, &[]);
+        state.refresh(&text, Some(3), true, None);
         assert!(!state.is_active());
         text.push('w');
-        state.refresh(&text, Some(4), true, &[]);
+        state.refresh(&text, Some(4), true, None);
         assert!(state.is_active());
         text.pop();
-        state.refresh(&text, Some(3), true, &[]);
+        state.refresh(&text, Some(3), true, None);
         assert!(
             state.is_active(),
             "editing back to an old prefix must not revive dismissal"
@@ -467,7 +507,7 @@ mod tests {
     fn accepting_a_stale_completion_cannot_split_or_overwrite_new_text() {
         let mut state = State::default();
         for new_text in ["/你好", "/mo changed"] {
-            state.refresh("/ne", Some(3), true, &[]);
+            state.refresh("/ne", Some(3), true, None);
             let mut draft = new_text.to_owned();
             assert_eq!(state.accept_selected(&mut draft), None);
             assert_eq!(draft, new_text);
@@ -484,7 +524,7 @@ mod tests {
         }];
         let mut state = State::default();
         let mut text = "/in hello".to_owned();
-        state.refresh(&text, Some(3), true, &messages);
+        state.refresh(&text, Some(3), true, Some(&Arc::new(messages)));
         assert!(state.is_active());
         assert_eq!(state.accept_selected(&mut text), Some(Accepted::Message { caret: 6 }));
         assert_eq!(text, "/init hello");

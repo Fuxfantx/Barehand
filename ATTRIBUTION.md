@@ -21,7 +21,7 @@ the vendored code and in [`LICENSES/`](LICENSES/).
 | `%WINDIR%\Fonts\{segoeui.ttf,segoeuib.ttf,consola.ttf,msyh.ttc}` | Microsoft | Microsoft licence | **not copied or shipped**: loaded from the running system at start-up |
 | `webview2-com`, `webview2-com-macros`, `webview2-com-sys` | [webview2-rs](https://raw.githubusercontent.com/wravery/webview2-rs/edc2caf886175ccaebe86078c9cfe1ae2a187328/LICENSE) | MIT | Rust bindings; see [license text](LICENSES/webview2-rs-MIT.txt) |
 | the WebView2 loader selected by `webview2-com-sys` | Microsoft | Microsoft WebView2 licence | the prebuilt loader library for Workbench browser tabs; no loader DLL is redistributed |
-| `crates/barehand-agent/src/o200k.bin` | [OpenAI tiktoken](https://github.com/openai/tiktoken/blob/main/tiktoken_ext/openai_public.py) | [MIT](LICENSES/tiktoken-MIT.txt) | numeric o200k_base merge rules for offline shell receipt counts; [source and layout](docs/o200k.md) |
+| `crates/barehand-core/src/o200k.bin` | [OpenAI tiktoken](https://github.com/openai/tiktoken/blob/main/tiktoken_ext/openai_public.py) | [MIT](LICENSES/tiktoken-MIT.txt) | numeric o200k_base merge rules for offline token estimation; [source and layout](docs/o200k.md) |
 
 ## Provenance notes
 

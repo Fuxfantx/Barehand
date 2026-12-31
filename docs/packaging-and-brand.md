@@ -11,7 +11,9 @@ cargo build --locked --release -p barehand-app --target aarch64-pc-windows-msvc
 cargo build --locked --release -p barehand-app --target x86_64-pc-windows-msvc
 ```
 
-The release profile uses optimization level 3, full (`fat`) LTO, one code generation unit, abort-on-panic and stripped symbols. Incremental compilation is off. Both Windows targets use a static MSVC CRT. Avoid `target-cpu=native` when distributing the binary to other machines.
+The release profile uses optimization level 3, full (`fat`) LTO, one code generation unit, abort-on-panic and stripped symbols. Incremental compilation is off. Avoid `target-cpu=native` when distributing the binary to other machines.
+
+Keep `+crt-static` on both MSVC targets, including when setting `RUSTFLAGS` (which overrides Cargo config). [build.rs](../crates/barehand-app/build.rs) switches only the `barehand` binary from `libucrt.lib` to the Windows 11 `ucrt.lib` import library, keeping VCRuntime static. Before packing, check `dumpbin /dependents` on the linker output for `api-ms-win-crt-*` imports and no `VCRUNTIME*.dll` or `MSVCP*.dll`.
 
 Check `icacls .` before running a build from a restricted workspace. A directory with an inheritable `Low Mandatory Level` can label every new executable **Low**, even after signing. The program then cannot update a normal `%USERPROFILE%\.barehand` (Windows error 5). Build and test with `--target-dir "$env:LOCALAPPDATA\BarehandBuild"` and publish to a normal user directory instead. Do not relax the profile ACL or run as administrator.
 

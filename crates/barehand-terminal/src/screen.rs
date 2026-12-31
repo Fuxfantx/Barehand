@@ -858,13 +858,6 @@ impl Screen {
         }
     }
 
-    /// The flat rows that make up one *logical* line, i.e. joined by the `wrapped` flag. The shell's
-    /// "copy this command's output" and "jump to the previous prompt" both want this.
-    #[must_use]
-    pub fn logical_rows(&self, start: usize) -> Vec<usize> {
-        (start..=self.logical_end(start)).collect()
-    }
-
     pub(crate) fn logical_end(&self, mut row: usize) -> usize {
         let last = self.flat_len().saturating_sub(1);
         while row < last && self.flat_line(row).is_some_and(|line| line.wrapped) {
