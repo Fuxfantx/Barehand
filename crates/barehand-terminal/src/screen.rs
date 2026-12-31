@@ -1,23 +1,7 @@
 //! The screen model: the grid, its two buffers, the scrollback ring, and the state a VT stream drives.
 //!
-//! Read [`crate::parser`] for how bytes arrive; this module is what they land on. Four invariants hold
-//! here, and the tests in this file are the enforcement:
-//!
-//! 1. **The visible buffer always holds exactly `rows` lines**, each with at most `cols` cells. Every
-//!    writer, eraser and scroller upholds it, so a renderer may walk rows 0..rows without asking.
-//! 2. **Nothing grows without a bound.** A line's cells are capped by `cols`, history by
-//!    [`Screen::scrollback_cap`], links by [`MAX_LINKS`], the reply queue by [`MAX_REPLY`], events by
-//!    [`MAX_EVENTS`], and a pending OSC string by [`crate::parser::MAX_OSC`]. Overrun is *counted and
-//!    dropped*, never allocated: the writer of these bytes is somebody else's process, and `yes`,
-//!    `for i in $(seq 1 100000); do printf '\e]0;x\a'; done` and a 1 MiB run of `ESC [ 6 n` all have to
-//!    cost the app a constant rather than its working set.
-//! 3. **Any mutation bumps [`Screen::generation`] and nothing lowers it.** The counter is the dock's
-//!    repaint gate — an idle terminal must cost zero CPU — so a missed bump is a frozen pane and a
-//!    decrement is a torn frame. It saturates
-//!    instead of wrapping, so "greater than last time" is always the right test.
-//! 4. **Two buffers, one implementation.** Primary and alternate share one internal `Buffer` type, which is what
-//!    makes `CSI ? 47`, `?1047` and `?1049` three parameterisations of one switch instead of three
-//!    places a `wrapped` flag can be forgotten.
+//! The pane exposes exactly `rows` lines of at most `cols` cells. History, links, replies and
+//! events are bounded independently. [`Screen::generation`] gates repainting of idle terminals.
 
 use std::collections::VecDeque;
 
@@ -143,32 +127,22 @@ impl Cursor {
 }
 
 /// One physical row.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Line {
-    /// The cells actually written, from column 0. Columns past the end are blanks with the default
-    /// rendition — the reason a screen padded with spaces costs nothing. An eraser with a coloured pen
-    /// *does* materialise the tail, because those columns then are not the screen background.
-    pub cells: Vec<Cell>,
+    /// Only written cells are materialised. With DECAWM off, narrowing hides the suffix
+    /// in place until the row is edited or widened. Reflow consumes the entire allocation.
+    pub(crate) storage: Vec<Cell>,
+    pub(crate) clipped_at: Option<u16>,
     /// Set when this row continues onto the next one. This flag is what makes re-wrapping on resize
     /// possible at all, and it travels with the row into the history so a resize does not tear a logical
     /// line in half.
     pub wrapped: bool,
 }
 
-impl Default for Line {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl Line {
-    /// An empty row: no materialised cells, not a continuation.
     #[must_use]
     pub fn new() -> Self {
-        Line {
-            cells: Vec::new(),
-            wrapped: false,
-        }
+        Self::default()
     }
 
     /// A row of `cols` blanks in rendition `attrs`. A default-pen fill collapses to [`Line::new`], which
@@ -179,56 +153,59 @@ impl Line {
             return Self::new();
         }
         Line {
-            cells: vec![Cell::blank_with(attrs); usize::from(cols)],
-            wrapped: false,
+            storage: vec![Cell::blank_with(attrs); usize::from(cols)],
+            ..Self::default()
         }
     }
 
-    /// Length in cells, including trailing blanks.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.cells.len()
+        self.clipped_at.map_or(self.storage.len(), usize::from)
     }
 
-    /// Whether nothing at all is materialised.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.cells.is_empty()
+        self.len() == 0
     }
 
-    /// Grow or shrink the materialised cells to `len`. Callers clamp `len` against the screen width, so
-    /// this is the only place a row's length changes and the bound is auditable from one site.
-    pub fn resize_cells(&mut self, len: usize) {
-        if self.cells.len() < len {
-            self.cells.resize(len, BLANK);
-        } else {
-            self.cells.truncate(len);
+    /// Visible cells, excluding the implicit blank suffix.
+    #[must_use]
+    pub fn cells(&self) -> &[Cell] {
+        &self.storage[..self.len()]
+    }
+
+    #[must_use]
+    pub fn cell(&self, i: usize) -> Cell {
+        self.cells().get(i).copied().unwrap_or(BLANK)
+    }
+
+    fn discard_clipped(&mut self) {
+        if let Some(end) = self.clipped_at.take() {
+            self.storage.truncate(usize::from(end));
         }
     }
 
-    /// The cell at `i`, or the implicit blank beyond the materialised prefix.
-    #[must_use]
-    pub fn cell(&self, i: usize) -> Cell {
-        self.cells.get(i).copied().unwrap_or(BLANK)
-    }
-
-    /// When an edit starts or ends between the two halves of a glyph, blank both halves.
-    /// Never shift neighbouring columns to compensate: the stream addresses physical columns.
-    fn split_at(&mut self, at: usize) {
-        if at > 0
-            && self.cells.get(at).is_some_and(|cell| cell.is_spacer())
-            && let Some(pair) = self.cells.get_mut(at - 1..=at)
-        {
-            pair.fill(BLANK);
+    /// A write invalidates the hidden suffix. If either edge splits a wide glyph,
+    /// erase both halves in the current background without shifting adjacent columns.
+    fn prepare_edit(&mut self, start: usize, end: usize, attrs: Attrs) {
+        self.discard_clipped();
+        for at in [start, end] {
+            if at > 0
+                && self.storage.get(at).is_some_and(|cell| cell.is_spacer())
+                && let Some(pair) = self.storage.get_mut(at - 1..=at)
+            {
+                pair.fill(Cell::blank_with(attrs.bg_only()));
+            }
         }
     }
 
     /// Recycle the cell allocation of a row leaving a scrolling region.
     fn reset(&mut self, cols: u16, attrs: Attrs) {
         self.wrapped = false;
-        self.cells.clear();
+        self.clipped_at = None;
+        self.storage.clear();
         if attrs != Attrs::DEFAULT {
-            self.cells.resize(usize::from(cols), Cell::blank_with(attrs));
+            self.storage.resize(usize::from(cols), Cell::blank_with(attrs));
         }
     }
 
@@ -237,12 +214,11 @@ impl Line {
         if to <= from {
             return;
         }
-        self.split_at(from);
-        self.split_at(to);
-        if self.cells.len() < to {
-            self.cells.resize(to, BLANK);
+        self.prepare_edit(from, to, cell.attrs);
+        if self.storage.len() < to {
+            self.storage.resize(to, BLANK);
         }
-        if let Some(slots) = self.cells.get_mut(from..to) {
+        if let Some(slots) = self.storage.get_mut(from..to) {
             slots.fill(cell);
         }
     }
@@ -253,9 +229,9 @@ impl Line {
         if to <= from {
             return;
         }
-        if attrs == Attrs::DEFAULT && to >= self.cells.len() {
-            self.split_at(from);
-            self.cells.truncate(from);
+        if attrs == Attrs::DEFAULT && to >= self.len() {
+            self.prepare_edit(from, to, attrs);
+            self.storage.truncate(from);
         } else {
             self.fill(from, to, Cell::blank_with(attrs));
         }
@@ -263,7 +239,8 @@ impl Line {
 
     /// Selective erase (`DECSEL`): blank every cell that is not `PROTECTED`, keeping columns intact.
     pub fn erase_selective(&mut self, attrs: Attrs) {
-        for cell in &mut self.cells {
+        self.discard_clipped();
+        for cell in &mut self.storage {
             if !cell.attrs.has(flag::PROTECTED) {
                 *cell = Cell::blank_with(attrs);
             }
@@ -277,42 +254,36 @@ impl Line {
     /// command log drawn with terminal colours. It moves no cursor and bumps no generation, because the
     /// caller is constructing a row, not writing to a live screen.
     pub fn push_char(&mut self, c: char, attrs: Attrs) {
+        self.discard_clipped();
         let width = char_width(c);
         if width == 0 {
-            if let Some(base) = self.cells.iter_mut().rev().find(|cell| !cell.is_spacer()) {
+            if let Some(base) = self.storage.iter_mut().rev().find(|cell| !cell.is_spacer()) {
                 base.push_mark(c);
             }
             return;
         }
-        self.cells.push(Cell::new(c, attrs));
+        self.storage.push(Cell::new(c, attrs));
         if width == 2 {
-            self.cells.push(Cell::new(SPACER, attrs));
+            self.storage.push(Cell::new(SPACER, attrs));
         }
     }
 
-    /// Drop the cells past `cols`. A row clipped this way may end on a wide glyph whose tail fell
-    /// outside; the head stays and paints, which is the same choice xterm makes when a pane narrows.
+    /// Hide a wide glyph as a unit if the new right edge splits it.
     pub fn clip_to(&mut self, cols: u16) {
-        let n = usize::from(cols);
-        if self.cells.len() > n {
-            self.cells.truncate(n);
-        }
+        self.clipped_at = self
+            .storage
+            .get(usize::from(cols))
+            .map(|cell| cols.saturating_sub(u16::from(cell.is_spacer())));
     }
 
-    /// The row's text and style runs, *appended* to the caller's buffers.
-    ///
-    /// The runs are derived rather than stored, on purpose: a stored run list would have to be patched by
-    /// every wide-character write, eraser, `ICH`/`DCH` and re-wrap, and the first one a later edit
-    /// forgets paints the row in the wrong colour forever. Derivation cannot desync, and its cost is one
-    /// linear scan over ≤ `cols` cells for a row the renderer has to walk anyway.
-    ///
+    /// Append this row's text and style runs.
     /// `start_col` lets a caller concatenate the physical rows of one *logical* line and still get
     /// correct columns and byte offsets, which is exactly what a re-wrapped row needs.
     pub fn row_runs(&self, start_col: u16, text: &mut String, runs: &mut Vec<Run>) {
-        text.reserve(self.cells.len());
+        text.reserve(self.len());
         let mut col = start_col;
         let mut open: Option<Run> = None;
-        for cell in &self.cells {
+        for cell in self.cells() {
             if cell.is_spacer() {
                 continue;
             }
@@ -341,14 +312,14 @@ impl Line {
     /// The row's visible text with trailing blanks removed. The selection and test path.
     #[must_use]
     pub fn text(&self) -> String {
-        let mut s = String::with_capacity(self.cells.len());
+        let mut s = String::with_capacity(self.len());
         self.append_text(&mut s, true);
         s
     }
 
     pub(crate) fn append_text(&self, out: &mut String, trim: bool) {
         let start = out.len();
-        for cell in &self.cells {
+        for cell in self.cells() {
             if !cell.is_spacer() {
                 cell.push_text(out);
             }
@@ -361,7 +332,7 @@ impl Line {
     /// Whether the row paints nothing and continues nowhere.
     #[must_use]
     pub fn is_blank(&self) -> bool {
-        !self.wrapped && self.cells.iter().all(|c| c.is_blank())
+        !self.wrapped && self.cells().iter().all(|c| c.is_blank())
     }
 }
 
@@ -516,17 +487,14 @@ pub(crate) struct Buffer {
     /// Always exactly `rows` lines.
     lines: VecDeque<Line>,
     cursor: Cursor,
-    /// `DECSC` slot. Kept apart from the alt-screen slot because `tput smcup` (1049) must not clobber the
-    /// cursor a program saved with `ESC 7`; the failure is the shell's caret landing on row 0 when `vim`
-    /// exits.
+    /// `DECSC` / `?1048` belongs to this buffer, not to the screen switch.
     saved: Option<SavedCursor>,
     /// The scroll region, inclusive.
     top: u16,
     bottom: u16,
     /// Tab stops, one flag per column.
     tabs: Vec<bool>,
-    /// Whether a program set at least one stop, which decides whether a resize regenerates the default
-    /// 8-column pattern or preserves what was asked for.
+    /// A custom map can be empty (TBC 3). Never synthesize stops in it on resize.
     tabs_custom: bool,
     /// `DECAWM`.
     autowrap: bool,
@@ -549,46 +517,36 @@ impl Buffer {
         }
     }
 
-    /// Re-assert row count, region and cursor bounds after the geometry changed. Content-preserving:
-    /// [`crate::reflow`] decides what the rows *are*; this only makes the shape legal.
-    fn fit(&mut self, cols: u16, rows: u16) {
-        while self.lines.len() > usize::from(rows) {
-            let _ = self.lines.pop_back();
-        }
-        while self.lines.len() < usize::from(rows) {
-            self.lines.push_back(Line::new());
-        }
-        for l in &mut self.lines {
-            if l.cells.len() > usize::from(cols) {
-                l.resize_cells(usize::from(cols));
-            }
-        }
-        self.top = self.top.min(rows.saturating_sub(1));
-        self.bottom = self.bottom.min(rows.saturating_sub(1)).max(self.top);
-        self.cursor.row = self.cursor.row.min(rows.saturating_sub(1));
-        self.cursor.col = self.cursor.col.min(cols.saturating_sub(1));
-        self.set_tabs_len(usize::from(cols));
-    }
-
-    fn set_tabs_len(&mut self, cols: usize) {
-        if self.tabs_custom {
-            self.tabs.resize(cols, false);
-            // A custom map with no stop left ahead of the cursor would make `HT` a no-op; fall back to
-            // the default pattern rather than ship a terminal that cannot tab.
-            if !self.tabs.iter().any(|&t| t) {
-                self.tabs = default_tabs(cols as u16);
-                self.tabs_custom = false;
-            }
+    fn fit(&mut self, cols: u16, rows: u16, old_rows: u16) {
+        debug_assert_eq!(self.lines.len(), usize::from(rows));
+        if self.top >= rows - 1 {
+            self.top = 0;
+            self.bottom = rows - 1;
+        } else if self.bottom == old_rows - 1 {
+            self.bottom = rows - 1;
         } else {
-            self.tabs = default_tabs(cols as u16);
+            self.bottom = self.bottom.min(rows - 1);
+        }
+        self.cursor.row = self.cursor.row.min(rows - 1);
+        self.cursor.col = self.cursor.col.min(cols - 1);
+        let first_new = self.tabs.len();
+        self.tabs.resize(usize::from(cols), false);
+        if !self.tabs_custom {
+            for i in first_new..self.tabs.len() {
+                self.tabs[i] = default_tab(i);
+            }
         }
     }
+}
+
+fn default_tab(i: usize) -> bool {
+    i % 8 == 7
 }
 
 /// The 8-column pattern. Stops sit at columns 8, 16, … (index 7, 15, …) and never at index 0, so `HT`
 /// from the left margin always moves.
 fn default_tabs(cols: u16) -> Vec<bool> {
-    (0..usize::from(cols.max(1))).map(|i| i % 8 == 7).collect()
+    (0..usize::from(cols.max(1))).map(default_tab).collect()
 }
 
 /// The screen: geometry, both buffers, history, hyperlinks, and the three outputs the shell drains.
@@ -633,8 +591,6 @@ pub struct Screen {
     app_cursor_keys: bool,
     /// `ESC =` / `ESC >` alternate keypad mode.
     app_keypad: bool,
-    /// The primary cursor saved on entering the alternate screen (mode 1049 / 1048).
-    saved_alt_screen: Option<SavedCursor>,
     /// The last graphic character, for `REP` (`CSI Pn b`).
     last_char: Option<char>,
     /// Rows pushed into history in total.
@@ -692,7 +648,6 @@ impl Screen {
             syncing: false,
             app_cursor_keys: false,
             app_keypad: false,
-            saved_alt_screen: None,
             last_char: None,
             scrolled: 0,
             charsets: [None, None],
@@ -722,30 +677,42 @@ impl Screen {
         if cols == self.cols && rows == self.rows {
             return;
         }
-        reflow::reflow(self, cols, rows);
+        if cols == self.cols {
+            self.resize_height(rows);
+        } else {
+            reflow::reflow(self, cols, rows);
+        }
+        for buffer in [&mut self.primary, &mut self.alternate] {
+            buffer.fit(cols, rows, self.rows);
+        }
+        self.cols = cols;
+        self.rows = rows;
         self.touch();
     }
 
-    /// Apply a new geometry to the fields, then re-fit both buffers. Called by [`crate::reflow`] once it
-    /// has rebuilt the primary's rows.
-    pub(crate) fn set_geometry(&mut self, cols: u16, rows: u16) {
-        for buffer in [&mut self.primary, &mut self.alternate] {
-            if buffer.bottom == self.rows - 1 || buffer.top >= rows.saturating_sub(1) {
-                if buffer.top >= rows.saturating_sub(1) {
-                    buffer.top = 0;
-                }
-                buffer.bottom = rows.saturating_sub(1);
+    /// At fixed width only the viewport moves. Keep the caret on screen without
+    /// rebuilding scrollback or reinterpreting soft wraps and deferred wraps.
+    fn resize_height(&mut self, rows: u16) {
+        if rows < self.rows {
+            let shift = self.primary.cursor.row.saturating_sub(rows - 1);
+            for _ in 0..shift {
+                let line = self.primary.lines.pop_front().expect("row above the cursor");
+                self.push_history(line);
             }
+            self.note_dropped(u64::from(self.rows - rows - shift));
+            let alt_shift = self.alternate.cursor.row.saturating_sub(rows - 1);
+            self.alternate.lines.drain(..usize::from(alt_shift));
+        } else {
+            let pull = usize::from(rows - self.rows).min(self.scrollback.len());
+            for line in self.scrollback.drain(self.scrollback.len() - pull..).rev() {
+                self.primary.lines.push_front(line);
+            }
+            self.primary.cursor.row += pull as u16;
+            self.scroll_top = self.scroll_top.saturating_sub(pull);
         }
-        self.cols = cols.max(1);
-        self.rows = rows.max(1);
-    }
-
-    /// Re-assert every derived bound after a resize wrote new contents: row counts, cell widths, the
-    /// scroll region, the cursor, and the tab-stop table.
-    pub(crate) fn finish_reflow(&mut self) {
-        self.primary.fit(self.cols, self.rows);
-        self.alternate.fit(self.cols, self.rows);
+        for buffer in [&mut self.primary, &mut self.alternate] {
+            buffer.lines.resize_with(usize::from(rows), Line::new);
+        }
     }
 
     // ---- views -------------------------------------------------------------------------
@@ -852,7 +819,7 @@ impl Screen {
             } else {
                 usize::from(self.cols)
             };
-            for cell in line.cells.get(from..to.min(line.len())).unwrap_or_default() {
+            for cell in line.cells().get(from..to.min(line.len())).unwrap_or_default() {
                 if !cell.is_spacer() {
                     cell.push_text(&mut out);
                 }
@@ -895,19 +862,15 @@ impl Screen {
     /// "copy this command's output" and "jump to the previous prompt" both want this.
     #[must_use]
     pub fn logical_rows(&self, start: usize) -> Vec<usize> {
-        let mut out = vec![start];
-        let mut i = start;
-        while let Some(l) = self.flat_line(i) {
-            if !l.wrapped {
-                break;
-            }
-            i += 1;
-            if i >= self.flat_len() {
-                break;
-            }
-            out.push(i);
+        (start..=self.logical_end(start)).collect()
+    }
+
+    pub(crate) fn logical_end(&self, mut row: usize) -> usize {
+        let last = self.flat_len().saturating_sub(1);
+        while row < last && self.flat_line(row).is_some_and(|line| line.wrapped) {
+            row += 1;
         }
-        out
+        row
     }
 
     /// The text of the logical line beginning at flat row `start`, wrapped rows joined.
@@ -916,11 +879,7 @@ impl Screen {
         let mut s = String::new();
         for i in start..self.flat_len() {
             let Some(line) = self.flat_line(i) else { break };
-            for cell in &line.cells {
-                if !cell.is_spacer() {
-                    cell.push_text(&mut s);
-                }
-            }
+            line.append_text(&mut s, false);
             if !line.wrapped {
                 break;
             }
@@ -1181,11 +1140,12 @@ impl Screen {
                 let row = usize::from(cursor.row);
                 let mut attached = false;
                 if let Some(line) = self.cur_mut().lines.get_mut(row) {
+                    line.discard_clipped();
                     // A wide glyph's tail is a spacer; its text lives in the head cell one column left.
-                    while at > 0 && line.cells.get(at).is_some_and(|cell| cell.is_spacer()) {
+                    while at > 0 && line.storage.get(at).is_some_and(|cell| cell.is_spacer()) {
                         at -= 1;
                     }
-                    if let Some(cell) = line.cells.get_mut(at)
+                    if let Some(cell) = line.storage.get_mut(at)
                         && !cell.is_spacer()
                         && cell.push_mark(c)
                     {
@@ -1220,28 +1180,28 @@ impl Screen {
                 return;
             };
             let need = (col + usize::from(width)).min(cols);
-            if col < line.len() {
-                line.split_at(col);
-                line.split_at(need);
+            if col < line.storage.len() {
+                line.prepare_edit(col, need, attrs);
             }
-            if line.cells.len() < need {
-                line.resize_cells(need);
+            if line.storage.len() < need {
+                line.storage.resize(need, BLANK);
             }
-            if let Some(slot) = line.cells.get_mut(col) {
-                // Fresh cell value also drops any marks the overwritten character carried.
-                *slot = Cell::new(c, attrs);
-            }
-            if width == 2
-                && need > col + 1
-                && let Some(tail) = line.cells.get_mut(col + 1)
-            {
-                *tail = Cell::new(SPACER, attrs);
+            if let Some(cells) = line.storage.get_mut(col..need) {
+                match cells {
+                    [head, tail] => {
+                        *head = Cell::new(c, attrs);
+                        *tail = Cell::new(SPACER, attrs);
+                    }
+                    [head] if width == 1 || cols == 1 => *head = Cell::new(c, attrs),
+                    // DECAWM off: no column for the second half at the right margin.
+                    [head] => *head = Cell::blank_with(attrs.bg_only()),
+                    _ => return,
+                }
             }
         }
         // The caret stops on the last column; `wrap_pending` carries "the next character wraps", which is
         // what lets `BS` at the boundary stay put and a `\r` rewrite the whole row.
         let advanced = col + usize::from(width);
-        // Hoisted: `self.cols` cannot be read while `b` holds the mutable borrow of the same `self`.
         let last_col = self.cols.saturating_sub(1);
         let b = self.cur_mut();
         if advanced >= cols {
@@ -1405,15 +1365,8 @@ impl Screen {
                 }
             }
             3 => {
-                // xterm's TBC 3 removes *every* stop; it does not restore the 8-column pattern. With none
-                // left, `HT` runs to the last column — a program that cleared its tabs and then tabs is
-                // asking for that, and silently re-installing defaults would move its text. (A buffer that
-                // ends up with no stops *after a resize* is a different case: see
-                // `Buffer::set_tabs_len`, which does fall back, because a terminal that cannot tab at all
-                // is broken rather than configured.)
-                let len = usize::from(self.cols);
                 let b = self.cur_mut();
-                b.tabs = vec![false; len];
+                b.tabs.fill(false);
                 b.tabs_custom = true;
             }
             _ => {
@@ -1704,19 +1657,18 @@ impl Screen {
             return;
         }
         let count = n.min(cols - at);
-        l.split_at(at);
-        l.split_at(cols - count);
+        l.prepare_edit(at, cols - count, attrs);
         let end = l.len().min(cols - count);
         let len = if attrs == Attrs::DEFAULT && at >= end {
             end
         } else {
             at.max(end) + count
         };
-        l.resize_cells(len);
+        l.storage.resize(len, BLANK);
         if at < end {
-            l.cells.copy_within(at..end, at + count);
+            l.storage.copy_within(at..end, at + count);
         }
-        if let Some(gap) = l.cells.get_mut(at..at + count) {
+        if let Some(gap) = l.storage.get_mut(at..at + count) {
             gap.fill(Cell::blank_with(attrs));
         }
         self.touch();
@@ -1736,10 +1688,9 @@ impl Screen {
             return;
         };
         let count = n.min(cols.saturating_sub(at));
-        l.split_at(at);
-        l.split_at(at + count);
+        l.prepare_edit(at, at + count, attrs);
         if at < l.len() {
-            l.cells.drain(at..(at + count).min(l.len()));
+            l.storage.drain(at..(at + count).min(l.len()));
         }
         if attrs != Attrs::DEFAULT {
             l.fill(cols - count, cols, Cell::blank_with(attrs));
@@ -1930,13 +1881,6 @@ impl Screen {
         b.cursor.row = row;
         b.cursor.col = col;
         b.cursor.wrap_pending = wrap_pending;
-        if self.on_alt
-            && let Some(saved) = &mut self.saved_alt_screen
-        {
-            saved.row = row;
-            saved.col = col;
-            saved.wrap_pending = wrap_pending;
-        }
     }
 
     /// The alternate buffer's cursor, by value.
@@ -1984,8 +1928,8 @@ impl Screen {
     /// doing nothing: the sequence is legal at the start of a stream and the terminal must not be stuck.
     pub(crate) fn restore_cursor(&mut self) {
         let saved = self.cur().saved;
-        let max_row = (self.cur().lines.len().saturating_sub(1)) as u16;
-        let max_col = self.cols.saturating_sub(1);
+        let max_row = self.rows - 1;
+        let max_col = self.cols - 1;
         let s = saved.unwrap_or(SavedCursor {
             row: 0,
             col: 0,
@@ -1994,52 +1938,25 @@ impl Screen {
         });
         let b = self.cur_mut();
         b.cursor.row = s.row.min(max_row);
-        b.cursor.col = s.col.min(max_col);
-        b.cursor.wrap_pending = s.wrap_pending;
+        b.cursor.col = s.col.saturating_add(u16::from(s.wrap_pending)).min(max_col);
+        b.cursor.wrap_pending = s.wrap_pending && b.autowrap && s.col >= max_col;
         b.cursor.attrs = s.attrs;
         self.touch();
     }
 
-    /// Enter or leave the alternate buffer.
-    ///
-    /// `save` selects 1049/1048 semantics (the primary cursor is parked and restored); `clear` wipes the
-    /// alternate on entry, which 1049 and 1047 require and 47 forbids. Both flags in combination give all
-    /// three modes, which is why there is one function and not three.
-    pub(crate) fn switch_alt(&mut self, on: bool, save: bool, clear: bool) {
+    /// The hidden primary keeps its own cursor, including any reflow while a pager is active.
+    /// Mode 47 retains the alternate buffer; 1047 and 1049 start it clean.
+    fn switch_alt(&mut self, on: bool, clear: bool) {
         if on == self.on_alt {
-            // Idempotent: `1049h` twice must not save the cursor twice, or the first restore is a lie.
             return;
         }
-        if on {
-            if save {
-                self.saved_alt_screen = Some(self.primary.cursor.save());
-            }
-            if clear {
-                let (cols, rows) = (self.cols, self.rows);
-                let attrs = self.primary.cursor.attrs;
-                self.alternate = Buffer::new(cols, rows);
-                self.alternate.cursor.attrs = attrs;
-            }
-            if let Some(s) = self.saved_alt_screen.filter(|_| !save) {
-                self.alternate.cursor.row = s.row.min(self.rows.saturating_sub(1));
-                self.alternate.cursor.col = s.col.min(self.cols.saturating_sub(1));
-            }
-            self.on_alt = true;
-        } else {
-            self.on_alt = false;
-            if save && let Some(s) = self.saved_alt_screen.take() {
-                self.primary.cursor.row = s.row.min(self.rows.saturating_sub(1));
-                self.primary.cursor.col = s.col.min(self.cols.saturating_sub(1));
-                self.primary.cursor.wrap_pending = s.wrap_pending;
-                self.primary.cursor.attrs = s.attrs;
-            }
-            if clear {
-                // Leaving 1047/1049 empties the alternate so the next entrant starts clean; mode 47
-                // keeps its content, which is how `less` remembers where you were.
-                let (cols, rows) = (self.cols, self.rows);
-                self.alternate = Buffer::new(cols, rows);
+        if clear {
+            self.alternate = Buffer::new(self.cols, self.rows);
+            if on {
+                self.alternate.cursor.attrs = self.primary.cursor.attrs;
             }
         }
+        self.on_alt = on;
         self.scroll_top = 0;
         self.emit(TermEvent::AltScreen(on));
         self.touch();
@@ -2361,9 +2278,6 @@ impl Screen {
     /// screen and the history, which is the entire point of a *soft* reset. A program that ends a
     /// session with `reset` must not wipe what it just printed.
     pub(crate) fn soft_reset(&mut self) {
-        // The *alternate* buffer keeps its own saved cursor: DECSTR resets state, and clearing a slot a
-        // program may restore from would turn `reset` into a screen corruption.
-        self.saved_alt_screen = None;
         let max_row = self.rows.saturating_sub(1);
         {
             let b = self.cur_mut();
@@ -2415,7 +2329,7 @@ impl Screen {
                 45 | 67 | 69 | 80 | 95 | 1004 | 1034 | 1036 | 1039 | 1040 | 1042 | 2031 => {
                     self.ignore(1);
                 }
-                47 => self.switch_alt(on, false, false),
+                47 => self.switch_alt(on, false),
                 // Mouse reporting: parsed, stored, reported. This crate deliberately
                 // does not generate the reports themselves.
                 9 => self.set_mouse(|m| &mut m.x10, on),
@@ -2427,24 +2341,9 @@ impl Screen {
                 1015 => self.set_mouse(|m| &mut m.urxvt, on),
                 1016 => self.set_mouse(|m| &mut m.pixels, on),
                 2027 => self.set_mouse(|m| &mut m.word, on),
-                1047 => self.switch_alt(on, false, true),
-                1048 => {
-                    // Save or restore the cursor without switching buffers.
-                    if on {
-                        let s = self.cur().cursor.save();
-                        self.saved_alt_screen = Some(s);
-                    } else if let Some(s) = self.saved_alt_screen.take() {
-                        let max_col = self.cols.saturating_sub(1);
-                        let max_row = self.rows.saturating_sub(1);
-                        let b = self.cur_mut();
-                        b.cursor.row = s.row.min(max_row);
-                        b.cursor.col = s.col.min(max_col);
-                        b.cursor.wrap_pending = s.wrap_pending;
-                        b.cursor.attrs = s.attrs;
-                    }
-                    self.touch();
-                }
-                1049 => self.switch_alt(on, true, true),
+                1047 | 1049 => self.switch_alt(on, true),
+                1048 if on => self.save_cursor(),
+                1048 => self.restore_cursor(),
                 2004 => self.set_bracketed_paste(on),
                 2026 => self.set_syncing(on),
                 _ => self.ignore(1),
@@ -2526,7 +2425,6 @@ impl Screen {
         {
             let b = self.cur_mut();
             for l in &mut b.lines {
-                l.resize_cells(0);
                 l.fill(0, cols, Cell::new('E', attrs));
                 l.wrapped = false;
             }
@@ -2607,6 +2505,20 @@ mod tests {
     }
 
     #[test]
+    fn oversized_insert_is_bounded_by_the_grid_not_the_parameter() {
+        let mut t = Terminal::new(8, 2);
+        t.feed(b"abcd\x1b[2G\x1b[99999999@");
+        let row = t.screen().visible_line(0).unwrap();
+        assert_eq!(row.text(), "a");
+        assert!(row.storage.capacity() <= 8);
+        t.feed(b"\x1b[44m\x1b[2P");
+        let row = t.screen().visible_line(0).unwrap();
+        assert_eq!(row.cell(5), BLANK);
+        assert_eq!(row.cell(6).attrs.bg, crate::cell::ColorWord::indexed(4));
+        assert_eq!(row.cell(7).attrs.bg, crate::cell::ColorWord::indexed(4));
+    }
+
+    #[test]
     fn a_row_never_materialises_more_cells_than_the_width() {
         // The failure mode: `ESC [ 99999999 H` or a runaway write growing a row until the pane is a
         // several-megabyte string. The bound lives here, not in the parser, so no caller can bypass it.
@@ -2616,9 +2528,9 @@ mod tests {
         for r in 0..s.rows() as usize {
             let l = s.visible_line(r).unwrap();
             assert!(
-                l.cells.len() <= usize::from(s.cols()),
+                l.len() <= usize::from(s.cols()),
                 "row {r} holds {} cells on a {}-column screen",
-                l.cells.len(),
+                l.len(),
                 s.cols()
             );
         }
@@ -2696,13 +2608,13 @@ mod tests {
         let mut t = Terminal::new(10, 2);
         t.feed(b"abcdefghij");
         assert_eq!(
-            t.screen().visible_line(0).unwrap().cells.len(),
+            t.screen().visible_line(0).unwrap().len(),
             10,
             "a full row is materialised"
         );
         t.feed(b"\x1b[H\x1b[2J");
         assert!(
-            t.screen().visible_line(0).unwrap().cells.is_empty(),
+            t.screen().visible_line(0).unwrap().is_empty(),
             "a default-pen clear must not allocate 10 blank cells"
         );
     }
@@ -2740,9 +2652,9 @@ mod tests {
         let mut t = Terminal::new(10, 2);
         t.feed(b"\x1b[41m\x1b[2J");
         let l = t.screen().visible_line(0).unwrap();
-        assert_eq!(l.cells.len(), 10);
-        assert!(l.cells.iter().all(|c| c.attrs.bg == l.cells[0].attrs.bg));
-        assert_ne!(l.cells[0].attrs.bg, crate::cell::ColorWord::DEFAULT);
+        assert_eq!(l.len(), 10);
+        assert!(l.cells().iter().all(|c| c.attrs.bg == l.cells()[0].attrs.bg));
+        assert_ne!(l.cells()[0].attrs.bg, crate::cell::ColorWord::DEFAULT);
     }
 
     #[test]
@@ -2752,10 +2664,10 @@ mod tests {
         let mut t = Terminal::new(10, 2);
         t.feed(b"\x1b[31;44;4m\x1b[2J");
         let l = t.screen().visible_line(0).unwrap();
-        assert_eq!(l.cells.len(), 10);
-        assert!(l.cells.iter().all(|c| c.attrs.fg == crate::cell::ColorWord::DEFAULT));
-        assert!(l.cells.iter().all(|c| !c.attrs.has(crate::cell::flag::UNDERLINE)));
-        assert!(l.cells.iter().all(|c| c.attrs.bg != crate::cell::ColorWord::DEFAULT));
+        assert_eq!(l.len(), 10);
+        assert!(l.cells().iter().all(|c| c.attrs.fg == crate::cell::ColorWord::DEFAULT));
+        assert!(l.cells().iter().all(|c| !c.attrs.has(crate::cell::flag::UNDERLINE)));
+        assert!(l.cells().iter().all(|c| c.attrs.bg != crate::cell::ColorWord::DEFAULT));
     }
 
     #[test]
@@ -2864,8 +2776,8 @@ mod tests {
         t.feed("你好".to_string().as_bytes());
         let l = t.screen().visible_line(0).unwrap();
         assert_eq!(l.text(), "你好");
-        assert_eq!(l.cells.len(), 4, "two glyphs, four columns");
-        assert!(l.cells[1].is_spacer() && l.cells[3].is_spacer());
+        assert_eq!(l.len(), 4, "two glyphs, four columns");
+        assert!(l.cells()[1].is_spacer() && l.cells()[3].is_spacer());
         assert_eq!(t.screen().cursor().col, 4);
     }
 
@@ -2918,10 +2830,10 @@ mod tests {
         t2.feed(b"\x1b]8;;https://a.test\x07one\x1b]8;;\x07two\x1b]8;;https://a.test\x07three");
         assert_eq!(t2.screen().link_count(), 1);
         let l = t2.screen().visible_line(0).unwrap();
-        assert_eq!(l.cells[0].attrs.link, 1);
+        assert_eq!(l.cells()[0].attrs.link, 1);
         // The closing OSC 8 unlinked "two", and the reopen reused the *same* slot.
-        assert_eq!(l.cells[5].attrs.link, crate::cell::NO_LINK, "two");
-        assert_eq!(l.cells[6].attrs.link, 1, "three reused the slot");
+        assert_eq!(l.cells()[5].attrs.link, crate::cell::NO_LINK, "two");
+        assert_eq!(l.cells()[6].attrs.link, 1, "three reused the slot");
     }
 
     #[test]
@@ -2932,7 +2844,7 @@ mod tests {
         }
         let screen = terminal.screen();
         assert_eq!(screen.link_count(), 3);
-        let cells = &screen.visible_line(0).unwrap().cells;
+        let cells = screen.visible_line(0).unwrap().cells();
         assert!(cells[..5].iter().map(|cell| cell.attrs.link).eq([1, 2, 1, 3, 2]));
         assert_eq!(screen.link(2).unwrap().id.as_deref(), Some("a"));
         terminal.feed(b"\x1bc\x1b]8;id=m;https://e.test\x07x");
@@ -2946,8 +2858,8 @@ mod tests {
         let mut t = Terminal::new(20, 2);
         t.feed(b"\x1b]8;;https://a.test\x07link\x1b[0m plain");
         let l = t.screen().visible_line(0).unwrap();
-        assert_ne!(l.cells[0].attrs.link, crate::cell::NO_LINK);
-        assert_eq!(l.cells[4].attrs.link, crate::cell::NO_LINK, "after SGR 0");
+        assert_ne!(l.cells()[0].attrs.link, crate::cell::NO_LINK);
+        assert_eq!(l.cells()[4].attrs.link, crate::cell::NO_LINK, "after SGR 0");
     }
 
     #[test]
@@ -3066,7 +2978,7 @@ mod tests {
         assert_eq!(t.screen().visible_line(0).unwrap().text(), "a  bcd");
         t.feed(b"\x1b[1;1H\x1b[1P"); // delete one at column 1
         assert_eq!(t.screen().visible_line(0).unwrap().text(), "  bcd");
-        assert!(t.screen().visible_line(0).unwrap().cells.len() <= 6);
+        assert!(t.screen().visible_line(0).unwrap().len() <= 6);
     }
 
     #[test]
@@ -3124,7 +3036,7 @@ mod tests {
         assert_eq!(s.visible_line(0).unwrap().text(), "abcf");
         assert_eq!(s.visible_line(1).unwrap().text(), "");
         assert!(!s.cursor().wrap_pending, "DECAWM off sets no wrap flag");
-        assert!(s.visible_line(0).unwrap().cells.len() <= 4);
+        assert!(s.visible_line(0).unwrap().len() <= 4);
     }
 
     #[test]

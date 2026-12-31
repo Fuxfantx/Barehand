@@ -4,7 +4,8 @@ use std::path::PathBuf;
 
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL};
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber, OpenClipboard, SetClipboardData,
+    CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber, IsClipboardFormatAvailable,
+    OpenClipboard, SetClipboardData,
 };
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GMEM_ZEROINIT, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock};
 use windows::Win32::System::Ole::{CF_DIB, CF_DIBV5, CF_HDROP, CF_UNICODETEXT, CF_WAVE};
@@ -30,7 +31,7 @@ fn read_text_inner() -> Result<String, String> {
         let handle =
             GetClipboardData(CF_UNICODETEXT.0 as u32).map_err(|error| format!("The clipboard has no text: {error}"))?;
         let shared = HGLOBAL(handle.0);
-        let size = GlobalSize(shared).min(MAX_TEXT_BYTES);
+        let size = GlobalSize(shared);
         if size < 2 {
             return Ok(String::new());
         }
@@ -38,11 +39,14 @@ fn read_text_inner() -> Result<String, String> {
         if pointer.is_null() {
             return Err("The clipboard text could not be read.".to_owned());
         }
-        let units = std::slice::from_raw_parts(pointer.cast::<u16>(), size / 2);
-        let end = units.iter().position(|unit| *unit == 0).unwrap_or(units.len());
-        let text = String::from_utf16_lossy(&units[..end]);
+        let units = std::slice::from_raw_parts(pointer.cast::<u16>(), size.min(MAX_TEXT_BYTES) / 2);
+        let text = match units.iter().position(|unit| *unit == 0) {
+            Some(end) => Ok(String::from_utf16_lossy(&units[..end])),
+            None if size <= MAX_TEXT_BYTES => Ok(String::from_utf16_lossy(units)),
+            None => Err("Clipboard text exceeds 64 MiB. Copy a smaller selection.".into()),
+        };
         let _ = GlobalUnlock(shared);
-        Ok(text)
+        text
     }
 }
 
@@ -155,10 +159,10 @@ pub enum ClipboardImage {
 
 /// Read only the highest-priority format. A text-only paste never fetches media, including
 /// expensive synthesized Windows bitmap formats for HTML with a text representation.
-pub fn read_paste(plain: bool) -> Result<Paste, String> {
+pub fn read_paste(plain: bool, max_files: usize) -> Result<Paste, String> {
     let _session = ClipboardSession::open()?;
     if !plain {
-        let files = read_files_inner()?;
+        let files = read_files_inner(max_files)?;
         if !files.is_empty() {
             return Ok(Paste::Files(files));
         }
@@ -169,7 +173,11 @@ pub fn read_paste(plain: bool) -> Result<Paste, String> {
             return Ok(Paste::Wave(wav));
         }
     }
-    let text = read_text_inner().unwrap_or_default();
+    // Missing text is normal. An advertised but unreadable format is a paste failure.
+    if unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT.0 as u32) }.is_err() {
+        return Ok(Paste::Text(String::new()));
+    }
+    let text = read_text_inner()?;
     // Browsers may put only the label in CF_UNICODETEXT. A plain paste must
     // still give exactly that text, and must not request delayed HTML data.
     if !plain && !text.is_empty() && text.len() <= 8192 && !text.contains(['\r', '\n']) {
@@ -177,7 +185,7 @@ pub fn read_paste(plain: bool) -> Result<Paste, String> {
         let html =
             unsafe { windows::Win32::System::DataExchange::RegisterClipboardFormatW(windows_core::w!("HTML Format")) };
         if html != 0
-            && let Ok(bytes) = read_hglobal_bytes(html, 128 * 1024)
+            && let Some(bytes) = read_hglobal_bytes(html, 128 * 1024)
             && let Some(url) = copied_link(&bytes, &text)
         {
             return Ok(Paste::Text(url));
@@ -246,31 +254,28 @@ impl Drop for ClipboardSession {
 }
 
 /// Read a clipboard global-memory block while the session holds the clipboard open.
-fn read_hglobal_bytes(format: u32, limit: usize) -> Result<Vec<u8>, String> {
+fn read_hglobal_bytes(format: u32, limit: usize) -> Option<Vec<u8>> {
     // SAFETY: called inside an active ClipboardSession on this thread; handle is borrowed only
     // for the duration of the copy and stays owned by the system.
     unsafe {
-        let handle = GetClipboardData(format).map_err(|error| format!("{error}"))?;
-        let memory = HGLOBAL(handle.0);
+        // Missing optional formats are normal. Don't format a system error for each probe.
+        let memory = HGLOBAL(GetClipboardData(format).ok()?.0);
         let size = GlobalSize(memory);
-        if size == 0 {
-            return Ok(Vec::new());
-        }
-        if size > limit {
-            return Err("Clipboard item exceeds the size limit".into());
+        if size == 0 || size > limit {
+            return None;
         }
         let pointer = GlobalLock(memory);
         if pointer.is_null() {
-            return Err("The clipboard memory could not be locked.".to_owned());
+            return None;
         }
         let bytes = std::slice::from_raw_parts(pointer.cast::<u8>(), size).to_vec();
         let _ = GlobalUnlock(memory);
-        Ok(bytes)
+        Some(bytes)
     }
 }
 
 /// Full paths placed on the clipboard as `CF_HDROP` (e.g. files copied in Explorer).
-fn read_files_inner() -> Result<Vec<PathBuf>, String> {
+fn read_files_inner(limit: usize) -> Result<Vec<PathBuf>, String> {
     // SAFETY: session keeps clipboard open; HGLOBAL is read-only for the calls below.
     unsafe {
         let Ok(handle) = GetClipboardData(CF_HDROP.0 as u32) else {
@@ -278,19 +283,25 @@ fn read_files_inner() -> Result<Vec<PathBuf>, String> {
         };
         let hdrop = HDROP(handle.0);
         let count = DragQueryFileW(hdrop, u32::MAX, None);
-        let mut paths = Vec::new();
+        // DragQueryFileW walks the list for each index. Reject the entire batch
+        // before doing that work while the UI thread holds the global clipboard.
+        if count as usize > limit {
+            return Err("Too many files to paste. Try a smaller batch.".into());
+        }
+        let mut paths = Vec::with_capacity(count as usize);
         let mut buffer = Vec::new();
         for index in 0..count {
             let length = DragQueryFileW(hdrop, index, None) as usize;
             if length == 0 || length > 32_768 {
-                continue;
+                return Err("Invalid file path on the clipboard.".into());
             }
             buffer.resize(length + 1, 0u16);
             let copied = DragQueryFileW(hdrop, index, Some(&mut buffer)) as usize;
-            if copied > 0 {
-                use std::os::windows::ffi::OsStringExt;
-                paths.push(PathBuf::from(std::ffi::OsString::from_wide(&buffer[..copied])));
+            if copied != length {
+                return Err("The clipboard file list could not be read in full.".into());
             }
+            use std::os::windows::ffi::OsStringExt;
+            paths.push(PathBuf::from(std::ffi::OsString::from_wide(&buffer[..copied])));
         }
         Ok(paths)
     }
@@ -300,13 +311,13 @@ fn read_native_image() -> Option<ClipboardImage> {
     // SAFETY: session keeps clipboard open while querying registered format and data.
     let png_format = unsafe { windows::Win32::System::DataExchange::RegisterClipboardFormatW(windows_core::w!("PNG")) };
     if png_format != 0
-        && let Ok(bytes) = read_hglobal_bytes(png_format, 16 * 1024 * 1024)
+        && let Some(bytes) = read_hglobal_bytes(png_format, 16 * 1024 * 1024)
         && bytes.starts_with(b"\x89PNG\r\n\x1a\n")
     {
         return Some(ClipboardImage::Png(bytes));
     }
     for format in [CF_DIBV5.0 as u32, CF_DIB.0 as u32] {
-        if let Ok(bytes) = read_hglobal_bytes(format, 65 * 1024 * 1024)
+        if let Some(bytes) = read_hglobal_bytes(format, 65 * 1024 * 1024)
             && bytes.len() >= 40
         {
             return Some(ClipboardImage::Dib(bytes));
@@ -317,13 +328,18 @@ fn read_native_image() -> Option<ClipboardImage> {
 
 fn read_audio_wav_inner() -> Option<Vec<u8>> {
     match read_hglobal_bytes(CF_WAVE.0 as u32, 20_000_000) {
-        Ok(bytes) if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WAVE") => Some(bytes),
+        Some(bytes) if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WAVE") => Some(bytes),
         _ => None,
     }
 }
 
 /// Decode a packed Windows bitmap without following links to external color profiles.
 pub fn dib_to_rgba(dib: &[u8]) -> Option<image::RgbaImage> {
+    dib_to_rgba_with_limits(dib, u32::MAX, u64::MAX)
+}
+
+/// Bound the expanded pixel buffer before scanning alpha or allocating RGBA storage.
+pub fn dib_to_rgba_with_limits(dib: &[u8], max_edge: u32, max_pixels: u64) -> Option<image::RgbaImage> {
     if dib.len() < 40 {
         return None;
     }
@@ -343,7 +359,9 @@ pub fn dib_to_rgba(dib: &[u8]) -> Option<image::RgbaImage> {
     if width <= 0
         || height_signed == 0
         || planes != 1
-        || width as u64 * height_signed.unsigned_abs() as u64 > 67_108_864
+        || width as u32 > max_edge
+        || height_signed.unsigned_abs() > max_edge
+        || width as u64 * u64::from(height_signed.unsigned_abs()) > max_pixels.min(67_108_864)
     {
         return None;
     }
@@ -403,12 +421,11 @@ pub fn dib_to_rgba(dib: &[u8]) -> Option<image::RgbaImage> {
             occupied |= mask;
         }
     }
-    let mask_shift = |mask: u32| mask.trailing_zeros();
     let extract = |pixel: u32, mask: u32| -> u8 {
         if mask == 0 {
             return 255;
         }
-        let shift = mask_shift(mask);
+        let shift = mask.trailing_zeros();
         let bits = (mask >> shift).count_ones();
         let value = (pixel & mask) >> shift;
         if bits == 8 {
@@ -419,31 +436,34 @@ pub fn dib_to_rgba(dib: &[u8]) -> Option<image::RgbaImage> {
     };
     let (rm, gm, bm) = masks;
     let mut out = image::RgbaImage::new(width as u32, height as u32);
-    for y in 0..height {
-        let source_y = if top_down { y } else { height - 1 - y };
-        let row = &dib[pixel_offset + source_y * stride..pixel_offset + source_y * stride + stride];
-        for x in 0..width {
-            let pixel = match bpp {
-                8 => {
-                    let index = row[x] as usize;
-                    if index >= palette_entries {
-                        return None;
-                    }
-                    let base = palette_start + index * 4;
-                    let rgb = [dib[base + 2], dib[base + 1], dib[base], 255];
-                    out.put_pixel(x as u32, y as u32, image::Rgba(rgb));
-                    continue;
+    let palette = dib[palette_start..pixel_offset].as_chunks::<4>().0;
+    let mut rows = dib[pixel_offset..pixels_end].chunks_exact(stride);
+    for dest in out.rows_mut() {
+        let row = if top_down { rows.next()? } else { rows.next_back()? };
+        // Dispatch once per scanline. Zipping with the output skips DWORD padding.
+        match bpp {
+            8 => {
+                for (pixel, &index) in dest.zip(row) {
+                    let &[b, g, r, _] = palette.get(usize::from(index))?;
+                    pixel.0 = [r, g, b, 255];
                 }
-                24 => u32::from_le_bytes([row[x * 3], row[x * 3 + 1], row[x * 3 + 2], 0]),
-                _ => u32::from_le_bytes(row[x * 4..x * 4 + 4].try_into().ok()?),
-            };
-            let (r, g, b) = if compression == 0 {
-                (pixel.to_le_bytes()[2], pixel.to_le_bytes()[1], pixel.to_le_bytes()[0])
-            } else {
-                (extract(pixel, rm), extract(pixel, gm), extract(pixel, bm))
-            };
-            let a = extract(pixel, alpha_mask);
-            out.put_pixel(x as u32, y as u32, image::Rgba([r, g, b, a]));
+            }
+            24 => {
+                for (pixel, &[b, g, r]) in dest.zip(row.as_chunks::<3>().0) {
+                    pixel.0 = [r, g, b, 255];
+                }
+            }
+            _ if compression == 0 => {
+                for (pixel, &[b, g, r, a]) in dest.zip(row.as_chunks::<4>().0) {
+                    pixel.0 = [r, g, b, if alpha_mask == 0 { 255 } else { a }];
+                }
+            }
+            _ => {
+                for (pixel, &bytes) in dest.zip(row.as_chunks::<4>().0) {
+                    let value = u32::from_le_bytes(bytes);
+                    pixel.0 = [rm, gm, bm, alpha_mask].map(|mask| extract(value, mask));
+                }
+            }
         }
     }
     Some(out)
@@ -596,7 +616,9 @@ mod tests {
         pal[52] = 2; // palette index 2 is outside clrUsed = 2
         assert!(dib_to_rgba(&pal).is_none());
         pal[52] = 1;
-        let decoded = dib_to_rgba(&pal).expect("valid 2-entry top-down palette");
+        assert!(dib_to_rgba_with_limits(&pal, 1, 4).is_none());
+        assert!(dib_to_rgba_with_limits(&pal, 2, 3).is_none());
+        let decoded = dib_to_rgba_with_limits(&pal, 2, 4).expect("valid 2-entry top-down palette");
         assert_eq!(decoded.get_pixel(0, 0).0, [30, 20, 10, 255]);
         assert_eq!(decoded.get_pixel(0, 1).0, [60, 50, 40, 255]);
 

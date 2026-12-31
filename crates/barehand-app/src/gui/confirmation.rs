@@ -308,7 +308,8 @@ mod tests {
 
     #[test]
     fn choices_require_an_enabled_button_click_and_backdrop_or_escape_cancel() {
-        use super::super::tests::{click_at, test_app};
+        use super::super::tests::test_app;
+        use crate::test_support::click_at;
         let (app, root) = test_app("confirmation");
         let ctx = Context::default();
         barehand_ui::install(&ctx, false);

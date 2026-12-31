@@ -108,17 +108,8 @@ impl ReplyImage {
             .and_then(Path::parent)
             .ok_or("Invalid session folder")?;
         let roots = file_links::roots(Some(&self.cwd), Some(session), home);
-        let primary = self.cwd.join(&self.source);
-        let path = if primary.is_absolute() && !file_links::link_outside_roots(&primary, &roots) {
-            file_links::resolve_file(&primary, &roots, false)
-        } else {
-            Err(file_links::RevealError::Outside)
-        };
-        let path = path
-            .or_else(|error| {
-                let candidate = file_links::session_candidate(&self.source, session).ok_or(error)?;
-                file_links::session_fallback(&primary, &candidate, session).ok_or(error)
-            })
+        let mut primary = self.cwd.join(&self.source);
+        let path = file_links::resolve_reply_file(&mut primary, &roots, Some((&self.source, session)))
             .map_err(|e| e.message().0)?;
         let bytes = crate::read_bounded(&path, MAX_DECODE_BYTES)?;
         let image = decode_image(&bytes)?;

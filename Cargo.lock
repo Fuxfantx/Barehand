@@ -117,7 +117,7 @@ checksum = "107d767ae7f210ff0fc54d5c3a5b82d419af40bac5d038cc0a8a85c1c9720d0c"
 
 [[package]]
 name = "barehand-agent"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "barehand-core",
  "barehand-http",
@@ -126,12 +126,13 @@ dependencies = [
  "barehand-snapshot",
  "serde",
  "serde_json",
+ "unicode-general-category",
  "windows",
 ]
 
 [[package]]
 name = "barehand-app"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "barehand-agent",
  "barehand-core",
@@ -161,7 +162,7 @@ dependencies = [
 
 [[package]]
 name = "barehand-core"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "serde",
  "serde_json",
@@ -169,7 +170,7 @@ dependencies = [
 
 [[package]]
 name = "barehand-http"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "barehand-core",
  "serde",
@@ -179,7 +180,7 @@ dependencies = [
 
 [[package]]
 name = "barehand-mcp"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "barehand-core",
  "barehand-http",
@@ -192,7 +193,7 @@ dependencies = [
 
 [[package]]
 name = "barehand-platform"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "barehand-core",
  "image",
@@ -205,7 +206,7 @@ dependencies = [
 
 [[package]]
 name = "barehand-provider"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "barehand-core",
  "barehand-http",
@@ -215,7 +216,7 @@ dependencies = [
 
 [[package]]
 name = "barehand-shell"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "barehand-core",
  "serde_json",
@@ -224,7 +225,7 @@ dependencies = [
 
 [[package]]
 name = "barehand-snapshot"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "barehand-core",
  "barehand-platform",
@@ -235,7 +236,7 @@ dependencies = [
 
 [[package]]
 name = "barehand-terminal"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "egui",
  "log",
@@ -244,7 +245,7 @@ dependencies = [
 
 [[package]]
 name = "barehand-ui"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "barehand-platform",
  "egui",

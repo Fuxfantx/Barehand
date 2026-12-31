@@ -8,6 +8,25 @@ use barehand_core::CancelToken;
 use barehand_core::session::SessionFiles;
 use barehand_http::{HttpError, HttpRequest, ResponseSink, Transport};
 
+#[cfg(windows)]
+pub(crate) fn click_at(pos: egui::Pos2) -> Vec<egui::Event> {
+    vec![
+        egui::Event::PointerMoved(pos),
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        },
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        },
+    ]
+}
+
 /// A [`Transport`] that answers each request from a scripted list and records what was sent.
 ///
 /// Tests use this instead of a network or a per-module copy of the same fake. The recorded line

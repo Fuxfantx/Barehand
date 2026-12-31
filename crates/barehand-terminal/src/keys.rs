@@ -20,7 +20,7 @@
 //!   newline", and wrapping when nobody set the mode prints `ESC [ 2 0 0 ~` as text into the child's
 //!   input.
 
-use bh_shterm::Screen;
+use crate::Screen;
 use egui::{Key, Modifiers};
 
 /// `ESC`. The prefix of every sequence here, and `Ctrl+[` on its own.
@@ -477,7 +477,7 @@ mod tests {
 
     #[test]
     fn modes_are_read_off_the_screen() {
-        let mut term = bh_shterm::Terminal::new(10, 4);
+        let mut term = crate::Terminal::new(10, 4);
         assert_eq!(Modes::of(term.screen()), NORMAL, "a fresh screen is in neither mode");
         term.feed(b"\x1b[?1h\x1b[?2004h");
         assert_eq!(

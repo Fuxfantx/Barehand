@@ -131,7 +131,7 @@ pub struct ModelEntry {
     pub input_modalities: Vec<String>,
     /// Whether the model reasons.
     pub reasoning: bool,
-    /// Advertise to `-h` and allow `-d`. Older catalogues opt in by default.
+    /// Advertise to `-h` and allow `-d`.
     pub delegate_allowed: bool,
 }
 
@@ -258,20 +258,16 @@ pub struct ConnectionConfig {
     /// A person-facing name for this profile, when it has one.
     pub label: Option<String>,
     /// Optional profile monogram; empty uses the service mark or profile initial.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
     /// Optional opaque #RRGGBB monogram background.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub color: Option<String>,
-    /// The service this profile belongs to. Absent for a profile whose key is the service id, so
-    /// existing configs keep their meaning.
+    /// The service ID; defaults to the profile key.
     pub service: Option<String>,
     /// Override the default API base.
     pub api_base: Option<String>,
     /// Override the wire API.
     pub api_style: Option<ApiStyle>,
     /// Opt-in transport for Responses. Never a JSON parameter on the model request.
-    #[serde(default, alias = "support_websocket", skip_serializing_if = "std::ops::Not::not")]
     pub supports_websockets: bool,
     /// Override the environment variable name.
     pub api_key_env: Option<String>,
@@ -284,10 +280,8 @@ pub struct ConnectionConfig {
     /// Extra top-level fields merged into every request body on this connection.
     pub extra_request: BTreeMap<String, Value>,
     /// Anthropic prompt-cache refresh interval for this connection; absent uses the global value.
-    #[serde(default)]
     pub cache_keepalive_s: Option<u64>,
     /// Anthropic prompt-cache refreshes per command for this connection; absent derives a cap.
-    #[serde(default)]
     pub cache_keepalive_max: Option<u32>,
     /// Disable a connection without removing its settings.
     pub enabled: bool,
@@ -310,19 +304,12 @@ impl Default for ConnectionConfig {
             extra_request: BTreeMap::new(),
             cache_keepalive_s: None,
             cache_keepalive_max: None,
-            // A profile written without an `enabled` key is an active override, not a
-            // disabled one: disabling is an explicit opt-out.
             enabled: true,
         }
     }
 }
 
 impl ConnectionConfig {
-    /// A fresh enabled override.
-    pub fn enabled() -> Self {
-        Self::default()
-    }
-
     /// The user-supplied display name, without a service or profile ID fallback.
     pub fn display_name(&self) -> Option<&str> {
         self.label.as_deref().map(str::trim).filter(|label| !label.is_empty())
@@ -417,11 +404,6 @@ impl ServiceDef {
             .or_else(|| self.default_model.map(str::to_owned))
             .or_else(|| self.models.first().map(|m| m.id.to_owned()))
     }
-
-    /// Find one of the connection's models.
-    pub fn find_model(&self, connection: Option<&ConnectionConfig>, id: &str) -> Option<ModelEntry> {
-        self.all_models(connection).into_iter().find(|m| m.id == id)
-    }
 }
 
 const EFFORT_ALL: &[&str] = &["none", "low", "medium", "high", "xhigh", "max"];
@@ -440,6 +422,15 @@ const ANTHROPIC_MODELS: &[BuiltinModel] = &[
         label: "Claude Opus 5.5",
         context_window: Some(1_000_000),
         max_output: Some(128_000),
+        efforts: EFFORT_LOW_HIGH,
+        input_modalities: MODALITY_TEXT_IMAGE,
+        reasoning: true,
+    },
+    BuiltinModel {
+        id: "claude-mythos-5-2",
+        label: "Claude Mythos 5.2",
+        context_window: Some(1_000_000),
+        max_output: None,
         efforts: EFFORT_LOW_HIGH,
         input_modalities: MODALITY_TEXT_IMAGE,
         reasoning: true,
@@ -1125,6 +1116,22 @@ pub fn fit_effort_choice(current: Option<&str>, offered: &[String]) -> Option<St
         .cloned()
 }
 
+/// Prefer the next higher fixed level, then the normal nearest-level fallback.
+/// A model without an effort selector receives no invented parameter.
+pub fn fit_side_chat_effort(requested: &str, offered: &[String]) -> Option<String> {
+    if offered.is_empty() {
+        return None;
+    }
+    if let Some(rank) = FIXED_EFFORTS.iter().position(|&level| level == requested) {
+        for level in &FIXED_EFFORTS[rank..] {
+            if let Some(effort) = offered.iter().find(|e| e.eq_ignore_ascii_case(level)) {
+                return Some(effort.clone());
+            }
+        }
+    }
+    fit_effort_choice(Some(requested), offered)
+}
+
 /// The lowest reasoning effort a model offers, or `None` when it offers no fixed level.
 ///
 /// Prefer `none` over `minimal` over `low`, and never use `persistent` for auxiliary calls.
@@ -1177,7 +1184,6 @@ mod tests {
     #[test]
     fn a_connection_profile_is_enabled_unless_explicitly_disabled() {
         assert!(ConnectionConfig::default().enabled);
-        assert!(ConnectionConfig::enabled().enabled);
         let profile: ConnectionConfig = serde_json::from_str(r#"{"api_base":"http://127.0.0.1:11434/v1"}"#).unwrap();
         assert!(profile.enabled, "an omitted enabled key must not disable a profile");
         let off: ConnectionConfig = serde_json::from_str(r#"{"enabled":false}"#).unwrap();
@@ -1215,6 +1221,22 @@ mod tests {
             efforts_for_model(ApiStyle::Anthropic, &with_persistent),
             strings(&["low", "medium", "high"])
         );
+    }
+
+    #[test]
+    fn side_chat_prefers_the_next_higher_level_even_across_gaps() {
+        let fit = |level, offered: &[&str]| {
+            fit_side_chat_effort(level, &offered.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+        };
+        assert_eq!(fit("medium", &["max", "low", "xhigh"]).as_deref(), Some("xhigh"));
+        assert_eq!(fit("medium", &["high", "medium"]).as_deref(), Some("medium"));
+        assert_eq!(fit("max", &["low", "high", "persistent"]).as_deref(), Some("high"));
+        assert_eq!(
+            fit("persistent", &["high", "persistent"]).as_deref(),
+            Some("persistent")
+        );
+        assert_eq!(fit("medium", &["persistent"]), None);
+        assert_eq!(fit("medium", &[]), None);
     }
 
     #[test]
@@ -1321,9 +1343,11 @@ mod tests {
 
     #[test]
     fn connection_profiles_keep_their_service_and_label_in_json() {
-        let mut profile = ConnectionConfig::enabled();
-        profile.service = Some("anthropic".into());
-        profile.label = Some("Anthropic work".into());
+        let profile = ConnectionConfig {
+            service: Some("anthropic".into()),
+            label: Some("Anthropic work".into()),
+            ..Default::default()
+        };
         let text = serde_json::to_string(&profile).unwrap();
         let back: ConnectionConfig = serde_json::from_str(&text).unwrap();
         assert_eq!(back, profile);
@@ -1340,7 +1364,15 @@ mod tests {
         assert_eq!(def.style(None), ApiStyle::Anthropic);
         assert_eq!(def.default_model(None).as_deref(), Some("claude-opus-5-5"));
         assert_eq!(def.key_env(None), Some("ANTHROPIC_API_KEY"));
-        assert!(def.find_model(None, "claude-opus-5-5").is_some());
+        assert!(def.models.iter().any(|model| model.id == "claude-opus-5-5"));
+        assert_eq!(
+            def.models
+                .iter()
+                .find(|model| model.id == "claude-mythos-5-2")
+                .unwrap()
+                .context_window,
+            Some(1_000_000)
+        );
     }
 
     #[test]
@@ -1351,10 +1383,12 @@ mod tests {
 
     #[test]
     fn a_connection_override_wins() {
-        let mut c = ConnectionConfig::enabled();
-        c.api_base = Some("http://127.0.0.1:9/v1".into());
-        c.api_style = Some(ApiStyle::Chat);
-        c.default_model = Some("m".into());
+        let c = ConnectionConfig {
+            api_base: Some("http://127.0.0.1:9/v1".into()),
+            api_style: Some(ApiStyle::Chat),
+            default_model: Some("m".into()),
+            ..Default::default()
+        };
         let def = service("anthropic").unwrap();
         assert_eq!(def.base(Some(&c)), "http://127.0.0.1:9/v1");
         assert_eq!(def.style(Some(&c)), ApiStyle::Chat);
@@ -1422,7 +1456,9 @@ mod tests {
         assert_eq!(bedrock.key_env(None), Some("AWS_BEARER_TOKEN_BEDROCK"));
         assert_eq!(
             bedrock
-                .find_model(None, "global.anthropic.claude-opus-5-5")
+                .models
+                .iter()
+                .find(|model| model.id == "global.anthropic.claude-opus-5-5")
                 .and_then(|model| model.context_window),
             Some(1_000_000)
         );
@@ -1435,7 +1471,9 @@ mod tests {
         );
         assert_eq!(
             bedrock_openai
-                .find_model(None, "openai.gpt-oss-120b-1:0")
+                .models
+                .iter()
+                .find(|model| model.id == "openai.gpt-oss-120b-1:0")
                 .and_then(|model| model.context_window),
             Some(131_072)
         );

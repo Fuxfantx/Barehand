@@ -8,6 +8,7 @@
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::gui::shortcuts::KeyBindings;
 use barehand_core::config::Config;
 use barehand_core::paths::{Paths, atomic_write, read_replacing};
 
@@ -33,14 +34,24 @@ pub(crate) fn backup_file(paths: &Paths) -> PathBuf {
 /// possible.
 pub(crate) fn load(paths: &Paths) -> (Config, Option<Recovery>, Version) {
     match Config::load_snapshot(paths) {
-        Ok((config, source)) => {
-            if let Some(bytes) = source.as_deref() {
+        Ok((mut config, source)) => {
+            let mut version = Version(source);
+            if let Some(bytes) = version.0.as_deref() {
+                config.shortcuts = KeyBindings::from_config(&config.shortcuts).overrides();
+                if let Ok(current) = config.snapshot(paths)
+                    && current != bytes
+                    && version.write(current, paths).is_ok()
+                {
+                    return (config, None, version);
+                }
+            }
+            if let Some(bytes) = version.0.as_deref() {
                 let backup = backup_file(paths);
                 if !read_replacing(&backup).is_ok_and(|previous| previous == bytes) {
                     let _ = atomic_write(&backup, bytes);
                 }
             }
-            (config, None, Version(source))
+            (config, None, version)
         }
         Err(error) => {
             // Failing to open the file is not evidence that its bytes are corrupt.
@@ -87,6 +98,10 @@ pub(crate) struct Version(Option<Vec<u8>>);
 
 impl Version {
     pub(crate) fn save(&mut self, config: &Config, paths: &Paths) -> barehand_core::Result<()> {
+        self.write(config.snapshot(paths)?, paths)
+    }
+
+    fn write(&mut self, bytes: Vec<u8>, paths: &Paths) -> barehand_core::Result<()> {
         let path = paths.config_file();
         let current = match read_replacing(&path) {
             Ok(bytes) => Some(bytes),
@@ -99,7 +114,7 @@ impl Version {
             ));
         }
         drop(current);
-        let bytes = config.save_snapshot(paths)?;
+        atomic_write(&path, &bytes).map_err(|e| barehand_core::Error::io(&path, e))?;
         let _ = atomic_write(&backup_file(paths), &bytes);
         self.0 = Some(bytes);
         Ok(())
@@ -131,6 +146,7 @@ fn read_backup(paths: &Paths) -> Option<Config> {
     let bytes = read_replacing(&backup_file(paths)).ok()?;
     let mut config: Config = serde_json::from_slice(&bytes).ok()?;
     config.clamp();
+    config.shortcuts = KeyBindings::from_config(&config.shortcuts).overrides();
     Some(config)
 }
 
@@ -294,6 +310,37 @@ mod tests {
             .unwrap();
         assert!(load(&paths).1.is_none());
         assert_eq!(std::fs::metadata(path).unwrap().modified().unwrap(), stamp);
+        cleanup(&paths);
+    }
+
+    #[test]
+    fn startup_prunes_unknown_settings_and_writes_defaults_once() {
+        let paths = temp_paths("normalize");
+        std::fs::create_dir_all(paths.root()).unwrap();
+        let path = paths.config_file();
+        std::fs::write(
+            &path,
+            br#"{
+            "extra": 1, "editor":"zed", "window":{"unknown":1},
+            "shortcuts":{"unknown":"Ctrl+T", "menubar":"Alt+B"},
+            "mcp_servers":{"demo":{"command":"test", "env":{"custom":"1"}}}
+        }"#,
+        )
+        .unwrap();
+        let (cfg, recovery, mut version) = load(&paths);
+        assert!(recovery.is_none());
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(bytes, std::fs::read(backup_file(&paths)).unwrap());
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(json.get("extra").is_none() && json["window"].get("unknown").is_none());
+        assert_eq!(json["shortcuts"], serde_json::json!({"menubar":"Alt+B"}));
+        assert_eq!(json["menubar_limits"]["sessions"], 6);
+        assert_eq!(json["mcp_servers"]["demo"]["env"]["custom"], "1");
+        assert_eq!(cfg.editor, "zed");
+        version.save(&cfg, &paths).unwrap();
+        std::fs::write(&path, b"{}").unwrap();
+        assert!(version.save(&cfg, &paths).is_err());
+        assert_eq!(std::fs::read(path).unwrap(), b"{}");
         cleanup(&paths);
     }
 

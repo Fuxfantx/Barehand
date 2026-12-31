@@ -1517,7 +1517,7 @@ mod tests {
         std::fs::create_dir_all(&work).unwrap();
         let git = Git::discover().expect("system git");
         let layout = Layout::for_session(root.join("session"), &work);
-        let mut store = Store::with_layout(layout.clone(), &work, git);
+        let mut store = Store::with_layout(layout, &work, git);
         store.prepare().unwrap();
         std::fs::write(work.join("keep.txt"), b"keep").unwrap();
         store.commit_workdir(1, "first").unwrap();

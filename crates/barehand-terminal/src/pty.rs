@@ -1,42 +1,10 @@
-//! ConPTY: the Windows pseudoconsole, which is what replaces the POSIX `openpty` that made FreeHand
-//! answer *"Integrated terminals currently require macOS or Linux"*.
-//!
-//! ```text
-//!  app --WriteFile--> [in pipe] --> +-----------+ --> child's stdin
-//!                                    |  conhost  |
-//!  app <--ReadFile--- [out pipe] <-- +-----------+ <-- child's stdout+stderr
-//! ```
-//!
-//! Five rules are followed here because each one is a hang, a blank pane, or an orphan, and each was
-//! measured on the ARM64 device rather than read off a blog post:
-//!
-//! * **`CreatePseudoConsole` wants the console-side pipe ends** — the read end of the input pipe and the
-//!   write end of the output pipe. Handing it the app-side pair (the intuitive wrong answer, and what
-//!   this code did first) does not fail: the console is created, the child runs, and every read answers
-//!   EOF at once. That is the silent blank terminal.
-//! * **One thread drains output, another writes input.** `ReadFile` and `WriteFile` on these pipes block.
-//!   A single thread doing both stops writing while it waits to read, and a shell waiting for input whose
-//!   output buffer is full is exactly that deadlock.
-//! * **`ResizePseudoConsole` is not concurrency-safe** with the other calls on the same `HPCON`, so a
-//!   resize is queued onto the input thread rather than called from the UI thread.
-//! * **`CREATE_NO_WINDOW` defeats the pseudoconsole.** Measured A/B with everything else equal: with the
-//!   flag the child produced 0 bytes in five seconds; without it, 16. A process told to have no console
-//!   does not get the console it was attached to. The flag's purpose (no console window) is already
-//!   served by the pseudoconsole itself.
-//! * **`PROC_THREAD_ATTRIBUTE_JOB_LIST` cannot share an attribute list with
-//!   `PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE`.** On this machine `CreateProcessW` answers
-//!   `ERROR_INVALID_HANDLE` (win32 6) when both are present, in either order, with or without the
-//!   kill-on-close limit, with or without `CREATE_NO_WINDOW`. Each alone spawns fine. So the terminal's
-//!   child is created `CREATE_SUSPENDED`, attached to its job with `AssignProcessToJobObject`, and only
-//!   then resumed — suspension is what removes the window in which a forked helper could escape
-//!   membership, which is the actual reason the script tool refuses to attach after the spawn.
-//!
-//! ConPTY's pipe encodes UTF-8: [`Pty::read`] carries an incomplete UTF-8 tail across reads, and
-//! [`Terminal::feed`](crate::Terminal::feed) handles VT sequence splits on the raw byte stream.
+//! ConPTY host. Output drains on a separate thread so a blocked reader cannot stall
+//! input. The input thread serializes resizes with writes to the same pseudoconsole.
+//! [`crate::Terminal::feed`] handles split UTF-8 and VT sequences in the raw byte stream.
 
 use std::collections::VecDeque;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, RecvError, RecvTimeoutError, Sender, TryRecvError, channel};
 use std::sync::{Arc, Condvar, Mutex, Weak};
@@ -59,7 +27,20 @@ use windows::core::{PCWSTR, PWSTR};
 
 use crate::envblock::EnvBlock;
 use crate::job::{AttrList, command_line, create_job_for, io_err, terminate_job, wide_path};
-use crate::sys::{RawHandle, is_open, pid_in_job};
+
+/// A raw handle that may be moved between threads.
+#[derive(Clone, Copy, Debug)]
+struct RawHandle(HANDLE);
+
+// SAFETY: a HANDLE is process-global; ownership prevents close-after-use.
+unsafe impl Send for RawHandle {}
+// SAFETY: see the `Send` note.
+unsafe impl Sync for RawHandle {}
+
+/// Whether a handle names a real object.
+fn is_open(handle: &HANDLE) -> bool {
+    !handle.is_invalid() && !(handle.0).is_null()
+}
 
 /// How much unread output one tab keeps: 1 MiB, so a `yes` cannot grow the app's working set, while a
 /// real compile fits several times over.
@@ -511,15 +492,10 @@ pub struct Pty {
     tx: Mutex<Option<Sender<InMsg>>>,
     input: Mutex<Option<JoinHandle<()>>>,
     output: Mutex<Option<JoinHandle<()>>>,
-    /// A tail of a UTF-8 sequence that arrived split across two pipe reads.
-    carry: Mutex<Vec<u8>>,
     /// Set before `Drop` joins the two threads, so neither can ever be waited on forever.
     stop: Arc<AtomicBool>,
-    /// Did the kernel accept `AssignProcessToJobObject` for this child? The teardown guarantee is
-    /// conditional on it, and [`Pty::job_attached`] says which side of the condition this tab is on.
     job_attached: bool,
     kill_on_close: bool,
-    cwd: PathBuf,
 }
 
 // SAFETY: the raw console/process handles are used only by the input/output threads or by `Drop`; every
@@ -665,23 +641,12 @@ impl Pty {
             return Err(io_err(e, &format!("CreateProcessW(pty) {}", opts.exe.display())));
         }
 
-        // Born suspended, into the job, then released. A process that has not executed cannot yet have
-        // forked a helper into a job it will never join, so this is the race-free form of the guarantee
-        // that [`crate::job`] gets from `PROC_THREAD_ATTRIBUTE_JOB_LIST` at creation. The control
-        // experiment in the test suite shows what attaching to an already-running process loses: the
-        // children it had forked by then stay outside the job (`IsProcessInJob` answers false) and
-        // survive its termination.
-        //
-        // SAFETY: `job` is this function's own job handle; `pi.hProcess`/`pi.hThread` belong to the
-        // process created suspended a moment ago, and nothing has closed them.
-        // Whether the kernel *accepted* the attach is the premise every teardown claim rests on, so it
-        // is recorded rather than only logged: [`Pty::job_attached`] answers it, and the device test
-        // asserts it before it asserts that a kill took the tree.
+        // ConPTY and JOB_LIST cannot share our startup attribute list. Attach before
+        // resuming the child so it cannot spawn helpers outside the job.
+        // SAFETY: the job and suspended child handles remain owned by `guards`.
         let job_attached = match unsafe { AssignProcessToJobObject(job, pi.hProcess) } {
             Ok(()) => true,
             Err(e) => {
-                // A child outside its job is a terminal that can orphan processes. Say so loudly, and
-                // let `Pty::holds_pid` answer honestly instead of pretending the guarantee holds.
                 log::warn!(
                     "barehand-terminal: the ConPTY child could not be attached to its job: {}",
                     io_err(e, "AssignProcessToJobObject")
@@ -783,11 +748,9 @@ impl Pty {
             tx: Mutex::new(Some(tx)),
             input: Mutex::new(Some(input)),
             output: Mutex::new(Some(output)),
-            carry: Mutex::new(Vec::new()),
             stop,
             job_attached,
             kill_on_close: opts.kill_on_close,
-            cwd: opts.cwd.to_path_buf(),
         })
     }
 
@@ -796,46 +759,10 @@ impl Pty {
         self.pid
     }
 
-    /// The directory this tab was opened in: the panel's title and its "new tab here" action.
-    #[must_use]
-    pub fn cwd(&self) -> &Path {
-        &self.cwd
-    }
-
     #[must_use]
     pub fn size(&self) -> (u16, u16) {
         let packed = self.size.load(Ordering::Relaxed);
         ((packed >> 16) as u16, packed as u16)
-    }
-
-    /// Is `pid` inside this terminal's job? The kernel's own answer to "will closing this tab take
-    /// it with us".
-    ///
-    /// **Membership is not liveness.** A process the job has already terminated still answers `true`
-    /// while its object is pinned by a live handle — including this terminal's own child, whose handle
-    /// `Pty` holds until it is dropped. Ask [`Self::is_running`] for "is it still
-    /// there"; ask this for "would a `TerminateJobObject` reach it".
-    ///
-    /// # Errors
-    /// The pid has exited, or access was refused.
-    pub fn holds_pid(&self, pid: u32) -> io::Result<bool> {
-        pid_in_job(pid, &self.job.0)
-    }
-
-    /// Did the kernel accept the child into its job while it was still suspended?
-    ///
-    /// This is the **premise** of [`Self::kill`]'s whole-tree claim, not a detail: `TerminateJobObject`
-    /// and `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` only reach members. The attach is the one step of the
-    /// teardown an OS policy can refuse (a parent job that forbids nesting answers
-    /// `ERROR_ACCESS_DENIED`), so it is answered here rather than left in a log line, and the device
-    /// suite asserts it before it asserts that a kill took the tree.
-    ///
-    /// `false` means the child is running outside the job: [`Self::kill`] still ends the child itself
-    /// (`TerminateProcess`) but cannot promise the descendants, and [`Self::holds_pid`] will answer
-    /// `false` for every one of them instead of pretending otherwise.
-    #[must_use]
-    pub fn job_attached(&self) -> bool {
-        self.job_attached
     }
 
     /// Queue bytes to the child; returns how many were accepted, not how many were written. The input
@@ -886,22 +813,6 @@ impl Pty {
         Ok(())
     }
 
-    /// Everything buffered so far, decoded as UTF-8 across read boundaries.
-    ///
-    /// A trailing incomplete sequence stays in the carry buffer and is returned with the next read, so
-    /// CJK split at a read boundary still arrives as the character rather than as two `U+FFFD`.
-    ///
-    /// # Errors
-    /// Only a poisoned lock; decoding cannot fail — a bad byte becomes `U+FFFD`.
-    pub fn read(&self, max_bytes: usize) -> io::Result<String> {
-        let fresh = self.read_bytes(max_bytes);
-        let mut carry = self
-            .carry
-            .lock()
-            .map_err(|_| io::Error::other("pty carry lock poisoned"))?;
-        Ok(decode_carry(&mut carry, &fresh))
-    }
-
     /// The raw VT stream, for the screen model.
     #[must_use]
     pub fn read_bytes(&self, max_bytes: usize) -> Vec<u8> {
@@ -944,23 +855,6 @@ impl Pty {
         self.ring.lock().map(|r| r.eof).unwrap_or(false)
     }
 
-    /// `PeekNamedPipe`: is the console still attached, and how many bytes wait in the kernel buffer?
-    /// A broken pipe answers `(false, 0)`, which is how a shell that exec'd away is noticed without
-    /// blocking anywhere.
-    #[must_use]
-    pub fn available(&self) -> (bool, usize) {
-        let mut avail = 0u32;
-        // SAFETY: a live read handle for this pty's output pipe plus one local out parameter; every other
-        // parameter is NULL, which the API documents as allowed.
-        let ok = unsafe { PeekNamedPipe(self.out_read.0, None, 0, None, Some(&mut avail), None).is_ok() };
-        (ok, usize::try_from(avail).unwrap_or(0))
-    }
-
-    #[must_use]
-    pub fn alive(&self) -> bool {
-        self.available().0
-    }
-
     /// Has the child exited? `WaitForSingleObject(hProcess, 0)` is the only race-free way to ask.
     #[must_use]
     pub fn is_exit(&self) -> bool {
@@ -999,21 +893,6 @@ impl Pty {
             }
         }
     }
-
-    /// Kill the child and everything it spawned, through the job.
-    ///
-    /// "Everything it spawned" is the job's answer, so the tree half holds only when
-    /// [`Self::job_attached`] is true — the child itself is terminated either way. Membership can be
-    /// checked with the kernel's `IsProcessInJob` through [`Self::holds_pid`].
-    pub fn kill(&self) -> io::Result<()> {
-        terminate_job(self.job.0)?;
-        // Belt and braces for a child that never made it into the job.
-        // SAFETY: this pty's own child handle; terminating a dead process is a no-op.
-        unsafe {
-            let _ = TerminateProcess(self.process.0, 1);
-        }
-        Ok(())
-    }
 }
 
 impl Drop for Pty {
@@ -1021,21 +900,19 @@ impl Drop for Pty {
         // Nothing here may block the thread that is closing a tab (the UI thread): it sets the flags,
         // kills the tree and hands everything else away.
         self.stop.store(true, Ordering::Relaxed);
-        if self.kill_on_close {
-            let _ = terminate_job(self.job.0);
+        if self.kill_on_close && (!self.job_attached || terminate_job(self.job.0).is_err()) {
+            // SAFETY: if a parent job forbade nesting, we still own the child process handle.
+            unsafe {
+                let _ = TerminateProcess(self.process.0, 1);
+            }
         }
         // A poisoned `tx` must still give up its sender: without the `Close` (or the disconnect that
         // dropping the sender causes) the input thread is never told to stop.
         if let Some(tx) = take_slot(&mut self.tx) {
             let _ = tx.send(InMsg::Close);
         }
-        // The two threads, the console and the five handles go to a `Teardown`, which owns them and
-        // releases each one only after the thread that used it has been joined. That ownership is the
-        // fix for the write-after-close this used to have: closing the input pipe while the input
-        // thread could still write into it left a window where a write that had already passed its
-        // `stop` check landed on a closed — and possibly recycled — handle value. `Teardown` cannot
-        // open that window: the handle is not closed until the writer has been joined, and a write
-        // parked on a full pipe is released by cancelling until the writer itself says it is done.
+        // Keep the handles live until both workers have joined. A blocked writer must
+        // never resume on a closed (and possibly recycled) pipe handle.
         let teardown = Teardown {
             con: Some(self.con),
             in_write: self.in_write,
@@ -1525,60 +1402,6 @@ fn write_body(pipe: RawHandle, body: &[u8]) {
     }
 }
 
-/// Decode `fresh` appended to `carry`: return the text that is now complete and leave any incomplete
-/// tail in `carry` for the next read.
-fn decode_carry(carry: &mut Vec<u8>, fresh: &[u8]) -> String {
-    carry.extend_from_slice(fresh);
-    match String::from_utf8(std::mem::take(carry)) {
-        Ok(text) => return text,
-        Err(e) => *carry = e.into_bytes(),
-    }
-    // Walk by offset and shift the tail once: draining the front of `carry` per error byte turned
-    // binary noise into O(n^2) memmoves (64 KiB of 0xFF cost gigabytes of byte movement).
-    let mut out = String::new();
-    let mut pos = 0usize;
-    let mut tail_start = carry.len();
-    while pos < carry.len() {
-        match std::str::from_utf8(&carry[pos..]) {
-            Ok(valid) => {
-                out.push_str(valid);
-                tail_start = carry.len();
-                break;
-            }
-            Err(err) => {
-                let valid_up_to = err.valid_up_to();
-                if valid_up_to > 0
-                    && let Ok(text) = std::str::from_utf8(&carry[pos..pos + valid_up_to])
-                {
-                    out.push_str(text);
-                }
-                pos += valid_up_to;
-                match err.error_len() {
-                    Some(bad) => {
-                        out.push('\u{FFFD}');
-                        pos += bad;
-                    }
-                    None => {
-                        tail_start = pos;
-                        break;
-                    }
-                }
-            }
-        }
-    }
-    if tail_start < carry.len() && carry.len() - tail_start <= 8 {
-        let remaining = carry.len() - tail_start;
-        carry.copy_within(tail_start.., 0);
-        carry.truncate(remaining);
-    } else {
-        if tail_start < carry.len() {
-            out.push_str(&String::from_utf8_lossy(&carry[tail_start..]));
-        }
-        carry.clear();
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2003,22 +1826,6 @@ mod tests {
         assert_eq!(take_slot(&mut slot), None, "and only once");
     }
 
-    #[test]
-    fn a_complete_buffer_is_handed_over_whole() {
-        // The fast path `decode_carry` takes on every read that needs no repair: the text comes back
-        // exactly, and nothing is left behind in the carry for the next read to re-decode.
-        let mut carry = Vec::new();
-        let out = decode_carry(&mut carry, b"plain ascii \xe4\xb8\xad\xe6\x96\x87");
-        assert_eq!(out, "plain ascii \u{4e2d}\u{6587}");
-        assert!(carry.is_empty(), "a complete buffer leaves nothing behind");
-        // A torn sequence still waits for its tail rather than becoming a replacement character.
-        let mut carry = Vec::new();
-        assert_eq!(decode_carry(&mut carry, b"ok \xe4"), "ok ");
-        assert_eq!(carry.len(), 1, "the leading byte waits for its tail");
-        assert_eq!(decode_carry(&mut carry, b"\xb8\xad"), "\u{4e2d}");
-        assert!(carry.is_empty());
-    }
-
     fn drain_subscription(rx: &PtySubscription) -> Vec<u8> {
         let mut bytes = Vec::new();
         while let Ok(chunk) = rx.try_recv() {
@@ -2210,43 +2017,6 @@ mod tests {
     }
 
     #[test]
-    fn carry_buffer_holds_a_split_sequence() {
-        let mut carry = Vec::new();
-        let bytes = "ok 中文".as_bytes();
-        // Cut in the middle of the first Chinese character, whose UTF-8 is three bytes.
-        let cut = 4;
-        let first = decode_carry(&mut carry, bytes.get(..cut).unwrap_or(&[]));
-        assert_eq!(first, "ok ");
-        assert_eq!(carry.len(), 1, "the leading byte waits for its tail");
-        let second = decode_carry(&mut carry, bytes.get(cut..).unwrap_or(&[]));
-        assert_eq!(first + &second, "ok 中文");
-        assert!(carry.is_empty());
-    }
-
-    #[test]
-    fn a_bad_byte_becomes_a_replacement_not_an_error() {
-        let mut carry = Vec::new();
-        let out = decode_carry(&mut carry, b"ab\xff\xfeok");
-        assert!(out.contains("ab") && out.contains("ok"), "{out:?}");
-        assert!(out.contains('\u{FFFD}'));
-        assert!(carry.is_empty());
-        // Same printable content as a whole-buffer lossy decode.
-        assert_eq!(
-            out.replace('\u{FFFD}', ""),
-            String::from_utf8_lossy(b"ab\xff\xfeok").replace('\u{FFFD}', "")
-        );
-    }
-
-    #[test]
-    fn carry_cannot_grow_without_bound() {
-        let mut carry = Vec::new();
-        for _ in 0..40 {
-            let _ = decode_carry(&mut carry, &[0x80]);
-        }
-        assert!(carry.len() <= 8, "carry grew to {}", carry.len());
-    }
-
-    #[test]
     fn ring_drops_oldest_first_and_counts_it() {
         let mut ring = Ring::new(1024);
         let blob: Vec<u8> = (0..3000u32).map(|i| (i % 251) as u8).collect();
@@ -2257,63 +2027,5 @@ mod tests {
         // The survivors are the newest bytes, so a screen model still sees the end of the stream.
         assert_eq!(head, blob[blob.len() - 1024..blob.len() - 1020].to_vec());
         assert_eq!(ring.buf.len(), 1020);
-    }
-
-    #[test]
-    fn invalid_utf8_matches_lossy_decoding_across_arbitrary_splits() {
-        let seeds: &[&[u8]] = &[
-            &[0xFF; 1],
-            b"\x80\x80\x80\xfe\xffabc\xe4\xb8\xad\xff\xf0\x9f\x98",
-            b"\xed\xa0\x80surrogate\xed\xbf\xbf\xc0\xaf\xe0\x80\x80ok",
-            b"\xf4\x90\x80\x80out-of-range\xf0\x80\x80\x80\xf5\xff",
-        ];
-        for &seed in seeds {
-            let mut full = seed.to_vec();
-            for _ in 0..64 {
-                full.extend_from_slice(seed);
-            }
-            full.push(b'\n');
-            let want = String::from_utf8_lossy(&full);
-            for step in [1, 2, 3, 7, 64, 512, full.len()] {
-                let mut carry = Vec::new();
-                let mut got = String::new();
-                for chunk in full.chunks(step.max(1)) {
-                    got.push_str(&decode_carry(&mut carry, chunk));
-                }
-                assert!(carry.is_empty());
-                assert_eq!(got, want, "step {step}");
-            }
-        }
-    }
-
-    #[test]
-    fn decode_carry_matches_lossy_on_large_random_binary_streams() {
-        let mut seed = 0x9E37_79B9u32;
-        let mut next = || {
-            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
-            seed
-        };
-        let alphabet = [
-            b'a', b' ', 0x80, 0xBF, 0xC0, 0xC2, 0xDF, 0xE0, 0xE4, 0xED, 0xF0, 0xF4, 0xFE, 0xFF,
-        ];
-        let mut raw = Vec::with_capacity(256 * 1024);
-        for _ in 0..256 * 1024 {
-            raw.push(alphabet[(next() as usize) % alphabet.len()]);
-        }
-        raw.extend_from_slice("中文🎉end".as_bytes());
-        let want = String::from_utf8_lossy(&raw);
-        let start = std::time::Instant::now();
-        let mut carry = Vec::new();
-        let mut got = String::new();
-        for chunk in raw.chunks(97) {
-            got.push_str(&decode_carry(&mut carry, chunk));
-        }
-        assert!(carry.is_empty());
-        assert_eq!(got, want);
-        assert!(
-            start.elapsed() < std::time::Duration::from_secs(2),
-            "decode took {:?}",
-            start.elapsed()
-        );
     }
 }

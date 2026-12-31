@@ -1,5 +1,6 @@
 //! API keys in Windows Credential Manager, never in `config.json`.
 
+use windows::Win32::Foundation::ERROR_NOT_FOUND;
 use windows::Win32::Security::Credentials::{
     CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC, CREDENTIALW, CredDeleteW, CredFree, CredReadW, CredWriteW,
 };
@@ -42,9 +43,8 @@ pub fn get_secret(target: &str) -> Option<String> {
     }
     // SAFETY: CredentialBlob points to CredentialBlobSize bytes owned by the credential.
     let bytes = unsafe { std::slice::from_raw_parts(blob, size as usize) };
-    let text = String::from_utf8(bytes.to_vec()).ok()?;
-    let text = text.trim().to_owned();
-    (!text.is_empty()).then_some(text)
+    let text = std::str::from_utf8(bytes).ok()?.trim();
+    (!text.is_empty()).then(|| text.to_owned())
 }
 
 /// Store a generic secret for this user and machine. A successful store replaces the old value.
@@ -76,7 +76,8 @@ pub fn delete_secret(target: &str) -> Result<(), String> {
     // SAFETY: target_wide is NUL terminated.
     match unsafe { CredDeleteW(PCWSTR(target_wide.as_ptr()), CRED_TYPE_GENERIC, None) } {
         Ok(()) => Ok(()),
-        Err(_) => Ok(()),
+        Err(error) if error.code() == ERROR_NOT_FOUND.to_hresult() => Ok(()),
+        Err(error) => Err(error.message()),
     }
 }
 
@@ -93,6 +94,7 @@ mod tests {
         assert_eq!(get_secret(&target).as_deref(), Some("replacement"));
         delete_secret(&target).unwrap();
         assert_eq!(get_secret(&target), None);
+        delete_secret(&target).unwrap();
     }
 
     #[test]

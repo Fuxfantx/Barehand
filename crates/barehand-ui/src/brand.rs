@@ -563,7 +563,7 @@ fn paint_wordmark(pixmap: &mut Pixmap, wordmark: &tiny_skia::Path, transform: Tr
     );
     pixmap.fill_path(wordmark, &paint, FillRule::Winding, transform, None);
     // The upstream logo art paints the wordmark fill + a 4-unit round-joined stroke in the same
-    // ink; the stroke is what makes the hairlines visible at sidebar size.
+    // ink; the stroke is what makes the hairlines visible at menubar size.
     let stroke = Stroke {
         width: 4.0,
         line_join: LineJoin::Round,
@@ -874,7 +874,7 @@ impl BrandCache {
         self.maintain(ctx);
     }
 
-    /// The sidebar mark at a logical height, rendered at the current scale.
+    /// The menubar mark at a logical height, rendered at the current scale.
     pub fn mark(&mut self, ctx: &Context, height_points: f32) -> Option<TextureHandle> {
         self.prune(ctx);
         let pass = ctx.cumulative_pass_nr();
@@ -938,7 +938,7 @@ impl BrandCache {
         Some(texture)
     }
 
-    /// Reveal, separate and fly the same cached lockup from the first stroke to the sidebar.
+    /// Reveal, separate and fly the same cached lockup from the first stroke to the menu.
     pub fn paint_splash(&mut self, painter: &Painter, dark: bool, rect: Rect, raster_width: f32, frame: SplashFrame) {
         if frame.pen <= 0.0 {
             return;
@@ -1044,7 +1044,7 @@ mod tests {
     }
 
     #[test]
-    fn the_mark_rasterises_at_a_sidebar_height() {
+    fn the_mark_rasterises_at_a_menubar_height() {
         let (width, height, pixmap) = render_mark(27).unwrap();
         assert_eq!(height, 27);
         assert!(width > 10 && width < 30);

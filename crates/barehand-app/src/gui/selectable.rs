@@ -98,6 +98,22 @@ pub(super) fn line_top(rows: &[WrappedLine], index: usize) -> f32 {
     if index == 0 { 0.0 } else { rows[index - 1].bottom }
 }
 
+/// Include the gutter, trailing space and outside padding in the nearest line's
+/// hit box. The galley keeps its own origin for caret mapping and copying.
+pub(super) fn line_cell(body: Rect, rows: &[WrappedLine], origin: f32, index: usize) -> Rect {
+    let top = if index == 0 {
+        body.top()
+    } else {
+        origin + rows[index - 1].bottom
+    };
+    let bottom = if index + 1 == rows.len() {
+        body.bottom()
+    } else {
+        origin + rows[index].bottom
+    };
+    body.with_min_y(top).with_max_y(bottom)
+}
+
 /// The label's hit box intentionally spans the whole text column so a drag can start in the
 /// whitespace beside a line. Only the glyphs themselves should show the text-selection pointer,
 /// though: over the blank part of that box the normal arrow is the correct affordance.

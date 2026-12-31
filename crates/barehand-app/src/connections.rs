@@ -11,6 +11,7 @@ use barehand_core::models::{ApiStyle, ConnectionConfig, ModelEntry, ModelRef, SE
 use barehand_core::session::{SessionConnection, SessionMeta};
 use barehand_http::{HttpRequest, Transport};
 use barehand_platform::credentials;
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use crate::copilot;
@@ -215,9 +216,7 @@ pub fn api_key_for(
             return Ok(Some(value.to_owned()));
         }
     }
-    let value = credentials::get_secret(&credentials::target_for(connection_id))
-        .map(|value| value.trim().to_owned())
-        .filter(|value| !value.is_empty());
+    let value = stored_secret(connection_id);
     if service.auth == ServiceAuth::ApiKey
         && let Some(value) = value.as_deref()
         && !valid_api_key(value)
@@ -229,20 +228,22 @@ pub fn api_key_for(
 
 /// Save an API key in Credential Manager.
 pub fn save_api_key(connection: &str, key: &str) -> Result<(), String> {
-    credentials::store_secret(&credentials::target_for(connection), key)
+    let target = credentials::target_for(connection);
+    let _lease = RefreshLease::for_edit(&target)?;
+    credentials::store_secret(&target, key)?;
+    stored_secrets().insert(target.clone(), None);
+    Ok(())
 }
 
 /// The credential stored for a connection, trimmed and non-empty. This is also how an Auth
 /// connection that has been signed in but not saved yet is recognised.
 pub fn stored_secret(connection: &str) -> Option<String> {
     credentials::get_secret(&credentials::target_for(connection))
-        .map(|value| value.trim().to_owned())
-        .filter(|value| !value.is_empty())
 }
 
 /// Remove a saved API key.
 pub fn delete_api_key(connection: &str) -> Result<(), String> {
-    credentials::delete_secret(&credentials::target_for(connection))
+    save_api_key(connection, "")
 }
 
 /// Resolve every service against the config and the machine's credentials.
@@ -396,35 +397,23 @@ fn apply_copilot_auth(
     Ok(())
 }
 
-/// Credentials read and refreshed in this process, by credential-store target.
-///
-/// The in-memory copy is authoritative: every rotation is written here before the store is
-/// updated, so a concurrent reader cannot pick up a refresh token that has just been retired.
-/// The stored hint is only read when this process has no copy; it is a snapshot from an older
-/// settings resolution.
-static STORED_SECRETS: std::sync::OnceLock<Mutex<std::collections::BTreeMap<String, String>>> =
-    std::sync::OnceLock::new();
+// A rotation is authoritative even if persisting it failed. An explicit settings edit
+// invalidates both that copy and any old hints still held by queued requests.
+static STORED_SECRETS: Mutex<BTreeMap<String, Option<String>>> = Mutex::new(BTreeMap::new());
 
-fn stored_secrets() -> std::sync::MutexGuard<'static, std::collections::BTreeMap<String, String>> {
-    STORED_SECRETS
-        .get_or_init(Default::default)
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+fn stored_secrets() -> std::sync::MutexGuard<'static, BTreeMap<String, Option<String>>> {
+    STORED_SECRETS.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 fn secret_or(target: &str, hint: Option<&str>) -> Result<String, String> {
     let known = stored_secrets().get(target).cloned();
-    let value = known
-        .or_else(|| credentials::get_secret(target))
-        .or_else(|| hint.map(str::trim).filter(|value| !value.is_empty()).map(str::to_owned))
-        .ok_or_else(|| format!("Sign in with {} in Settings → Models.", target_service(target)))?;
-    // Trim once, here, so no caller has to remember to.
-    let value = value.trim().to_owned();
-    Ok(value)
-}
-
-fn remember_secret(target: &str, value: &str) {
-    stored_secrets().insert(target.to_owned(), value.trim().to_owned());
+    let value = match known {
+        Some(Some(rotated)) => Some(rotated),
+        Some(None) => credentials::get_secret(target),
+        None => credentials::get_secret(target)
+            .or_else(|| hint.map(str::trim).filter(|value| !value.is_empty()).map(str::to_owned)),
+    };
+    value.ok_or_else(|| format!("Sign in with {} in Settings → Models.", target_service(target)))
 }
 
 fn target_service(target: &str) -> &str {
@@ -438,6 +427,16 @@ static REFRESHING: Mutex<std::collections::BTreeSet<String>> = Mutex::new(std::c
 static REFRESH_DONE: std::sync::Condvar = std::sync::Condvar::new();
 
 impl<'a> RefreshLease<'a> {
+    // Settings must neither wait for a network request nor be overwritten by its late reply.
+    fn for_edit(target: &'a str) -> Result<Self, String> {
+        let mut active = REFRESHING.lock().unwrap_or_else(|e| e.into_inner());
+        if active.insert(target.to_owned()) {
+            Ok(Self(target))
+        } else {
+            Err("This account is refreshing. Try again when it finishes.".into())
+        }
+    }
+
     fn acquire(target: &'a str, cancel: &CancelToken) -> Result<Self, String> {
         let mut active = REFRESHING.lock().unwrap_or_else(|e| e.into_inner());
         loop {
@@ -484,7 +483,7 @@ pub fn chatgpt_tokens(
         tokens = crate::chatgpt::refresh(transport, cancel, &refresh_token)
             .map_err(|error| format!("the ChatGPT token could not be refreshed: {error}"))?;
         let json = tokens.to_json();
-        remember_secret(&target, &json);
+        stored_secrets().insert(target.clone(), Some(json.clone()));
         credentials::store_secret(&target, &json)
             .map_err(|error| format!("the refreshed ChatGPT token could not be saved: {error}"))?;
     }
@@ -665,28 +664,6 @@ pub fn connection_default_effort(connection: &ResolvedConnection, model: &str) -
     (offered.is_empty() || offered.iter().any(|option| option == effort)).then(|| effort.to_owned())
 }
 
-/// Every model of every connected connection, in the sidebar's connection order.
-pub fn all_model_choices(connections: &[ResolvedConnection]) -> Vec<ModelChoice> {
-    let mut choices = Vec::new();
-    for (index, connection) in connections.iter().enumerate() {
-        if !connection.connected {
-            continue;
-        }
-        for model in &connection.models {
-            choices.push(ModelChoice {
-                connection_index: index,
-                reference: ModelRef {
-                    provider: connection.id.clone(),
-                    model: model.id.clone(),
-                },
-                model: model.clone(),
-                known: true,
-            });
-        }
-    }
-    choices
-}
-
 /// Resolve `<connection>/<model-id>`. An id outside the catalogue is accepted for a usable
 /// connection because providers add models faster than any shipped list can be republished.
 pub fn resolve_model(
@@ -781,6 +758,20 @@ mod tests {
         }
     }
     #[test]
+    fn account_edits_retire_rotated_values_and_queued_hints_without_waiting() {
+        let id = format!("fixture-edit-{}", std::process::id());
+        let target = credentials::target_for(&id);
+        let busy = RefreshLease::acquire(&target, &CancelToken::new()).unwrap();
+        assert!(delete_api_key(&id).is_err());
+        stored_secrets().insert(target.clone(), Some("old".into()));
+        drop(busy);
+        save_api_key(&id, "replacement").unwrap();
+        assert_eq!(secret_or(&target, Some("stale")).unwrap(), "replacement");
+        delete_api_key(&id).unwrap();
+        assert!(secret_or(&target, Some("stale")).is_err());
+    }
+
+    #[test]
     fn waiting_for_one_profile_can_be_cancelled_without_blocking_another() {
         let cancel = CancelToken::new();
         let first = RefreshLease::acquire("fixture-first", &cancel).unwrap();
@@ -823,7 +814,7 @@ mod tests {
             FixedReply(r#"{"token":"tid_copilot","expires_at":9,"endpoints":{"api":"https://api.example.test"}}"#);
         let cancel = CancelToken::new();
         let mut api_key = connection.api_key.clone();
-        let mut base_url = connection.base_url.clone();
+        let mut base_url = connection.base_url;
         let mut headers = vec![("X-Custom".to_owned(), "1".to_owned())];
         apply_copilot_auth(&transport, &cancel, &mut api_key, &mut base_url, &mut headers).expect("copilot auth");
         assert_eq!(api_key.as_deref(), Some("tid_copilot"));
@@ -922,7 +913,7 @@ mod tests {
         };
         let cancel = CancelToken::new();
         let transport = FixedReply("{}");
-        let mut api_key = connection.api_key.clone();
+        let mut api_key = connection.api_key;
         let mut base_url = service.default_base.to_owned();
         let mut headers = Vec::new();
         let mut body = Vec::new();
@@ -1146,7 +1137,7 @@ mod tests {
     #[test]
     fn saved_models_are_part_of_the_resolved_connection_catalogue() {
         let mut config = Config::default();
-        let mut connection = ConnectionConfig::enabled();
+        let mut connection = ConnectionConfig::default();
         connection.models.push(ModelEntry {
             id: "fetched-model".into(),
             label: "Fetched model".into(),
@@ -1170,9 +1161,11 @@ mod tests {
     #[test]
     fn connection_overrides_reach_the_request_and_respect_offered_efforts() {
         let mut config = Config::default();
-        let mut connection = ConnectionConfig::enabled();
-        connection.default_model = Some("thinking-model".into());
-        connection.default_effort = Some("xhigh".into());
+        let mut connection = ConnectionConfig {
+            default_model: Some("thinking-model".into()),
+            default_effort: Some("xhigh".into()),
+            ..Default::default()
+        };
         connection.models.push(ModelEntry {
             id: "thinking-model".into(),
             efforts: vec!["low".into(), "high".into()],
@@ -1226,18 +1219,22 @@ mod tests {
     #[test]
     fn a_service_can_hold_several_named_connections() {
         let mut config = Config::default();
-        let mut work = ConnectionConfig::enabled();
-        work.service = Some("ollama".into());
-        work.label = Some("Ollama work".into());
-        work.default_model = Some("work-model".into());
+        let mut work = ConnectionConfig {
+            service: Some("ollama".into()),
+            label: Some("Ollama work".into()),
+            default_model: Some("work-model".into()),
+            ..Default::default()
+        };
         work.models.push(ModelEntry {
             id: "work-model".into(),
             ..ModelEntry::default()
         });
-        let mut play = ConnectionConfig::enabled();
-        play.service = Some("ollama".into());
-        play.label = Some("Ollama home".into());
-        play.default_model = Some("home-model".into());
+        let mut play = ConnectionConfig {
+            service: Some("ollama".into()),
+            label: Some("Ollama home".into()),
+            default_model: Some("home-model".into()),
+            ..Default::default()
+        };
         play.models.push(ModelEntry {
             id: "home-model".into(),
             ..ModelEntry::default()
@@ -1287,18 +1284,16 @@ mod tests {
             .id,
             "work-model"
         );
-        // Help lists the same resolved rows the picker and turns see.
-        let choices = all_model_choices(&connections);
-        assert!(choices.iter().any(|choice| choice.reference.provider == "ollama-work"));
-        assert!(choices.iter().any(|choice| choice.reference.provider == "ollama-home"));
     }
 
     #[test]
     fn a_conversation_keeps_the_connection_settings_it_started_with() {
         let mut config = Config::default();
-        let mut profile = ConnectionConfig::enabled();
-        profile.label = Some("Ollama work".into());
-        profile.api_base = Some("http://127.0.0.1:19999/v1".into());
+        let mut profile = ConnectionConfig {
+            label: Some("Ollama work".into()),
+            api_base: Some("http://127.0.0.1:19999/v1".into()),
+            ..Default::default()
+        };
         profile
             .extra_request
             .insert("temperature".into(), serde_json::json!(0.4));

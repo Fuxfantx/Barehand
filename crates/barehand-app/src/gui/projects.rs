@@ -1,5 +1,5 @@
 //! Probe project folders off the UI thread. An explicit choice may still be
-//! added to the sidebar after navigation, but must not replace a newer view.
+//! added to the menu after navigation, but must not replace a newer view.
 
 use super::{App, Context, Language, Path, PathBuf, Project, ToastMark};
 use crate::gui::background::Worker;
@@ -154,7 +154,7 @@ impl App {
         }
     }
 
-    pub(super) fn keep_project_in_sidebar(&mut self) {
+    pub(super) fn keep_project_in_menubar(&mut self) {
         if let Some(check) = &mut self.project_check
             && check.action == ProjectAction::Open
         {
@@ -221,8 +221,8 @@ impl App {
         } else {
             self.notify(
                 match self.cfg.language {
-                    Language::Chinese => format!("{name} 已添加到侧栏"),
-                    Language::English => format!("{name} added to the sidebar"),
+                    Language::Chinese => format!("{name} 已添加到菜单"),
+                    Language::English => format!("{name} added to the menu"),
                 },
                 4.0,
                 Some(ToastMark::Success),

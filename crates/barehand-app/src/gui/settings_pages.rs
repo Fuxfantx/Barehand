@@ -1197,7 +1197,7 @@ pub(super) fn draw_usage_page(app: &mut App, ui: &mut Ui, state: &mut SettingsSt
             .map(|(usage, detail)| RowSpec {
                 title: usage.model.as_str(),
                 desc: Some(detail.as_str()),
-                control_width: 110.0,
+                control: super::control_size(110.0),
                 extra_height: 0.0,
             })
             .collect();
@@ -1652,25 +1652,6 @@ fn format_usage_tokens(tokens: u64) -> String {
     }
 }
 
-fn format_size(bytes: u64) -> String {
-    const KB: f64 = 1024.0;
-    const MB: f64 = KB * 1024.0;
-    const GB: f64 = MB * 1024.0;
-    const TB: f64 = GB * 1024.0;
-    let value = bytes as f64;
-    if value < KB {
-        format!("{bytes} B")
-    } else if value < MB {
-        format!("{:.1} KB", value / KB)
-    } else if value < GB {
-        format!("{:.1} MB", value / MB)
-    } else if value < TB {
-        format!("{:.2} GB", value / GB)
-    } else {
-        format!("{:.2} TB", value / TB)
-    }
-}
-
 fn shorten_path(path: &Path) -> String {
     let text = path.display().to_string();
     if let Ok(profile) = std::env::var("USERPROFILE")
@@ -1840,13 +1821,13 @@ pub(super) fn draw_workspaces_page(
         .fold(snapshot.snapshot_bytes, |total, item| total.saturating_add(item.bytes));
     let mut desc = t(language, "Workspace files and snapshots", "工作区文件和快照").to_owned();
     if let Some(bytes) = snapshot.free {
-        let size = format_size(bytes);
+        let size = crate::binary_size_text(bytes);
         desc = match language {
             Language::Chinese => format!("{desc} · 磁盘可用 {size}"),
             Language::English => format!("{desc} · {size} free on disk"),
         };
     }
-    let mut value = format_size(total);
+    let mut value = crate::binary_size_text(total);
     if snapshot.partial {
         value.push('+');
     }
@@ -1867,7 +1848,7 @@ pub(super) fn draw_workspaces_page(
     let spec = RowSpec {
         title: t(language, "Space used", "已用空间"),
         desc: Some(&desc),
-        control_width: value_w + 8.0 + trim_w,
+        control: super::control_size(value_w + 8.0 + trim_w),
         extra_height: 0.0,
     };
     let controls = draw_rows(ui, width, &[spec], palette);
@@ -1999,14 +1980,14 @@ pub(super) fn draw_workspaces_page(
                 .map(|(_, title, detail, _, widths)| RowSpec {
                     title,
                     desc: Some(detail),
-                    control_width: super::section_actions_width(widths),
+                    control: super::control_size(super::section_actions_width(widths)),
                     extra_height: 0.0,
                 })
                 .collect();
             let rows = super::draw_measured_rows(ui, width, &specs, palette, measure_workspace_row);
             for (control, (item, _, _, actions, widths)) in rows.into_iter().zip(&group) {
                 let slots = super::section_action_rects(control, widths, false);
-                draw_right_value(ui, slots[0], &format_size(item.bytes), palette);
+                draw_right_value(ui, slots[0], &crate::binary_size_text(item.bytes), palette);
                 for ((action, _), &button_rect) in actions.iter().flatten().zip(&slots[1..]) {
                     let (label, kind, salt) = match action {
                         WorkspaceAction::Open => (open_label, ButtonKind::Secondary, "settings-workspace-open"),
@@ -2127,7 +2108,7 @@ pub(super) fn draw_workspaces_page(
 /// (middle-elided where needed) path/size line so long folder paths never wrap to three lines.
 /// Keep the path to a single line, but reserve the same stacked action row as other settings.
 fn measure_workspace_row(ui: &Ui, width: f32, spec: &RowSpec, palette: Palette) -> super::RowLayout {
-    let max_w = super::row_text_width(width, spec.control_width);
+    let max_w = super::row_text_width(width, spec.control.x);
     let title = widgets::truncated_line(
         ui.ctx(),
         spec.title,
@@ -2616,7 +2597,7 @@ fn transfer_sibling(path: &Path) -> PathBuf {
 }
 
 /// Build the copy out of sight. A destination that appears during the copy is never ours
-/// to clean up, nor is an already published project if sidebar registration later fails.
+/// to clean up, nor is an already published project if menubar registration later fails.
 fn copy_workspace_tree(source: &Path, target: &Path, skip_git: bool) -> std::io::Result<()> {
     let staging = transfer_sibling(target);
     std::fs::create_dir(&staging)?;
@@ -2749,7 +2730,7 @@ pub(super) fn draw_trash_page(app: &mut App, ui: &mut Ui, state: &mut SettingsSt
         .map(|item| RowSpec {
             title: item.title(language),
             desc: Some(item.detail(language)),
-            control_width: control_w,
+            control: super::control_size(control_w),
             extra_height: 0.0,
         })
         .collect();
@@ -2885,10 +2866,9 @@ fn copyright_years_at(now: f64) -> String {
 pub(super) fn draw_about_page(app: &mut App, ui: &mut Ui, width: f32, palette: Palette) {
     let language = app.cfg.language;
     let version = env!("CARGO_PKG_VERSION");
-    let title = format!("Barehand {version}");
     let title_galley = layout_text(
         ui.ctx(),
-        &title,
+        concat!("Barehand v", env!("CARGO_PKG_VERSION")),
         FontId::new(15.0, fonts::named(fonts::SEMIBOLD)),
         palette.ink,
         width - 80.0,
@@ -2988,7 +2968,7 @@ pub(super) fn draw_about_page(app: &mut App, ui: &mut Ui, width: f32, palette: P
     let specs = health_rows.each_ref().map(|(title, _, desc)| RowSpec {
         title,
         desc: Some(desc.as_str()),
-        control_width: health_value_w,
+        control: super::control_size(health_value_w),
         extra_height: 0.0,
     });
     for (control, (_, value, _)) in draw_rows(ui, width, &specs, palette).into_iter().zip(&health_rows) {
@@ -3023,7 +3003,7 @@ pub(super) fn draw_about_page(app: &mut App, ui: &mut Ui, width: f32, palette: P
         title: rows_data[index].0,
         desc: Some(display_paths[index].as_str()),
         // The settings file row offers Open file beside Copy path, like upstream.
-        control_width: if index == 0 { settings_control_w } else { copy_w },
+        control: super::control_size(if index == 0 { settings_control_w } else { copy_w }),
         extra_height: 0.0,
     });
     for (index, area) in draw_rows(ui, width, &specs, palette).into_iter().enumerate() {
@@ -3089,7 +3069,7 @@ pub(super) fn draw_about_page(app: &mut App, ui: &mut Ui, width: f32, palette: P
     let specs = build_rows.each_ref().map(|(title, _)| RowSpec {
         title,
         desc: None,
-        control_width: value_w,
+        control: super::control_size(value_w),
         extra_height: 0.0,
     });
     for (control, (_, value)) in draw_rows(ui, width, &specs, palette).into_iter().zip(&build_rows) {
@@ -3114,7 +3094,7 @@ pub(super) fn draw_about_page(app: &mut App, ui: &mut Ui, width: f32, palette: P
             "A plain-text summary of this build, settings health and counts. It never includes API keys or message text.",
             "关于本次构建、设置状态和数量的纯文本摘要。不会包含 API 密钥或消息内容。",
         )),
-        control_width: copy_diag_w,
+        control: super::control_size(copy_diag_w),
         extra_height: 0.0,
     }];
     let controls = draw_rows(ui, width, &specs, palette);
@@ -3276,7 +3256,7 @@ fn diagnostics_report(app: &App) -> String {
     let build = if cfg!(debug_assertions) { "debug" } else { "release" };
     [
         format!(
-            "Barehand {} ({build}, {}/{})",
+            "Barehand v{} ({build}, {}/{})",
             env!("CARGO_PKG_VERSION"),
             std::env::consts::OS,
             std::env::consts::ARCH
@@ -4011,6 +3991,7 @@ mod tests {
                         input_tokens: Some(10),
                         cached_tokens: Some(3),
                         output_tokens: Some(20),
+                        decode_s: 0.0,
                     },
                 )
                 .unwrap();
@@ -4087,7 +4068,8 @@ mod tests {
 
     #[test]
     fn workspace_move_buttons_use_hand_cursor_and_validate_before_starting_a_job() {
-        use crate::gui::app::tests::{click_at, test_app};
+        use crate::gui::app::tests::test_app;
+        use crate::test_support::click_at;
         let (mut app, root) = test_app("move-hover");
         let ctx = Context::default();
         fonts::install(&ctx);

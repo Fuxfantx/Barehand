@@ -20,7 +20,7 @@ exclude = [
 ]
 
 [workspace.package]
-version = "0.1.5"
+version = "0.1.6"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT"
@@ -43,6 +43,7 @@ serde_json = { version = "1", features = ["float_roundtrip"] }
 # The executable has no verbose log subscriber. Retain warnings and errors in release.
 log = { version = "0.4", default-features = false, features = ["release_max_level_warn"] }
 pollster = "0.4"
+unicode-general-category = "1.1"
 raw-window-handle = "0.6"
 latex-rust = { version = "=2.1.1", features = ["png"] }
 

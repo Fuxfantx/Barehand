@@ -15,7 +15,8 @@ use barehand_core::session::{
     self, JournalEvent, RunState, SessionFiles, SleepEnd, load_run_state, recover_run_state, save_run_state,
 };
 use barehand_core::time::now_unix;
-use barehand_core::transcript::{self, TranscriptDocument};
+use barehand_core::transcript::{self, MeterKind, TranscriptDocument};
+use barehand_provider::MAX_SLEEP_DURATION_MS;
 use barehand_provider::{
     CompletionRequest, FinishReason, PreparedCompletion, PreparedKeepalive, ProviderError, ProviderErrorKind,
     StreamSink, ToolCall, ToolSpec, Usage,
@@ -34,12 +35,9 @@ use crate::{AgentEvent, Start, SteerQueue, TurnConfig, TurnOutcome, TurnStatus, 
 const FIRST_TURN_CHECKPOINT_WAIT: Duration = Duration::from_secs(30);
 #[cfg(not(test))]
 const FIRST_TURN_CHECKPOINT_WAIT: Duration = Duration::from_secs(5);
-use barehand_provider::MAX_SLEEP_DURATION_MS;
 
 /// Count silent model steps, not individual tools in a batch. Use turn-relative
 /// time so a single slow tool can warrant a reminder as well.
-const PROGRESS_REMINDER: &str = "If work remains, briefly update the user on what you found and what comes next. If finished, just give the final answer.";
-
 #[derive(Default)]
 struct ProgressWatch {
     since: Duration,
@@ -70,27 +68,38 @@ impl ProgressWatch {
     }
 }
 
-// Old builds wrote a local clock into developer messages. Retire only Barehand's own
-// envelopes, never an arbitrary developer instruction mentioning a deadline.
+const LEGACY_REMINDER: &str = "If work remains, briefly update the user on what you found and what comes next. If finished, just give the final answer.";
+
+fn legacy_deadline(text: &str) -> bool {
+    let text = text.trim();
+    (text.starts_with("<persistent_mode>\n# Persistent mode\n\nYou are running in Persistent mode.")
+        && text.ends_with("</persistent_mode>"))
+        || text
+            == "<persistent_mode>\nThe previously provided persistent-mode instructions no longer apply.\n</persistent_mode>"
+        || text
+            == "<developer_instructions>\nThe persistent-mode task deadline no longer applies.\n</developer_instructions>"
+        || (text.starts_with("<developer_instructions>\nThe task deadline is ")
+            && text.ends_with(" UTC.\n</developer_instructions>"))
+}
+
+// Retire only our own envelopes; an editor may have added instructions or metadata.
 fn retire_notes(items: &mut Vec<Value>, mode: ProgressUpdates) -> bool {
     let before = items.len();
     items.retain(|item| {
-        if !transcript::is_message(item, "developer") { return true; }
+        if !transcript::is_message(item, "developer") {
+            return true;
+        }
+        let text = transcript::message_text(item);
         if mode == ProgressUpdates::On
+            && (text == LEGACY_REMINDER || transcript::is_progress_reminder(&text))
             && let Some([part]) = item["content"].as_array().map(Vec::as_slice)
-            && part["text"] == PROGRESS_REMINDER
             && part["type"] == "input_text"
             && part.as_object().is_some_and(|part| part.len() == 2)
             && item.as_object().is_some_and(|msg| msg.len() == 3)
         {
             return false;
         }
-        let text = transcript::message_text(item);
-        let text = text.trim();
-        !(text.starts_with("<persistent_mode>\n# Persistent mode\n\nYou are running in Persistent mode.") && text.ends_with("</persistent_mode>")
-            || text == "<persistent_mode>\nThe previously provided persistent-mode instructions no longer apply.\n</persistent_mode>"
-            || text == "<developer_instructions>\nThe persistent-mode task deadline no longer applies.\n</developer_instructions>"
-            || (text.starts_with("<developer_instructions>\nThe task deadline is ") && text.ends_with(" UTC.\n</developer_instructions>")))
+        !legacy_deadline(&text)
     });
     before != items.len()
 }
@@ -225,6 +234,7 @@ impl RetryState {
         } else if let Some((requests, streams)) = cfg.request_max_retries.zip(cfg.stream_max_retries) {
             let (limit, used) = match error.kind {
                 ProviderErrorKind::Disconnected | ProviderErrorKind::Truncated => (streams, &mut self.streams),
+                _ if request.style == ApiStyle::Anthropic && error.stream_event => (streams, &mut self.streams),
                 _ => (requests, &mut self.requests),
             };
             policy.max_attempts = limit.saturating_add(1);
@@ -246,9 +256,14 @@ impl RetryState {
 struct UiSink<'a> {
     emit: &'a mut dyn FnMut(AgentEvent),
     produced: bool,
+    resettable: bool,
 }
 
 impl StreamSink for UiSink<'_> {
+    fn can_reset(&self) -> bool {
+        self.resettable
+    }
+
     fn on_text(&mut self, delta: &str) {
         self.produced = true;
         (self.emit)(AgentEvent::TextDelta { text: delta.to_owned() });
@@ -909,7 +924,7 @@ fn run_turn_inner(
     }
 
     if edited_pending && saved_tail.is_none() {
-        let tokens_after = runtime.estimated_tokens();
+        let tokens_after = runtime.context_estimate().tokens();
         runtime.journal(JournalEvent::Edit {
             items_before: runtime.accepted_items.len(),
             items_after: runtime.doc.items.len(),
@@ -1386,7 +1401,7 @@ impl Runtime<'_> {
                 let items_before = self.doc.items.len();
                 let items_after = doc.items.len();
                 let bytes_before = self.saved_file.bytes.len();
-                let tokens_before = self.estimated_tokens();
+                let tokens_before = self.context_estimate().tokens();
                 let before = self.saved_len.min(self.doc.items.len());
                 let mut tail = self.doc.items.split_off(before);
                 // An editor can start from the live checkpoint or from an older snapshot.
@@ -1526,24 +1541,23 @@ impl Runtime<'_> {
         request
     }
 
-    fn record_usage(&mut self, usage: &Usage) -> u32 {
+    fn record_usage(&mut self, usage: &Usage) {
         self.state.turns = self.state.turns.saturating_add(1);
         self.accumulate_usage(usage);
-        let call = self.state.turns;
         self.journal(JournalEvent::Step {
             model: Some(self.cfg.model.clone()),
             input_tokens: Some(usage.input_tokens),
             cached_tokens: Some(usage.cached_tokens),
             output_tokens: Some(usage.output_tokens),
+            decode_s: usage.decode_time.as_secs_f64(),
         });
         (self.emit)(AgentEvent::Step {
-            model_call: call,
+            model_call: self.state.turns,
             usage: *usage,
             cumulative_input: self.state.input_tokens,
             cumulative_cached: self.state.cached_tokens,
             cumulative_output: self.state.output_tokens,
         });
-        call
     }
 
     fn accumulate_usage(&mut self, usage: &Usage) {
@@ -1658,12 +1672,12 @@ impl Runtime<'_> {
 
     /// Extend only a known unchanged prefix. Keep unrounded charges across calls:
     /// rounding each tool batch separately would gradually overcount the context.
-    fn estimated_tokens(&mut self) -> u64 {
+    fn context_estimate(&mut self) -> transcript::TokenEstimate {
         let length = self.doc.items.len();
         let (seen, prefix) = self.estimated.filter(|(seen, _)| *seen <= length).unwrap_or_default();
         let estimate = prefix + transcript::token_estimate(&self.doc.items[seen..]);
         self.estimated = Some((length, estimate));
-        estimate.tokens()
+        estimate
     }
 
     /// Forget what was noted about the document; the next meter walks it whole.
@@ -1671,24 +1685,37 @@ impl Runtime<'_> {
         self.estimated = None;
     }
 
-    fn append_meter(&mut self, usage: &Usage) {
-        let estimate = self.estimated_tokens();
+    fn meter(&self, kind: MeterKind, context_after: u64, estimate: transcript::TokenEstimate) -> Value {
+        let estimate = estimate.tokens();
         let context_tokens = if self.cfg.service_id == "copilot" {
             // The direct Copilot provider imports the whole transcript on every call; the local
             // estimate is the prompt it will actually send, rather than the SDK's summarized view.
             estimate
         } else {
-            usage.context_after().max(estimate)
+            context_after.max(estimate)
         };
-        let text = transcript::meter_note(
-            self.state.turn_number,
+        transcript::developer_note(&transcript::meter_note(
+            kind,
             context_tokens,
             self.context_window,
             self.turn_uncached,
             self.turn_output,
             self.started.elapsed().as_secs_f64(),
-        );
-        self.doc.items.push(transcript::developer_note(&text));
+        ))
+    }
+
+    fn append_meter(&mut self, usage: &Usage) {
+        let estimate = self.context_estimate();
+        let note = self.meter(MeterKind::Turn(self.state.turn_number), usage.context_after(), estimate);
+        self.doc.items.push(note);
+    }
+
+    // Optional progress must never push an otherwise valid request over the context limit.
+    fn reminder(&mut self, context_after: u64) -> Option<Value> {
+        let prefix = self.context_estimate();
+        let note = self.meter(MeterKind::Reminder, context_after, prefix);
+        let total = prefix + transcript::token_estimate(std::slice::from_ref(&note));
+        (total.tokens() <= u64::from(self.context_window)).then_some(note)
     }
 
     fn finish_error(&mut self, status: TurnStatus, summary: String, model_calls: u32) -> TurnOutcome {
@@ -1738,7 +1765,7 @@ impl Runtime<'_> {
     fn run_loop(&mut self) -> TurnOutcome {
         let start_turns = self.state.turns;
         let mut progress = ProgressWatch::default();
-        let mut remind = false;
+        let mut pending_reminder = None;
         self.turn_uncached = 0;
         self.turn_output = 0;
         let mut empty_replies: u32 = 0;
@@ -1771,7 +1798,7 @@ impl Runtime<'_> {
                     }
                 }
             }
-            let mut estimate = self.estimated_tokens();
+            let mut estimate = self.context_estimate().tokens();
             if estimate > u64::from(self.context_window) {
                 match self.reduce_context() {
                     Err(error) => {
@@ -1779,7 +1806,7 @@ impl Runtime<'_> {
                     }
                     Ok(ContextReduction::DiscardedForEdit) => continue,
                     Ok(ContextReduction::Reduced(trim)) => {
-                        estimate = self.estimated_tokens();
+                        estimate = self.context_estimate().tokens();
                         if estimate <= u64::from(self.context_window) {
                             let message = match trim {
                                 transcript::ContextTrim::Both => {
@@ -1821,20 +1848,19 @@ impl Runtime<'_> {
             }
             // The previous cache prefix is no longer useful once another model call starts.
             self.last_cache_request = None;
+            let mut reminder = pending_reminder.take().and_then(|context| self.reminder(context));
             let mut request = self.request();
             let use_socket = self.cfg.supports_websockets && request.style == ApiStyle::Responses;
             // Reminders in On mode belong only to this logical call. The prepared
             // body survives retries, but edits, checkpoints and keepalives never see it.
-            let once = std::mem::take(&mut remind);
             let cancel = self.cancel;
-            let prepare = |request: &mut CompletionRequest| {
-                if once {
-                    request.items.push(transcript::developer_note(PROGRESS_REMINDER));
-                }
+            let mut prepare = |request: &mut CompletionRequest| {
+                let Some(note) = reminder.take() else {
+                    return PreparedCompletion::for_turn(request, cancel, use_socket);
+                };
+                request.items.push(note);
                 let result = PreparedCompletion::for_turn(request, cancel, use_socket);
-                if once {
-                    request.items.pop();
-                }
+                reminder = request.items.pop();
                 result
             };
             let mut prepared = match prepare(&mut request) {
@@ -1866,6 +1892,7 @@ impl Runtime<'_> {
                 let mut sink = UiSink {
                     emit: &mut *self.emit,
                     produced: false,
+                    resettable: self.cfg.resettable_stream,
                 };
                 let result = prepared.complete_in_turn(
                     self.cfg.transport.as_ref(),
@@ -1873,7 +1900,7 @@ impl Runtime<'_> {
                     &mut sink,
                     Some(&mut websocket),
                 );
-                produced_output |= sink.produced;
+                produced_output = sink.produced;
                 match result {
                     Ok(completion) => {
                         // A transient stall alone does not prove incompatibility. Remember
@@ -1990,19 +2017,17 @@ impl Runtime<'_> {
             }
             self.adopt_edits();
 
+            self.record_usage(&completion.usage);
             if completion.finish == FinishReason::ContextFull {
-                self.record_usage(&completion.usage);
                 return self.finish_context_full(self.state.turns - start_turns);
             }
             if completion.finish == FinishReason::ContentFilter {
-                self.record_usage(&completion.usage);
                 return self.finish_refused(
                     "The provider's safety classifier stopped this response; nothing from it was kept.".into(),
                     self.state.turns - start_turns,
                 );
             }
             if completion.finish == FinishReason::ToolCalls && completion.tool_calls.is_empty() {
-                self.record_usage(&completion.usage);
                 return self.finish_error(
                     TurnStatus::Error,
                     "the provider reported tool calls but returned none".into(),
@@ -2012,7 +2037,6 @@ impl Runtime<'_> {
             // A syntactically valid prefix does not prove that the provider
             // finished the batch. Never run tools from a token-limited reply.
             if completion.finish == FinishReason::Length && !completion.tool_calls.is_empty() {
-                self.record_usage(&completion.usage);
                 return self.finish_error(
                     TurnStatus::Error,
                     "the model hit the output-token limit during tool calls; no tools were run".into(),
@@ -2022,7 +2046,6 @@ impl Runtime<'_> {
             if completion.tool_calls.len() > 1 {
                 let mut ids = std::collections::HashSet::with_capacity(completion.tool_calls.len());
                 if completion.tool_calls.iter().any(|call| !ids.insert(call.id.as_str())) {
-                    self.record_usage(&completion.usage);
                     return self.finish_error(
                         TurnStatus::Error,
                         "the provider returned duplicate tool call ids; no tools were run".into(),
@@ -2035,14 +2058,12 @@ impl Runtime<'_> {
             // a half-reply treated as the final answer.
             if let FinishReason::Other(reason) = &completion.finish {
                 if reason == "reasoning_deadline_exceeded" {
-                    self.record_usage(&completion.usage);
                     return self.finish_error(
                         TurnStatus::Error,
                         "The Persistent reasoning deadline expired.".into(),
                         self.state.turns - start_turns,
                     );
                 }
-                self.record_usage(&completion.usage);
                 return self.finish_error(
                     TurnStatus::Error,
                     format!("the provider ended the response as incomplete ({reason}); no final answer was received"),
@@ -2066,7 +2087,6 @@ impl Runtime<'_> {
             // add empty assistant items to the transcript.
             let empty = completion.tool_calls.is_empty() && completion.text.trim().is_empty();
             if empty && completion.finish != FinishReason::Length {
-                self.record_usage(&completion.usage);
                 // The empty-answer guard must not bypass the provider's no-replay policy.
                 // Reasoning/summary-only calls have output even without a final answer.
                 if produced_output || has_reasoning {
@@ -2099,7 +2119,6 @@ impl Runtime<'_> {
                 continue;
             }
             empty_replies = 0;
-            self.record_usage(&completion.usage);
             if let Some(request) = cache_request {
                 self.last_cache_request = Some((request, cache_started, completion.usage.input_tokens));
             }
@@ -2203,10 +2222,11 @@ impl Runtime<'_> {
                 && self.cfg.progress_updates != ProgressUpdates::Off
                 && progress.due(&completion.text, self.started.elapsed())
             {
-                if self.cfg.progress_updates == ProgressUpdates::InjectOnly {
-                    self.append_turn_item(transcript::developer_note(PROGRESS_REMINDER));
-                } else {
-                    remind = true;
+                let context = completion.usage.context_after();
+                if self.cfg.progress_updates == ProgressUpdates::On {
+                    pending_reminder = Some(context);
+                } else if let Some(note) = self.reminder(context) {
+                    self.append_turn_item(note);
                 }
             }
             if let Err(error) = self.save() {
@@ -2539,21 +2559,21 @@ impl Runtime<'_> {
                 let mut text = preview.finish(&relative);
                 text.truncate(text.trim_end_matches(['\n', '\r']).len());
                 if let Some(error) = write_error {
-                    text.push_str(&format!(
+                    use std::fmt::Write;
+                    write!(
+                        text,
                         "\n[shell: the output file could not be written completely: {error}]"
-                    ));
+                    )
+                    .unwrap();
                 }
-                let status = if result.killed {
-                    "[stopped]".into()
-                } else if let Some(code) = result.exit_code {
-                    format!("[exit {code}, {:.1}s]", result.duration.as_secs_f64())
-                } else {
-                    format!("[exit unknown, {:.1}s]", result.duration.as_secs_f64())
-                };
                 if !text.is_empty() {
                     text.push('\n');
                 }
-                text.push_str(&status);
+                if result.killed {
+                    text.push_str("[stopped]");
+                } else {
+                    append_exit(&mut text, result.exit_code, result.duration);
+                }
                 ToolRun {
                     result: text,
                     exit_code: if result.killed { None } else { result.exit_code },
@@ -2570,6 +2590,31 @@ impl Runtime<'_> {
         }
         run
     }
+}
+
+fn append_exit(text: &mut String, code: Option<i32>, elapsed: Duration) {
+    use std::fmt::Write;
+    text.reserve(40);
+    text.push_str("[exit ");
+    if let Some(code) = code {
+        write!(text, "{code}").unwrap();
+    } else {
+        text.push_str("unknown");
+    }
+    text.push_str(", ");
+    let digits = text.len();
+    let seconds = elapsed.as_secs_f64();
+    write!(text, "0 tok, {seconds:.1}s]").unwrap();
+    // The delimited decimal field is one token per group of up to three digits in o200k.
+    // Count the final preview once (including newline and footer), then solve for the field itself.
+    let mut total = crate::o200k::count(text);
+    let mut boundary = 1_000;
+    while total >= boundary {
+        total += 1;
+        boundary *= 1_000;
+    }
+    text.truncate(digits);
+    write!(text, "{total} tok, {seconds:.1}s]").unwrap();
 }
 
 fn check_description(args: &Value) -> Result<(), String> {
@@ -2818,6 +2863,39 @@ mod tests {
     }
 
     #[test]
+    fn progress_uses_the_same_context_policy_and_never_overflows_the_window() {
+        let (dir, files) = temporary_session();
+        let (transport, _) = scripted(Vec::<String>::new());
+        let cfg = config(&dir, transport);
+        let cancel = CancelToken::new();
+        let mut ignore = |_| {};
+        let doc = TranscriptDocument::new(vec![transcript::user_message("task", &[])]);
+        let mut runtime = runtime_on_saved_transcript(&cfg, &files, &doc, &cancel, &mut ignore);
+        runtime.context_window = 1000;
+        let usage = Usage {
+            input_tokens: 400,
+            cached_tokens: 350,
+            output_tokens: 56,
+            ..Usage::default()
+        };
+        runtime.accumulate_usage(&usage);
+        let note = runtime.reminder(usage.context_after()).unwrap();
+        assert!(
+            transcript::message_text(&note).starts_with("[Reminder] Context 45.6% · Uncached 50 · Out 56 · Elapsed ")
+        );
+        runtime.cfg.service_id = "copilot".into();
+        let note = runtime.reminder(usage.context_after()).unwrap();
+        assert!(
+            transcript::message_text(&note).starts_with("[Reminder] Context 0.5% · Uncached 50 · Out 56 · Elapsed ")
+        );
+        runtime.context_window = 10;
+        assert!(runtime.reminder(usage.context_after()).is_none());
+        assert_eq!(runtime.doc.items, doc.items);
+        assert_eq!(runtime.context_estimate().tokens(), 5);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn meter_rounds_once_across_batches_and_replaces_same_length_edited_prefixes() {
         let (dir, files) = temporary_session();
         let (transport, _) = scripted(Vec::<String>::new());
@@ -2829,7 +2907,7 @@ mod tests {
         for _ in 0..50 {
             runtime.doc.items.push(transcript::user_message("新", &[]));
             assert_eq!(
-                runtime.estimated_tokens(),
+                runtime.context_estimate().tokens(),
                 transcript::estimate_tokens(&runtime.doc.items)
             );
         }
@@ -2840,7 +2918,7 @@ mod tests {
         runtime.doc.items.push(transcript::assistant_message("tail"));
         assert!(runtime.adopt_edits());
         assert_eq!(
-            runtime.estimated_tokens(),
+            runtime.context_estimate().tokens(),
             transcript::estimate_tokens(&runtime.doc.items)
         );
         assert_eq!(runtime.doc.items.len(), 51);
@@ -3174,7 +3252,7 @@ mod tests {
             input_tokens: 100_000,
             cached_tokens: 90_000,
             output_tokens: 25,
-            reasoning_tokens: 0,
+            ..Usage::default()
         };
         let keepalive = CacheKeepalive {
             cancel: cancel.child_token(),
@@ -3591,7 +3669,7 @@ mod tests {
             ]),
             calls: AtomicUsize::new(0),
         });
-        let mut cfg = config(&dir, transport.clone());
+        let mut cfg = config(&dir, transport);
         let transcript = cfg.transcript_path.clone();
         let seen = files.clone();
         cfg.custom_tool = Some(Arc::new(move |_, args: &Value| {
@@ -3666,9 +3744,8 @@ mod tests {
             transcript::system_message("my prompt"),
             transcript::user_message("work", &[]),
         ]);
-        let replaced = doc.clone();
         let (outcome, cfg, files) = tool_round_around(Arc::new(move |path: &Path, _| {
-            let mut edited = replaced.clone();
+            let mut edited = doc.clone();
             edited
                 .items
                 .push(transcript::user_message("a note from the model", &[]));
@@ -3700,7 +3777,7 @@ mod tests {
         let doc = TranscriptDocument::new(vec![transcript::user_message("aaa", &[])]);
         let cancel = CancelToken::new();
         let mut ignore = |_| {};
-        let mut runtime = runtime_for_test(&cfg, files.clone(), doc.clone(), &cancel, &mut ignore);
+        let mut runtime = runtime_for_test(&cfg, files, doc, &cancel, &mut ignore);
         runtime.save().unwrap();
 
         let before = current_stamp(&cfg.transcript_path).unwrap();
@@ -3748,7 +3825,8 @@ mod tests {
         let items = transcript::load(&cfg.transcript_path).unwrap().items;
         assert_eq!(items[0]["role"], "system");
         assert!(
-            transcript::system_prompt(&items).is_some_and(|text| text.starts_with("You are an agent inside Barehand"))
+            transcript::all_system_text(&items)
+                .is_some_and(|text| text.starts_with("You are an agent inside Barehand"))
         );
         assert_eq!(items[1]["role"], "user");
         assert_eq!(items[2]["role"], "assistant");
@@ -4100,6 +4178,71 @@ mod tests {
     }
 
     #[test]
+    fn anthropic_stream_failures_only_replay_discardable_output_within_the_stream_limit() {
+        let partial = sse_chunks(&[r#"{"type":"content_block_delta","delta":{"type":"text_delta","text":"half"}}"#]);
+        let busy = format!(
+            "{partial}event: error\ndata: {{\"type\":\"error\",\"error\":{{\"type\":\"api_error\",\"message\":\"busy\"}}}}\n\n"
+        );
+        let plain = format!("{partial}event: error\ndata: gateway busy\n\n");
+        let permanent = busy.replace("api_error", "invalid_request_error");
+        let ok = sse_chunks(&[
+            r#"{"type":"content_block_delta","delta":{"type":"text_delta","text":"ok"}}"#,
+            r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":3}}"#,
+            r#"{"type":"message_stop"}"#,
+        ]);
+        for (fault, resettable, retries, success) in [
+            ("", false, 1, true),
+            (&busy, true, 1, true),
+            (&plain, true, 1, true),
+            (&busy, false, 1, false),
+            (&permanent, true, 1, false),
+            (&busy, true, 0, false),
+            (&partial, true, 1, false),
+        ] {
+            let (dir, files) = temporary_session();
+            let transport = Arc::new(FakeTransport {
+                responses: std::sync::Mutex::new(vec![fault.to_owned(), ok.clone()]),
+                calls: AtomicUsize::new(0),
+            });
+            let mut cfg = config(&dir, transport.clone());
+            cfg.style = ApiStyle::Anthropic;
+            cfg.resettable_stream = resettable;
+            cfg.request_max_retries = Some(0);
+            cfg.stream_max_retries = Some(retries);
+            let mut output = String::new();
+            let outcome = crate::run_turn(
+                &cfg,
+                Start::NewUser {
+                    text: "test".into(),
+                    images: Vec::new(),
+                },
+                &CancelToken::new(),
+                &mut |event| match event {
+                    AgentEvent::Retrying { .. } => output.clear(),
+                    AgentEvent::TextDelta { text } => output.push_str(&text),
+                    _ => {}
+                },
+            );
+            assert_eq!(
+                outcome.status == TurnStatus::Replied,
+                success,
+                "{fault}: {}",
+                outcome.summary
+            );
+            assert_eq!(transport.calls.load(Ordering::SeqCst), 1 + usize::from(success));
+            if success {
+                assert_eq!(output, "ok");
+            }
+            assert!(
+                !session::read_journal(&files)
+                    .iter()
+                    .any(|event| matches!(event, JournalEvent::Assistant { text, .. } if text.contains("half")))
+            );
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
     fn a_truncated_stream_uses_the_stream_retry_limit() {
         let (dir, _files) = temporary_session();
         let transport = Arc::new(FakeTransport {
@@ -4360,6 +4503,27 @@ mod tests {
     }
 
     #[test]
+    fn exit_receipt_counts_the_complete_visible_output_including_its_own_digit_groups() {
+        for (body, code, duration, expected) in [
+            ("", Some(0), 0, "[exit 0, 15 tok, 0.0s]"),
+            ("abc\n", Some(0), 0, "[exit 0, 17 tok, 0.0s]"),
+            ("中文\n", None, 37100, "[exit unknown, 16 tok, 37.1s]"),
+            ("🦀\n", Some(-1), 123200, "[exit -1, 19 tok, 123.2s]"),
+        ] {
+            let mut text = body.to_owned();
+            append_exit(&mut text, code, Duration::from_millis(duration));
+            assert_eq!(text, format!("{body}{expected}"));
+        }
+        for n in [982, 983, 984, 985, 40_000] {
+            let mut text = "1".repeat(n * 3);
+            text.push('\n');
+            append_exit(&mut text, Some(0), Duration::ZERO);
+            let total = crate::o200k::count(&text);
+            assert!(text.ends_with(&format!("[exit 0, {total} tok, 0.0s]")));
+        }
+    }
+
+    #[test]
     fn a_tool_call_is_executed_and_its_result_reaches_the_transcript() {
         // A real PowerShell is needed; skip when absent rather than pretending.
         let mut registry = barehand_core::script::ShellRegistry::new();
@@ -4412,7 +4576,10 @@ mod tests {
             .expect("output item");
         let text = output["output"].as_str().unwrap();
         assert!(text.contains("tool-ok"), "{text}");
-        assert!(text.contains("[exit 3"), "{text}");
+        assert!(
+            text.contains(&format!("\n[exit 3, {} tok, ", crate::o200k::count(text))),
+            "{text}"
+        );
         assert_eq!(transport.calls.load(Ordering::SeqCst), 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -4505,7 +4672,7 @@ mod tests {
             ]),
             calls: AtomicUsize::new(0),
         });
-        let mut cfg = config(&dir, transport.clone());
+        let mut cfg = config(&dir, transport);
         cfg.engine = Some(engine);
         let pre_seen = Arc::new(std::sync::Mutex::new(Vec::new()));
         let pre_seen_for_hook = Arc::clone(&pre_seen);
@@ -4621,7 +4788,7 @@ mod tests {
         let cancel = CancelToken::new();
         let _ = crate::run_turn(&cfg, Start::Existing, &cancel, &mut |_| {});
         let items = transcript::load(&cfg.transcript_path).unwrap().items;
-        let prompt = transcript::system_prompt(&items).expect("one system prompt");
+        let prompt = transcript::all_system_text(&items).expect("one system prompt");
         assert!(prompt.starts_with("You are an agent inside Barehand"));
         assert!(!prompt.contains("my own prompt"));
         assert_eq!(items.iter().filter(|i| transcript::is_message(i, "system")).count(), 1);
@@ -4764,8 +4931,8 @@ mod tests {
             }
             history.insert(10, pair.remove(0));
             history.extend(pair);
-            let newest = transcript::developer_note(&transcript::meter_note(8, 300, 1000, 12, 3, 2.0));
-            let older = transcript::developer_note(&transcript::meter_note(7, 200, 1000, 10, 2, 1.0));
+            let newest = transcript::developer_note(&transcript::meter_note(MeterKind::Turn(8), 300, 1000, 12, 3, 2.0));
+            let older = transcript::developer_note(&transcript::meter_note(MeterKind::Turn(7), 200, 1000, 10, 2, 1.0));
             history.extend([newest.clone(), older.clone()]);
             transcript::save(
                 &cfg.transcript_path,
@@ -5166,7 +5333,7 @@ mod tests {
         let cancel = CancelToken::new();
         let mut ignore = |_event: crate::AgentEvent| {};
         let mut runtime = runtime_for_test(&cfg, files.clone(), doc.clone(), &cancel, &mut ignore);
-        let mut edited = doc.clone();
+        let mut edited = doc;
         edited
             .items
             .push(transcript::user_message("edited while reducing", &[]));
@@ -5195,14 +5362,24 @@ mod tests {
         let mut items = vec![transcript::user_message("old work", &[])];
         items.push(transcript::developer_note(&format!(
             "{} {}",
-            transcript::meter_note(1, 10_000, 100_000, 100, 5, 1.0),
+            transcript::meter_note(MeterKind::Turn(1), 10_000, 100_000, 100, 5, 1.0),
             "filler ".repeat(20_000)
         )));
         items.push(transcript::developer_note(&transcript::meter_note(
-            2, 20_000, 100_000, 100, 5, 1.0,
+            MeterKind::Turn(2),
+            20_000,
+            100_000,
+            100,
+            5,
+            1.0,
         )));
         items.push(transcript::developer_note(&transcript::meter_note(
-            3, 30_000, 100_000, 100, 5, 1.0,
+            MeterKind::Turn(3),
+            30_000,
+            100_000,
+            100,
+            5,
+            1.0,
         )));
         let before = transcript::estimate_tokens(&items);
         transcript::save(
@@ -5325,7 +5502,7 @@ mod tests {
             ]),
             calls: AtomicUsize::new(0),
         });
-        let cfg = config(&dir, transport.clone());
+        let cfg = config(&dir, transport);
         let cancel = CancelToken::new();
         let outcome = crate::run_turn(
             &cfg,
@@ -6081,7 +6258,7 @@ mod tests {
         );
         assert_eq!(outcome.status, expected, "{}", outcome.summary);
         let items = transcript::load(&cfg.transcript_path).unwrap().items;
-        let prompt = transcript::system_prompt(&items).unwrap();
+        let prompt = transcript::all_system_text(&items).unwrap();
         assert!(prompt.contains(&format!("Context {window}")) && prompt.contains("input_audio"));
         assert_eq!(
             items
@@ -6398,7 +6575,7 @@ mod tests {
             )]),
             calls: AtomicUsize::new(0),
         });
-        let mut cfg = config(&dir, transport.clone());
+        let mut cfg = config(&dir, transport);
         cfg.style = ApiStyle::Responses;
         cfg.effort = Some("persistent".into());
         let cancel = CancelToken::new();
@@ -7140,6 +7317,76 @@ mod tests {
     }
 
     #[test]
+    fn declared_upstream_break_withdraws_only_resettable_output_and_spends_one_stream_retry() {
+        let partial = r#"{"type":"response.output_text.delta","delta":"discard this"}"#;
+        let failed = r#"{"type":"response.failed","response":{"error":{"code":"upstream_stream_break","message":"Upstream stream ended prematurely; safe to retry","status":502}}}"#;
+        let envelope = r#"{"type":"error","code":"upstream_stream_break","message":"Upstream stream ended prematurely; safe to retry (status 502)"}"#;
+        let tool = r#"{"type":"response.output_item.added","item":{"type":"function_call","id":"one","name":"shell"}}"#;
+        for (frames, resettable, limit, recover) in [
+            (&[partial, failed][..], true, 1, true),
+            (&[tool, envelope], true, 1, true),
+            (&[failed], false, 1, true),
+            (&[partial, failed], false, 1, false),
+            (&[partial, failed], true, 0, false),
+            (
+                &[
+                    partial,
+                    r#"{"type":"error","code":"upstream_stream_break","status":401}"#,
+                ],
+                true,
+                1,
+                false,
+            ),
+            (
+                &[
+                    partial,
+                    r#"{"type":"error","code":"server_error","message":"safe to retry","status":502}"#,
+                ],
+                true,
+                1,
+                false,
+            ),
+        ] {
+            let (dir, _) = temporary_session();
+            let (transport, _) = scripted(vec![sse_chunks(frames), responses_completed("recovered")]);
+            let mut cfg = config(&dir, transport.clone());
+            cfg.style = ApiStyle::Responses;
+            cfg.resettable_stream = resettable;
+            cfg.request_max_retries = Some(0);
+            cfg.stream_max_retries = Some(limit);
+            let mut warnings = Vec::new();
+            let outcome = crate::run_turn(
+                &cfg,
+                Start::NewUser {
+                    text: "one".into(),
+                    images: vec![],
+                },
+                &CancelToken::new(),
+                &mut |event| {
+                    if let AgentEvent::Retrying { retry, message, .. } = event {
+                        assert_eq!(retry, 1);
+                        warnings.push(message);
+                    }
+                },
+            );
+            let requests = transport.bodies();
+            assert_eq!(warnings.len(), usize::from(recover), "{frames:?}: {}", outcome.summary);
+            assert_eq!(requests.len(), 1 + warnings.len());
+            if recover {
+                assert!(warnings[0].contains("upstream_stream_break"));
+                assert_eq!(requests[0], requests[1]);
+                assert_eq!(outcome.final_text, "recovered");
+                let transcript = std::fs::read_to_string(dir.join("transcript.json")).unwrap();
+                assert!(!transcript.contains("discard this"));
+                assert!(!transcript.contains("function_call_output"));
+            } else {
+                assert_eq!(outcome.status, TurnStatus::Error);
+            }
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
     fn responses_stream_without_usable_output_switches_layout_only_once() {
         for first in [
             "STALL".to_owned(),
@@ -7323,7 +7570,10 @@ mod tests {
                 }
             }
             let doc = transcript::load(&files.transcript()).unwrap();
-            assert_eq!(transcript::system_prompt(&doc.items).as_deref(), Some(prompt.as_str()));
+            assert_eq!(
+                transcript::all_system_text(&doc.items).as_deref(),
+                Some(prompt.as_str())
+            );
             assert_eq!(
                 doc.items
                     .iter()
@@ -7335,9 +7585,14 @@ mod tests {
         }
     }
 
+    fn is_reminder(item: &Value) -> bool {
+        transcript::is_message(item, "developer") && transcript::is_progress_reminder(&transcript::message_text(item))
+    }
+
     #[test]
     fn only_standalone_progress_notes_are_retired_in_on_mode() {
-        let note = transcript::developer_note(PROGRESS_REMINDER);
+        let text = transcript::meter_note(MeterKind::Reminder, 1, 100, 0, 0, 3.0);
+        let note = transcript::developer_note(&text);
         let mut annotated = note.clone();
         annotated["extra"] = json!(1);
         let mut more = note.clone();
@@ -7346,13 +7601,15 @@ mod tests {
             .unwrap()
             .push(json!({"type":"input_text","text":"Keep this"}));
         let keep = vec![
-            transcript::user_message(PROGRESS_REMINDER, &[]),
+            transcript::user_message(&text, &[]),
+            transcript::developer_note(&format!("{text}\nOther instructions")),
+            transcript::developer_note(&text.replace("1%", "keep this")),
             annotated,
             more,
             transcript::developer_note("Other notes"),
         ];
         let mut items = keep.clone();
-        items.extend([note.clone(), note.clone(), note]);
+        items.extend([note.clone(), note, transcript::developer_note(LEGACY_REMINDER)]);
         assert!(!retire_notes(&mut items, ProgressUpdates::Off));
         assert!(!retire_notes(&mut items, ProgressUpdates::InjectOnly));
         assert!(retire_notes(&mut items, ProgressUpdates::On));
@@ -7383,17 +7640,14 @@ mod tests {
             );
             assert_eq!(result.status, TurnStatus::Replied, "{}", result.summary);
             let bodies = transport.bodies();
-            let has = |i: usize| {
-                bodies[i]["input"]
-                    .as_array()
-                    .unwrap()
-                    .contains(&transcript::developer_note(PROGRESS_REMINDER))
-            };
+            let has = |i: usize| bodies[i]["input"].as_array().unwrap().iter().any(is_reminder);
             assert_eq!(has(10), mode != ProgressUpdates::Off);
             assert_eq!(has(11), mode == ProgressUpdates::InjectOnly);
             for path in [files.transcript(), files.accepted_transcript()] {
                 assert_eq!(
-                    std::fs::read_to_string(path).unwrap().contains(PROGRESS_REMINDER),
+                    std::fs::read_to_string(path)
+                        .unwrap()
+                        .contains(transcript::PROGRESS_REMINDER),
                     mode == ProgressUpdates::InjectOnly
                 );
             }
@@ -7418,7 +7672,7 @@ mod tests {
         let check = |paths: &[PathBuf]| {
             for path in paths {
                 if let Ok(bytes) = std::fs::read_to_string(path) {
-                    assert!(!bytes.contains(PROGRESS_REMINDER), "{}", path.display());
+                    assert!(!bytes.contains(transcript::PROGRESS_REMINDER), "{}", path.display());
                 }
             }
         };
@@ -7431,7 +7685,7 @@ mod tests {
                 let mut doc = transcript::load(&paths[0]).unwrap();
                 doc.items.retain(|v| v["call_id"] != format!("c{}", i - 2));
                 // Simulate an editor working from an older version of the same file.
-                doc.items.insert(2, transcript::developer_note(PROGRESS_REMINDER));
+                doc.items.insert(2, transcript::developer_note(LEGACY_REMINDER));
                 transcript::save(&paths[0], &doc).unwrap();
             }
             if i == 33 {
@@ -7451,11 +7705,10 @@ mod tests {
         assert_eq!(result.status, TurnStatus::Interrupted, "{}", result.summary);
         let bodies = transport.bodies();
         assert_eq!(bodies.len(), 33);
-        let note = transcript::developer_note(PROGRESS_REMINDER);
         for (i, body) in bodies.iter().enumerate() {
             let input = body["input"].as_array().unwrap();
             assert_eq!(
-                input.iter().filter(|v| **v == note).count(),
+                input.iter().filter(|v| is_reminder(v)).count(),
                 usize::from(matches!(i, 10 | 20 | 30)),
                 "request {}",
                 i + 1
@@ -7488,7 +7741,7 @@ mod tests {
         let path = files.transcript();
         cfg.custom_tool = Some(Arc::new(move |_, _| {
             let live = std::fs::read_to_string(&path).unwrap();
-            assert!(!live.contains(PROGRESS_REMINDER));
+            assert!(!live.contains(transcript::PROGRESS_REMINDER));
             "result".into()
         }));
         transcript::save(
@@ -7500,19 +7753,20 @@ mod tests {
         assert_eq!(result.status, TurnStatus::Replied, "{}", result.summary);
         let bodies = transport.bodies();
         let input = |index: usize| bodies[index]["input"].as_array().unwrap();
-        let reminder = transcript::developer_note(PROGRESS_REMINDER);
-        assert!((0..10).all(|index| !input(index).contains(&reminder)));
-        assert_eq!(input(10).last(), Some(&reminder));
+        assert!((0..10).all(|index| !input(index).iter().any(is_reminder)));
+        let reminder = input(10).last().unwrap();
+        assert!(is_reminder(reminder));
+        assert!(transcript::message_text(reminder).contains(" · Uncached 50 · Out 10 · Elapsed "));
         assert!(input(11).starts_with(&input(10)[..input(10).len() - 1]));
-        assert!(!input(11).contains(&reminder));
+        assert!(!input(11).iter().any(is_reminder));
         let mut prefix = input(11).clone();
         prefix.push(transcript::assistant_message("Checking now"));
         assert!(input(12).starts_with(&prefix));
-        assert!(!input(12).contains(&reminder));
+        assert!(!input(12).iter().any(is_reminder));
         assert!(
             !std::fs::read_to_string(files.transcript())
                 .unwrap()
-                .contains(PROGRESS_REMINDER)
+                .contains(transcript::PROGRESS_REMINDER)
         );
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -7674,7 +7928,7 @@ mod tests {
             runtime.doc.items.push(transcript::user_message("u3", &[]));
             // ...and a second edit arrives on disk before the next save: either the grown list
             // minus its first item or the unchanged grown list.
-            let second: Vec<Value> = if drop_first { grown[1..].to_vec() } else { grown.clone() };
+            let second: Vec<Value> = if drop_first { grown[1..].to_vec() } else { grown };
             // The second write carries different formatting (as an editor's write does), so even
             // the unchanged-list case is a real external edit rather than an identical rewrite.
             let mut text = transcript::encode(&TranscriptDocument::new(second.clone()));
@@ -7715,14 +7969,14 @@ mod tests {
             &mut ignore,
         );
         // First edit: the file is replaced with an edited prefix and two images appended.
-        let mut edited = base.clone();
+        let mut edited = base;
         edited[1] = transcript::user_message("edited question", &[]);
         let image = json!({"type":"message","role":"user","content":[
             {"type":"input_text","text":"caption"},
             {"type":"input_image","image_url":"data:image/png;base64,AAAA"}
         ]});
         let mut on_disk = edited.clone();
-        on_disk.extend([image.clone(), image.clone()]);
+        on_disk.extend([image.clone(), image]);
         transcript::save(&cfg.transcript_path, &TranscriptDocument::new(on_disk.clone())).unwrap();
         assert!(runtime.adopt_edits());
         assert_eq!(runtime.doc.items, on_disk);
@@ -7875,7 +8129,7 @@ mod tests {
             &cfg,
             Start::NewUser {
                 text: "next".into(),
-                images: vec![image.clone()],
+                images: vec![image],
             },
             &cancel,
             &mut |_| {},
@@ -8299,7 +8553,7 @@ mod tests {
         transcript::save(&cfg.transcript_path, &TranscriptDocument::new(first_edit)).unwrap();
         assert!(runtime.adopt_edits());
         let tail_user = transcript::user_message("kept tail", &[]);
-        runtime.append_turn_item(tail_user.clone());
+        runtime.append_turn_item(tail_user);
 
         // `append_meter` appends to the document without adding the note to `edit_tail`, so the
         // unsaved document tail is `[tail_user, meter]` while `edit_tail` already holds `tail_user`.
@@ -8331,7 +8585,7 @@ mod tests {
             chat_tool_call("call_after_edit", "work", json!({})),
             plain_reply(),
         ]);
-        let mut cfg = config(&dir, transport.clone());
+        let mut cfg = config(&dir, transport);
         cfg.cwd = dir.clone();
         let first = crate::run_turn(
             &cfg,

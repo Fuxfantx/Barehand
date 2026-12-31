@@ -1,12 +1,15 @@
-//! Temporary HTTP(S) browsing in the workbench; only the two most recently used pages stay live.
+//! Local files and temporary browsing in the workbench; only the two most recently used pages stay live.
 //! Tab metadata is bounded and session-local. WebView2 remains the system browser engine.
 
 use std::collections::VecDeque;
 use std::io::Cursor;
 use std::net::{IpAddr, Ipv6Addr};
+use std::path::Path;
 
 use barehand_core::config::Language;
-use barehand_platform::webview::{MAX_BROWSER_TABS, PreviewAction, PreviewSnapshot};
+use barehand_platform::webview::{
+    MAX_BROWSER_TABS, MAX_URL_BYTES as MAX_ADDRESS_BYTES, PreviewAction, PreviewShortcut, PreviewSnapshot, browser_uri,
+};
 use barehand_ui::icons::IconCache;
 use barehand_ui::theme::Palette;
 use barehand_ui::widgets::ButtonKind;
@@ -15,7 +18,6 @@ use egui::{Color32, Context, FontId, Id, Pos2, Rect, Sense, Stroke, StrokeKind, 
 
 use super::{PreviewSurface, i18n::t};
 
-use barehand_platform::webview::{MAX_URL_BYTES as MAX_ADDRESS_BYTES, browser_uri};
 const MAX_SAVED_SESSIONS: usize = 8;
 const MAX_FAVICON_BYTES: usize = 256 * 1024;
 const MAX_FAVICON_EDGE: u32 = 1024;
@@ -27,6 +29,7 @@ pub(super) const WORKBENCH_FIELD_HEIGHT: f32 = 30.0;
 pub(super) const WORKBENCH_FIELD_RADIUS: u8 = 10;
 pub(super) const WORKBENCH_FIELD_INSET_X: f32 = 12.0;
 
+#[derive(Default)]
 struct BrowserTab {
     id: u64,
     address: String,
@@ -36,8 +39,6 @@ struct BrowserTab {
     action: PreviewAction,
     back: bool,
     forward: bool,
-    loading: bool,
-    live: bool,
     dirty_address: bool,
     error: Option<String>,
     /// The last favicon input considered, including bytes that failed to decode, so a bad
@@ -47,25 +48,6 @@ struct BrowserTab {
 }
 
 impl BrowserTab {
-    fn blank(id: u64) -> Self {
-        Self {
-            id,
-            address: String::new(),
-            url: None,
-            title: String::new(),
-            generation: 0,
-            action: PreviewAction::Navigate,
-            back: false,
-            forward: false,
-            loading: false,
-            live: false,
-            dirty_address: false,
-            error: None,
-            favicon_bytes: None,
-            favicon: None,
-        }
-    }
-
     fn navigate(&mut self, language: Language) {
         let input = if self.address.trim().is_empty() {
             "localhost:3000".to_owned()
@@ -95,7 +77,6 @@ impl BrowserTab {
         }
         self.action = action;
         self.generation = self.generation.wrapping_add(1);
-        self.loading = true;
         self.error = None;
     }
 
@@ -161,17 +142,11 @@ impl PreviewState {
             .iter()
             .position(|s| s.context.as_deref() == session)
             .and_then(|at| self.saved.remove(at));
-        for tab in &mut self.tabs {
-            tab.live = false;
-            tab.back = false;
-            tab.forward = false;
-            tab.loading = false;
-        }
-        // Saved tabs are metadata until their context returns; a favicon's decoded bytes and GPU
-        // texture are not needed while the tab is parked. The next live snapshot repopulates both
-        // from the favicon bytes the host still keeps for the tab.
+        // Park only metadata; the next live snapshot restores navigation and favicon state.
         let mut parked = std::mem::take(&mut self.tabs);
         for tab in &mut parked {
+            tab.back = false;
+            tab.forward = false;
             tab.favicon_bytes = None;
             tab.favicon = None;
         }
@@ -184,8 +159,6 @@ impl PreviewState {
                 tabs: parked,
                 selected: self.selected,
             });
-        } else {
-            self.context = None;
         }
         if self.saved.len() > MAX_SAVED_SESSIONS {
             self.saved.pop_front();
@@ -286,7 +259,10 @@ impl PreviewState {
         if self.tabs.len() >= MAX_BROWSER_TABS {
             return false;
         }
-        let mut tab = BrowserTab::blank(self.next_id);
+        let mut tab = BrowserTab {
+            id: self.next_id,
+            ..Default::default()
+        };
         self.next_id = self.next_id.wrapping_add(1).max(1);
         if let Some(url) = url {
             tab.address.clone_from(&url);
@@ -336,8 +312,8 @@ impl PreviewState {
         self.tabs.get(self.selected).map(|tab| tab.label(language))
     }
 
-    pub(super) fn selected_favicon(&self) -> Option<TextureHandle> {
-        self.tabs.get(self.selected).and_then(|tab| tab.favicon.clone())
+    pub(super) fn selected_favicon(&self) -> Option<&TextureHandle> {
+        self.tabs.get(self.selected).and_then(|tab| tab.favicon.as_ref())
     }
 
     /// The browser tabs as the Workbench selector needs them: one lightweight descriptor per tab.
@@ -351,26 +327,19 @@ impl PreviewState {
         })
     }
 
-    /// Returns true when a file-document popup should bring the Preview page forward.
-    pub(super) fn update(&mut self, ctx: &Context, mut state: PreviewSnapshot, language: Language) -> bool {
+    pub(super) fn update(&mut self, ctx: &Context, mut state: PreviewSnapshot, language: Language) {
         let selected_id = self.selected_id();
         for tab in &mut self.tabs {
             let Some(snapshot) = state.tabs.iter_mut().find(|s| s.id == tab.id) else {
-                if tab.live {
-                    tab.live = false;
-                    tab.loading = false;
-                    tab.back = false;
-                    tab.forward = false;
-                }
+                tab.back = false;
+                tab.forward = false;
                 continue;
             };
             if snapshot.generation != tab.generation {
                 continue;
             }
-            tab.live = true;
             tab.back = snapshot.can_go_back;
             tab.forward = snapshot.can_go_forward;
-            tab.loading = snapshot.loading;
             tab.title = std::mem::take(&mut snapshot.title);
             let favicon = snapshot.favicon.take().filter(|bytes| bytes.len() <= MAX_FAVICON_BYTES);
             if tab.favicon_bytes != favicon {
@@ -390,52 +359,17 @@ impl PreviewState {
             }
         }
         if let Some((source, shortcut)) = state.shortcut
-            && self.tabs.get(self.selected).is_some_and(|tab| tab.id == source)
+            && selected_id == Some(source)
         {
-            use barehand_platform::webview::PreviewShortcut;
-            match shortcut {
-                PreviewShortcut::Address => self.focus_address = true,
-                PreviewShortcut::NewTab => {
-                    if !self.add_tab(None) {
-                        self.report_tab_limit(language);
-                    }
-                }
-                PreviewShortcut::CloseTab => self.close_tab(self.selected),
-                PreviewShortcut::NextTab | PreviewShortcut::PreviousTab => {
-                    let count = self.tabs.len();
-                    if count == 0 {
-                        return false;
-                    }
-                    let step = if shortcut == PreviewShortcut::PreviousTab {
-                        count - 1
-                    } else {
-                        1
-                    };
-                    self.select((self.selected + step) % count);
-                }
-                PreviewShortcut::Reload => self.tabs[self.selected].command(PreviewAction::Reload),
-                PreviewShortcut::Back => {
-                    if self.tabs[self.selected].back {
-                        self.tabs[self.selected].command(PreviewAction::Back);
-                    }
-                }
-                PreviewShortcut::Forward => {
-                    if self.tabs[self.selected].forward {
-                        self.tabs[self.selected].command(PreviewAction::Forward);
-                    }
-                }
-            }
+            self.apply_shortcut(shortcut, language);
         }
         if let Some((source, url)) = state.popup
-            && (source == 0 || self.tabs.iter().any(|tab| tab.id == source))
+            && self.tabs.iter().any(|tab| tab.id == source)
             && let Ok(url) = preview_url(&url, language)
+            && !self.add_tab(Some(url))
         {
-            if self.add_tab(Some(url)) {
-                return source == 0;
-            }
             self.report_tab_limit(language);
         }
-        false
     }
 
     /// Explain the tab cap on the selected tab, the way a refused popup does.
@@ -460,50 +394,185 @@ impl PreviewState {
         self.tabs.get(self.selected).map(|tab| tab.id)
     }
 
-    fn shortcuts(&mut self, ctx: &Context, language: Language) {
+    pub(super) fn shortcuts(&mut self, ctx: &Context, language: Language) {
+        use PreviewShortcut::*;
         use egui::{Key, Modifiers};
-        let (address, new, close, previous, next, reload, back, forward) = ctx.input_mut(|i| {
-            (
-                i.consume_key(Modifiers::CTRL, Key::L),
-                i.consume_key(Modifiers::CTRL, Key::T),
-                i.consume_key(Modifiers::CTRL, Key::W),
-                i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::Tab),
-                i.consume_key(Modifiers::CTRL, Key::Tab),
-                i.consume_key(Modifiers::CTRL, Key::R) || i.consume_key(Modifiers::NONE, Key::F5),
-                i.consume_key(Modifiers::ALT, Key::ArrowLeft),
-                i.consume_key(Modifiers::ALT, Key::ArrowRight),
-            )
-        });
-        if new && !self.add_tab(None) {
-            self.report_tab_limit(language);
-        }
-        if close {
-            self.close_tab(self.selected);
-        }
-        if address {
-            self.focus_address = true;
-        }
-        if next || previous {
-            let count = self.tabs.len();
-            if count == 0 {
-                return;
+        ctx.input_mut(|i| {
+            for (modifiers, key, action) in [
+                (Modifiers::CTRL, Key::T, NewTab),
+                (Modifiers::CTRL, Key::W, CloseTab),
+                (Modifiers::CTRL, Key::L, Address),
+                (Modifiers::CTRL | Modifiers::SHIFT, Key::Tab, PreviousTab),
+                (Modifiers::CTRL, Key::Tab, NextTab),
+                (Modifiers::CTRL, Key::R, Reload),
+                (Modifiers::NONE, Key::F5, Reload),
+                (Modifiers::ALT, Key::ArrowLeft, Back),
+                (Modifiers::ALT, Key::ArrowRight, Forward),
+            ] {
+                if i.consume_key(modifiers, key) {
+                    self.apply_shortcut(action, language);
+                }
             }
-            self.select((self.selected + if previous { count - 1 } else { 1 }) % count);
-        }
-        if self.tabs.is_empty() {
+        });
+    }
+
+    fn apply_shortcut(&mut self, shortcut: PreviewShortcut, language: Language) {
+        use PreviewShortcut::*;
+        if self.tabs.is_empty() && shortcut != NewTab {
             return;
         }
-        let tab = &mut self.tabs[self.selected];
-        if reload {
-            tab.command(PreviewAction::Reload);
-        }
-        if back && tab.back {
-            tab.command(PreviewAction::Back);
-        }
-        if forward && tab.forward {
-            tab.command(PreviewAction::Forward);
+        match shortcut {
+            NewTab => {
+                if !self.add_tab(None) {
+                    self.report_tab_limit(language);
+                }
+            }
+            CloseTab => self.close_tab(self.selected),
+            Address => self.focus_address = true,
+            NextTab | PreviousTab => {
+                let count = self.tabs.len();
+                let step = if shortcut == PreviousTab { count - 1 } else { 1 };
+                self.select((self.selected + step) % count);
+            }
+            Reload => self.tabs[self.selected].command(PreviewAction::Reload),
+            Back if self.tabs[self.selected].back => self.tabs[self.selected].command(PreviewAction::Back),
+            Forward if self.tabs[self.selected].forward => self.tabs[self.selected].command(PreviewAction::Forward),
+            Back | Forward => {}
         }
     }
+}
+
+/// Use invariant WebView2 command names, never localized runtime labels or numeric IDs
+/// from a previous request. An absent command is different from a disabled one.
+pub(super) fn page_menu(
+    mut request: barehand_platform::webview::PageMenu,
+    anchor: Pos2,
+    url: &str,
+    language: Language,
+    can_cite: bool,
+) -> super::context_menu::ContextMenu {
+    use super::context_menu::{ContextAction as Action, ContextMenu, EditAction as Edit};
+
+    let mut command = |name: &str| {
+        request
+            .commands
+            .iter_mut()
+            .find(|(key, _)| key == name)
+            .map(|(_, command)| command.take().map(Action::Page))
+    };
+    let mut menu = if request.selection.is_some() {
+        ContextMenu::selection(language, anchor)
+    } else {
+        ContextMenu::new(anchor)
+    };
+    menu.page_input = request.input;
+    if request.editable {
+        for (name, edit) in [
+            ("undo", Edit::Undo),
+            ("redo", Edit::Redo),
+            ("cut", Edit::Cut),
+            ("copy", Edit::Copy),
+            ("paste", Edit::Paste),
+            ("selectAll", Edit::SelectAll),
+        ] {
+            if let Some(action) = command(name) {
+                menu.edit(language, edit, action);
+            }
+        }
+        if !menu.rows.is_empty() {
+            return menu;
+        }
+    }
+    if let Some(text) = request.selection {
+        menu.edit(language, Edit::Copy, command("copy").flatten());
+        if can_cite && !text.trim().is_empty() {
+            menu.cite(language, text);
+        }
+    }
+    if let Some(copy) = command("copyLinkLocation") {
+        if menu.rows.is_empty() {
+            menu.heading = Some(t(language, "Link", "链接").into());
+        } else {
+            menu.separator();
+        }
+        menu.command(t(language, "Copy link", "复制链接"), Some("copy"), None, copy);
+        if let Some(link) = request.link {
+            menu.item(
+                t(language, "Open in new tab", "在新标签页中打开"),
+                Some("panel"),
+                None,
+                Action::OpenInWorkbench(link.clone()),
+            );
+            menu.open_in_browser(language, link);
+        }
+        if let Some(save) = command("saveLinkAs") {
+            menu.command(
+                t(language, "Save link as…", "链接另存为…"),
+                Some("download"),
+                None,
+                save,
+            );
+        }
+    }
+    if let Some(copy) = command("copyImage") {
+        if menu.rows.is_empty() {
+            menu.heading = Some(t(language, "Image", "图片").into());
+        } else {
+            menu.separator();
+        }
+        menu.command(t(language, "Copy image", "复制图片"), Some("copy"), None, copy);
+        if let Some(link) = command("copyImageLocation") {
+            menu.command(
+                t(language, "Copy image link", "复制图片链接"),
+                Some("globe"),
+                None,
+                link,
+            );
+        }
+        if let Some(save) = command("saveImageAs") {
+            menu.command(
+                t(language, "Save image as…", "图片另存为…"),
+                Some("download"),
+                None,
+                save,
+            );
+        }
+    }
+    if menu.rows.is_empty() {
+        menu.heading = Some(t(language, "Page", "页面").into());
+        for (name, label, icon, key) in [
+            ("back", t(language, "Back", "后退"), "back", "Alt+←"),
+            ("forward", t(language, "Forward", "前进"), "forward", "Alt+→"),
+            ("reload", t(language, "Reload", "重新加载"), "refresh", "Ctrl+R"),
+        ] {
+            if let Some(action) = command(name) {
+                menu.command(label, Some(icon), Some(key.to_owned()), action);
+            }
+        }
+        if !menu.rows.is_empty() {
+            menu.separator();
+        }
+        menu.item(
+            t(language, "Copy address", "复制地址"),
+            Some("copy"),
+            None,
+            Action::Copy(url.into()),
+        );
+        if barehand_platform::system::is_web_address(url) {
+            menu.open_in_browser(language, url.into());
+        }
+    }
+    let (save, print) = (command("saveAs"), command("print"));
+    if save.is_some() || print.is_some() {
+        menu.separator();
+        if let Some(save) = save {
+            menu.command(t(language, "Save as…", "另存为…"), None, Some("Ctrl+S".into()), save);
+        }
+        if let Some(print) = print {
+            menu.command(t(language, "Print…", "打印…"), None, Some("Ctrl+P".into()), print);
+        }
+    }
+    menu
 }
 
 fn favicon_texture(ctx: &Context, tab: u64, bytes: &[u8]) -> Option<TextureHandle> {
@@ -530,6 +599,14 @@ fn favicon_texture(ctx: &Context, tab: u64, bytes: &[u8]) -> Option<TextureHandl
     Some(ctx.load_texture(format!("preview-favicon-{tab}"), pixels, egui::TextureOptions::LINEAR))
 }
 
+pub(super) fn menu_interrupted(ctx: &Context) -> bool {
+    ctx.input(|i| i.pointer.any_pressed() || i.key_pressed(egui::Key::Escape) || i.has_vertical_wheel_motion())
+}
+
+pub(super) fn open_label(language: Language) -> &'static str {
+    t(language, "Open in workbench", "在工作台中打开")
+}
+
 /// Resolve paths before URI schemes (C: is a drive, not a protocol). Keep opaque
 /// URIs intact, including percent-encoded data, file fragments and custom schemes.
 fn preview_url(input: &str, language: Language) -> Result<String, String> {
@@ -549,7 +626,7 @@ fn preview_url(input: &str, language: Language) -> Result<String, String> {
     if typed.is_empty() || typed.len() > MAX_ADDRESS_BYTES || typed.chars().any(char::is_control) {
         return Err(invalid());
     }
-    let path = std::path::Path::new(typed);
+    let path = Path::new(typed);
     if path.is_absolute() && !typed.starts_with("//") {
         return barehand_platform::system::path_url(path);
     }
@@ -698,53 +775,9 @@ pub(super) fn draw(
         external: None,
         menu: None,
     };
-    if interactive {
-        state.shortcuts(ui.ctx(), language);
-    }
-    if state.tabs.is_empty() {
-        let ctx = ui.ctx().clone();
-        let available = ui.available_size();
-        let rect = Rect::from_min_size(ui.cursor().min, available);
-        let painter = ui.painter().clone();
-        icons.paint_optical(
-            &ctx,
-            &painter,
-            "globe",
-            Rect::from_center_size(Pos2::new(rect.center().x, rect.top() + 96.0), Vec2::splat(26.0)),
-            palette.muted,
-        );
-        let text = widgets::layout_text(
-            &ctx,
-            t(language, "No browser tabs yet.", "还没有浏览器标签页。"),
-            FontId::new(14.0, fonts::named(fonts::SEMIBOLD)),
-            palette.ink,
-            available.x - 48.0,
-            Some(21.0),
-        );
-        widgets::paint_galley(
-            &painter,
-            Pos2::new(rect.center().x - text.size().x * 0.5, rect.top() + 118.0),
-            text,
-        );
-        let detail = widgets::layout_text(
-            &ctx,
-            t(
-                language,
-                "Use New tab in the Workbench selector to open one.",
-                "在 Workbench 选择器中使用“新标签页”打开一个。",
-            ),
-            FontId::new(12.5, fonts::regular()),
-            palette.muted,
-            (available.x - 64.0).max(120.0),
-            Some(18.0),
-        );
-        widgets::paint_galley(
-            &painter,
-            Pos2::new(rect.center().x - detail.size().x * 0.5, rect.top() + 143.0),
-            detail,
-        );
+    let Some(tab) = state.tabs.get_mut(state.selected) else {
         return output;
-    }
+    };
     let width = ui.available_width();
     let narrow = width < 460.0;
     let (bar, _) = ui.allocate_exact_size(Vec2::new(width, if narrow { 84.0 } else { 46.0 }), Sense::hover());
@@ -757,7 +790,6 @@ pub(super) fn draw(
         devices,
         external,
     } = toolbar_rects(bar, narrow, width);
-    let tab = &mut state.tabs[state.selected];
     if icon_button(
         ui,
         icons,
@@ -911,11 +943,7 @@ pub(super) fn draw(
     // toolbar. Reserve the entire toolbar before giving the native child its rectangle.
     ui.advance_cursor_after_rect(bar);
     let (stage, _) = ui.allocate_exact_size(ui.available_size().max(Vec2::ZERO), Sense::hover());
-    // Phone width is a travelling surface: the backdrop and the page rectangle ease between the
-    // full panel and the phone-sized rect around the same centre instead of snapping. The native
-    // WebView2 child is positioned from the returned rectangle every frame, so it travels with the
-    // stage instead of sitting at the settled size. An empty tab has no native child and is never
-    // phone-sized; the target registers 0 every frame so the first page opens at full width.
+    // The backdrop and the native child share the same eased stage.
     let phone_target = state.phone && tab.url.is_some();
     let phone = motion::fraction_with(
         ui.ctx(),
@@ -931,8 +959,6 @@ pub(super) fn draw(
             (stage.height() - 32.0).max(0.0),
         ),
     );
-    // `fraction_with` returns the exact target once the calm clock has settled, so a resting
-    // toggle reproduces the settled rectangle without float drift; mid-flight it interpolates.
     let stage = if phone >= 1.0 {
         phone_stage
     } else if phone <= 0.0 {
@@ -957,7 +983,7 @@ pub(super) fn draw(
     } else {
         ui.scope_builder(egui::UiBuilder::new().max_rect(stage.shrink2(Vec2::new(24.0, 0.0))), |ui| {
             ui.set_clip_rect(stage.intersect(ui.clip_rect()));
-            // Measure the stack before centring it: the body wraps to the drawer width, so a fixed
+            // Measure the stack before centring it: the body wraps to the workbench width, so a fixed
             // height puts the block off the stage's centre.
             let content_w = (stage.width() - 48.0).max(120.0);
             let title = widgets::layout_text(
@@ -1134,6 +1160,47 @@ mod tests {
     use super::*;
     use barehand_platform::webview::PreviewTabSnapshot;
     use egui::Color32;
+
+    #[test]
+    fn page_commands_are_grouped_by_target_not_runtime_label_or_position() {
+        use super::super::context_menu::{ContextAction, ContextRow};
+        use barehand_platform::webview::PageMenu;
+        let build = |names: &[&str], editable: bool, link: Option<String>| {
+            let request = PageMenu {
+                commands: names.iter().map(|name| (name.to_string(), None)).collect(),
+                editable,
+                link,
+                ..Default::default()
+            };
+            page_menu(request, Pos2::ZERO, "https://example.test", Language::English, true)
+                .rows
+                .into_iter()
+                .filter_map(|row| match row {
+                    ContextRow::Item(item) => Some(item),
+                    ContextRow::Separator => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let page = build(&["other", "reload", "forward", "back", "print"], false, None);
+        assert_eq!(
+            page.iter().map(|item| item.label.as_str()).collect::<Vec<_>>(),
+            ["Back", "Forward", "Reload", "Copy address", "Open in browser", "Print…"]
+        );
+        assert!(page[0].action.is_none());
+        assert_eq!(page[2].icon, Some("refresh"));
+        let edit = build(&["selectAll", "copy", "cut", "paste"], true, None);
+        assert_eq!(
+            edit.iter().map(|item| item.icon).collect::<Vec<_>>(),
+            [Some("cut"), Some("copy"), Some("paste"), None]
+        );
+        let link = build(
+            &["copyLinkLocation", "copyImage", "saveImageAs"],
+            false,
+            Some("https://example.test/next".to_owned()),
+        );
+        assert!(matches!(link[1].action, Some(ContextAction::OpenInWorkbench(_))));
+        assert_eq!(link.last().unwrap().icon, Some("download"));
+    }
 
     #[test]
     fn accepts_public_lan_and_loopback_addresses_without_a_port_requirement() {
@@ -1335,7 +1402,7 @@ mod tests {
         state.tabs[0].navigate(Language::English);
         let first = state.tabs[0].id;
         state.tabs[0].back = true;
-        state.tabs[0].live = true;
+        state.tabs[0].forward = true;
         state.tabs[0].favicon_bytes = Some(vec![1, 2, 3]);
         state.add_tab(None);
         state.ensure_context(Some("two"));
@@ -1347,7 +1414,7 @@ mod tests {
         assert_eq!(state.tabs[0].id, first);
         assert_eq!(state.tabs[0].url.as_deref(), Some("https://example.com"));
         assert!(!state.tabs[0].back);
-        assert!(!state.tabs[0].live);
+        assert!(!state.tabs[0].forward);
         assert!(
             state.tabs[0].favicon_bytes.is_none(),
             "parked favicon bytes were retained"
@@ -1406,7 +1473,7 @@ mod tests {
         assert!(state.tabs[0].back);
         state.update(&ctx, PreviewSnapshot::default(), Language::English);
         assert!(!state.tabs[0].back);
-        assert!(!state.tabs[0].loading);
+        assert_eq!(state.tabs[0].address, "an unsent draft");
     }
 
     #[test]
@@ -1469,7 +1536,7 @@ mod tests {
     }
 
     #[test]
-    fn browser_chrome_fits_narrow_and_wide_drawers_in_both_palettes() {
+    fn browser_chrome_fits_narrow_and_wide_workbenches_in_both_palettes() {
         for width in [280.0, 360.0, 460.0, 720.0] {
             for palette in [Palette::light(), Palette::dark()] {
                 let ctx = Context::default();

@@ -94,7 +94,7 @@ pub(super) fn link_outside_roots(path: &Path, roots: &[PathBuf]) -> bool {
 
 /// Only an unanchored relative reply can also name a file in this session.
 /// `../<session>/` is a label, not permission to walk up to other sessions.
-pub(super) fn session_candidate(relative: &Path, session: &Path) -> Option<PathBuf> {
+fn session_candidate(relative: &Path, session: &Path) -> Option<PathBuf> {
     let mut parts = relative.components().peekable();
     if parts.peek() == Some(&Component::ParentDir) {
         parts.next();
@@ -113,16 +113,32 @@ pub(super) fn session_candidate(relative: &Path, session: &Path) -> Option<PathB
     (candidate != session).then_some(candidate)
 }
 
-/// Worker only. Don't substitute a different file for an inaccessible workspace
-/// path. Check canonical containment against the session alone (even in %TEMP%).
-pub(super) fn session_fallback(primary: &Path, candidate: &Path, session: &Path) -> Option<PathBuf> {
-    if !matches!(primary.try_exists(), Ok(false)) {
-        return None;
-    }
-    resolve_file(candidate, &[session.to_owned()], false).ok()
+/// Resolve the same destination for the link menu and inline images. Only a missing
+/// primary may fall back to the current session; never bypass an access failure.
+pub(super) fn resolve_reply_file(
+    primary: &mut PathBuf,
+    roots: &[PathBuf],
+    fallback: Option<(&Path, &Path)>,
+) -> Result<PathBuf, RevealError> {
+    let resolved = if primary.is_absolute() && !link_outside_roots(primary, roots) {
+        resolve_file(primary, roots, false)
+    } else {
+        Err(RevealError::Outside)
+    };
+    resolved.or_else(|error| {
+        let (relative, session) = fallback.ok_or(error)?;
+        let candidate = session_candidate(relative, session).ok_or(error)?;
+        if !matches!(primary.try_exists(), Ok(false)) {
+            return Err(error);
+        }
+        // The fallback must stay in this session even when the broader roots include %TEMP%.
+        let resolved = resolve_file(&candidate, &[session.to_owned()], false).map_err(|_| error)?;
+        *primary = candidate;
+        Ok(resolved)
+    })
 }
 
-pub(super) fn resolve_file(path: &Path, roots: &[PathBuf], allow_external: bool) -> Result<PathBuf, RevealError> {
+fn resolve_file(path: &Path, roots: &[PathBuf], allow_external: bool) -> Result<PathBuf, RevealError> {
     let resolved = resolve(path, roots, allow_external)?;
     if !resolved.is_file() {
         return Err(RevealError::NotFound);

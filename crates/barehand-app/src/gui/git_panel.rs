@@ -29,6 +29,7 @@ use egui::{Color32, CursorIcon, FontId, Id, Pos2, Rect, Sense, Stroke, StrokeKin
 
 use super::{
     changes_diff::{RowCache, empty_panel, visible_rows},
+    dropdown::{self, menu_item, menu_separator},
     selectable, workbench_header,
 };
 use crate::gui::background;
@@ -120,6 +121,7 @@ pub(crate) struct GitState {
     new_remote_url: String,
     confirm_remote: Option<String>,
     message: String,
+    quick_message: String,
     confirm_commit: bool,
     confirm_branch: Option<String>,
     confirm_discard: Option<String>,
@@ -131,7 +133,7 @@ pub(crate) struct GitState {
     /// Where a queued patch read stores its outcome.
     patches: background::Slot<ReadPatches>,
     /// Set when the patch of the open selection is owed to the worker: a click, a refreshed file
-    /// list, or a payload the closed drawer released.
+    /// list, or a payload the closed workbench released.
     patch_wanted: bool,
     /// The Workspace overview's quick Git action. There is no repository read on the UI thread.
     quick: Option<QuickAction>,
@@ -187,9 +189,9 @@ struct CommitInfo {
     subject: String,
 }
 
-/// What the Git panel needs the app to do after a draw; the sidebar owns the project list.
+/// What the Git panel needs the app to do after a draw; the menu owns the project list.
 pub(crate) enum GitOutcome {
-    /// Add this worktree to the sidebar and start a new conversation in it.
+    /// Add this worktree to the menu and start a new conversation in it.
     OpenProject(PathBuf),
 }
 
@@ -203,6 +205,12 @@ pub(crate) enum QuickKind {
     CreatePr,
     ViewPr,
     Hint,
+}
+
+impl QuickKind {
+    pub(crate) fn needs_message(self) -> bool {
+        matches!(self, Self::Commit | Self::CommitPush)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -667,7 +675,7 @@ impl GitState {
         ctx.request_repaint();
     }
 
-    /// Also polled when the drawer is closed. An action keeps its original folder even if
+    /// Also polled when the workbench is closed. An action keeps its original folder even if
     /// the user has switched conversations; its result must never replace another panel.
     pub(crate) fn poll_write(&mut self, current: Option<&Path>) -> Option<WriteResult> {
         use std::sync::mpsc::TryRecvError;
@@ -851,6 +859,9 @@ impl GitState {
     }
 
     pub(crate) fn suggested_commit_message(&self, title: Option<&str>) -> String {
+        if !self.quick_message.is_empty() {
+            return self.quick_message.clone();
+        }
         if let Some(title) = title.map(str::trim).filter(|title| !title.is_empty()) {
             return title.chars().take(100).collect();
         }
@@ -871,8 +882,11 @@ impl GitState {
     }
 
     pub(crate) fn dispatch_quick(&mut self, ctx: &egui::Context, expected: QuickAction, message: String) {
+        if expected.kind.needs_message() {
+            self.quick_message = message;
+        }
         self.dispatch(ctx, move |panel| {
-            // The overview probe computes a button, not a full panel. In particular the drawer
+            // The overview probe computes a button, not a full panel. In particular the workbench
             // may never have opened. Load the actual repository and revalidate the confirmation.
             panel.refresh();
             if panel.error.is_some() {
@@ -892,7 +906,7 @@ impl GitState {
                 panel.error = Some("The Git state changed. Review the action again.".into());
                 return;
             }
-            match panel.run_quick(expected.kind, &message) {
+            match panel.run_quick(expected.kind) {
                 Ok(notice) => panel.notice = Some(notice),
                 Err(error) => panel.error = Some(error),
             }
@@ -900,7 +914,7 @@ impl GitState {
     }
 
     /// A probe may include a slow `gh` call. Keep at most one in flight,
-    /// independent of the drawer queue, even across repository switches.
+    /// independent of the workbench queue, even across repository switches.
     pub(crate) fn quick_cached(&mut self, ctx: &egui::Context) -> QuickAction {
         if self.busy() {
             return quick_hint("Git", "Git is still working…");
@@ -944,16 +958,16 @@ impl GitState {
         }
     }
 
-    pub(crate) fn run_quick(&mut self, kind: QuickKind, message: &str) -> Result<String, String> {
+    fn run_quick(&mut self, kind: QuickKind) -> Result<String, String> {
         self.error = None;
         self.notice = None;
         match kind {
             QuickKind::Commit => {
-                self.quick_commit_all(message)?;
+                self.quick_commit_all()?;
                 self.quick_finish("Committed")
             }
             QuickKind::CommitPush => {
-                self.quick_commit_all(message)?;
+                self.quick_commit_all()?;
                 self.push();
                 self.quick_finish("Committed and pushed")
             }
@@ -985,18 +999,18 @@ impl GitState {
         }
     }
 
-    fn quick_commit_all(&mut self, message: &str) -> Result<(), String> {
+    fn quick_commit_all(&mut self) -> Result<(), String> {
         let root = self
             .root
             .clone()
             .ok_or_else(|| "No Git repository in this folder.".to_owned())?;
-        let message = message.trim();
+        let message = self.quick_message.trim();
         if message.is_empty() {
             return Err("Write a commit message.".to_owned());
         }
         git(&root, &["add", "--all"])?;
         git(&root, &["commit", "-m", message])?;
-        self.message.clear();
+        self.quick_message.clear();
         self.chosen.clear();
         self.refresh();
         if let Some(error) = self.error.take() {
@@ -1069,7 +1083,7 @@ impl GitState {
     }
 
     /// Read the patch the panel owes its open selection on the workbench worker: the file or the
-    /// commit a click chose, a file list that changed under it, or a payload the closed drawer
+    /// commit a click chose, a file list that changed under it, or a payload the closed workbench
     /// released. A click never waits for `git diff` or `git show`.
     pub(crate) fn request_patches(&mut self, queue: &mut background::Queue) {
         if !self.patch_wanted {
@@ -1105,7 +1119,7 @@ impl GitState {
         self.publish(catalog);
         // A read may have moved the index, HEAD or the files; the open patch is reread cheaply.
         self.reread();
-        // The drawer releases these payloads while hidden. Re-read an already selected commit
+        // The workbench releases these payloads while hidden. Re-read an already selected commit
         // so the History view comes back where the person left it.
         if self.commit_diff.is_none() && self.selected_commit.is_some() {
             self.reread_commit_diff();
@@ -1114,11 +1128,11 @@ impl GitState {
         self.patch_wanted = false;
     }
 
-    /// Drop the two large patch payloads while the drawer is closed. The selected file and
-    /// commit stay; opening the drawer reads them again on the worker.
+    /// Drop the two large patch payloads while the workbench is closed. The selected file and
+    /// commit stay; opening the workbench reads them again on the worker.
     pub(crate) fn release_payloads(&mut self) {
         // A running read may already have passed its cancellation check. Detach its landing slot
-        // as well, so the next collect cannot reinstall the payload while the drawer is hidden.
+        // as well, so the next collect cannot reinstall the payload while the workbench is hidden.
         self.patches = background::Slot::empty();
         self.diff = None;
         self.commit_diff = None;
@@ -1426,7 +1440,7 @@ impl GitState {
         self.patch_wanted = true;
     }
 
-    /// Reload the selected commit's patch after a refresh or a hidden-drawer release.
+    /// Reload the selected commit's patch after a refresh or a hidden-workbench release.
     fn reread_commit_diff(&mut self) {
         let Some(hash) = self.selected_commit.clone() else {
             self.commit_diff = None;
@@ -2408,35 +2422,6 @@ fn patch_block(ui: &mut Ui, diff: &DiffView, width: f32, palette: Palette, langu
     });
 }
 
-/// One row of the Git actions menu, using the same fixed row height, rounded hover wash,
-/// left-aligned icon and optical label midline as the shared Context Menu.
-fn git_menu_item(ui: &mut Ui, icons: &mut IconCache, label: &str, icon: &str, palette: Palette) -> bool {
-    crate::gui::dropdown::option_row(
-        ui,
-        ui.make_persistent_id(("git-menu-item", label)),
-        label,
-        false,
-        true,
-        Some((icon, icons)),
-        palette,
-    )
-    .clicked()
-}
-
-/// The 9 px separator shared by every drawer popover: a hairline with 5 px side insets instead of
-/// egui's default separator row, which reserves the theme's 34 px interact height.
-pub(super) fn menu_separator(ui: &mut Ui, palette: Palette) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 9.0), Sense::hover());
-    ui.painter().rect_filled(
-        Rect::from_min_size(
-            Pos2::new(rect.left() + 5.0, rect.center().y - 0.5),
-            Vec2::new((rect.width() - 10.0).max(0.0), 1.0),
-        ),
-        0.0,
-        palette.hair,
-    );
-}
-
 /// The Git actions menu icon for a remote action. Fetch downloads objects into the local
 /// repository, so it uses a tray-and-down-arrow glyph; Pull keeps the downward chevron (it also
 /// brings the new commits into the working branch) and Push uses the upward chevron.
@@ -2562,9 +2547,9 @@ fn draw_git_body(
     .draw(ui, icons, palette);
     let mut menu_open = menu_open_after_click(state.actions_menu, head.clicked());
     let mut close_menu = false;
-    let menu_out = crate::gui::dropdown::menu(
+    let menu_out = dropdown::menu(
         ui,
-        crate::gui::dropdown::MenuSpec::new(
+        dropdown::MenuSpec::new(
             egui::Id::unique("git-actions-menu"),
             head.rect,
             238.0,
@@ -2582,22 +2567,22 @@ fn draw_git_body(
                 ("push", t(language, "Push", "推送")),
             ] {
                 let icon = git_remote_action_icon(action);
-                if git_menu_item(ui, icons, label, icon, palette) {
+                if menu_item(ui, icons, icon, label, palette) {
                     remote_action = Some(action);
                     close_menu = true;
                 }
             }
             menu_separator(ui, palette);
-            if git_menu_item(ui, icons, t(language, "Refresh", "刷新"), "refresh", palette) {
+            if menu_item(ui, icons, "refresh", t(language, "Refresh", "刷新"), palette) {
                 refresh = true;
                 close_menu = true;
             }
             menu_separator(ui, palette);
-            if git_menu_item(
+            if menu_item(
                 ui,
                 icons,
-                t(language, "Stash (including untracked)", "贮藏（含未跟踪文件）"),
                 "archive",
+                t(language, "Stash (including untracked)", "贮藏（含未跟踪文件）"),
                 palette,
             ) {
                 remote_action = Some("stash");
@@ -2605,7 +2590,7 @@ fn draw_git_body(
             }
             if state.stashes > 0 {
                 let pop_label = format!("{} ({})", t(language, "Pop stash", "恢复最近的贮藏"), state.stashes);
-                if git_menu_item(ui, icons, &pop_label, "restore", palette) {
+                if menu_item(ui, icons, "restore", &pop_label, palette) {
                     remote_action = Some("pop");
                     close_menu = true;
                 }
@@ -3873,7 +3858,39 @@ mod tests {
     }
 
     #[test]
-    fn quick_commit_works_without_ever_opening_the_drawer() {
+    fn rejected_quick_commit_keeps_its_own_message_until_committed_or_rebound() {
+        let Some(root) = temp_repo("quick-retry") else { return };
+        std::fs::write(
+            root.join("tracked.txt"),
+            "new
+",
+        )
+        .unwrap();
+        let lock = root.join(".git/HEAD.lock");
+        std::fs::write(&lock, "").unwrap();
+        let mut state = GitState::default();
+        state.ensure_context(Some(&root));
+        state.message = "staged only".into();
+        let action = quick_probe(&root, &barehand_core::CancelToken::new());
+        let ctx = egui::Context::default();
+        let draft = "  new explanation  ";
+        state.dispatch_quick(&ctx, action, draft.into());
+        assert!(matches!(finish_write(&mut state, &root), WriteResult::Failed(_)));
+        assert_eq!(state.suggested_commit_message(Some("title")), draft);
+        std::fs::remove_file(lock).unwrap();
+        let action = quick_probe(&root, &barehand_core::CancelToken::new());
+        state.dispatch_quick(&ctx, action, state.suggested_commit_message(None));
+        assert!(matches!(finish_write(&mut state, &root), WriteResult::Notice(_)));
+        assert_eq!(state.suggested_commit_message(Some("title")), "title");
+        assert_eq!(state.message, "staged only");
+        state.quick_message = draft.into();
+        state.ensure_context(None);
+        assert!(state.quick_message.is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn quick_commit_works_without_ever_opening_the_workbench() {
         let Some(root) = temp_repo("closed-quick") else { return };
         std::fs::write(root.join("tracked.txt"), "a change\n").unwrap();
         let mut state = GitState::default();
@@ -3995,11 +4012,11 @@ mod tests {
             ui.set_width(238.0);
             ui.spacing_mut().item_spacing = Vec2::ZERO;
             row_left = ui.cursor().min.x;
-            let _ = git_menu_item(ui, &mut icons, "Fetch", "down", Palette::dark());
+            let _ = menu_item(ui, &mut icons, "down", "Fetch", Palette::dark());
             row_height = ui.min_rect().height();
         });
         output.textures_delta.clear();
-        assert!((row_height - crate::gui::dropdown::MENU_ITEM_HEIGHT).abs() < 0.01);
+        assert!((row_height - dropdown::MENU_ITEM_HEIGHT).abs() < 0.01);
         let glyph = output
             .shapes
             .iter()
@@ -4010,9 +4027,9 @@ mod tests {
             .expect("menu label was not painted");
         assert_eq!(
             glyph.galley.job.sections[0].format.font_id.size,
-            crate::gui::dropdown::MENU_ITEM_FONT
+            dropdown::MENU_ITEM_FONT
         );
-        assert!((glyph.pos.x - (row_left + crate::gui::dropdown::MENU_ITEM_TEXT_X)).abs() < 0.01);
+        assert!((glyph.pos.x - (row_left + dropdown::MENU_ITEM_TEXT_X)).abs() < 0.01);
     }
 
     #[test]
@@ -4744,7 +4761,8 @@ mod tests {
         assert_eq!(quick.changes, 2);
         assert_eq!(state.suggested_commit_message(None), "Update tracked.txt, new.txt");
         assert_eq!(state.suggested_commit_message(Some("My title")), "My title");
-        let result = state.run_quick(QuickKind::Commit, "quick commit");
+        state.quick_message = "quick commit".into();
+        let result = state.run_quick(QuickKind::Commit);
         assert_eq!(result.as_deref(), Ok("Committed"));
         assert!(state.error.is_none(), "{:?}", state.error);
         assert!(state.files.is_empty());
@@ -5287,11 +5305,11 @@ mod tests {
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
             ui.set_width(238.0);
             ui.spacing_mut().item_spacing = Vec2::ZERO;
-            let _ = git_menu_item(
+            let _ = menu_item(
                 ui,
                 &mut icons,
-                "Fetch",
                 git_remote_action_icon("fetch"),
+                "Fetch",
                 Palette::dark(),
             );
         });

@@ -23,18 +23,18 @@ pub const SLIDE_SECONDS: f32 = 0.18;
 pub const WORK_SECONDS: f32 = 0.34;
 /// A surface appearing in place.
 pub const ENTER_SECONDS: f32 = 0.18;
-/// Surfaces that travel: the drawer, the overlay sidebar, a fresh message.
+/// Surfaces that travel: the workbench, the overlay menubar, a fresh message.
 pub const CALM_SECONDS: f32 = 0.26;
-/// The docked sidebar leaves on a slower clock (about 60 % of its arrival speed) so the title
+/// The docked menubar leaves on a slower clock (about 60 % of its arrival speed) so the title
 /// bar, log and composer can follow its edge without feeling like a snap.
-pub const SIDEBAR_EXIT_SECONDS: f32 = CALM_SECONDS / 0.6;
+pub const MENUBAR_EXIT_SECONDS: f32 = CALM_SECONDS / 0.6;
 /// A finished reply settling into the log, from 55% opacity.
 pub const SETTLE_SECONDS: f32 = 0.22;
 /// A toast's arrival; its curve overshoots and its exit uses `ENTER_SECONDS`.
 pub const TOAST_SECONDS: f32 = 0.30;
 /// A copy confirmation dwells this long before returning to the copy glyph.
 pub const COPY_FEEDBACK_SECONDS: f64 = 1.2;
-/// The sidebar search debounce. A text-entry dwell, not a transition clock.
+/// The menubar search debounce. A text-entry dwell, not a transition clock.
 pub const SEARCH_TYPING_SECONDS: f32 = 0.18;
 /// The usage chart's bars rise on this clock, one after another.
 pub const CHART_SECONDS: f32 = 0.5;
@@ -113,11 +113,6 @@ pub fn enabled(ctx: &Context) -> bool {
 pub fn smoothstep(t: f32) -> f32 {
     let t = t.clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
-}
-
-pub fn ease_out(t: f32) -> f32 {
-    let t = t.clamp(0.0, 1.0);
-    1.0 - (1.0 - t).powi(3)
 }
 
 /// Evaluate a CSS-style cubic-bezier(x1, y1, x2, y2) timing curve at progress `t`.
@@ -571,7 +566,7 @@ impl Entrance {
         }
     }
 
-    /// A surface that travels: the drawer, the overlay sidebar, a fresh message.
+    /// A surface that travels: the workbench, the overlay menubar, a fresh message.
     pub fn calm(id: Id) -> Self {
         Self {
             id,
@@ -751,7 +746,7 @@ struct SlideEntry {
     offset: Vec2,
     seconds: f32,
     /// Slides that belong to one container can be cancelled together when that container leaves
-    /// as a whole (a sidebar collapsing), rather than replaying its last content as an exit.
+    /// as a whole (a menubar collapsing), rather than replaying its last content as an exit.
     group: Id,
 }
 
@@ -883,7 +878,7 @@ fn shape_rect(shape: &Shape) -> Option<Rect> {
 }
 
 /// Remember a just-painted range of shapes for a paired exit transition. This is for surfaces
-/// that paint into the page's own layer (the Workbench drawer, for example) and therefore cannot be
+/// that paint into the page's own layer (the Workbench, for example) and therefore cannot be
 /// discovered as a foreground `Area`. Call it every pass the surface is visible.
 pub fn remember_slide(ctx: &Context, key: Id, layer: LayerId, range: Range<usize>, offset: Vec2, seconds: f32) {
     remember_slide_in(ctx, key, key, layer, range, offset, seconds);
@@ -908,7 +903,7 @@ pub fn remember_slide_in(
     let to_global = ctx.layer_transform_to_global(layer).unwrap_or(TSTransform::IDENTITY);
     // Move the mirror out while the graphics store is read: both stores sit behind the
     // context's lock. Compare the live range with the retained one and only clone when it
-    // changed, so a settled sidebar or drawer does not copy its shapes every pass.
+    // changed, so a settled menubar or workbench does not copy its shapes every pass.
     let mut cache = take_presence(ctx);
     let mut captured = None;
     let mut reused = false;
@@ -1215,6 +1210,27 @@ pub fn cancel_departure(ctx: &Context, key: Id) {
     });
 }
 
+fn exit_layer(area: Id) -> LayerId {
+    LayerId::new(egui::Order::Foreground, Id::unique(("exit-ghost", area)))
+}
+
+/// A popup's first solid rectangle is the panel, after its blurred shadow. Read the
+/// painted transform (including exit replay), not the stationary layout hit box.
+pub fn popup_panel(ctx: &Context, areas: &[Id]) -> Option<Rect> {
+    ctx.graphics(|graphics| {
+        let live = areas.iter().map(|&area| LayerId::new(egui::Order::Foreground, area));
+        let exits = areas.iter().copied().map(exit_layer);
+        live.chain(exits).find_map(|layer| {
+            graphics.get(layer)?.all_entries().find_map(|shape| match &shape.shape {
+                Shape::Rect(rect) if rect.blur_width == 0.0 => {
+                    Some(shape.transform_after_tessellation.mul_rect(rect.rect))
+                }
+                _ => None,
+            })
+        })
+    })
+}
+
 /// Remember every visible foreground area's shapes and advance the exit transitions of areas that
 /// have just closed. Call on every pass, after all overlay screens have painted and before the pass
 /// is drained. egui may run several passes for one displayed frame (when a layout requests a
@@ -1341,7 +1357,7 @@ pub fn sweep_foreground(ctx: &Context, screen: Rect) {
             continue;
         }
         still_animating = true;
-        let ghost = LayerId::new(egui::Order::Foreground, Id::unique(("exit-ghost", layer.id)));
+        let ghost = exit_layer(layer.id);
         let mut painter = ctx.layer_painter(ghost);
         painter.set_opacity(1.0 - progress);
         let replay = |clipped: &ClippedShape| {
@@ -1495,7 +1511,7 @@ mod tests {
 
     #[test]
     fn easing_is_bounded_monotone_and_large_moves_take_off_gently() {
-        for curve in [smoothstep, ease_out, ease, glide] {
+        for curve in [smoothstep, ease, glide] {
             assert_eq!(curve(-1.0), 0.0);
             assert_eq!(curve(2.0), 1.0);
             let mut previous = 0.0;
@@ -2430,13 +2446,13 @@ mod tests {
     }
 
     #[test]
-    fn cancelling_a_sidebar_group_drops_only_its_remembered_slides() {
+    fn cancelling_a_menubar_group_drops_only_its_remembered_slides() {
         let ctx = Context::default();
         set_enabled(&ctx, true);
         let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(300.0, 200.0));
-        let layer = egui::LayerId::new(egui::Order::Background, Id::unique("sidebar-layer"));
-        let group = Id::unique("sidebar-slide-group");
-        let compact_key = Id::unique("sidebar-compact-slide");
+        let layer = egui::LayerId::new(egui::Order::Background, Id::unique("menubar-layer"));
+        let group = Id::unique("menubar-slide-group");
+        let compact_key = Id::unique("menubar-compact-slide");
         let other_key = Id::unique("other-slide");
         let panel = Rect::from_min_size(pos2(20.0, 30.0), vec2(180.0, 50.0));
         let frame = |time: f64, draw: bool, cancel: bool| {

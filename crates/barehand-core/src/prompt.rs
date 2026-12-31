@@ -1,13 +1,8 @@
-//! The one model-facing system prompt.
-//!
-//! Its wording is a product decision, not an implementation detail. The `{...}` tokens are
-//! template slots for the runtime to fill; they are not localization placeholders. The delegate
-//! specification and the GUI use this same text.
+//! Model-facing system prompt shared by the GUI and delegates.
 
 use crate::models::InputType;
 
-/// The prompt before its slots are filled. Its wording is the product decision the owner made.
-pub const SYSTEM_PROMPT_TEMPLATE: &str = "You are an agent inside Barehand - minimal loop sends you the conversation, executes your tool calls, and appends their results, with no prescribing your approach - just endeavor to complete the task as efficiently and accurately as possible.\n\nTool: shell with `barehand -h`.\n\nContext {ctx_size}, transcript: {transcript_path} - keep it compact and relevant; edit it when useful without breaking prefix-cache. After each turn, Barehand appends turn-number, context-used, cost-so-far & time-elapsed. Edits are merged into the context sent next.{modality}\n\nTo finalize, reply with the deliverable and where, without calling a tool.";
+pub const SYSTEM_PROMPT_TEMPLATE: &str = "You are an agent inside Barehand - minimal loop sends you the conversation, executes your tool calls, and appends their results, with no prescribing your approach - just endeavor to complete the task as efficiently and accurately as possible.\n\nTool: shell with `barehand -h`.\n\nContext {ctx_size}, transcript: {transcript_path} - keep it compact and relevant; edit it when useful without breaking prefix-cache; also, Barehand appends turn-number, context-used, cost-so-far & time-elapsed timely. Edits are merged into the context sent next.{modality}\n\nTo finalize, reply with the deliverable and where, without calling a tool.";
 
 /// The sentence after "Edits are merged into the context sent next." for one input tier. A
 /// text-only model gets nothing; the other tiers carry the exact JSON inline, so there is no
@@ -34,11 +29,6 @@ const FULL_MODALITY_INSTRUCTION: &str = concat!(
     "; the data will appear on the next turn."
 );
 
-/// Fill the slots for a concrete transcript path and model context-window label (`128K`, `1M`).
-pub fn expand_prompt(transcript_path: &str, context_size: &str) -> String {
-    expand_prompt_for(transcript_path, context_size, InputType::TextImages)
-}
-
 /// Fill the slots for a concrete transcript path, context-window label and input tier.
 pub fn expand_prompt_for(transcript_path: &str, context_size: &str, input_type: InputType) -> String {
     SYSTEM_PROMPT_TEMPLATE
@@ -53,7 +43,7 @@ mod tests {
 
     #[test]
     fn every_slot_is_filled() {
-        let text = expand_prompt(r"C:\work\transcript.json", "128K");
+        let text = expand_prompt_for(r"C:\work\transcript.json", "128K", InputType::TextImages);
         assert!(text.contains(r"C:\work\transcript.json"));
         assert!(text.contains("Context 128K, transcript:"));
         assert!(text.contains("Tool: shell with `barehand -h`."));
@@ -93,7 +83,7 @@ mod tests {
         assert!(SYSTEM_PROMPT_TEMPLATE.contains("without breaking prefix-cache"));
         assert!(
             SYSTEM_PROMPT_TEMPLATE
-                .contains("After each turn, Barehand appends turn-number, context-used, cost-so-far & time-elapsed.")
+                .contains("also, Barehand appends turn-number, context-used, cost-so-far & time-elapsed timely.")
         );
         assert!(!SYSTEM_PROMPT_TEMPLATE.contains("Context is the percentage"));
         assert!(!SYSTEM_PROMPT_TEMPLATE.ends_with('\n'));
@@ -105,7 +95,7 @@ mod tests {
         let expected = concat!(
             "You are an agent inside Barehand - minimal loop sends you the conversation, executes your tool calls, and appends their results, with no prescribing your approach - just endeavor to complete the task as efficiently and accurately as possible.\n\n",
             "Tool: shell with `barehand -h`.\n\n",
-            "Context {ctx_size}, transcript: {transcript_path} - keep it compact and relevant; edit it when useful without breaking prefix-cache. After each turn, Barehand appends turn-number, context-used, cost-so-far & time-elapsed. Edits are merged into the context sent next.{modality}\n\n",
+            "Context {ctx_size}, transcript: {transcript_path} - keep it compact and relevant; edit it when useful without breaking prefix-cache; also, Barehand appends turn-number, context-used, cost-so-far & time-elapsed timely. Edits are merged into the context sent next.{modality}\n\n",
             "To finalize, reply with the deliverable and where, without calling a tool."
         );
         assert_eq!(SYSTEM_PROMPT_TEMPLATE, expected);

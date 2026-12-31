@@ -21,7 +21,7 @@
 //! `&self` and have the matching signatures, so [`Hooks`] wraps them in three closures — the host's
 //! adapter stays three lines, and errors stay where the host can log them.
 
-use bh_shterm::{TermEvent, Terminal};
+use crate::{TermEvent, Terminal};
 
 /// How many reads one frame may perform, at most.
 ///
@@ -498,7 +498,7 @@ mod tests {
         term.feed(b"0123456789abcdefghij tail\r\n");
         let before: Vec<String> = (0..term.screen().flat_len())
             .filter_map(|i| term.screen().flat_line(i))
-            .map(bh_shterm::Line::text)
+            .map(crate::Line::text)
             .filter(|s| !s.is_empty())
             .collect();
 
@@ -506,7 +506,7 @@ mod tests {
         assert!(apply_size(&mut term, &mut pty, 8, 4));
         let after: Vec<String> = (0..term.screen().flat_len())
             .filter_map(|i| term.screen().flat_line(i))
-            .map(bh_shterm::Line::text)
+            .map(crate::Line::text)
             .filter(|s| !s.is_empty())
             .collect();
 

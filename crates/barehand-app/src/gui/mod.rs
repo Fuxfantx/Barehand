@@ -15,13 +15,14 @@ mod find;
 mod git_panel;
 pub(crate) mod i18n;
 mod markdown;
+mod menubar_history;
 mod pacing;
 mod preview;
 pub(crate) mod reply_images;
 mod search;
 mod selectable;
 mod shell_shared;
-mod sidebar_history;
+pub(crate) mod shortcuts;
 pub(crate) mod status_card;
 mod storage;
 pub(crate) mod syntax;
@@ -70,7 +71,6 @@ pub(super) struct PreviewSurface {
     pub rect: egui::Rect,
     pub menu: Option<egui::Rect>,
     pub generation: u64,
-    /// Zero is reserved for the Files HTML/PDF surface.
     pub id: u64,
     pub action: barehand_platform::webview::PreviewAction,
 }
@@ -399,6 +399,7 @@ impl Shell {
 
         app.preview_context();
         if let Some(snapshot) = self.preview_host.as_ref().and_then(PreviewHost::take_snapshot) {
+            // A page menu must leave the native selection focused until a command is chosen.
             if snapshot.shortcut.is_some()
                 && let Some(host) = self.preview_host.as_ref()
             {
@@ -406,7 +407,7 @@ impl Shell {
             }
             app.update_preview_state(&self.ctx, snapshot);
         }
-        if app.preview_blocked()
+        if app.preview_occluded()
             && let Some(host) = self.preview_host.as_ref()
         {
             host.set_visible(false);
@@ -702,20 +703,23 @@ fn update_preview(
         }
         &ids[..count]
     };
-    if let Some(current) = host.as_ref() {
-        current.retain_tabs(retained);
-        if let Some(error) = current.take_error() {
-            app.set_preview_host_error(Some(error));
-            *failed_activation = *activation;
-            *host = None;
-            *activation = None;
-            ctx.request_repaint();
-            return;
-        }
+    if let Some(error) = host.as_ref().and_then(PreviewHost::take_error) {
+        app.set_preview_host_error(Some(error));
+        *failed_activation = *activation;
+        *host = None;
+        *activation = None;
+        ctx.request_repaint();
+        return;
     }
+    // Activation carries its own retained set. A separate prune before it would
+    // tear down the visible HWND before the STA knows its replacement.
+    let hide = |current: &PreviewHost| {
+        current.set_visible(false);
+        current.retain_tabs(retained);
+    };
     let Some(surface) = surface else {
         if let Some(current) = host.as_ref() {
-            current.set_visible(false);
+            hide(current);
         }
         return;
     };
@@ -734,7 +738,7 @@ fn update_preview(
         let wake: Box<dyn Fn() + Send + 'static> = Box::new(move || {
             let _ = proxy.send_event(UserEvent::Preview);
         });
-        match PreviewHost::new(parent, &app.preview_data_dir(), wake) {
+        match PreviewHost::new(parent, &app.preview_data_dir(), crate::export::markdown_preview, wake) {
             Ok(created) => {
                 app.set_preview_host_error(None);
                 *failed_activation = None;
@@ -757,24 +761,27 @@ fn update_preview(
     let right = (surface.rect.right() * scale).round() as i32;
     let bottom = (surface.rect.bottom() * scale).round() as i32;
     if right <= left || bottom <= top {
-        current.set_visible(false);
+        hide(current);
         return;
     }
     let Some(url) = app.preview_tabs().url_for(surface) else {
-        current.set_visible(false);
+        hide(current);
         return;
     };
-    let menu = surface.menu.map(|panel| barehand_platform::webview::MenuCutout {
-        // Keep the original corners even if the panel starts above the child.
-        edges: [
-            (panel.left() * scale).floor() as i32 - left,
-            (panel.top() * scale).floor() as i32 - top,
-            (panel.right() * scale).ceil() as i32 - left,
-            (panel.bottom() * scale).ceil() as i32 - top,
-        ],
-        radius: (f32::from(barehand_ui::theme::MENU_RADIUS) * scale).round() as i32,
-    });
-    current.set_layout([left, top], [right - left, bottom - top], menu);
+    let menu = surface
+        .menu
+        .filter(|panel| panel.intersects(surface.rect))
+        .map(|panel| barehand_platform::webview::MenuCutout {
+            // Keep the original corners even if the panel starts above the child.
+            edges: [
+                (panel.left() * scale).floor() as i32 - left,
+                (panel.top() * scale).floor() as i32 - top,
+                (panel.right() * scale).ceil() as i32 - left,
+                (panel.bottom() * scale).ceil() as i32 - top,
+            ],
+            radius: (f32::from(barehand_ui::theme::MENU_RADIUS) * scale).round() as i32,
+        });
+    current.set_layout([left, top], [right - left, bottom - top], menu, app.preview_menu_open());
     current.activate(surface.id, url, surface.generation, surface.action, retained);
     *activation = Some(key);
     current.set_visible(true);
@@ -877,8 +884,10 @@ impl ApplicationHandler<UserEvent> for Shell {
             if let Some(plain) = composer_paste_mode(self.modifiers, key.physical_key)
                 && app.composer_wants_clipboard_paste(&self.ctx)
             {
-                if !key.repeat {
-                    app.composer_paste_from_host(&self.ctx, plain);
+                if !key.repeat
+                    && let Some(state) = &mut self.state
+                {
+                    app.composer_paste(&self.ctx, plain, Some(&mut state.egui_input_mut().events));
                     window.request_redraw();
                 }
                 return;

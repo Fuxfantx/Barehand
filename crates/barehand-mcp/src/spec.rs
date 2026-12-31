@@ -38,44 +38,41 @@ pub fn expand(value: &str) -> String {
 
 /// Split one command line into the program and its arguments.
 ///
-/// Whitespace separates arguments; single or double quotes group; a backslash is literal except
-/// before a quote, so Windows paths stay intact.
+/// Single and double quotes group words. Before a delimiter a pair of backslashes
+/// represents one literal slash and an odd trailing slash escapes the quote.
 pub fn parse_command_line(text: &str) -> Result<(String, Vec<String>), String> {
-    let mut parts: Vec<String> = Vec::new();
+    let mut parts = Vec::new();
     let mut current = String::new();
     let mut started = false;
-    let mut quote: Option<char> = None;
-    let mut chars = text.chars().peekable();
-    while let Some(ch) = chars.next() {
-        match quote {
-            Some(active) => {
-                if ch == active {
-                    quote = None;
-                } else if ch == '\\' && chars.peek().is_some_and(|next| *next == active) {
-                    current.push(chars.next().unwrap_or(active));
-                } else {
-                    current.push(ch);
-                }
+    let mut quote = None;
+    let mut slashes = 0;
+    for ch in text.chars() {
+        if ch == '\\' {
+            slashes += 1;
+            started = true;
+            continue;
+        }
+        let delimiter = ch == quote.unwrap_or('"');
+        let escaped = delimiter && slashes % 2 == 1;
+        current.extend(std::iter::repeat_n('\\', if delimiter { slashes / 2 } else { slashes }));
+        slashes = 0;
+        if quote.is_none() && ch.is_whitespace() {
+            if started {
+                parts.push(std::mem::take(&mut current));
+                started = false;
             }
-            None => {
-                if ch.is_whitespace() {
-                    if started {
-                        parts.push(std::mem::take(&mut current));
-                        started = false;
-                    }
-                } else if ch == '"' || ch == '\'' {
-                    quote = Some(ch);
-                    started = true;
-                } else if ch == '\\' && chars.peek().is_some_and(|next| *next == '"') {
-                    current.push(chars.next().unwrap_or('"'));
-                    started = true;
-                } else {
-                    current.push(ch);
-                    started = true;
-                }
-            }
+            continue;
+        }
+        started = true;
+        if !escaped && quote == Some(ch) {
+            quote = None;
+        } else if !escaped && quote.is_none() && matches!(ch, '"' | '\'') {
+            quote = Some(ch);
+        } else {
+            current.push(ch);
         }
     }
+    current.extend(std::iter::repeat_n('\\', slashes));
     if let Some(active) = quote {
         return Err(format!("The command line has an unclosed {active} quote."));
     }
@@ -83,7 +80,7 @@ pub fn parse_command_line(text: &str) -> Result<(String, Vec<String>), String> {
         parts.push(current);
     }
     let mut parts = parts.into_iter();
-    let Some(command) = parts.next() else {
+    let Some(command) = parts.next().filter(|name| !name.trim().is_empty()) else {
         return Err("The command line is empty.".to_owned());
     };
     Ok((command, parts.collect()))
@@ -92,28 +89,31 @@ pub fn parse_command_line(text: &str) -> Result<(String, Vec<String>), String> {
 /// Parse `NAME=VALUE` lines, for an environment or headers editor.
 pub fn parse_pairs(text: &str) -> Result<BTreeMap<String, String>, String> {
     let mut pairs = BTreeMap::new();
-    for line in text.lines() {
+    for (index, line) in text.lines().enumerate() {
         let line = line.trim();
         if line.is_empty() {
             continue;
         }
         let Some((name, value)) = line.split_once('=') else {
-            return Err(format!("`{line}` is not NAME=VALUE."));
+            return Err(format!("Line {} is not NAME=VALUE.", index + 1));
         };
         if name.trim().is_empty() {
-            return Err(format!("`{line}` has an empty name."));
+            return Err(format!("Line {} has an empty name.", index + 1));
         }
-        pairs.insert(name.trim().to_owned(), value.trim().to_owned());
+        if pairs.insert(name.trim().to_owned(), value.trim().to_owned()).is_some() {
+            return Err(format!("Line {} repeats an earlier name.", index + 1));
+        }
     }
     Ok(pairs)
 }
 
 /// Render a command and its arguments for the settings editor.
 pub fn format_command_line(command: &str, args: &[String]) -> String {
-    let mut line = quote_display(command);
+    let mut line = String::new();
+    push_argument(&mut line, command);
     for arg in args {
         line.push(' ');
-        line.push_str(&quote_display(arg));
+        push_argument(&mut line, arg);
     }
     line
 }
@@ -127,12 +127,22 @@ pub fn format_pairs(pairs: &BTreeMap<String, String>) -> String {
         .join("\n")
 }
 
-fn quote_display(arg: &str) -> String {
-    if arg.is_empty() || arg.contains([' ', '\t', '"']) {
-        format!("\"{}\"", arg.replace('"', "\\\""))
-    } else {
-        arg.to_owned()
+fn push_argument(line: &mut String, arg: &str) {
+    if !arg.is_empty() && !arg.contains(['"', '\'']) && !arg.contains(char::is_whitespace) {
+        line.push_str(arg);
+        return;
     }
+    line.push('"');
+    let mut slashes = 0;
+    for ch in arg.chars() {
+        if ch == '"' {
+            line.extend(std::iter::repeat_n('\\', slashes + 1));
+        }
+        line.push(ch);
+        slashes = if ch == '\\' { slashes + 1 } else { 0 };
+    }
+    line.extend(std::iter::repeat_n('\\', slashes));
+    line.push('"');
 }
 
 /// A server name is letters, digits, `_`, `.` and `-`, starting with a letter or digit.
@@ -162,11 +172,32 @@ mod tests {
     }
 
     #[test]
-    fn pairs_are_trimmed_and_bad_lines_are_named() {
+    fn editor_round_trips_empty_args_quotes_and_trailing_windows_separators() {
+        let command = r"C:\O'Brien\My Server.exe";
+        let args = [
+            "",
+            "a'b",
+            r"C:\My Work\",
+            r"\\host\path\",
+            r#"a\\"b"#,
+            "a\u{3000}b",
+            "\"",
+            "\\",
+        ]
+        .map(String::from);
+        let line = format_command_line(command, &args);
+        assert_eq!(parse_command_line(&line).unwrap(), (command.to_owned(), args.to_vec()));
+        assert!(parse_command_line(r#""" arg"#).is_err());
+    }
+
+    #[test]
+    fn pairs_are_trimmed_and_errors_do_not_echo_values() {
         let pairs = parse_pairs(" A = 1 \n\nB=two=three").unwrap();
         assert_eq!(pairs.get("A").map(String::as_str), Some("1"));
         assert_eq!(pairs.get("B").map(String::as_str), Some("two=three"));
-        assert!(parse_pairs("NO_EQUALS").is_err());
+        for line in ["private", "=private", "A=1\nA=private"] {
+            assert!(!parse_pairs(line).unwrap_err().contains("private"));
+        }
         assert_eq!(
             format_command_line("npx", &["-y".into(), "C:\\My Work".into()]),
             r#"npx -y "C:\My Work""#

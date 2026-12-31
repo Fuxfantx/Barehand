@@ -422,7 +422,7 @@ mod tests {
         let root_a = PathBuf::from("repo-a");
         let root_b = PathBuf::from("repo-b");
         let mut chip = BranchChip {
-            root: Some(root_b.clone()),
+            root: Some(root_b),
             new_branch: "draft-b".into(),
             new_branch_open: true,
             new_branch_focus: true,
@@ -442,7 +442,7 @@ mod tests {
         );
 
         chip.root = Some(root_a.clone());
-        chip.action_root = Some(root_a.clone());
+        chip.action_root = Some(root_a);
         chip.action_create = false;
         chip.finish_action(true);
         assert!(

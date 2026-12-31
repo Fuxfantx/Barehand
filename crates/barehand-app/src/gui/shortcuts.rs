@@ -14,13 +14,13 @@ pub enum ShortcutAction {
     Switcher,
     Settings,
     Find,
-    Sidebar,
+    Menubar,
+    Workbench,
     Files,
     Git,
     Terminal,
     Tasks,
     Health,
-    Panel,
 }
 
 impl ShortcutAction {
@@ -29,46 +29,46 @@ impl ShortcutAction {
         Self::Switcher,
         Self::Settings,
         Self::Find,
-        Self::Sidebar,
+        Self::Menubar,
+        Self::Workbench,
         Self::Files,
         Self::Git,
         Self::Terminal,
         Self::Tasks,
         Self::Health,
-        Self::Panel,
     ];
 
-    /// Stable key in `config.json`.
-    pub fn id(self) -> &'static str {
+    /// Keep the original `config.json` keys so existing remaps survive display-name changes.
+    fn config_key(self) -> &'static str {
         match self {
             Self::New => "new",
             Self::Switcher => "switcher",
             Self::Settings => "settings",
             Self::Find => "find",
-            Self::Sidebar => "sidebar",
+            Self::Menubar => "menubar",
+            Self::Workbench => "workbench",
             Self::Files => "files",
             Self::Git => "git",
             Self::Terminal => "terminal",
             Self::Tasks => "tasks",
             Self::Health => "health",
-            Self::Panel => "panel",
         }
     }
 
     /// Label in Settings → Shortcuts.
     pub fn label(self, language: Language) -> &'static str {
         match self {
-            Self::New => t(language, "New Conversation", "新对话"),
+            Self::New => t(language, "New conversation", "新对话"),
             Self::Switcher => t(language, "Go anywhere", "快速跳转"),
             Self::Settings => t(language, "Settings", "设置"),
             Self::Find => t(language, "Find in conversation", "在对话中查找"),
-            Self::Sidebar => t(language, "Show or hide the sidebar", "显示或隐藏侧栏"),
+            Self::Menubar => t(language, "Show or hide the menu", "显示或隐藏菜单"),
+            Self::Workbench => t(language, "Show or hide the workbench", "显示或隐藏工作台"),
             Self::Files => t(language, "Files", "文件"),
             Self::Git => t(language, "Git", "Git"),
             Self::Terminal => t(language, "Shell", "Shell"),
             Self::Tasks => t(language, "Activity", "活动"),
             Self::Health => t(language, "About", "关于"),
-            Self::Panel => t(language, "Side panel", "侧面板"),
         }
     }
 
@@ -82,13 +82,13 @@ impl ShortcutAction {
             Self::Switcher => chord(true, false, false, Key::K),
             Self::Settings => chord(true, false, false, Key::Comma),
             Self::Find => chord(true, false, false, Key::F),
-            Self::Sidebar => chord(true, false, false, Key::B),
+            Self::Menubar => chord(true, false, false, Key::B),
+            Self::Workbench => chord(true, true, false, Key::B),
             Self::Files => chord(false, true, false, Key::Num1),
             Self::Git => chord(false, true, false, Key::Num2),
             Self::Terminal => chord(true, false, false, Key::J),
             Self::Tasks => chord(false, true, false, Key::Num4),
             Self::Health => chord(false, true, false, Key::Num5),
-            Self::Panel => chord(true, true, false, Key::B),
         }
     }
 }
@@ -335,7 +335,7 @@ impl KeyBindings {
         }
         let mut chords = ShortcutAction::ALL.map(|action| {
             overrides
-                .get(action.id())
+                .get(action.config_key())
                 .and_then(|text| Chord::parse(text))
                 .unwrap_or_else(|| action.default_chord())
         });
@@ -386,7 +386,7 @@ impl KeyBindings {
         for action in ShortcutAction::ALL {
             let chord = self.chord(action);
             if chord != action.default_chord() {
-                overrides.insert(action.id().to_owned(), chord.label());
+                overrides.insert(action.config_key().to_owned(), chord.label());
             }
         }
         overrides
@@ -437,7 +437,19 @@ mod tests {
         }
         assert_eq!(bindings.chord(ShortcutAction::New).label(), "Ctrl+N");
         assert_eq!(bindings.chord(ShortcutAction::Files).label(), "Alt+1");
-        assert_eq!(bindings.chord(ShortcutAction::Panel).label(), "Ctrl+Alt+B");
+        assert_eq!(bindings.chord(ShortcutAction::Workbench).label(), "Ctrl+Alt+B");
+    }
+
+    #[test]
+    fn menu_and_workbench_remaps_round_trip() {
+        let overrides = BTreeMap::from([
+            ("menubar".into(), "Alt+B".into()),
+            ("workbench".into(), "Ctrl+Shift+B".into()),
+        ]);
+        let bindings = KeyBindings::from_config(&overrides);
+        assert_eq!(bindings.chord(ShortcutAction::Menubar).label(), "Alt+B");
+        assert_eq!(bindings.chord(ShortcutAction::Workbench).label(), "Ctrl+Shift+B");
+        assert_eq!(bindings.overrides(), overrides);
     }
 
     #[test]

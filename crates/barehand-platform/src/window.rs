@@ -11,15 +11,16 @@ use windows::Win32::Graphics::Dwm::{DWMWA_CLOAK, DWMWA_WINDOW_CORNER_PREFERENCE,
 use windows::Win32::Graphics::Gdi::{InvalidateRect, ScreenToClient};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT, TrackMouseEvent, VK_RBUTTON,
+    GetFocus, GetKeyState, SetFocus, TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT, TrackMouseEvent, VK_RBUTTON,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, DefWindowProcW, GWL_STYLE, GWLP_WNDPROC, GetClientRect, GetWindowLongPtrW,
     GetWindowThreadProcessId, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTMAXBUTTON, HTRIGHT,
-    HTTOP, HTTOPLEFT, HTTOPRIGHT, PostMessageW, SW_MAXIMIZE, SW_RESTORE, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_CLOSE, WM_MOUSEMOVE, WM_NCDESTROY, WM_NCHITTEST,
-    WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_NCRBUTTONDOWN,
-    WM_NCRBUTTONUP, WNDPROC, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_SYSMENU, WS_THICKFRAME,
+    HTTOP, HTTOPLEFT, HTTOPRIGHT, IsChild, PostMessageW, SW_MAXIMIZE, SW_RESTORE, SWP_FRAMECHANGED, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_CLOSE, WM_LBUTTONDOWN, WM_MBUTTONDOWN,
+    WM_MOUSEMOVE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSELEAVE,
+    WM_NCMOUSEMOVE, WM_NCRBUTTONDOWN, WM_NCRBUTTONUP, WM_POINTERDOWN, WM_RBUTTONDOWN, WNDPROC, WS_MAXIMIZEBOX,
+    WS_MINIMIZEBOX, WS_SYSMENU, WS_THICKFRAME,
 };
 
 const WM_TEXT_DRAG: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 1;
@@ -252,6 +253,13 @@ unsafe extern "system" fn barehand_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM,
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     };
     match msg {
+        WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_POINTERDOWN => unsafe {
+            // A WebView2 child can own keyboard focus while the top-level window is
+            // already active. Reclaim it before winit delivers this press to egui.
+            if IsChild(hwnd, GetFocus()).as_bool() {
+                let _ = SetFocus(Some(hwnd));
+            }
+        },
         WM_TEXT_DRAG => {
             if let Some(start) = take_text_drag(hwnd) {
                 start();
@@ -382,6 +390,43 @@ unsafe extern "system" fn barehand_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pressing_the_host_reclaims_focus_from_a_nested_browser_child() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, SendMessageW, WS_CHILD, WS_POPUP,
+        };
+        unsafe {
+            let create = |parent: Option<HWND>| {
+                CreateWindowExW(
+                    Default::default(),
+                    windows_core::w!("STATIC"),
+                    windows_core::w!(""),
+                    if parent.is_none() { WS_POPUP } else { WS_CHILD },
+                    0,
+                    0,
+                    32,
+                    32,
+                    parent,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap()
+            };
+            let window = create(None);
+            install_custom_titlebar(window.0 as isize).unwrap();
+            let viewport = create(Some(window));
+            let page = create(Some(viewport));
+            let _ = SetFocus(Some(page));
+            assert_eq!(GetFocus(), page);
+            SendMessageW(window, WM_MOUSEMOVE, None, None);
+            assert_eq!(GetFocus(), page);
+            SendMessageW(window, WM_LBUTTONDOWN, None, None);
+            assert_eq!(GetFocus(), window);
+            DestroyWindow(window).unwrap();
+        }
+    }
 
     #[test]
     fn titlebar_subclass_is_per_window_and_survives_recreation() {

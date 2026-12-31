@@ -1,7 +1,7 @@
 //! Composer `@file` completion.
 
 use std::cell::Cell;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BinaryHeap, HashSet};
 use std::path::{Component, Path};
 use std::sync::mpsc;
 
@@ -31,11 +31,10 @@ pub(super) fn folder_key(path: &str) -> String {
     path.trim_end_matches(['/', '\\']).replace('\\', "/").to_lowercase()
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Token {
-    pub start: usize,
-    pub end: usize,
-    pub query: String,
+struct Token {
+    start: usize,
+    end: usize,
+    query: String,
 }
 
 struct IndexedPath {
@@ -63,7 +62,7 @@ impl IndexedPath {
 #[derive(Default)]
 pub struct State {
     token: Option<Token>,
-    candidates: Vec<String>,
+    candidates: Vec<usize>,
     selected: usize,
     dismissed: Option<(usize, String)>,
     cwd: String,
@@ -177,7 +176,7 @@ impl State {
         let query_changed = self.token.as_ref().is_none_or(|old| old.query != query);
         if query_changed || cwd_changed || loaded {
             self.scroll_to_selected.set(true);
-            self.candidates = filter_files(&self.files, query, MAX_CANDIDATES);
+            filter_files(&self.files, query, &mut self.candidates);
             self.selected = 0;
         }
         if let Some(token) = &mut self.token {
@@ -201,14 +200,13 @@ impl State {
 
     pub fn accept(&mut self, text: &mut String, index: usize) -> Option<usize> {
         let token = self.token.as_ref()?;
-        let candidate = self.candidates.get(index)?;
+        let candidate = &self.files[*self.candidates.get(index)?].original;
         if text.get(token.start..token.end).and_then(|s| s.strip_prefix('@')) != Some(token.query.as_str()) {
             self.clear();
             return None;
         }
         let caret = text[..token.start].chars().count() + candidate.chars().count() + 1;
-        let mut replacement = std::mem::take(&mut self.candidates[index]);
-        replacement.push(' ');
+        let replacement = format!("{candidate} ");
         text.replace_range(token.start..token.end, &replacement);
         self.clear();
         Some(caret)
@@ -245,6 +243,9 @@ fn token_at(text: &str, caret_char: usize) -> Option<Token> {
 
 /// A bounded recursive listing of the project's files, relative with `/` separators.
 fn project_files(root: &str, extra: &[String], cancel: &CancelToken) -> Vec<String> {
+    if extra.is_empty() {
+        return collect_files(Path::new(root), MAX_FILES, cancel);
+    }
     let mut files = Vec::new();
     // One entry per file, however many listed folders reach it: a folder at or under the working
     // folder is already walked above. Windows compares these paths without case or separator
@@ -260,19 +261,15 @@ fn project_files(root: &str, extra: &[String], cancel: &CancelToken) -> Vec<Stri
         if limit == 0 || cancel.is_cancelled() {
             break;
         }
-        let mut batch = collect_files(Path::new(dir), limit, cancel);
+        let batch = collect_files(Path::new(dir), limit, cancel);
         let base = dir.trim_end_matches(['/', '\\']).replace('\\', "/");
-        for path in &mut batch {
+        for path in batch {
             // The working folder's files are offered relative to it; a further folder's files are
             // offered by their full path, which is also what the key compares.
             let full = format!("{base}/{path}");
-            if !seen.insert(folder_key(&full)) {
-                continue;
+            if seen.insert(full.to_lowercase()) {
+                files.push(if index == 0 { path } else { full });
             }
-            if index != 0 {
-                *path = full;
-            }
-            files.push(std::mem::take(path));
         }
     }
     files
@@ -282,8 +279,7 @@ fn collect_files(root: &Path, limit: usize, cancel: &CancelToken) -> Vec<String>
     let mut files = Vec::new();
     let mut visits = 0usize;
     walk(root, root, 0, &mut visits, limit, &mut files, cancel);
-    files.sort();
-    files.truncate(limit);
+    files.sort_unstable();
     files
 }
 
@@ -353,36 +349,42 @@ fn relative_path(root: &Path, path: &Path) -> Option<String> {
     (!out.is_empty()).then_some(out)
 }
 
-fn filter_files(files: &[IndexedPath], query: &str, limit: usize) -> Vec<String> {
-    let query = query.trim().to_lowercase();
+/// Keep only visible results. The underlying index outlives a completion and owns the strings.
+fn filter_files(files: &[IndexedPath], query: &str, candidates: &mut Vec<usize>) {
+    candidates.clear();
+    let mut query = query.trim().to_lowercase();
     if query.is_empty() {
-        return files.iter().take(limit).map(|file| file.original.clone()).collect();
+        candidates.extend(0..files.len().min(MAX_CANDIDATES));
+        return;
     }
-    let mut scored: Vec<_> = files
-        .iter()
-        .filter_map(|file| {
-            let lower = file.lower();
-            let base = lower.rsplit('/').next().unwrap_or(lower);
-            let score = if base.starts_with(&query) {
-                0
-            } else if base.contains(&query) {
-                1
-            } else if lower.starts_with(&query) {
-                2
-            } else if lower.contains(&query) {
-                3
-            } else {
-                return None;
-            };
-            Some((score, lower, &file.original))
-        })
-        .collect();
-    if scored.len() > limit {
-        scored.select_nth_unstable(limit);
-        scored.truncate(limit);
+    if query.contains('\\') {
+        query = query.replace('\\', "/");
     }
-    scored.sort_unstable();
-    scored.into_iter().map(|(_, _, file)| file.clone()).collect()
+    let mut best = BinaryHeap::with_capacity(MAX_CANDIDATES);
+    for (index, file) in files.iter().enumerate() {
+        let lower = file.lower();
+        let base = lower.rsplit('/').next().unwrap_or(lower);
+        let score = if base.starts_with(&query) {
+            0
+        } else if base.contains(&query) {
+            1
+        } else if lower.starts_with(&query) {
+            2
+        } else if lower.contains(&query) {
+            3
+        } else {
+            continue;
+        };
+        let key = (score, lower, &file.original, index);
+        if best.len() < MAX_CANDIDATES {
+            best.push(key);
+        } else if let Some(mut last) = best.peek_mut()
+            && key < *last
+        {
+            *last = key;
+        }
+    }
+    candidates.extend(best.into_sorted_vec().into_iter().map(|(_, _, _, index)| index));
 }
 
 /// Draw the candidate list above the composer and return the clicked index.
@@ -421,7 +423,7 @@ pub fn draw(
                 Rect::from_center_size(Pos2::new(row.left() + 15.0, row.center().y), Vec2::splat(14.0)),
                 palette.muted.lerp_to_gamma(palette.ink, emphasis),
             );
-            let path = &state.candidates[index];
+            let path = &state.files[state.candidates[index]].original;
             let (folder, name) = path.rsplit_once('/').unwrap_or(("", path));
             let mut words = row.shrink2(Vec2::new(10.0, 0.0));
             words.min.x += 18.0;
@@ -620,7 +622,8 @@ mod tests {
         let anchor = Rect::from_min_size(Pos2::new(20.0, 420.0), Vec2::new(300.0, 60.0));
         let mut state = State {
             token: token_at("@", 1),
-            candidates: (0..30).map(|index| format!("file-{index}")).collect(),
+            files: (0..30).map(|index| IndexedPath::new(format!("file-{index}"))).collect(),
+            candidates: (0..30).collect(),
             ..Default::default()
         };
         let frame = |time, selected, scroll| {
@@ -719,6 +722,21 @@ mod tests {
     }
 
     #[test]
+    fn completion_limit_keeps_the_best_matches_even_when_they_arrive_last() {
+        let mut files: Vec<_> = (0..MAX_FILES)
+            .rev()
+            .map(|i| IndexedPath::new(format!("code/name{i:04}.rs")))
+            .collect();
+        files.push(IndexedPath::new("src/Code.rs".into()));
+        let mut candidates = Vec::new();
+        filter_files(&files, "code", &mut candidates);
+        assert_eq!(candidates.len(), MAX_CANDIDATES);
+        assert_eq!(files[candidates[0]].original, "src/Code.rs");
+        assert_eq!(files[candidates[1]].original, "code/name0000.rs");
+        assert_eq!(files[*candidates.last().unwrap()].original, "code/name0028.rs");
+    }
+
+    #[test]
     fn token_at_accepts_a_bare_at_and_rejects_email_middles() {
         let token = token_at("look @src/ma", "look @src/ma".chars().count()).unwrap();
         assert_eq!(token.query, "src/ma");
@@ -750,8 +768,16 @@ mod tests {
         assert!(files.contains(&"src/main.rs".to_owned()));
         assert!(!files.iter().any(|file| file.starts_with("node_modules/")));
         let indexed: Vec<_> = files.into_iter().map(IndexedPath::new).collect();
-        assert_eq!(filter_files(&indexed, "main", MAX_CANDIDATES), vec!["src/main.rs"]);
-        assert_eq!(filter_files(&indexed, "read", MAX_CANDIDATES), vec!["README.md"]);
+        let mut candidates = Vec::new();
+        for (query, path) in [
+            ("main", "src/main.rs"),
+            (r"SRC\ma", "src/main.rs"),
+            ("read", "README.md"),
+        ] {
+            filter_files(&indexed, query, &mut candidates);
+            assert_eq!(candidates.len(), 1);
+            assert_eq!(indexed[candidates[0]].original, path);
+        }
         let extra = root.join("src").to_string_lossy().into_owned();
         let indexed = project_files(&root.to_string_lossy(), std::slice::from_ref(&extra), &cancel);
         // A folder under the working folder is already covered by its walk: one entry, not two.
@@ -840,7 +866,7 @@ mod tests {
         };
         refresh(&mut state);
         assert!(state.is_active());
-        assert_eq!(state.candidates.as_slice(), ["main.rs"]);
+        assert_eq!(state.candidates, [0]);
         let mut changed = "这个文本已经变了".to_owned();
         assert!(state.accept_selected(&mut changed).is_none());
         assert_eq!(changed, "这个文本已经变了");

@@ -138,6 +138,10 @@ impl CompletionRequest {
 
 /// Receives live provider output. Results arrive in the returned [`Completion`].
 pub trait StreamSink {
+    /// Can the caller discard the entire provisional response on an explicit stream failure?
+    fn can_reset(&self) -> bool {
+        false
+    }
     /// A piece of answer text, in order.
     fn on_text(&mut self, delta: &str);
     /// A piece of hidden reasoning. The UI is allowed to ignore it.
@@ -163,6 +167,8 @@ pub struct Usage {
     pub output_tokens: u64,
     /// Reasoning tokens, when separately reported.
     pub reasoning_tokens: u64,
+    /// Time between the first and last streamed model output, not the request lifetime.
+    pub decode_time: std::time::Duration,
 }
 
 impl Usage {
@@ -338,6 +344,7 @@ impl PreparedCompletion {
             sink,
             cancel,
             emitted: false,
+            decode: DecodeClock::default(),
             progress: None,
             persistent: self.persistent.is_some(),
         };
@@ -363,14 +370,19 @@ impl PreparedCompletion {
         };
         result
             .map(|mut completion| {
+                completion.usage.decode_time = tracking.decode.elapsed;
                 if let Some(scope) = &self.persistent {
                     persistent::finish(&mut completion, scope);
                 }
                 completion
             })
             .map_err(|mut error| {
-                // Visible output disables replay, including the caller's remote-network wait mode.
-                if tracking.emitted {
+                // A gateway-declared stream break can withdraw provisional output. A transport
+                // disconnect or bare EOF cannot give us that guarantee.
+                let reset = error.stream_event
+                    && (self.style == ApiStyle::Anthropic || error.kind == ProviderErrorKind::Disconnected)
+                    && tracking.sink.can_reset();
+                if tracking.emitted && !reset {
                     if error.kind == ProviderErrorKind::DeadlineExceeded {
                         error.kind = ProviderErrorKind::InvalidRequest;
                     }
@@ -383,10 +395,28 @@ impl PreparedCompletion {
     }
 }
 
+/// All events decoded from one network read share an arrival time. Parsing a buffered
+/// response (including a non-streaming JSON fallback) is not model generation.
+#[derive(Default)]
+struct DecodeClock {
+    arrival: Option<Instant>,
+    first: Option<Instant>,
+    elapsed: std::time::Duration,
+}
+
+impl DecodeClock {
+    fn output(&mut self) {
+        if let Some(at) = self.arrival {
+            self.elapsed = at.duration_since(*self.first.get_or_insert(at));
+        }
+    }
+}
+
 struct OutputTrackingSink<'a> {
     sink: &'a mut dyn StreamSink,
     cancel: &'a CancelToken,
     emitted: bool,
+    decode: DecodeClock,
     progress: Option<Instant>,
     persistent: bool,
 }
@@ -414,8 +444,9 @@ impl OutputTrackingSink<'_> {
 
     fn mark_output(&mut self) {
         self.emitted = true;
+        self.decode.output();
         if self.progress.is_some() {
-            self.progress = Some(Instant::now());
+            self.progress = self.decode.arrival;
         }
     }
 }
@@ -462,6 +493,7 @@ impl StreamSink for OutputTrackingSink<'_> {
 
     fn on_output_tokens(&mut self, tokens: u64) {
         if !self.cancel.is_cancelled() {
+            self.decode.output();
             self.sink.on_output_tokens(tokens);
         }
     }
@@ -1088,8 +1120,15 @@ impl CallState<'_, '_> {
             // unfinished event into a terminal marker or a tool call.
             return stream.finish();
         }
-        if self.style == ApiStyle::Responses && self.status == Some(200) && self.raw.trim_ascii().is_empty() {
-            return Err(ProviderError::new(ProviderErrorKind::Truncated, "the Responses body was empty").retryable());
+        if matches!(self.style, ApiStyle::Responses | ApiStyle::Anthropic)
+            && self.status == Some(200)
+            && self.raw.trim_ascii().is_empty()
+        {
+            return Err(ProviderError::new(
+                ProviderErrorKind::Truncated,
+                format!("the {:?} body was empty", self.style),
+            )
+            .retryable());
         }
         if self.raw.is_empty() {
             return Err(ProviderError::new(
@@ -1213,6 +1252,7 @@ impl CallState<'_, '_> {
         if stream.is_done() {
             return;
         }
+        self.sink.decode.arrival = Some(Instant::now());
         let result = self.decoder.push_with(data, |event| {
             if self.cancel.is_cancelled() {
                 return false;
@@ -1256,7 +1296,12 @@ fn extend_limited(buffer: &mut Vec<u8>, data: &[u8], limit: usize) -> bool {
 /// Gateways can report failure in the SSE event name, the JSON discriminator
 /// or the envelope. Never mistake one of these for an ignorable extension.
 fn event_json(style: ApiStyle, event: Option<&str>, data: &str) -> Result<Value, ProviderError> {
-    let value = decode_event(style, data)?;
+    let value = match decode_event(style, data) {
+        Err(_) if style == ApiStyle::Anthropic && event == Some("error") => {
+            return Err(stream_error(style, event, &serde_json::json!({"error":data})));
+        }
+        result => result?,
+    };
     check_event_error(style, event, &value)?;
     Ok(value)
 }
@@ -1784,6 +1829,47 @@ mod tests {
     }
 
     #[test]
+    fn decode_time_requires_output_in_distinct_reads() {
+        let first = b"data: {\"choices\":[{\"delta\":{\"content\":\"ab\"}}]}\n\n";
+        let last = b"data: {\"choices\":[{\"delta\":{\"content\":\"cd\"},\"finish_reason\":\"stop\"}],\"usage\":{\"completion_tokens\":2}}\n\ndata: [DONE]\n\n";
+        let buffered = [first.as_slice(), last.as_slice()].concat();
+        for chunks in [vec![buffered.as_slice()], vec![first.as_slice(), last.as_slice()]] {
+            let single = chunks.len() == 1;
+            let transport = ChunkTransport {
+                content_type: "text/event-stream",
+                chunks,
+                failure: None,
+            };
+            let done = complete(
+                &transport,
+                &chat_request(),
+                &CancelToken::new(),
+                &mut RecordingSink::default(),
+            )
+            .unwrap();
+            assert_eq!(done.text, "abcd");
+            assert_eq!(done.usage.output_tokens, 2);
+            assert_eq!(done.usage.decode_time.is_zero(), single);
+        }
+    }
+
+    #[test]
+    fn empty_anthropic_success_is_truncated_even_without_the_sse_header() {
+        let mut request = chat_request();
+        request.style = ApiStyle::Anthropic;
+        for content_type in ["text/event-stream", "application/json"] {
+            let transport = ChunkTransport {
+                content_type,
+                chunks: vec![b" \r\n"],
+                failure: None,
+            };
+            let error = complete(&transport, &request, &CancelToken::new(), &mut RecordingSink::default()).unwrap_err();
+            assert_eq!(error.kind, ProviderErrorKind::Truncated);
+            assert!(error.retryable);
+        }
+    }
+
+    #[test]
     fn keepalive_rejects_error_envelopes_and_missing_usage_on_http_success() {
         let mut request = chat_request();
         request.style = ApiStyle::Anthropic;
@@ -2206,6 +2292,7 @@ mod tests {
                 sink: &mut sink,
                 cancel: &cancel,
                 emitted: false,
+                decode: DecodeClock::default(),
                 progress: None,
                 persistent: false,
             },

@@ -14,7 +14,7 @@ use egui::{
     Align, Color32, Context, FontId, Id, Layout, Modifiers, Order, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2,
 };
 
-use crate::gui::git_panel::{QuickAction, QuickKind, menu_separator};
+use crate::gui::git_panel::{QuickAction, QuickKind};
 use crate::gui::i18n::t;
 use crate::gui::{context_menu, dropdown};
 
@@ -54,10 +54,10 @@ impl PaletteState {
     }
 
     fn refresh(&mut self, app: &mut App, ctx: &Context, width: f32) {
-        let sidebar = if width <= 760.0 {
+        let menubar = if width <= 760.0 {
             app.nav_open
         } else {
-            app.sidebar_docked(width)
+            app.menubar_docked(width)
         };
         let published = app
             .palette_search
@@ -65,11 +65,11 @@ impl PaletteState {
         let key = (
             app.session_revision,
             app.cfg.language,
-            sidebar,
+            menubar,
             app.palette_search.result.is_some(),
         );
         if published || self.source != Some(key) {
-            self.choices = palette_choices(app, &self.query, sidebar);
+            self.choices = palette_choices(app, &self.query, menubar);
             self.source = Some(key);
         }
     }
@@ -132,14 +132,14 @@ pub struct GitQuickState {
 impl GitQuickState {
     pub fn new(action: QuickAction, message: String) -> Self {
         Self {
-            focus: needs_commit_message(action.kind),
+            focus: action.kind.needs_message(),
             action,
             message,
         }
     }
 
     pub fn refocus(&mut self) {
-        self.focus = needs_commit_message(self.action.kind);
+        self.focus = self.action.kind.needs_message();
     }
 
     fn title(&self, language: Language) -> &'static str {
@@ -249,10 +249,6 @@ fn quick_label(action: &QuickAction, language: Language) -> &'static str {
             QuickKind::Hint => "Git",
         },
     )
-}
-
-fn needs_commit_message(kind: QuickKind) -> bool {
-    matches!(kind, QuickKind::Commit | QuickKind::CommitPush)
 }
 
 pub struct MenuState {
@@ -394,7 +390,7 @@ enum PaletteAction {
     Settings,
     Activity,
     Workspace,
-    ToggleSidebar,
+    ToggleMenubar,
     FilterSessions,
     Archived,
 }
@@ -452,18 +448,24 @@ pub(super) fn draw(app: &mut App, ctx: &Context, screen: Rect) {
     app.overlay_suppress = false;
 }
 
+fn menu_area_id() -> Id {
+    Id::unique("menu-area")
+}
+
+pub(super) fn menu_panel(ctx: &Context) -> Option<Rect> {
+    barehand_ui::motion::popup_panel(ctx, &[context_menu::area_id(), menu_area_id()])
+}
+
 fn draw_context_menu(app: &mut App, ctx: &Context, screen: Rect) {
     let suppress = app.overlay_suppress;
     let Some(mut menu) = app.context_menu.take() else {
         return;
     };
     let outcome = crate::gui::context_menu::draw(ctx, screen, &mut menu, app.palette, &mut app.icons, suppress);
-    if let Some(action) = outcome.action {
-        app.context_menu = None;
-        app.handle_context_action(ctx, action);
-        app.restore_context_focus(ctx);
-    } else if outcome.close {
-        app.context_menu = None;
+    if outcome.close {
+        if let Some(action) = outcome.action {
+            app.handle_context_action(ctx, action);
+        }
         app.restore_context_focus(ctx);
     } else {
         app.context_menu = Some(menu);
@@ -783,7 +785,7 @@ fn paint_choice(painter: &egui::Painter, ctx: &Context, palette: Palette, rect: 
     }
 }
 
-fn palette_choices(app: &App, query: &str, sidebar_visible: bool) -> Vec<Choice> {
+fn palette_choices(app: &App, query: &str, menubar_visible: bool) -> Vec<Choice> {
     use crate::gui::search::{contains_lower, newest_first};
     let language = app.cfg.language;
     let query = query.trim().to_lowercase();
@@ -866,7 +868,7 @@ fn palette_choices(app: &App, query: &str, sidebar_visible: bool) -> Vec<Choice>
     let bindings = KeyBindings::from_config(&app.cfg.shortcuts);
     let new_hint = bindings.chord(ShortcutAction::New).label();
     let settings_hint = bindings.chord(ShortcutAction::Settings).label();
-    let sidebar_hint = bindings.chord(ShortcutAction::Sidebar).label();
+    let menubar_hint = bindings.chord(ShortcutAction::Menubar).label();
     let mut push_action = |label: &str, detail: &str, hint: Option<&str>, action| {
         if contains_lower(label, &query) || contains_lower(detail, &query) {
             choices.push(Choice {
@@ -881,7 +883,7 @@ fn palette_choices(app: &App, query: &str, sidebar_visible: bool) -> Vec<Choice>
     };
     push_action(
         t(language, "Filter sessions", "筛选对话"),
-        t(language, "Search in the sidebar", "在侧栏中搜索"),
+        t(language, "Search in the menu", "在菜单中搜索"),
         None,
         PaletteAction::FilterSessions,
     );
@@ -910,14 +912,14 @@ fn palette_choices(app: &App, query: &str, sidebar_visible: bool) -> Vec<Choice>
         PaletteAction::Workspace,
     );
     push_action(
-        if sidebar_visible {
-            t(language, "Hide sidebar", "隐藏侧栏")
+        if menubar_visible {
+            t(language, "Hide menu", "隐藏菜单")
         } else {
-            t(language, "Show sidebar", "显示侧栏")
+            t(language, "Show menu", "显示菜单")
         },
-        t(language, "Toggle the navigation", "切换导航栏"),
-        Some(sidebar_hint.as_str()),
-        PaletteAction::ToggleSidebar,
+        t(language, "Conversations and projects", "对话与项目"),
+        Some(menubar_hint.as_str()),
+        PaletteAction::ToggleMenubar,
     );
     let archived = app
         .palette_search
@@ -930,10 +932,10 @@ fn palette_choices(app: &App, query: &str, sidebar_visible: bool) -> Vec<Choice>
     if archived > 0 {
         let detail = match language {
             barehand_core::config::Language::Chinese => {
-                format!("{archived} 个已隐藏在侧栏外")
+                format!("{archived} 个项未在菜单中显示")
             }
             barehand_core::config::Language::English => {
-                format!("{archived} hidden from the sidebar")
+                format!("{archived} hidden from the menu")
             }
         };
         push_action(
@@ -974,11 +976,11 @@ fn apply_palette_action(app: &mut App, action: &PaletteAction, screen_width: f32
         }
         PaletteAction::Activity => app.open_activity(),
         PaletteAction::Workspace => app.open_workspace(),
-        PaletteAction::ToggleSidebar => {
+        PaletteAction::ToggleMenubar => {
             if screen_width <= 760.0 {
                 app.nav_open = !app.nav_open;
             } else {
-                app.toggle_sidebar(screen_width);
+                app.toggle_menubar(screen_width);
             }
         }
         PaletteAction::Archived => app.open_archived(),
@@ -986,9 +988,9 @@ fn apply_palette_action(app: &mut App, action: &PaletteAction, screen_width: f32
             if screen_width <= 760.0 {
                 app.nav_open = true;
             } else {
-                app.show_sidebar(screen_width);
+                app.show_menubar(screen_width);
             }
-            app.open_sidebar_filter();
+            app.open_menubar_filter();
         }
     }
 }
@@ -1207,7 +1209,7 @@ fn draw_menu(app: &mut App, ctx: &Context, screen: Rect) {
             }
             entries.push(MenuEntry::Separator);
             entries.push(MenuEntry::Item {
-                label: t(app.cfg.language, "Remove from the sidebar", "从侧栏移除").into(),
+                label: t(app.cfg.language, "Remove from the menu", "从菜单移除").into(),
                 action: Some(MenuAction::RemoveProject(path.clone())),
                 danger: false,
                 disabled: false,
@@ -1235,7 +1237,7 @@ fn draw_menu(app: &mut App, ctx: &Context, screen: Rect) {
     );
     let mut close = false;
     let mut action: Option<MenuAction> = None;
-    egui::Area::new(Id::unique("menu-area"))
+    egui::Area::new(menu_area_id())
         .fade_in(false)
         .order(Order::Foreground)
         .fixed_pos(screen.min)
@@ -1254,7 +1256,7 @@ fn draw_menu(app: &mut App, ctx: &Context, screen: Rect) {
             painter.rect_filled(panel, 10.0, palette.raised);
             painter.rect_stroke(panel, 10.0, Stroke::new(1.0, palette.hair), StrokeKind::Inside);
             let _ = ui.interact(panel, Id::unique("menu-panel"), Sense::CLICK);
-            context_menu::menu_rows(ui, panel, Id::unique("sidebar-menu-list"), |ui| {
+            context_menu::menu_rows(ui, panel, Id::unique("menubar-menu-list"), |ui| {
                 if suppress {
                     ui.scroll_to_cursor_animation(Some(Align::Min), egui::style::ScrollAnimation::none());
                 }
@@ -1266,7 +1268,7 @@ fn draw_menu(app: &mut App, ctx: &Context, screen: Rect) {
                         disabled,
                     } = entry
                     else {
-                        menu_separator(ui, palette);
+                        dropdown::menu_separator(ui, palette);
                         continue;
                     };
                     let (_, rect) = ui.allocate_space(Vec2::new(ui.available_width(), 30.0));
@@ -1345,15 +1347,7 @@ fn handle_menu_action(app: &mut App, ctx: &Context, action: MenuAction) {
         MenuAction::ExportMarkdown(id) => app.export_session(ctx, &id, crate::export::Format::Markdown),
         MenuAction::ExportHtml(id) => app.export_session(ctx, &id, crate::export::Format::Html),
         MenuAction::Context(id) => app.show_context_view(&id),
-        MenuAction::UndoChanges => {
-            if let Some(id) = app.view_session.clone() {
-                if app.workers.contains_key(&id) {
-                    app.notice_l("This waits until the model is done.", "这会等到模型完成后再发送。");
-                } else {
-                    app.workbench.show_changes_undo();
-                }
-            }
-        }
+        MenuAction::UndoChanges => app.undo_latest(),
         MenuAction::Rewind => app.open_rewind_latest(ctx),
         MenuAction::CopyLastReply => app.copy_last_reply(ctx),
         MenuAction::NewInProject(path) => app.new_conversation_in_project(&path),
@@ -2561,7 +2555,7 @@ fn draw_git_quick(app: &mut App, ctx: &Context, screen: Rect) {
     let language = app.cfg.language;
     let cancel_label = t(language, "Cancel", "取消");
     let confirm_label = state.confirm_label(language);
-    let needs_message = needs_commit_message(state.action.kind);
+    let needs_message = state.action.kind.needs_message();
     let input_id = Id::unique("git-quick-input");
     let width = SheetLayout::text_width(screen, 500.0);
     let title = layout_text(
@@ -2671,23 +2665,19 @@ fn draw_git_quick(app: &mut App, ctx: &Context, screen: Rect) {
             pop.dialog(ui, panel.center());
         });
     if confirm {
-        let message = state.message.trim().to_owned();
         if app.file_operation_busy() {
             app.notice_l(
                 "Wait for the current file operation to finish.",
                 "请等待当前文件操作完成。",
             );
             app.git_quick = Some(state);
-        } else if needs_message && message.is_empty() {
+        } else if needs_message && state.message.trim().is_empty() {
             app.notice_l("Write a commit message.", "请填写提交信息。");
             app.git_quick = Some(state);
         } else {
-            app.workbench.run_quick_git(ctx, state.action, message);
-            app.git_quick = None;
+            app.workbench.run_quick_git(ctx, state.action, state.message);
         }
-    } else if close {
-        app.git_quick = None;
-    } else {
+    } else if !close {
         app.git_quick = Some(state);
     }
 }
@@ -2777,8 +2767,8 @@ fn draw_archived(app: &mut App, ctx: &Context, screen: Rect) {
         ctx,
         t(
             language,
-            "Restore one to put it back in the sidebar.",
-            "恢复后，对话会重新显示在侧栏中。",
+            "Restore one to put it back in the menu.",
+            "恢复后，对话会重新显示在菜单中。",
         ),
         FontId::new(13.0, fonts::regular()),
         palette.muted,

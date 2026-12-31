@@ -49,7 +49,7 @@ pub struct SplashFrame {
     pub word_wipe: f32,
     /// The wipe's leading edge in logo units.
     pub word_edge: f32,
-    /// The flight to the sidebar logo (0..1).
+    /// The flight to the menu logo (0..1).
     pub flight: f32,
     /// The overlay background opacity, 0..100.
     pub veil: f32,

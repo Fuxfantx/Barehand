@@ -52,6 +52,7 @@ pub(super) fn clicked_outside(ctx: &Context, id: Id, anchor: Rect, panel: Rect, 
 #[derive(Clone, Copy)]
 pub(super) struct MenuSpec {
     pub id: Id,
+    /// In the trigger UI's layer coordinates.
     pub anchor: Rect,
     pub width: f32,
     pub max_height: f32,
@@ -335,6 +336,46 @@ fn paint_option(
     }
 }
 
+pub(super) fn menu_item(ui: &mut Ui, icons: &mut IconCache, icon: &str, label: &str, palette: Palette) -> bool {
+    menu_item_checked(ui, icons, icon, label, palette, false)
+}
+
+/// A menu row with an optional trailing check. The check is a right-side icon rather than text in
+/// the label, so the left icon and label origin stay the same on every row.
+pub(super) fn menu_item_checked(
+    ui: &mut Ui,
+    icons: &mut IconCache,
+    icon: &str,
+    label: &str,
+    palette: Palette,
+    checked: bool,
+) -> bool {
+    option_row(
+        ui,
+        ui.make_persistent_id(("menu-item", label)),
+        label,
+        checked,
+        true,
+        Some((icon, icons)),
+        palette,
+    )
+    .clicked()
+}
+
+/// The 9 px separator shared by every workbench popover: a hairline with 5 px side insets instead of
+/// egui's default separator row, which reserves the theme's 34 px interact height.
+pub(super) fn menu_separator(ui: &mut Ui, palette: Palette) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 9.0), Sense::hover());
+    ui.painter().rect_filled(
+        Rect::from_min_size(
+            Pos2::new(rect.left() + 5.0, rect.center().y - 0.5),
+            Vec2::new((rect.width() - 10.0).max(0.0), 1.0),
+        ),
+        0.0,
+        palette.hair,
+    );
+}
+
 pub(super) fn section_label(ui: &mut Ui, text: &str, palette: Palette) {
     ui.add_space(3.0);
     let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 20.0), Sense::hover());
@@ -358,12 +399,18 @@ pub(super) fn menu(
     palette: Palette,
     content: impl FnOnce(&mut Ui),
 ) -> MenuOut {
+    // A stored false denotes an exit in progress. At rest there is no layer or clock to update.
+    let was_open_key = spec.id.with("dropdown-was-open");
+    let previous = ui.ctx().data(|d| d.get_temp::<bool>(was_open_key));
+    if !open && previous.is_none() {
+        return MenuOut {
+            close: false,
+            panel: None,
+        };
+    }
+    let was_open_prev = previous.unwrap_or(false);
     let ctx = ui.ctx().clone();
     let layer_id = LayerId::new(Order::Tooltip, spec.id.with("dropdown-layer"));
-    // Reversible openness on the named ENTER_SECONDS clock whose first sample on (re)appearance
-    // is `origin` (0), unlike `fraction_with` which starts at its target. `travel` is called on
-    // every frame until exit reaches 0, so a mid-exit reopen retargets from the live value while
-    // a normal reopen after rest starts from 0.0 and fades in instead of popping at full opacity.
     let progress = motion::travel(
         &ctx,
         spec.id.with("openness"),
@@ -375,20 +422,21 @@ pub(super) fn menu(
         // `set_transform_layer` is sticky: clear it once the menu is gone so a stale entrance
         // transform never lingers on the idle layer.
         ctx.set_transform_layer(layer_id, TSTransform::IDENTITY);
-        ctx.data_mut(|d| d.remove::<bool>(spec.id.with("dropdown-was-open")));
+        ctx.data_mut(|d| d.remove::<bool>(was_open_key));
         return MenuOut {
             close: false,
             panel: None,
         };
     }
 
+    let anchor = ctx.layer_transform_to_global(ui.layer_id()).unwrap_or_default() * spec.anchor;
     let screen = ctx.content_rect();
     // Constrain the actual layout, not just the final anchor. The layer transform translates
     // the frame and every hit target; it cannot shrink an already oversized local frame.
     let room = screen.shrink(SCREEN_INSET).size().max(Vec2::splat(1.0));
     let size_hint = Vec2::new(spec.width.max(80.0), spec.max_height).min(room);
-    let initial_align = choose_align(spec.align, screen, &spec.anchor, size_hint, spec.gap);
-    let provisional = initial_align.align_rect(&spec.anchor, size_hint, spec.gap);
+    let initial_align = choose_align(spec.align, screen, &anchor, size_hint, spec.gap);
+    let provisional = initial_align.align_rect(&anchor, size_hint, spec.gap);
 
     // Lay out and hit-register every widget once in this layer-local rect, then map local ->
     // screen through the layer's persistent transform (`set_transform_layer`), which egui uses
@@ -431,8 +479,8 @@ pub(super) fn menu(
 
     let local_rect = response.rect;
     let actual_size = local_rect.size();
-    let align = choose_align(spec.align, screen, &spec.anchor, actual_size, spec.gap);
-    let target_rect = constrain_to_screen(align.align_rect(&spec.anchor, actual_size, spec.gap), screen);
+    let align = choose_align(spec.align, screen, &anchor, actual_size, spec.gap);
+    let target_rect = constrain_to_screen(align.align_rect(&anchor, actual_size, spec.gap), screen);
     // A whole-pixel resting translation commutes with snapping, including when
     // constraint or a placement flip moves the menu far from its layout origin.
     let delta = (target_rect.min - local_rect.min).round_to_pixels(ctx.pixels_per_point());
@@ -473,9 +521,7 @@ pub(super) fn menu(
 
     // Track a press that STARTED outside an already-open menu so clicking the trigger's own
     // toggle button never double-closes, and a click on the opening frame doesn't close instantly.
-    let was_open_key = spec.id.with("dropdown-was-open");
-    let was_open_prev = ctx.data(|d| d.get_temp::<bool>(was_open_key)).unwrap_or(false);
-    let outside = clicked_outside(&ctx, spec.id, spec.anchor, panel_rect, was_open_prev);
+    let outside = clicked_outside(&ctx, spec.id, anchor, panel_rect, was_open_prev);
     let close = open && (ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) || outside);
 
     let state = AreaState {
@@ -495,7 +541,9 @@ pub(super) fn menu(
             areas.move_to_top(layer_id);
         }
     });
-    ctx.data_mut(|d| d.insert_temp(was_open_key, open));
+    if previous != Some(open) {
+        ctx.data_mut(|d| d.insert_temp(was_open_key, open));
+    }
 
     MenuOut {
         close,
@@ -757,6 +805,38 @@ mod tests {
             .into_iter()
             .max_by(|a, b| a.0.area().total_cmp(&b.0.area()))
             .expect("menu panel fill rect painted")
+    }
+
+    #[test]
+    fn a_moving_trigger_opens_its_popup_in_screen_coordinates_and_retires_on_close() {
+        let ctx = Context::default();
+        motion::set_enabled(&ctx, false);
+        let id = Id::unique("moving-trigger");
+        let anchor = Rect::from_min_size(Pos2::new(20.0, 25.0), Vec2::new(90.0, 22.0));
+        let delta = Vec2::new(90.0, 60.0);
+        let frame = |open| {
+            let mut panel = None;
+            let mut output = ctx.run_ui(Default::default(), |ui| {
+                ctx.set_transform_layer(ui.layer_id(), egui::emath::TSTransform::from_translation(delta));
+                panel = menu(
+                    ui,
+                    MenuSpec::new(id, anchor, 140.0, RectAlign::BOTTOM_START),
+                    open,
+                    Palette::dark(),
+                    |ui| {
+                        ui.add_space(32.0);
+                    },
+                )
+                .panel;
+            });
+            output.textures_delta.clear();
+            panel
+        };
+        let panel = frame(true).unwrap();
+        assert!((panel.left() - anchor.left() - delta.x).abs() < 1.0);
+        assert!(panel.top() >= anchor.bottom() + delta.y);
+        assert!(frame(false).is_none() && frame(false).is_none());
+        assert!(ctx.data(|d| d.get_temp::<bool>(id.with("dropdown-was-open"))).is_none());
     }
 
     #[test]

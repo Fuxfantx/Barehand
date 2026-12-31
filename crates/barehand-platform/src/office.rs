@@ -20,6 +20,7 @@ use windows::Win32::UI::Shell::SHCreateStreamOnFileW;
 use windows::core::{HSTRING, Interface, PCWSTR};
 
 const MAX_XML: u64 = 32 * 1024 * 1024;
+pub(super) const MAX_PACKAGE: u64 = 128 * 1024 * 1024;
 const MAX_HTML: usize = 4 * 1024 * 1024;
 const MAX_PARTS: usize = 512;
 const MAX_STRINGS: usize = 100_000;
@@ -31,14 +32,7 @@ pub(super) enum Format {
     Slides,
 }
 
-/// The resource filter runs even for local CSS and images. Don't construct a
-/// PathBuf or open a file to decide if we own this request.
-pub(super) fn format(uri: &str) -> Option<Format> {
-    let (scheme, _) = uri.split_once(':')?;
-    if !scheme.eq_ignore_ascii_case("file") {
-        return None;
-    }
-    let ext = uri.split(['#', '?']).next()?.rsplit_once('.')?.1;
+pub(super) fn format(ext: &str) -> Option<Format> {
     if ext.eq_ignore_ascii_case("docx") || ext.eq_ignore_ascii_case("docm") {
         Some(Format::Word)
     } else if ext.eq_ignore_ascii_case("xlsx") || ext.eq_ignore_ascii_case("xlsm") {
@@ -70,16 +64,14 @@ impl Drop for Apartment {
     }
 }
 
-pub(super) fn render(uri: &str, kind: Format, cancel: &AtomicBool) -> Result<String> {
+pub(super) fn render(path: &std::path::Path, kind: Format, cancel: &AtomicBool) -> Result<String> {
     unsafe {
         CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
     }
     let _apartment = Apartment;
-    let path = crate::system::file_path(uri).map_err(|_| Error::Unreadable)?;
     let name = path.file_name().ok_or(Error::Unreadable)?.to_string_lossy();
-    let stream =
-        unsafe { SHCreateStreamOnFileW(&HSTRING::from(path.as_path()), (STGM_READ | STGM_SHARE_DENY_WRITE).0)? };
-    if size(&stream)? > 128 * 1024 * 1024 {
+    let stream = unsafe { SHCreateStreamOnFileW(&HSTRING::from(path), (STGM_READ | STGM_SHARE_DENY_WRITE).0)? };
+    if size(&stream)? > MAX_PACKAGE {
         return Err(Error::TooLarge);
     }
     let factory: IOpcFactory = unsafe { CoCreateInstance(&OpcFactory, None, CLSCTX_INPROC_SERVER)? };
@@ -470,12 +462,9 @@ mod tests {
             write_package(&path, parts).unwrap();
             Self(path)
         }
-        fn url(&self) -> String {
-            crate::system::path_url(&self.0).unwrap()
-        }
         fn page(&self) -> Result<String> {
-            let url = self.url();
-            render(&url, format(&url).unwrap(), &AtomicBool::new(false))
+            let kind = format(self.0.extension().unwrap().to_str().unwrap()).unwrap();
+            render(&self.0, kind, &AtomicBool::new(false))
         }
     }
 
@@ -538,7 +527,7 @@ mod tests {
         assert!(!page.contains("<script>"));
         assert!(page.contains("# 中文 100%"));
         assert!(matches!(
-            render(&doc.url(), Format::Word, &AtomicBool::new(true)),
+            render(&doc.0, Format::Word, &AtomicBool::new(true)),
             Err(Error::Cancelled)
         ));
     }
@@ -605,8 +594,5 @@ mod tests {
             )],
         );
         assert!(matches!(doc.page(), Err(Error::Unreadable)));
-        assert_eq!(format("file:///C:/a.DOCX?mode=1#part"), Some(Format::Word));
-        assert_eq!(format("https://example.org/a.docx"), None);
-        assert_eq!(format("file:///C:/a.docx.html"), None);
     }
 }

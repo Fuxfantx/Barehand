@@ -27,7 +27,7 @@ use super::i18n::t;
 use super::markdown;
 use super::pacing;
 use super::selectable::{
-    LayoutBands, WrappedLine, begin_chrome_frame, chrome_cursor, chrome_ranges, in_chrome_ranges, line_top,
+    LayoutBands, WrappedLine, begin_chrome_frame, chrome_cursor, chrome_ranges, in_chrome_ranges, line_cell, line_top,
     mark_chrome, measure_lines,
 };
 use super::timeline;
@@ -78,7 +78,7 @@ pub struct LogColumn {
 
 /// Compute the log column for the page width it settles at and the width visible right now.
 ///
-/// The row width depends only on `layout_width`, the width the page will have once a sidebar
+/// The row width depends only on `layout_width`, the width the page will have once a menubar
 /// slide or Workbench opening settles. The current `viewport_width` is used only to center the
 /// column while it is revealed. A mid-slide frame therefore clips or centers the already-wrapped
 /// history instead of rewrapping every row on every frame.
@@ -125,6 +125,7 @@ pub enum ConvItem {
         text: String,
         ts: f64,
         final_reply: bool,
+        decode_tps: Option<DecodeRate>,
     },
     Reasoning {
         text: String,
@@ -415,6 +416,48 @@ pub enum LiveNode {
     Tool(usize),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum DecodeRate {
+    Measured(f32),
+    Estimated(f32),
+}
+
+/// Keep untimed output separate: a single-shot response must not inflate a measured rate.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct DecodeTotals {
+    timed_tokens: u64,
+    seconds: f64,
+    untimed_tokens: u64,
+}
+
+impl DecodeTotals {
+    fn add(&mut self, tokens: u64, seconds: f64) {
+        if tokens == 0 {
+            return;
+        }
+        if seconds.is_finite() && seconds > 0.0 {
+            self.timed_tokens = self.timed_tokens.saturating_add(tokens);
+            self.seconds += seconds;
+        } else {
+            self.untimed_tokens = self.untimed_tokens.saturating_add(tokens);
+        }
+    }
+
+    pub(super) fn tps(self, started: f64, ended: f64) -> Option<DecodeRate> {
+        let rate = |tokens: u64, seconds: f64| {
+            let value = (tokens as f64 / seconds) as f32;
+            (value.is_finite() && value > 0.0).then_some(value)
+        };
+        if self.timed_tokens > 0 {
+            rate(self.timed_tokens, self.seconds).map(DecodeRate::Measured)
+        } else if self.untimed_tokens > 0 && started > 0.0 && ended > started {
+            rate(self.untimed_tokens, ended - started).map(DecodeRate::Estimated)
+        } else {
+            None
+        }
+    }
+}
+
 /// The unfinalized part of one running turn. The journal keeps the completed model calls.
 #[derive(Clone, Debug, Default)]
 pub struct LiveTurn {
@@ -430,6 +473,7 @@ pub struct LiveTurn {
     pub model_call: u32,
     pub(super) journal_bytes: Option<u64>,
     pub(crate) output_tokens: u64,
+    pub(super) decode: DecodeTotals,
     pub(crate) preparing_tool: Option<String>,
     /// Unix time when the running turn began, for the Working line's elapsed time.
     pub started: f64,
@@ -480,6 +524,7 @@ impl LiveTurn {
             self,
             Self {
                 started,
+                decode: self.decode,
                 last_tool_caption,
                 ..Default::default()
             },
@@ -556,6 +601,7 @@ impl LiveTurn {
                 self.reasoning_summary.push_str(&text);
                 self.summary_phases = phases;
             }
+            AgentEvent::Step { usage, .. } => self.decode.add(usage.output_tokens, usage.decode_time.as_secs_f64()),
             AgentEvent::OutputTokens { tokens } => {
                 self.retry = None;
                 self.output_tokens = tokens;
@@ -1016,7 +1062,7 @@ impl ConversationUiState {
         requested
     }
 
-    /// The scroll area knows its viewport, not the wrap width adopted ahead of a drawer slide.
+    /// The scroll area knows its viewport, not the wrap width adopted ahead of a workbench slide.
     /// It already stores the corrected end offset, but we still need to paint at that offset.
     pub fn settle_viewport_reflow(
         &mut self,
@@ -1865,14 +1911,24 @@ fn working_repaint_delay(elapsed: f64) -> Option<std::time::Duration> {
 #[derive(Debug)]
 enum RowEdit {
     ToolResult(ToolResultInfo),
-    FinalReply,
+    FinalReply(Option<DecodeRate>),
 }
 
 impl RowEdit {
     fn apply(self, item: &mut ConvItem) {
         match (self, item) {
             (Self::ToolResult(info), ConvItem::Tool { result, .. }) => *result = Some(info),
-            (Self::FinalReply, ConvItem::Assistant { final_reply, .. }) => *final_reply = true,
+            (
+                Self::FinalReply(rate),
+                ConvItem::Assistant {
+                    final_reply,
+                    decode_tps,
+                    ..
+                },
+            ) => {
+                *final_reply = true;
+                *decode_tps = rate;
+            }
             _ => {}
         }
     }
@@ -1969,6 +2025,8 @@ fn push_tool_call(
 struct JournalParser {
     tools: HashMap<String, usize>,
     last_assistant: Option<usize>,
+    decode: DecodeTotals,
+    started: f64,
     user_index: u32,
     rows: usize,
 }
@@ -1988,6 +2046,11 @@ impl JournalParser {
                 queued,
                 ts,
             } => {
+                if !queued || self.started <= 0.0 {
+                    self.last_assistant = None;
+                    self.started = ts;
+                    self.decode = DecodeTotals::default();
+                }
                 self.push(
                     delta,
                     ConvItem::User {
@@ -2010,6 +2073,7 @@ impl JournalParser {
                             text,
                             ts,
                             final_reply: false,
+                            decode_tps: None,
                         },
                     );
                 }
@@ -2091,10 +2155,17 @@ impl JournalParser {
                     push_tool_call(self, delta, id, tool, Value::Null, ts, Some(info));
                 }
             }
+            JournalEvent::Step {
+                output_tokens: Some(tokens),
+                decode_s,
+                ..
+            } => self.decode.add(tokens, decode_s),
             JournalEvent::TurnEnd { status, summary, ts } => {
                 if status == "replied" {
+                    let decode = std::mem::take(&mut self.decode);
+                    let started = std::mem::take(&mut self.started);
                     if let Some(index) = self.last_assistant {
-                        delta.edit(index, RowEdit::FinalReply);
+                        delta.edit(index, RowEdit::FinalReply(decode.tps(started, ts)));
                     }
                 } else {
                     self.push(delta, ConvItem::TurnEnd { status, summary, ts });
@@ -2743,7 +2814,12 @@ pub(super) fn render(
                     }
                     state.item_tops[item_index] = Some(node_top_y - origin);
                     match item {
-                        ConvItem::Assistant { text, ts, final_reply } => {
+                        ConvItem::Assistant {
+                            text,
+                            ts,
+                            final_reply,
+                            decode_tps,
+                        } => {
                             number_in_body += 1;
                             let inner_width = (body_width - Timeline::TITLE_X).max(1.0);
                             let cacheable = state.layout.fingerprints[item_index].is_some();
@@ -2768,7 +2844,7 @@ pub(super) fn render(
                                                     id: Id::unique((base_id, "item", item_index)),
                                                     number: number_in_body,
                                                     user_stamp,
-                                                    footer: final_reply.then_some(*ts),
+                                                    footer: final_reply.then_some((*ts, *decode_tps)),
                                                 },
                                                 icons,
                                                 images_cache,
@@ -2937,7 +3013,12 @@ pub(super) fn render(
                         draw_user(ui, &view, index, icons, images_cache, &mut actions)
                     });
                 }
-                ConvItem::Assistant { text, ts, final_reply } => {
+                ConvItem::Assistant {
+                    text,
+                    ts,
+                    final_reply,
+                    decode_tps,
+                } => {
                     let settling = state
                         .settled
                         .filter(|(settled_index, _)| *settled_index == index)
@@ -2952,7 +3033,7 @@ pub(super) fn render(
                                 id: Id::unique((base_id, "item", index)),
                                 number: assistant_number,
                                 user_stamp,
-                                footer: final_reply.then_some(*ts),
+                                footer: final_reply.then_some((*ts, *decode_tps)),
                             },
                             icons,
                             images_cache,
@@ -3671,6 +3752,7 @@ fn draw_user(
         images,
         audio,
         queued,
+        ts,
         ..
     } = item
     else {
@@ -3838,24 +3920,28 @@ fn draw_user(
             .ctx()
             .pointer_hover_pos()
             .is_some_and(|position| action_rect.contains(position));
-    // The action row eases in and out under the pointer instead of popping in one frame.
     let reveal = barehand_ui::motion::hover(
         ui.ctx(),
         Id::unique((base_id, "question-actions", item_index)),
         actions_hovered,
     );
     if reveal > 0.01 {
-        if !text.trim().is_empty() {
-            let copy_rect = Rect::from_min_size(
-                Pos2::new(action_rect.right() - 52.0, action_rect.top()),
-                Vec2::splat(24.0),
+        let controls_left = action_rect.right() - 52.0;
+        if !queued && *ts > 0.0 {
+            paint_message_time(
+                ui,
+                MessageTime::Sent(*ts),
+                action_rect.with_max_x(controls_left - 6.0),
+                egui::Align::Max,
+                palette.faint.gamma_multiply(reveal),
             );
+        }
+        if !text.trim().is_empty() {
+            let copy_rect = Rect::from_min_size(Pos2::new(controls_left, action_rect.top()), Vec2::splat(24.0));
             let copy_id = Id::unique((base_id, "copy-question", item_index));
             let copy = ui
                 .interact(copy_rect, copy_id, Sense::click())
                 .on_hover_cursor(CursorIcon::PointingHand);
-            // The row fades as one piece: the plate and the glyph share `reveal` so the hover wash
-            // never pops ahead of the icon or lingers after it.
             let copy_color = paint_action_button(ui, copy_rect, &copy, palette, reveal);
             let clicked = copy.clicked();
             let feedback = markdown::copy_feedback(ui.ctx(), copy_id, clicked);
@@ -4031,7 +4117,7 @@ struct Reply<'a> {
     number: usize,
     /// Rewinding or interrupting a stream can reuse a reply ordinal, not its user timestamp.
     user_stamp: u64,
-    footer: Option<f64>,
+    footer: Option<(f64, Option<DecodeRate>)>,
 }
 
 fn draw_assistant(
@@ -4067,7 +4153,7 @@ fn draw_assistant(
     if let Some(image) = renderer.reply(ui, text, width, view.link_base, images) {
         actions.open_reply_image = Some(image);
     }
-    let Some(ts) = footer else { return };
+    let Some((ts, decode_tps)) = footer else { return };
     ui.add_space(REPLY_FOOTER_GAP);
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, REPLY_FOOTER_HEIGHT), Sense::hover());
     if !ui.is_rect_visible(rect) {
@@ -4123,15 +4209,54 @@ fn draw_assistant(
     }
     copy.on_hover_text(t(language, "Copy reply", "复制回复"));
 
-    let time = barehand_platform::system::local_hhmm(ts);
-    if !time.is_empty() {
-        let time_galley = line(ui.ctx(), &time, FontId::new(12.0, fonts::regular()), palette.faint);
-        let time_x = branch_rect.right() + 6.0;
-        let chrome = chrome_cursor(ui);
-        painter.galley(
-            barehand_ui::widgets::text_band_centered_top(&time_galley, time_x, branch_rect.center().y),
-            time_galley,
+    paint_message_time(
+        ui,
+        MessageTime::Reply(ts, decode_tps),
+        rect.with_min_x(branch_rect.right() + 6.0),
+        egui::Align::Min,
+        palette.faint,
+    );
+}
+
+enum MessageTime {
+    Sent(f64),
+    Reply(f64, Option<DecodeRate>),
+}
+
+fn paint_message_time(ui: &Ui, stamp: MessageTime, slot: Rect, align: egui::Align, color: Color32) {
+    use std::fmt::Write;
+    let (MessageTime::Sent(ts) | MessageTime::Reply(ts, _)) = stamp;
+    let mut time = barehand_platform::system::local_hhmm(ts);
+    if time.is_empty() {
+        return;
+    }
+    let clock_len = time.len();
+    if let MessageTime::Reply(_, rate) = stamp {
+        match rate {
+            Some(DecodeRate::Measured(rate)) => write!(time, " · {rate:.1} tok/s").unwrap(),
+            Some(DecodeRate::Estimated(rate)) => write!(time, " · ~{rate:.1} tok/s").unwrap(),
+            None => time.push_str(" · Decode TPS not available"),
+        }
+    }
+    let layout = |label: &str| {
+        line(
+            ui.ctx(),
+            label,
+            FontId::new(12.0, fonts::regular()),
             Color32::PLACEHOLDER,
+        )
+    };
+    let mut galley = layout(&time);
+    if galley.size().x > slot.width() && clock_len < time.len() {
+        galley = layout(&time[..clock_len]);
+    }
+    if galley.size().x <= slot.width() {
+        let x = align.align_size_within_range(galley.size().x, slot.x_range()).min;
+        let chrome = chrome_cursor(ui);
+        ui.painter().galley(
+            barehand_ui::widgets::text_band_centered_top(&galley, x, slot.center().y),
+            galley,
+            color,
         );
         mark_chrome(ui, chrome);
     }
@@ -4745,9 +4870,6 @@ fn draw_tool(
         if !layout.has_content {
             return ui.cursor().min.y;
         }
-        // The card sits below the 22 px header row with enough air that its border does not
-        // read as the header's underline. The timeline applies the matching bottom gap after
-        // the card, so an opened node separates from both neighbours.
         let border = 1.0;
         let pad = 12.0;
         // Keep the card's rounded top clear of the node header above it.
@@ -4778,7 +4900,12 @@ fn draw_tool(
             if bands.overlaps(y, layout.command_height) {
                 let width = (layout.body_width - 2.0 * (border + pad)).max(20.0);
                 let galley = tool_line(ui.ctx(), text, width, palette);
-                super::selectable::galley_at(ui, Pos2::new(box_rect.left() + border + pad, y), galley);
+                let cell = if output.is_empty() {
+                    box_rect
+                } else {
+                    box_rect.with_max_y(y + layout.command_height + 8.0)
+                };
+                super::selectable::galley_in_cell(ui, cell, Pos2::new(box_rect.left() + border + pad, y), galley);
             } else {
                 ui.skip_ahead_auto_ids(1);
             }
@@ -4825,7 +4952,8 @@ fn draw_tool(
                 palette.faint,
             );
             mark_chrome(ui, chrome);
-            super::selectable::galley_at(ui, Pos2::new(output_text_x, top), galley);
+            let cell = line_cell(box_rect.with_min_y(y - 8.0), &layout.output, y, index);
+            super::selectable::galley_in_cell(ui, cell, Pos2::new(output_text_x, top), galley);
         }
         ui.skip_ahead_auto_ids(layout.output.len() - next);
         ui.cursor().min.y
@@ -5338,12 +5466,14 @@ mod tests {
                 text: turn.to_string(),
                 ts: 2.0,
                 final_reply: false,
+                decode_tps: None,
             });
             items.push(tool(&turn.to_string(), 3.0, None));
             items.push(ConvItem::Assistant {
                 text: turn.to_string(),
                 ts: 4.0,
                 final_reply: true,
+                decode_tps: None,
             });
         }
         items
@@ -5800,6 +5930,7 @@ mod tests {
                 text: snippets[index % snippets.len()].repeat(2),
                 ts: index as f64,
                 final_reply: true,
+                decode_tps: None,
             })
             .collect();
         let mut state = ConversationUiState::default();
@@ -6135,6 +6266,113 @@ mod tests {
     }
 
     #[test]
+    fn decode_is_weighted_across_calls_until_a_final_reply_even_across_batches() {
+        let path = cursor_path("decode");
+        let step = |tokens, decode_s| {
+            journal_line(&JournalEvent::Step {
+                model: None,
+                input_tokens: None,
+                cached_tokens: None,
+                output_tokens: Some(tokens),
+                decode_s,
+            })
+        };
+        let mut cursor = JournalCursor::default();
+        let mut items = Vec::new();
+        std::fs::write(&path, step(10, 1.0)).unwrap();
+        append_bytes(&path, &journal_line(&event_assistant("working")));
+        append_bytes(
+            &path,
+            &journal_line(&JournalEvent::TurnEnd {
+                status: "interrupted".into(),
+                summary: String::new(),
+                ts: 4.0,
+            }),
+        );
+        cursor.refresh(&path).unwrap().apply(&mut items);
+        append_bytes(&path, &step(1000, 0.0));
+        append_bytes(&path, &step(90, 3.0));
+        append_bytes(&path, &journal_line(&event_assistant("first")));
+        cursor.refresh(&path).unwrap().apply(&mut items);
+        append_bytes(&path, &journal_line(&event_end()));
+        append_bytes(&path, &step(12, 0.5));
+        append_bytes(&path, &journal_line(&event_assistant("second")));
+        append_bytes(&path, &journal_line(&event_end()));
+        cursor.refresh(&path).unwrap().apply(&mut items);
+        for read in [items, JournalCursor::default().refresh(&path).unwrap().appended] {
+            let rates: Vec<_> = read
+                .iter()
+                .filter_map(|row| match row {
+                    ConvItem::Assistant {
+                        final_reply: true,
+                        decode_tps,
+                        ..
+                    } => *decode_tps,
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(rates, [DecodeRate::Measured(25.0), DecodeRate::Measured(24.0)]);
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn legacy_decode_uses_the_whole_turn_even_when_the_final_edit_arrives_later() {
+        let path = cursor_path("legacy-decode");
+        std::fs::write(
+            &path,
+            br#"{"kind":"user","text":"failed","ts":1}
+{"kind":"step","output_tokens":100,"decode_s":1}
+{"kind":"turn_end","status":"error","ts":4}
+{"kind":"user","text":"ask","ts":10}
+{"kind":"step","output_tokens":30}
+{"kind":"assistant","text":"working","ts":12}
+{"kind":"user","text":"more","queued":true,"ts":15}
+{"kind":"note","text":"tool finished","ts":18}
+{"kind":"step","output_tokens":50}
+{"kind":"assistant","text":"done","ts":19}
+"#,
+        )
+        .unwrap();
+        let mut cursor = JournalCursor::default();
+        let mut items = Vec::new();
+        cursor.refresh(&path).unwrap().apply(&mut items);
+        append_bytes(
+            &path,
+            br#"{"kind":"turn_end","status":"replied","summary":"","ts":20}
+{"kind":"user","text":"again","ts":30}
+{"kind":"assistant","text":"no usage","ts":31}
+{"kind":"turn_end","status":"replied","summary":"","ts":32}
+"#,
+        );
+        cursor.refresh(&path).unwrap().apply(&mut items);
+        for read in [items, JournalCursor::default().refresh(&path).unwrap().appended] {
+            let rates: Vec<_> = read
+                .iter()
+                .filter_map(|row| match row {
+                    ConvItem::Assistant { decode_tps, .. } => Some(*decode_tps),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(rates, [None, Some(DecodeRate::Estimated(8.0)), None]);
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn decode_rejects_missing_or_backwards_wall_clocks_and_prefers_measured_pairs() {
+        let mut totals = DecodeTotals::default();
+        totals.add(0, 2.0);
+        totals.add(40, 0.0);
+        for start in [0.0, 20.0, 30.0, f64::NAN] {
+            assert_eq!(totals.tps(start, 20.0), None);
+        }
+        assert_eq!(totals.tps(10.0, 20.0), Some(DecodeRate::Estimated(4.0)));
+        totals.add(80, 2.0);
+        assert_eq!(totals.tps(10.0, 20.0), Some(DecodeRate::Measured(40.0)));
+    }
+
+    #[test]
     fn incremental_torn_utf8_lines_and_late_final_reply_are_committed_once() {
         let path = cursor_path("torn");
         let bytes = journal_line(&event_user("你好"));
@@ -6328,6 +6566,7 @@ mod tests {
             text: text.into(),
             ts: 2.0,
             final_reply: true,
+            decode_tps: None,
         });
         render_widths(&history, None, true, &[100]);
         write_image(60);
@@ -6336,6 +6575,7 @@ mod tests {
             text: text.into(),
             ts: 4.0,
             final_reply: true,
+            decode_tps: None,
         });
         render_widths(&history, None, false, &[100, 60]);
         std::fs::remove_file(&source).unwrap();
@@ -6612,6 +6852,7 @@ mod tests {
                 text,
                 ts: f64::from(i),
                 final_reply: true,
+                decode_tps: None,
             });
         }
         for (width, scale, font) in [
@@ -6674,6 +6915,7 @@ mod tests {
                 text: turn.to_string(),
                 ts: turn as f64 + 0.5,
                 final_reply: true,
+                decode_tps: None,
             });
         }
         let mut state = ConversationUiState::default();
@@ -6924,6 +7166,7 @@ mod tests {
                 text: "done".to_owned(),
                 ts: 5.0,
                 final_reply: true,
+                decode_tps: None,
             },
         ];
         let runs = work_runs(&items);
@@ -6959,6 +7202,7 @@ mod tests {
                 text: "done".to_owned(),
                 ts: 5.0,
                 final_reply: true,
+                decode_tps: None,
             },
         ];
         let runs = work_runs(&items);
@@ -6974,6 +7218,7 @@ mod tests {
                 text: "I will inspect the project.".to_owned(),
                 ts: 2.0,
                 final_reply: false,
+                decode_tps: None,
             },
             tool("a", 3.0, None),
             tool(
@@ -6988,6 +7233,7 @@ mod tests {
                 text: "done".to_owned(),
                 ts: 8.0,
                 final_reply: true,
+                decode_tps: None,
             },
             turn_end("replied"),
         ];
@@ -7011,6 +7257,7 @@ mod tests {
             text: "checking".to_owned(),
             ts: 4.0,
             final_reply: false,
+            decode_tps: None,
         });
         items.push(tool("c", 5.0, None));
         let runs = work_runs(&items);
@@ -7248,7 +7495,7 @@ mod tests {
             live_description(&items, &live, trailing.first(), Language::English),
             "Run the tests"
         );
-        let mut switching = live.clone();
+        let mut switching = live;
         switching.apply(AgentEvent::TurnStarted {
             model_call: 2,
             journal_bytes: None,
@@ -7330,6 +7577,7 @@ mod tests {
                 text: "done".into(),
                 ts: 2.0,
                 final_reply: true,
+                decode_tps: None,
             },
         ] {
             assert_eq!(
@@ -7534,6 +7782,7 @@ mod tests {
             text: "reply".into(),
             ts: 1.0,
             final_reply: true,
+            decode_tps: None,
         });
         render_frame(&ctx, &items, &mut state, 280.0, 0.0, None);
         assert_eq!(state.settled, Some((1, ctx.input(|input| input.time))));
@@ -7547,6 +7796,7 @@ mod tests {
             text: "another reply".into(),
             ts: 2.0,
             final_reply: true,
+            decode_tps: None,
         });
         render_frame(&ctx, &items, &mut state, 280.0, 0.0, None);
         assert!(state.settled.is_some());
@@ -7590,6 +7840,7 @@ mod tests {
                 text: "reply".into(),
                 ts: 1.0,
                 final_reply: true,
+                decode_tps: None,
             },
         ];
         state.last_item_len = items.len();
@@ -8315,6 +8566,7 @@ mod tests {
                 text: "second row".into(),
                 ts: 1.0,
                 final_reply: true,
+                decode_tps: None,
             },
         ];
         let mut state = ConversationUiState::default();
@@ -8372,6 +8624,7 @@ mod tests {
                 text: "second row second".into(),
                 ts: 1.0,
                 final_reply: true,
+                decode_tps: None,
             },
         ];
         let palette = Palette::light();
@@ -8461,6 +8714,90 @@ mod tests {
     }
 
     #[test]
+    fn reply_time_includes_decode_rate_and_stays_out_of_find() {
+        let ctx = egui::Context::default();
+        fonts::install(&ctx);
+        let time = barehand_platform::system::local_hhmm(1.0);
+        for (rate, label) in [
+            (Some(DecodeRate::Measured(23.75)), "23.8 tok/s"),
+            (Some(DecodeRate::Estimated(12.25)), "~12.2 tok/s"),
+            (None, "Decode TPS not available"),
+        ] {
+            let items = [ConvItem::Assistant {
+                text: "reply".into(),
+                ts: 1.0,
+                final_reply: true,
+                decode_tps: rate,
+            }];
+            let (_, _, shapes) = render_find_frame(
+                &ctx,
+                &items,
+                &mut ConversationUiState::default(),
+                FindFrame::new(360.0, 0.0, 0.0),
+                None,
+                Vec::new(),
+                Some((label, 0, 0)),
+            );
+            assert!(text_shape_rect(&shapes, &format!("{time} · {label}")).right() <= 360.0);
+            assert!(find_highlight_rects(&shapes).is_empty());
+        }
+    }
+
+    #[test]
+    fn narrow_reply_keeps_the_clock_when_decode_status_does_not_fit() {
+        let ctx = egui::Context::default();
+        fonts::install(&ctx);
+        let items = [ConvItem::Assistant {
+            text: "reply".into(),
+            ts: 1.0,
+            final_reply: true,
+            decode_tps: None,
+        }];
+        let (_, _, shapes) = render_find_frame(
+            &ctx,
+            &items,
+            &mut ConversationUiState::default(),
+            FindFrame::new(180.0, 0.0, 0.0),
+            None,
+            Vec::new(),
+            None,
+        );
+        assert!(text_shape_rect(&shapes, &barehand_platform::system::local_hhmm(1.0)).right() <= 180.0);
+    }
+
+    #[test]
+    fn user_send_time_shares_the_hover_row_but_is_not_searchable() {
+        let ctx = egui::Context::default();
+        fonts::install(&ctx);
+        barehand_ui::motion::set_enabled(&ctx, false);
+        let mut state = ConversationUiState::default();
+        let time = barehand_platform::system::local_hhmm(1.0);
+        let items = [text_user("sent", 0)];
+        let mut frame = |events| {
+            render_find_frame(
+                &ctx,
+                &items,
+                &mut state,
+                FindFrame::new(400.0, 0.0, 0.0),
+                None,
+                events,
+                Some((&time, 0, 0)),
+            )
+        };
+        let (before, _, quiet) = frame(vec![]);
+        let target = text_shape_rect(&quiet, "sent").center();
+        assert!(
+            !quiet
+                .iter()
+                .any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == time))
+        );
+        let (after, _, hovered) = frame(vec![egui::Event::PointerMoved(target)]);
+        assert_eq!(before, after);
+        assert!(text_shape_rect(&hovered, &time).right() < 348.0);
+        assert!(find_highlight_rects(&hovered).is_empty());
+    }
+
+    #[test]
     fn find_highlight_skips_markdown_code_line_numbers() {
         let ctx = egui::Context::default();
         fonts::install(&ctx);
@@ -8469,6 +8806,7 @@ mod tests {
             text: "Before:\n\n```rust\n1\n2\n3\n```\n".into(),
             ts: 1.0,
             final_reply: true,
+            decode_tps: None,
         }];
         let mut state = ConversationUiState::default();
         let (_, _, shapes) = render_find_frame(
@@ -8524,11 +8862,13 @@ mod tests {
                 text: "step 3".into(),
                 ts: 1.0,
                 final_reply: false,
+                decode_tps: None,
             },
             ConvItem::Assistant {
                 text: "done".into(),
                 ts: 3.0,
                 final_reply: true,
+                decode_tps: None,
             },
         ];
         let mut state = ConversationUiState::default();
@@ -8598,6 +8938,7 @@ mod tests {
                 text: "done".into(),
                 ts: 5.0,
                 final_reply: true,
+                decode_tps: None,
             },
             turn_end("replied"),
         ];
@@ -8635,12 +8976,14 @@ mod tests {
                 text: "checking".into(),
                 ts: 2.0,
                 final_reply: false,
+                decode_tps: None,
             },
             tool("t1", 3.0, None),
             ConvItem::Assistant {
                 text: "answer".into(),
                 ts: 4.0,
                 final_reply: true,
+                decode_tps: None,
             },
             turn_end("replied"),
         ];
@@ -8677,6 +9020,7 @@ mod tests {
                 text: "final".into(),
                 ts: 3.0,
                 final_reply: true,
+                decode_tps: None,
             },
         ];
         let mut state = ConversationUiState::default();
@@ -9253,17 +9597,20 @@ mod tests {
                 text: "working".into(),
                 ts: 1.5,
                 final_reply: false,
+                decode_tps: None,
             },
             find_tool_item("hidden-find", &output),
             ConvItem::Assistant {
                 text: "reasoning step".into(),
                 ts: 2.5,
                 final_reply: false,
+                decode_tps: None,
             },
             ConvItem::Assistant {
                 text: "answer".into(),
                 ts: 4.0,
                 final_reply: true,
+                decode_tps: None,
             },
             text_user("next question", 1),
         ];
@@ -9418,6 +9765,7 @@ mod tests {
                 text: "All set for release.".into(),
                 ts: 4.0,
                 final_reply: true,
+                decode_tps: None,
             },
         ];
         let mut find = FindState {
@@ -9687,7 +10035,7 @@ mod tests {
         );
         assert_eq!(state.tool_cards.get(&card).unwrap().output.as_ptr(), open_ptr);
 
-        let mut changed = result.clone();
+        let mut changed = result;
         changed.result.push_str("\nline four");
         frame(&mut state, 0.32, &changed);
         assert_eq!(
@@ -9721,6 +10069,7 @@ mod tests {
                 text: format!("answer {turn}"),
                 ts: 2.0,
                 final_reply: turn % 2 == 0,
+                decode_tps: None,
             });
         }
         let mut state = ConversationUiState::default();
@@ -9791,7 +10140,6 @@ mod tests {
         assert!(working_repaint_delay(-1.0).is_none());
     }
 
-    // ---------------------------------------------------------------------------------------------
     // Session Log viewport policy: real ScrollArea + real row rendering, driven headlessly.
 
     #[derive(Clone, Debug, Default)]
@@ -10081,6 +10429,7 @@ mod tests {
                 text: format!("{prefix}before queryword after{suffix}"),
                 ts: 0.0,
                 final_reply: true,
+                decode_tps: None,
             });
             for mode in [
                 "forward",
@@ -10204,6 +10553,7 @@ mod tests {
             text: "before queryword after\n\n".repeat(70),
             ts: 0.0,
             final_reply: true,
+            decode_tps: None,
         }];
         let mut state = ConversationUiState::default();
         let mut t = 0.0;
@@ -10274,6 +10624,7 @@ mod tests {
             text: "before queryword after".into(),
             ts: 0.0,
             final_reply: true,
+            decode_tps: None,
         });
         let mut state = ConversationUiState::default();
         let mut t = 0.0;
@@ -10356,6 +10707,7 @@ mod tests {
                 ),
                 ts: 2.0,
                 final_reply: true,
+                decode_tps: None,
             });
             items.push(turn_end("replied"));
         }
@@ -11464,7 +11816,7 @@ mod tests {
 
     #[test]
     fn log_column_width_is_stable_while_the_page_width_slides() {
-        // The sidebar / Workbench slide changes the visible width. The rows must keep wrapping at
+        // The menubar / Workbench slide changes the visible width. The rows must keep wrapping at
         // the width the page settles at, so no frame along the slide rewraps the history.
         let settled = 860.0;
         let reference = log_column(settled, settled);
@@ -11691,6 +12043,7 @@ mod tests {
             ConvItem::Assistant {
                 text: "done".into(),
                 final_reply: true,
+                decode_tps: None,
                 ts: 2.0,
             },
         ];
@@ -11749,6 +12102,7 @@ mod tests {
             text: "final answer".into(),
             ts: 3.0,
             final_reply: true,
+            decode_tps: None,
         });
         items.push(turn_end("replied"));
         let mut state = ConversationUiState::default();

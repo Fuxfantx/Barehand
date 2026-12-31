@@ -39,7 +39,7 @@ pub struct State {
 }
 
 impl State {
-    /// Consume the same background availability data as the sidebar. A slow network drive
+    /// Consume the same background availability data as the menu. A slow network drive
     /// must not hold up opening the picker. Until checked, a project remains selectable.
     pub(super) fn update_catalogue(
         &mut self,

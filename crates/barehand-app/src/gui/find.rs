@@ -305,7 +305,7 @@ impl Query {
         })
     }
 
-    fn contains(&self, text: &str) -> bool {
+    pub(super) fn contains(&self, text: &str) -> bool {
         if self.text.is_empty() {
             return false;
         }
@@ -594,6 +594,7 @@ mod tests {
             text: text.to_owned(),
             ts: 0.0,
             final_reply: true,
+            decode_tps: None,
         }
     }
 
@@ -916,6 +917,7 @@ mod tests {
             text: text.to_owned(),
             ts: 0.0,
             final_reply: true,
+            decode_tps: None,
         }
     }
 
@@ -924,6 +926,7 @@ mod tests {
             text: text.to_owned(),
             ts: 0.0,
             final_reply: false,
+            decode_tps: None,
         }
     }
 

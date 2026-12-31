@@ -14,7 +14,9 @@ use barehand_agent::{
     run_turn, run_turn_with_steer, shell_tool,
 };
 use barehand_core::CancelToken;
-use barehand_core::config::{AutoTitles, Config, Density, FontChoice, Language, LeaveMode, Project, ThemeMode};
+use barehand_core::config::{
+    AutoTitles, Config, Density, FontChoice, Language, LeaveMode, Project, ThemeMode, WindowState,
+};
 use barehand_core::models::{ConnectionConfig, ModelEntry, ModelRef, ServiceAuth};
 use barehand_core::paths::Paths;
 use barehand_core::script::ShellInstance;
@@ -37,8 +39,8 @@ use winit::event_loop::EventLoopProxy;
 use super::char_to_byte;
 use super::context_menu::{ContextAction, ContextMenu};
 use super::find;
+use super::menubar_history::{self, NavSource, PageKind, State as MenubarHistory};
 use super::search::{ContentHit, HistorySearch, SearchCorpus};
-use super::sidebar_history::{self, NavSource, PageKind, State as SidebarHistory};
 use crate::connections::{
     ModelChoice, ModelResolveError, ResolvedConnection, capture_connection, connection_default_effort, default_model,
     extra_body_for, resolve_connections, resolve_model, turn_wire,
@@ -80,16 +82,15 @@ use send_media::{MediaBatch, MediaMode, SendImage, SendPrepared};
 #[path = "session_index.rs"]
 mod session_index;
 use session_index::{InitialIndex, update_session_index};
+#[path = "menubar.rs"]
+mod menubar;
+#[path = "menubar_order.rs"]
+mod menubar_order;
 #[path = "settings.rs"]
 mod settings;
-#[path = "shortcuts.rs"]
-mod shortcuts;
+use super::shortcuts;
 #[path = "side_chat.rs"]
 mod side_chat;
-#[path = "sidebar.rs"]
-mod sidebar;
-#[path = "sidebar_order.rs"]
-mod sidebar_order;
 #[path = "slash.rs"]
 mod slash;
 #[path = "splash.rs"]
@@ -109,15 +110,18 @@ const HEADER_HEIGHT: f32 = 64.0;
 /// The air between the queued-message list and the composer card when the list is open.
 const OUTBOX_GAP: f32 = 8.0;
 const CAPTION_WIDTH: f32 = 12.0 + 3.0 * 34.0;
-const PANEL_TOGGLE_SPACE: f32 = 30.0 + 8.0;
-/// Depth of the soft transition from the header into the conversation.
+const WORKBENCH_TOGGLE_SPACE: f32 = 30.0 + 8.0;
+const SPLITTER_HALF_WIDTH: f32 = 5.0;
+
+fn splitter_id() -> Id {
+    Id::unique("workbench-splitter")
+}
+
 const HEADER_CRUMB_SIZE: f32 = 11.0;
 const HEADER_TITLE_SIZE: f32 = 14.0;
 const HEADER_TITLE_LINE: f32 = 21.0;
 const BODY_LINE: f32 = 1.55;
 const COMPOSER_SCROLL_GUTTER: f32 = 10.0;
-/// The Composer is the page's one raised card; it takes the panel radius like every other raised
-/// surface, not a radius of its own.
 const COMPOSER_RADIUS: f32 = barehand_ui::theme::PANEL_RADIUS as f32;
 /// A sign-in provider's live model list is refreshed at startup and when the picker opens
 /// after this interval. Earlier failed attempts retry no faster than `AUTH_MODELS_RETRY`.
@@ -194,10 +198,9 @@ impl AuthCatalogues {
             return false;
         }
         let is_base = id == service;
-        let saved = cfg.connections.entry(id).or_insert_with(|| {
-            let mut config = ConnectionConfig::enabled();
-            config.service = (!is_base).then(|| service.to_owned());
-            config
+        let saved = cfg.connections.entry(id).or_insert_with(|| ConnectionConfig {
+            service: (!is_base).then(|| service.to_owned()),
+            ..Default::default()
         });
         let mut changed = if saved.models.is_empty() {
             saved.models = discovered;
@@ -348,22 +351,20 @@ impl LabelDrag {
 
 /// Rows the find bar examines per frame while a query scans a long history.
 const FIND_ROWS_PER_FRAME: usize = 512;
-const SIDEBAR_PAD: f32 = 12.0;
+const MENUBAR_PAD: f32 = 12.0;
 /// Navigation rows include vertical padding around their label; add only this much before the
 /// Conversations heading so its visible top matches the logo-to-action gap.
-const SIDEBAR_NAV_GAP: f32 = 13.0;
+const MENUBAR_NAV_GAP: f32 = 13.0;
 /// Session rows end at their rounded wash, so a section heading needs the full optical gap plus
 /// the six points its own row reserves above the label.
-const SIDEBAR_SECTION_GAP: f32 = 22.0;
-const SIDEBAR_HISTORY_BACK_HEIGHT: f32 = 32.0;
-const SIDEBAR_HISTORY_SEARCH_HEIGHT: f32 = widgets::SEARCH_HEIGHT;
-const SIDEBAR_HISTORY_BACK_GAP: f32 = 6.0;
-const SIDEBAR_HISTORY_SEARCH_GAP: f32 = 8.0;
-const SIDEBAR_HISTORY_HEADER_HEIGHT: f32 =
-    SIDEBAR_HISTORY_BACK_HEIGHT + SIDEBAR_HISTORY_BACK_GAP + SIDEBAR_HISTORY_SEARCH_HEIGHT + SIDEBAR_HISTORY_SEARCH_GAP;
+const MENUBAR_SECTION_GAP: f32 = 22.0;
+const MENUBAR_HISTORY_BACK_HEIGHT: f32 = 32.0;
+const MENUBAR_HISTORY_BACK_GAP: f32 = 6.0;
+const MENUBAR_HISTORY_SEARCH_GAP: f32 = 8.0;
+const MENUBAR_HISTORY_HEADER_HEIGHT: f32 =
+    MENUBAR_HISTORY_BACK_HEIGHT + MENUBAR_HISTORY_BACK_GAP + widgets::SEARCH_HEIGHT + MENUBAR_HISTORY_SEARCH_GAP;
 /// A View all row and a period heading use the same fixed rhythm as a project row.
-const SIDEBAR_VIEW_ALL_HEIGHT: f32 = 30.0;
-const SIDEBAR_HISTORY_PERIOD_HEIGHT: f32 = sidebar_history::PERIOD_HEIGHT;
+const MENUBAR_VIEW_ALL_HEIGHT: f32 = 30.0;
 const FILTER_BAND: f32 = widgets::SEARCH_HEIGHT + 16.0;
 
 /// A localized notice prefix followed by a system detail, joined with the language's punctuation.
@@ -700,30 +701,30 @@ fn toast_pose(toast: &Toast, now: Instant, center: Pos2, animate: bool) -> (f32,
     (alpha.clamp(0.0, 1.0), pose, Duration::ZERO)
 }
 
-fn dock_sidebar(width: f32, preferred: bool, drawer_open: bool) -> bool {
-    preferred && width > 760.0 && !(drawer_open && width <= 1320.0)
+fn dock_menubar(width: f32, preferred: bool, workbench_open: bool) -> bool {
+    preferred && width > 760.0 && !(workbench_open && width <= 1320.0)
 }
 
-/// Slide-ghost group for content inside the sidebar. When the sidebar withdraws as a whole, the
+/// Slide-ghost group for content inside the menu. When the menu withdraws as a whole, the
 /// group is cancelled instead of replaying the compact sections or history page as an exit.
-fn sidebar_slide_group() -> Id {
-    Id::unique("sidebar-slide-group")
+fn menubar_slide_group() -> Id {
+    Id::unique("menubar-slide-group")
 }
 
-/// The narrow overlay sidebar's layer. Its whole surface travels on the persistent layer
+/// The narrow overlay menubar's layer. Its whole surface travels on the persistent layer
 /// transform, so hit testing and painting agree for the length of the slide.
-fn sidebar_overlay_layer() -> egui::LayerId {
-    egui::LayerId::new(egui::Order::Background, Id::unique("sidebar-overlay-layer"))
+fn menubar_overlay_layer() -> egui::LayerId {
+    egui::LayerId::new(egui::Order::Background, Id::unique("menubar-overlay-layer"))
 }
 
-/// The docked sidebar's layer: the same persistent layer-transform treatment as the overlay, so
+/// The docked menubar's layer: the same persistent layer-transform treatment as the overlay, so
 /// its rows answer the pointer where they are painted while the dock slides in or out.
-fn sidebar_docked_layer() -> egui::LayerId {
-    egui::LayerId::new(egui::Order::Background, Id::unique("sidebar-docked-layer"))
+fn menubar_docked_layer() -> egui::LayerId {
+    egui::LayerId::new(egui::Order::Background, Id::unique("menubar-docked-layer"))
 }
 
-/// AreaState otherwise keeps the hidden sidebar interactive for one more pass.
-fn hide_sidebar_layer(ctx: &Context, layer: egui::LayerId, rect: Rect) {
+/// AreaState otherwise keeps the hidden menubar interactive for one more pass.
+fn hide_menubar_layer(ctx: &Context, layer: egui::LayerId, rect: Rect) {
     ctx.set_transform_layer(layer, egui::emath::TSTransform::IDENTITY);
     let now_time = ctx.input(|input| input.time);
     ctx.memory_mut(|memory| {
@@ -740,9 +741,9 @@ fn hide_sidebar_layer(ctx: &Context, layer: egui::LayerId, rect: Rect) {
     });
 }
 
-/// What keyboard focus lands on when the narrow overlay sidebar opens: its first navigation row.
+/// What keyboard focus lands on when the narrow overlay menubar opens: its first navigation row.
 fn overlay_nav_focus_id() -> Id {
-    Id::unique("sidebar-new")
+    Id::unique("menubar-new")
 }
 
 /// Resolve focus on the translated layer, not at the widget's settled position.
@@ -774,32 +775,28 @@ fn pointer_owns_main_layer(ctx: &Context, position: Pos2) -> bool {
         .is_some_and(|layer| layer.order == egui::Order::Background)
 }
 
-/// Size the drawer from the settled sidebar, never from an intermediate frame.
-fn drawer_settled_width(window_width: f32, sidebar_settled: f32, drawer_preferred: f32) -> f32 {
-    if window_width <= 760.0 {
-        window_width.min(640.0)
+/// Size from the settled menubar, never an intermediate frame of its slide.
+fn workbench_width_limit(window: f32, menubar: f32) -> f32 {
+    (window - menubar - 350.0)
+        .min(window * 0.42)
+        .clamp(WindowState::MIN_WORKBENCH_WIDTH, WindowState::MAX_WORKBENCH_WIDTH)
+}
+
+fn workbench_settled_width(window: f32, menubar: f32, preferred: f32) -> f32 {
+    if window <= 760.0 {
+        window.min(640.0)
     } else {
-        let max = (window_width - sidebar_settled - 350.0)
-            .max(340.0)
-            .min((window_width * 0.42).max(340.0));
-        drawer_preferred.clamp(340.0, 900.0).min(max)
+        preferred.clamp(WindowState::MIN_WORKBENCH_WIDTH, workbench_width_limit(window, menubar))
     }
 }
 
-/// The main-page width the layout settles at for a drawer of `drawer_width` (`0` when the drawer
-/// is fully closed).
-fn main_drawer_widths(window_width: f32, drawer_width: f32, sidebar_settled: f32) -> (f32, f32) {
-    let narrow = window_width <= 760.0;
-    let main_right = if drawer_width > 0.0 && !narrow {
-        window_width - drawer_width
-    } else {
-        window_width
-    };
-    (drawer_width, (main_right - sidebar_settled).max(0.0))
+fn main_settled_width(window: f32, workbench: f32, menubar: f32) -> f32 {
+    let docked = if window <= 760.0 { 0.0 } else { workbench };
+    (window - docked - menubar).max(0.0)
 }
 
-/// Return the main page's right edge and the drawer's translation. They move
-/// as a single seam while the drawer paints at its settled size.
+/// Return the main page's right edge and the workbench's translation. They move
+/// as a single seam while the workbench paints at its settled size.
 fn workbench_slide_geometry(window_right: f32, target_width: f32, progress: f32, narrow: bool) -> (f32, f32) {
     let p = progress.clamp(0.0, 1.0);
     if narrow {
@@ -809,7 +806,7 @@ fn workbench_slide_geometry(window_right: f32, target_width: f32, progress: f32,
     }
 }
 
-/// Keep the composer's wrap width fixed throughout a slide. A closing drawer
+/// Keep the composer's wrap width fixed throughout a slide. A closing workbench
 /// may briefly cover its right edge; clamping here would reflow it every frame.
 fn session_slide_dock(main_rect: Rect, measure_dock_w: f32, sliding: bool) -> (f32, f32) {
     let dock_w = if sliding {
@@ -1171,7 +1168,7 @@ fn align_tray_rows(mut files: &mut [TrayFileItem], mut images: &mut [TrayImageIt
 
 #[derive(Clone, Default)]
 #[cfg_attr(test, derive(Debug, PartialEq))]
-struct SidebarSession {
+struct MenubarSession {
     id: String,
     title: String,
     updated: f64,
@@ -1182,7 +1179,7 @@ struct SidebarSession {
     pinned: bool,
 }
 
-impl SidebarSession {
+impl MenubarSession {
     fn update(&mut self, meta: &SessionMeta, status: RowStatus) {
         self.id.clone_from(&meta.id);
         if meta.title.trim().is_empty() {
@@ -1222,16 +1219,16 @@ struct RowStatus {
 
 /// Rebuild groups on index or project changes. Badge changes refresh status in place.
 #[derive(Default)]
-struct SidebarRows {
+struct MenubarRows {
     valid: bool,
     /// Bumped whenever the rows or their badges change. History pages use it to recompute their
     /// matches without mistaking a background refresh for a search result replacement.
     generation: u64,
-    compact: sidebar_order::Compact,
+    compact: menubar_order::Compact,
     projects: Vec<Project>,
-    pinned: Vec<SidebarSession>,
-    loose: Vec<SidebarSession>,
-    project_rows: Vec<Vec<SidebarSession>>,
+    pinned: Vec<MenubarSession>,
+    loose: Vec<MenubarSession>,
+    project_rows: Vec<Vec<MenubarSession>>,
     loose_activity: (usize, usize),
     selected: Option<String>,
     selected_project: Option<usize>,
@@ -1240,8 +1237,8 @@ struct SidebarRows {
     status: HashMap<String, RowStatus>,
 }
 
-/// One clip, column and wall-clock sample per sidebar pass.
-struct SidebarCanvas<'a> {
+/// One clip, column and wall-clock sample per menubar pass.
+struct MenubarCanvas<'a> {
     ui: &'a mut Ui,
     ctx: &'a Context,
     painter: &'a egui::Painter,
@@ -1251,12 +1248,12 @@ struct SidebarCanvas<'a> {
 }
 
 /// One resolved history row. Session rows and project rows keep the same widgets as the compact
-/// sidebar, so pin/archive/menu/new actions behave identically on a history page.
+/// menubar, so pin/archive/menu/new actions behave identically on a history page.
 enum HistoryListRow<'a> {
     Session {
-        row: &'a SidebarSession,
+        row: &'a MenubarSession,
         current: bool,
-        period: sidebar_history::HistoryPeriod,
+        period: menubar_history::HistoryPeriod,
     },
     Project {
         project: &'a Project,
@@ -1277,10 +1274,10 @@ enum Navigation {
     Activity,
 }
 
-/// Actions discovered while painting a sidebar list. They are applied after the surface's marks so
+/// Actions discovered while painting a menubar list. They are applied after the surface's marks so
 /// a navigation request can choose the direction of the outgoing ghost.
 #[derive(Default)]
-struct SidebarActions {
+struct MenubarActions {
     reordered: bool,
     open: Option<String>,
     session_menu: Option<(String, Pos2)>,
@@ -1289,8 +1286,8 @@ struct SidebarActions {
     browse: Option<(PageKind, Option<String>, NavSource)>,
 }
 
-impl SidebarRows {
-    fn history_sessions(&self, kind: PageKind, project: Option<&str>) -> Option<&[SidebarSession]> {
+impl MenubarRows {
+    fn history_sessions(&self, kind: PageKind, project: Option<&str>) -> Option<&[MenubarSession]> {
         match kind {
             PageKind::Conversations => Some(&self.loose),
             PageKind::Projects => None,
@@ -1302,7 +1299,7 @@ impl SidebarRows {
         }
     }
 
-    fn group(&mut self, meta: &SessionMeta) -> &mut Vec<SidebarSession> {
+    fn group(&mut self, meta: &SessionMeta) -> &mut Vec<MenubarSession> {
         if meta.pinned {
             &mut self.pinned
         } else if let Some(index) = display_project_index(meta, &self.projects) {
@@ -1351,7 +1348,7 @@ impl SidebarRows {
                 group.clear();
             }
             for session in sessions {
-                let mut row = SidebarSession::default();
+                let mut row = MenubarSession::default();
                 row.update(session, self.status.get(&session.id).copied().unwrap_or_default());
                 self.group(session).push(row);
             }
@@ -1363,7 +1360,7 @@ impl SidebarRows {
             .chain(&mut self.project_rows)
         {
             if rebuild {
-                rows.sort_unstable_by(SidebarSession::order);
+                rows.sort_unstable_by(MenubarSession::order);
             } else {
                 for row in rows {
                     row.set_status(self.status.get(&row.id).copied().unwrap_or_default());
@@ -1390,7 +1387,7 @@ impl SidebarRows {
     }
 }
 
-struct SidebarFilterSession {
+struct MenubarFilterSession {
     id: String,
     title: String,
     detail: String,
@@ -1516,8 +1513,8 @@ pub struct App {
     activity_details: HashMap<String, TurnStatus>,
     activity_badges: Option<overlays::ActivityIndex>,
     navigation_keys: Option<[String; 2]>,
-    sidebar_rows: SidebarRows,
-    sidebar_drag: Option<sidebar_order::Drag>,
+    menubar_rows: MenubarRows,
+    menubar_drag: Option<menubar_order::Drag>,
     project_availability: super::background::Snapshot<HashSet<String>>,
     project_availability_key: Vec<Project>,
     project_check: Option<ProjectCheck>,
@@ -1600,19 +1597,19 @@ pub struct App {
     failed_sessions: HashSet<String>,
     folded_conversations: bool,
     folded_projects: HashSet<String>,
-    sidebar_filter: String,
-    sidebar_filter_open: bool,
-    sidebar_filter_focus: bool,
-    sidebar_filter_last_query: String,
-    sidebar_filter_rows: Vec<SidebarFilterSession>,
-    sidebar_filter_projects: Vec<Project>,
+    menubar_filter: String,
+    menubar_filter_open: bool,
+    menubar_filter_focus: bool,
+    menubar_filter_last_query: String,
+    menubar_filter_rows: Vec<MenubarFilterSession>,
+    menubar_filter_projects: Vec<Project>,
     /// The filter result list's own scroll offset and extent, and the query it belongs to.
     /// A different query restarts the list at the top.
-    sidebar_filter_scroll: f32,
-    sidebar_filter_scroll_max: f32,
-    sidebar_filter_project_source: Vec<Project>,
-    sidebar_filter_search: HistorySearch,
-    sidebar_history: SidebarHistory,
+    menubar_filter_scroll: f32,
+    menubar_filter_scroll_max: f32,
+    menubar_filter_project_source: Vec<Project>,
+    menubar_filter_search: HistorySearch,
+    menubar_history: MenubarHistory,
     palette_search: HistorySearch,
     model_picker_open: bool,
     picker_catalogue: Option<(Vec<model_picker::PickerModel>, model_picker::Filter)>,
@@ -1625,17 +1622,16 @@ pub struct App {
     /// Windows "Always show scroll bars" accessibility preference, mirrored into the UI policy.
     scrollbars_always_visible: bool,
     scrollbars_checked: Option<Instant>,
-    /// How far the overlay sidebar has travelled in the current frame (0 when it is not present).
-    sidebar_overlay_progress: f32,
-    /// The width the Workbench drawer last settled at while open. The exit slide keeps it, because
-    /// the closed layout has no drawer width to recompute from.
-    drawer_settled_width: f32,
+    /// How far the overlay menubar has travelled in the current frame (0 when it is not present).
+    menubar_overlay_progress: f32,
+    /// Last painted width, retained through the exit slide.
+    workbench_settled_width: f32,
+    workbench_grab_offset: Option<f32>,
     /// Interpolate the log inset from the previous layout to the settled column.
     /// Recentering in the moving viewport would overshoot the final position.
     log_column_now: (f32, f32),
     log_column_from: (f32, f32),
     log_was_sliding: bool,
-    /// Whether a sidebar or Workbench slide is still travelling this frame.
     slide_in_flight: bool,
     /// Set after a Close click while a task is running; a second click before it expires exits.
     close_armed_until: Option<Instant>,
@@ -1689,7 +1685,7 @@ pub struct App {
     /// Workers detaching a removed project's label from conversation metadata on disk. The scan
     /// and the writes are theirs; the window only takes their results.
     project_detach: Vec<super::background::Worker<(bool, Option<String>)>>,
-    reply_link: super::background::Slot<LinkMenuRequest>,
+    reply_link: super::background::Slot<(LinkMenuRequest, Option<String>)>,
     shell_actions: Vec<super::background::Worker<Result<Option<String>, String>>>,
     menu: Option<overlays::MenuState>,
     context_menu: Option<ContextMenu>,
@@ -1702,9 +1698,9 @@ pub struct App {
     overlay_suppress: bool,
     splash: Option<splash::Splash>,
     splash_considered: bool,
-    sidebar_brand_rect: Option<Rect>,
-    sidebar_scroll: f32,
-    sidebar_scroll_max: f32,
+    menubar_brand_rect: Option<Rect>,
+    menubar_scroll: f32,
+    menubar_scroll_max: f32,
     /// Set by the Preview tab during a frame; the Shell consumes it after the UI draw.
     preview_surface: Option<super::PreviewSurface>,
     /// A WebView2 startup/content failure shown in the Preview tab.
@@ -1748,7 +1744,7 @@ impl App {
                 let _ = terminal_proxy.send_event(UserEvent::Agent);
             }
         }));
-        // The sidebar filter and the command palette search the same conversations: one corpus
+        // The menubar filter and the command palette search the same conversations: one corpus
         // means a journal is read once for both, and once for every later query.
         let search_corpus = Arc::new(SearchCorpus::default());
         let mut app = Self {
@@ -1769,8 +1765,8 @@ impl App {
             activity_details: HashMap::new(),
             activity_badges: None,
             navigation_keys: None,
-            sidebar_rows: SidebarRows::default(),
-            sidebar_drag: None,
+            menubar_rows: MenubarRows::default(),
+            menubar_drag: None,
             project_availability: super::background::Snapshot::default(),
             project_availability_key: Vec::new(),
             project_check: None,
@@ -1835,17 +1831,17 @@ impl App {
             failed_sessions: HashSet::new(),
             folded_conversations: false,
             folded_projects: HashSet::new(),
-            sidebar_filter: String::new(),
-            sidebar_filter_open: false,
-            sidebar_filter_focus: false,
-            sidebar_filter_last_query: String::new(),
-            sidebar_filter_rows: Vec::new(),
-            sidebar_filter_projects: Vec::new(),
-            sidebar_filter_scroll: 0.0,
-            sidebar_filter_scroll_max: 0.0,
-            sidebar_filter_project_source: Vec::new(),
-            sidebar_filter_search: HistorySearch::with_corpus(Arc::clone(&search_corpus)),
-            sidebar_history: SidebarHistory::default(),
+            menubar_filter: String::new(),
+            menubar_filter_open: false,
+            menubar_filter_focus: false,
+            menubar_filter_last_query: String::new(),
+            menubar_filter_rows: Vec::new(),
+            menubar_filter_projects: Vec::new(),
+            menubar_filter_scroll: 0.0,
+            menubar_filter_scroll_max: 0.0,
+            menubar_filter_project_source: Vec::new(),
+            menubar_filter_search: HistorySearch::with_corpus(Arc::clone(&search_corpus)),
+            menubar_history: MenubarHistory::default(),
             palette_search: HistorySearch::with_corpus(search_corpus),
             model_picker_open: false,
             picker_catalogue: None,
@@ -1855,8 +1851,9 @@ impl App {
             titlebar_regions: Vec::new(),
             scrollbars_always_visible: false,
             scrollbars_checked: None,
-            sidebar_overlay_progress: 0.0,
-            drawer_settled_width: 0.0,
+            menubar_overlay_progress: 0.0,
+            workbench_settled_width: 0.0,
+            workbench_grab_offset: None,
             log_column_now: (0.0, 0.0),
             log_column_from: (0.0, 0.0),
             log_was_sliding: false,
@@ -1918,9 +1915,9 @@ impl App {
             overlay_suppress: false,
             splash: None,
             splash_considered: false,
-            sidebar_brand_rect: None,
-            sidebar_scroll: 0.0,
-            sidebar_scroll_max: 0.0,
+            menubar_brand_rect: None,
+            menubar_scroll: 0.0,
+            menubar_scroll_max: 0.0,
             preview_surface: None,
             preview_host_error: None,
             workbench,
@@ -2034,7 +2031,7 @@ impl App {
                         .cfg
                         .projects
                         .iter()
-                        .find(|p| focused == Some(sidebar_project_head_id(&p.path)))
+                        .find(|p| focused == Some(menubar_project_head_id(&p.path)))
                     {
                         if self.project_available(&project.path) {
                             self.open_project_rename(&project.path.clone());
@@ -2047,31 +2044,31 @@ impl App {
         }
     }
 
-    /// Whether the docked sidebar is on screen at `width`. The preference alone is not the answer
-    /// while the drawer forces the sidebar into an overlay.
-    pub(super) fn sidebar_docked(&self, width: f32) -> bool {
-        dock_sidebar(width, self.cfg.window.sidebar_visible, self.workbench.open)
+    /// Whether the docked menubar is on screen at `width`. The preference alone is not the answer
+    /// while the workbench forces the menu into an overlay.
+    pub(super) fn menubar_docked(&self, width: f32) -> bool {
+        dock_menubar(width, self.cfg.window.menubar_visible, self.workbench.open)
     }
 
-    /// At intermediate widths, showing a sidebar requires closing the drawer first.
-    pub(super) fn show_sidebar(&mut self, width: f32) {
-        if self.sidebar_docked(width) {
+    /// At intermediate widths, showing a menubar requires closing the workbench first.
+    pub(super) fn show_menubar(&mut self, width: f32) {
+        if self.menubar_docked(width) {
             return;
         }
         if self.workbench.open && width <= 1320.0 {
             self.workbench.close();
         }
-        self.cfg.window.sidebar_visible = true;
+        self.cfg.window.menubar_visible = true;
         self.save_config();
     }
 
-    /// "Toggle the sidebar", by what is on screen rather than by the preference.
-    pub(super) fn toggle_sidebar(&mut self, width: f32) {
-        if self.sidebar_docked(width) {
-            self.cfg.window.sidebar_visible = false;
+    /// "Toggle the menu", by what is on screen rather than by the preference.
+    pub(super) fn toggle_menubar(&mut self, width: f32) {
+        if self.menubar_docked(width) {
+            self.cfg.window.menubar_visible = false;
             self.save_config();
         } else {
-            self.show_sidebar(width);
+            self.show_menubar(width);
         }
     }
 
@@ -2088,7 +2085,7 @@ impl App {
                     self.find.open();
                 }
             }
-            shortcuts::ShortcutAction::Sidebar => {
+            shortcuts::ShortcutAction::Menubar => {
                 if width <= 760.0 {
                     self.nav_open = !self.nav_open;
                     if self.nav_open {
@@ -2096,17 +2093,17 @@ impl App {
                         self.focus_composer = false;
                     }
                 } else {
-                    self.toggle_sidebar(width);
+                    self.toggle_menubar(width);
                 }
             }
-            shortcuts::ShortcutAction::Files => self.workbench.show_files(),
-            shortcuts::ShortcutAction::Git => self.workbench.show_git(),
-            shortcuts::ShortcutAction::Terminal => self.workbench.show_terminal(),
+            shortcuts::ShortcutAction::Files => self.workbench.show(workbench::Tab::Files),
+            shortcuts::ShortcutAction::Git => self.workbench.show(workbench::Tab::Git),
+            shortcuts::ShortcutAction::Terminal => self.workbench.show(workbench::Tab::Shell),
             shortcuts::ShortcutAction::Tasks => self.open_activity(),
             shortcuts::ShortcutAction::Health => {
                 self.pending_service = Some("about");
             }
-            shortcuts::ShortcutAction::Panel => self.workbench.toggle(),
+            shortcuts::ShortcutAction::Workbench => self.workbench.toggle(),
         }
     }
 
@@ -2459,7 +2456,7 @@ impl App {
         self.project_availability.invalidate();
         let _ = self.delegate_monitor_stop.send(());
         self.initial_index = None;
-        self.sidebar_filter_search.invalidate();
+        self.menubar_filter_search.invalidate();
         self.palette_search.invalidate();
         // A forced shutdown may bypass the normal file-operation close gate. Commit the
         // reserved queue slots before snapshotting drafts, without dispatching any turns.
@@ -2473,13 +2470,8 @@ impl App {
         // Return removed queue heads before snapshotting; direct sends still own their drafts.
         for prep in std::mem::take(&mut self.send_preps) {
             prep.job.cancel();
-            match prep.kind {
-                SendPrepKind::Queued(send) => {
-                    self.waiting.entry(send.meta.id).or_default().insert(0, send.message);
-                }
-                // Steering never takes ownership of the outbox entry until it is accepted.
-                SendPrepKind::Steer(_) => {}
-                SendPrepKind::Direct(_) => {}
+            if let SendPrepKind::Queued(send) = prep.kind {
+                self.waiting.entry(send.meta.id).or_default().insert(0, send.message);
             }
         }
         // Persist queue entries by their stored names, without decoding media on exit.
@@ -2597,7 +2589,7 @@ impl App {
                             if let Some(input) = self.workers.get_mut(session_id).and_then(|w| w.unconfirmed.take()) {
                                 let text = match &input {
                                     Submitted::Draft(draft, typed) => typed.as_deref().unwrap_or(&draft.text),
-                                    Submitted::Queued(message) => &message.text,
+                                    Submitted::Queued(message) => message.prompt(),
                                 };
                                 self.title_for_input(session_id, text);
                                 if matches!(input, Submitted::Draft(..)) {
@@ -2695,52 +2687,46 @@ impl App {
                 }
             }
         }
+        let menu_keys = self
+            .context_menu
+            .as_ref()
+            .and_then(|menu| menu.editor)
+            .map(|_| ctx.input_mut(take_editor_keys));
         self.sync_leave_mode_power();
         // The Preview tab sets this again while drawing; absent it, the Shell hides WebView2.
         self.preview_surface = None;
         let splash_gate = splash::begin_frame(self, &ctx, ui);
-        let composer_input = Id::unique("composer-input");
-        let pasted_image = ctx.input(|input| {
-            input.events.iter().find_map(|event| {
-                if let egui::Event::PasteImage(image) = event {
-                    Some(image.clone())
-                } else {
-                    None
-                }
-            })
-        });
-        if let Some(image) = pasted_image
-            && !self.any_modal()
-            && !splash_gate.blocks_input
-            && !self.model_picker_open
-            && (self.focus_composer || ctx.memory(|memory| memory.has_focus(composer_input)))
+        if !splash_gate.blocks_input
+            && ctx.input(|i| i.events.iter().any(|event| matches!(event, egui::Event::PasteImage(_))))
+            && self.composer_wants_clipboard_paste(&ctx)
         {
-            ctx.input_mut(|input| {
+            let images: Vec<_> = ctx.input_mut(|input| {
                 input
                     .events
-                    .retain(|event| !matches!(event, egui::Event::PasteImage(_)));
+                    .extract_if(.., |event| matches!(event, egui::Event::PasteImage(_)))
+                    .filter_map(|event| match event {
+                        egui::Event::PasteImage(image) => Some(attachments::Import::Pixels(image)),
+                        _ => None,
+                    })
+                    .collect()
             });
-            self.attach_pasted_image(&ctx, image);
+            self.queue_attachments(&ctx, images.into_iter());
         }
         ui.painter().rect_filled(rect, 0.0, palette.bg);
-        // The overlay sidebar owns keyboard focus while it is open; global shortcuts stay off
+        // The overlay menubar owns keyboard focus while it is open; global shortcuts stay off
         // until it is dismissed.
         if !self.any_modal() && !self.nav_open && !splash_gate.blocks_input && !self.workbench.terminal_focused() {
             self.handle_shortcuts(&ctx, rect.width());
         }
         self.refresh_scrollbar_policy(ui.ctx());
-        self.draw(ui, rect);
+        with_popup_focus(&ctx, menu_keys.is_some(), || self.draw(ui, rect));
         if let Some(request) = super::markdown::take_link_menu_request(&ctx) {
             self.request_link_menu(&ctx, request);
         } else if self.reply_link.pending() {
-            if self.drop_blocked()
-                || ctx.input(|i| {
-                    i.pointer.any_pressed() || i.key_pressed(egui::Key::Escape) || i.has_vertical_wheel_motion()
-                })
-            {
+            if self.drop_blocked() || super::preview::menu_interrupted(&ctx) {
                 self.reply_link = Default::default();
-            } else if let Some(request) = self.reply_link.take() {
-                self.open_link_menu(&ctx, request);
+            } else if let Some((request, preview)) = self.reply_link.take() {
+                self.open_link_menu(&ctx, request, preview);
             }
         }
         if self.pick_files_requested {
@@ -2803,20 +2789,16 @@ impl App {
                 // Replace any item menu that was opened while the reply laid itself out.
                 self.context_menu = None;
                 let mut menu = ContextMenu::selection(self.cfg.language, position);
-                menu.item(
-                    t(self.cfg.language, "Copy", "复制"),
-                    Some("copy"),
-                    Some("Ctrl+C".to_owned()),
-                    ContextAction::Copy(text.clone()),
+                let citation = (self.view_session.is_some()
+                    && self.conversation_viewport.is_some_and(|rect| rect.contains(position)))
+                .then(|| text.clone());
+                menu.edit(
+                    self.cfg.language,
+                    super::context_menu::EditAction::Copy,
+                    Some(ContextAction::Copy(text)),
                 );
-                if self.view_session.is_some() && self.conversation_viewport.is_some_and(|rect| rect.contains(position))
-                {
-                    menu.item(
-                        t(self.cfg.language, "Cite in Composer", "引用到输入框"),
-                        Some("quote"),
-                        None,
-                        ContextAction::CiteInComposer(text),
-                    );
+                if let Some(text) = citation {
+                    menu.cite(self.cfg.language, text);
                 }
                 menu.separator();
                 menu.item(
@@ -2829,6 +2811,9 @@ impl App {
             }
         }
         self.label_drag.after_layout(&ctx);
+        if let Some(keys) = menu_keys {
+            ctx.input_mut(|input| input.events.extend(keys));
+        }
         overlays::draw(self, &ctx, rect);
         rewind_dialog::draw(self, &ctx, rect);
         workbench::confirm(self, &ctx);
@@ -2865,6 +2850,12 @@ impl App {
             self.image_viewer = None;
         }
         motion::sweep_foreground(&ctx, rect);
+        if let Some(surface) = &mut self.preview_surface
+            && !self.workbench.selector_open()
+            && let Some(panel) = overlays::menu_panel(&ctx)
+        {
+            surface.menu = Some(panel);
+        }
         // Informational maps to the Windows tray flash (FLASHW_TRAY | FLASHW_TIMERNOFG):
         // the taskbar button flashes until the window comes forward, then the reset below stops it.
         if self.request_attention {
@@ -2918,10 +2909,10 @@ impl App {
             match outcome {
                 workbench::CopyOutcome::Saved { destination } => {
                     let text = match self.cfg.language {
-                        barehand_core::config::Language::Chinese => {
+                        Language::Chinese => {
                             format!("已保存副本到 {}", destination.display())
                         }
-                        barehand_core::config::Language::English => {
+                        Language::English => {
                             format!("Saved a copy to {}", destination.display())
                         }
                     };
@@ -2933,10 +2924,10 @@ impl App {
                     error,
                 } => {
                     let text = match self.cfg.language {
-                        barehand_core::config::Language::Chinese => {
+                        Language::Chinese => {
                             format!("无法将 {} 保存到 {}：{error}", source.display(), destination.display())
                         }
-                        barehand_core::config::Language::English => {
+                        Language::English => {
                             format!(
                                 "Could not save {} to {}: {error}",
                                 source.display(),
@@ -2953,7 +2944,6 @@ impl App {
         self.poll_queue_writes(ui.ctx());
         self.refresh_user_commands(ui.ctx());
         self.titlebar_exclusions.clear();
-        // Every text field uses one caret: a 2 px FreeHand-violet bar with rounded ends.
         let caret_color = self.palette.violet;
         if ui.style().visuals.text_cursor.stroke != Stroke::new(2.0, caret_color) {
             ui.ctx().all_styles_mut(|style| {
@@ -2963,69 +2953,98 @@ impl App {
         let width = rect.width();
         let ctx = ui.ctx().clone();
         let narrow = width <= 760.0;
-        let drawer_open = self.workbench.open;
-        let sidebar_visible = dock_sidebar(width, self.cfg.window.sidebar_visible, drawer_open);
-        // Share one clock between the sidebar edge and the main page's left gutter.
-        let sidebar_seconds = if sidebar_visible {
+        let workbench_open = self.workbench.open;
+        let menubar_visible = dock_menubar(width, self.cfg.window.menubar_visible, workbench_open);
+        // Share one clock between the menu edge and the main page's left gutter.
+        let menubar_seconds = if menubar_visible {
             motion::CALM_SECONDS
         } else {
-            motion::SIDEBAR_EXIT_SECONDS
+            motion::MENUBAR_EXIT_SECONDS
         };
-        let sidebar_target = if sidebar_visible { 1.0 } else { 0.0 };
-        let sidebar_progress =
-            motion::fraction_with(&ctx, Id::unique("sidebar-dock-open"), sidebar_target, sidebar_seconds);
+        let menubar_target = if menubar_visible { 1.0 } else { 0.0 };
+        let menubar_progress =
+            motion::fraction_with(&ctx, Id::unique("menubar-dock-open"), menubar_target, menubar_seconds);
         // Sampled after `fraction_with`, which registers this frame's target: a toggle is already
         // "in flight" on the frame it starts, when the eased value still sits at the old end.
-        let sidebar_at_rest = motion::fraction_at_rest(&ctx, Id::unique("sidebar-dock-open"), sidebar_target);
-        let sidebar_target_width = self.cfg.window.sidebar_width;
-        let sidebar_layout_width = sidebar_target_width * sidebar_progress;
+        let menubar_at_rest = motion::fraction_at_rest(&ctx, Id::unique("menubar-dock-open"), menubar_target);
+        let menubar_target_width = self.cfg.window.menubar_width;
+        let menubar_layout_width = menubar_target_width * menubar_progress;
         // Wrap text at the settled width from the first frame of a slide.
-        let sidebar_settled_width = if sidebar_visible { sidebar_target_width } else { 0.0 };
-        // A newly docked sidebar must release overlay focus and caption suppression.
-        if sidebar_visible {
+        let menubar_settled_width = if menubar_visible { menubar_target_width } else { 0.0 };
+        // A newly docked menubar must release overlay focus and caption suppression.
+        if menubar_visible {
             self.nav_open = false;
         }
-        let overlay_target = self.nav_open && !sidebar_visible;
+        let overlay_target = self.nav_open && !menubar_visible;
         let overlay_progress = motion::fraction_with(
             &ctx,
-            Id::unique("sidebar-overlay-open"),
+            Id::unique("menubar-overlay-open"),
             if overlay_target { 1.0 } else { 0.0 },
             motion::CALM_SECONDS,
         );
-        self.sidebar_overlay_progress = overlay_progress;
-        let drawer_target = if drawer_open { 1.0 } else { 0.0 };
+        self.menubar_overlay_progress = overlay_progress;
+        let workbench_target = if workbench_open { 1.0 } else { 0.0 };
         let workbench_progress = motion::fraction_with(
             &ctx,
             Id::unique("workbench-dock-open"),
-            drawer_target,
+            workbench_target,
             motion::CALM_SECONDS,
         );
-        let workbench_at_rest = motion::fraction_at_rest(&ctx, Id::unique("workbench-dock-open"), drawer_target);
-        // The closed layout has zero width. Keep the last open width for the exit slide.
-        let drawer_target_width = if drawer_open {
-            let drawer_width = drawer_settled_width(width, sidebar_settled_width, self.cfg.window.drawer_width);
-            self.drawer_settled_width = drawer_width;
-            drawer_width
+        let workbench_at_rest = motion::fraction_at_rest(&ctx, Id::unique("workbench-dock-open"), workbench_target);
+        let resizable = workbench_open && workbench_at_rest && !narrow && self.preview_interactive();
+        let preferred = if resizable {
+            self.resize_workbench(&ctx, width, menubar_settled_width)
+        } else {
+            self.workbench_grab_offset = None;
+            self.cfg.window.workbench_width
+        };
+        let target = workbench_settled_width(width, menubar_settled_width, preferred);
+        let dragging = self.workbench_grab_offset.is_some();
+        let workbench_target_width = if workbench_open {
+            let displayed = if !narrow && workbench_at_rest {
+                let duration = if dragging {
+                    motion::CONTROL_SECONDS * 0.5
+                } else {
+                    motion::SETTLE_SECONDS
+                };
+                let width_now = motion::scalar_with(&ctx, splitter_id(), target, duration);
+                if (width_now - target).abs() < 0.5 {
+                    target
+                } else {
+                    workbench_settled_width(width, menubar_settled_width, width_now.round())
+                }
+            } else {
+                target
+            };
+            self.workbench_settled_width = displayed;
+            displayed
         } else if workbench_at_rest {
             0.0
         } else {
-            self.drawer_settled_width
+            self.workbench_settled_width
         };
-        let settled_drawer_width = if drawer_open { drawer_target_width } else { 0.0 };
-        let (_, settled_main_width) = main_drawer_widths(width, settled_drawer_width, sidebar_settled_width);
-        self.slide_in_flight = !(sidebar_at_rest && workbench_at_rest);
-        let (main_right, drawer_translate_x) =
-            workbench_slide_geometry(rect.right(), drawer_target_width, workbench_progress, narrow);
+        // Live dragging follows the seam; a released or reset layout wraps only once.
+        let settled_workbench = if !workbench_open {
+            0.0
+        } else if dragging {
+            workbench_target_width
+        } else {
+            target
+        };
+        let settled_main_width = main_settled_width(width, settled_workbench, menubar_settled_width);
+        self.slide_in_flight = !menubar_at_rest || !workbench_at_rest || workbench_target_width != settled_workbench;
+        let (main_right, workbench_translate_x) =
+            workbench_slide_geometry(rect.right(), workbench_target_width, workbench_progress, narrow);
         let main_rect = Rect::from_min_max(
-            Pos2::new(sidebar_layout_width, 0.0),
+            Pos2::new(menubar_layout_width, 0.0),
             Pos2::new(main_right, rect.bottom()),
         );
-        let drawer_left = rect.right() - drawer_target_width * workbench_progress;
-        let menu_weight = (1.0 - sidebar_progress).clamp(0.0, 1.0);
-        self.draw_header(ui, main_rect, rect.right(), drawer_left, menu_weight);
+        let workbench_left = rect.right() - workbench_target_width * workbench_progress;
+        let menu_weight = (1.0 - menubar_progress).clamp(0.0, 1.0);
+        self.draw_header(ui, main_rect, rect.right(), workbench_left, menu_weight);
 
-        // A full-width drawer covers every control below the header.
-        if !(narrow && drawer_open && drawer_target_width >= width) {
+        // A full-width workbench covers every control below the header.
+        if !(narrow && workbench_open && workbench_target_width >= width) {
             if !self.view_new {
                 self.draw_session(ui, main_rect, settled_main_width);
             } else if self.has_usable_model() {
@@ -3034,69 +3053,82 @@ impl App {
                 self.draw_setup_welcome(ui, main_rect, settled_main_width);
             }
         }
-        self.sidebar_brand_rect = None;
-        if sidebar_progress > 0.01 {
-            self.draw_sidebar_layer(
+        self.menubar_brand_rect = None;
+        if menubar_progress > 0.01 {
+            self.draw_menubar_layer(
                 ui,
-                sidebar_docked_layer(),
-                Rect::from_min_size(rect.min, Vec2::new(sidebar_target_width.max(1.0), rect.height())),
-                sidebar_progress,
-                sidebar_visible,
+                menubar_docked_layer(),
+                Rect::from_min_size(rect.min, Vec2::new(menubar_target_width.max(1.0), rect.height())),
+                menubar_progress,
+                menubar_visible,
             );
         } else {
-            hide_sidebar_layer(&ctx, sidebar_docked_layer(), rect);
+            hide_menubar_layer(&ctx, menubar_docked_layer(), rect);
         }
-        if narrow && workbench_progress > 0.001 && drawer_target_width < width {
-            // Keep native window controls outside the drawer's dismissal scrim.
+        if narrow && workbench_progress > 0.001 && workbench_target_width < width {
+            // Keep native window controls outside the workbench's dismissal scrim.
             let scrim_rect = Rect::from_min_max(
                 Pos2::new(rect.left(), HEADER_HEIGHT),
-                Pos2::new(rect.right() - drawer_target_width * workbench_progress, rect.bottom()),
+                Pos2::new(
+                    rect.right() - workbench_target_width * workbench_progress,
+                    rect.bottom(),
+                ),
             );
             ui.painter().rect_filled(
                 scrim_rect,
                 0.0,
                 Color32::from_black_alpha((96.0 * workbench_progress).round() as u8),
             );
-            if drawer_open {
-                let scrim = ui.interact(scrim_rect, Id::unique("drawer-scrim"), Sense::click());
+            if workbench_open {
+                let scrim = ui.interact(scrim_rect, Id::unique("workbench-scrim"), Sense::click());
                 if scrim.clicked() {
                     self.workbench.close();
                 }
             }
         }
-        if drawer_open || workbench_progress > 0.001 {
-            // Use separate tab and body scopes: a single hover target over the full drawer
+        if workbench_open || workbench_progress > 0.001 {
+            // Use separate tab and body scopes: a single hover target over the full workbench
             // would mask the window controls on the layer below.
-            let drawer_layer = egui::LayerId::new(egui::Order::Background, Id::unique("workbench-drawer-layer"));
-            let drawer_rect = Rect::from_min_max(Pos2::new(rect.right() - drawer_target_width, 0.0), rect.max);
-            let tabs_right = rect.right() - CAPTION_WIDTH - if narrow { PANEL_TOGGLE_SPACE + 4.0 } else { 0.0 };
-            workbench::draw(self, ui, drawer_rect, tabs_right, drawer_layer, drawer_translate_x);
+            let workbench_layer = egui::LayerId::new(egui::Order::Background, Id::unique("workbench-layer"));
+            let workbench_rect = Rect::from_min_max(Pos2::new(rect.right() - workbench_target_width, 0.0), rect.max);
+            let tabs_right = rect.right() - CAPTION_WIDTH - if narrow { WORKBENCH_TOGGLE_SPACE + 4.0 } else { 0.0 };
             // This transform affects hit testing as well as paint.
             ctx.set_transform_layer(
-                drawer_layer,
-                egui::emath::TSTransform::from_translation(Vec2::new(drawer_translate_x, 0.0)),
+                workbench_layer,
+                egui::emath::TSTransform::from_translation(Vec2::new(workbench_translate_x, 0.0)),
             );
+            workbench::draw(
+                self,
+                ui,
+                workbench_rect,
+                tabs_right,
+                workbench_layer,
+                workbench_translate_x,
+            );
+            if resizable {
+                self.draw_splitter(ui, workbench_layer, workbench_rect);
+            }
             if let Some(selector) = self.workbench.selector_rect {
                 self.titlebar_exclusions
-                    .push(selector.translate(Vec2::new(drawer_translate_x, 0.0)));
+                    .push(selector.translate(Vec2::new(workbench_translate_x, 0.0)));
             }
             // Read clock time outside `memory_mut`: `memory_mut` and `input` both lock ContextImpl.
             let now_time = ctx.input(|i| i.time);
             ctx.memory_mut(|memory| {
                 memory.areas_mut().set_state(
-                    drawer_layer,
+                    workbench_layer,
                     egui::AreaState {
                         // AreaState lives in the layer's own coordinates; the layer transform put
                         // it on screen.
-                        pivot_pos: Some(drawer_rect.min),
+                        pivot_pos: Some(workbench_rect.min),
                         pivot: egui::Align2::LEFT_TOP,
-                        size: Some(drawer_rect.size()),
-                        interactable: drawer_open,
+                        size: Some(workbench_rect.size()),
+                        interactable: workbench_open,
                         last_became_visible_at: Some(now_time),
                     },
                 );
             });
-            if !drawer_open {
+            if !workbench_open {
                 self.workbench.pump_terminals();
             }
         } else {
@@ -3104,14 +3136,69 @@ impl App {
             self.workbench.release_closed_payloads();
         }
         if overlay_progress > 0.001 {
-            self.draw_sidebar_overlay(ui, rect, overlay_progress);
+            self.draw_menubar_overlay(ui, rect, overlay_progress);
         } else {
-            hide_sidebar_layer(&ctx, sidebar_overlay_layer(), rect);
+            hide_menubar_layer(&ctx, menubar_overlay_layer(), rect);
         }
         self.finish_titlebar(&ctx, rect);
-        if !sidebar_visible && !self.nav_open {
-            // The whole sidebar is leaving; do not replay its children as separate ghosts.
-            motion::cancel_slides(&ctx, sidebar_slide_group());
+        if !menubar_visible && !self.nav_open {
+            // The whole menubar is leaving; do not replay its children as separate ghosts.
+            motion::cancel_slides(&ctx, menubar_slide_group());
+        }
+    }
+
+    // Read the previous hit rect before layout. Anchor the drag to the press, not
+    // the eased seam, so clamping or dropped frames never accumulate pointer drift.
+    fn resize_workbench(&mut self, ctx: &Context, width: f32, menubar: f32) -> f32 {
+        let saved = self.cfg.window.workbench_width;
+        let previous = self.workbench_grab_offset.take();
+        let Some(response) = ctx.read_response(splitter_id()) else {
+            return saved;
+        };
+        let primary = egui::PointerButton::Primary;
+        let target = if response.double_clicked() {
+            WindowState::DEFAULT_WORKBENCH_WIDTH
+        } else if (response.dragged_by(primary) || response.drag_stopped_by(primary))
+            && let Some(pos) = response.interact_pointer_pos()
+        {
+            let offset = previous.unwrap_or_else(|| {
+                ctx.input(|i| i.pointer.press_origin())
+                    .map_or(0.0, |p| p.x - response.rect.center().x)
+            });
+            let target = workbench_settled_width(width, menubar, (width - pos.x + offset).round());
+            if response.dragged() {
+                self.workbench_grab_offset = Some(offset);
+                return target;
+            }
+            target
+        } else {
+            return saved;
+        };
+        if saved != target {
+            self.cfg.window.workbench_width = target;
+            self.save_config();
+        }
+        target
+    }
+
+    fn draw_splitter(&mut self, ui: &mut Ui, layer: egui::LayerId, workbench: Rect) {
+        let x = workbench.left();
+        let hit = Rect::from_min_max(
+            Pos2::new(x - SPLITTER_HALF_WIDTH, workbench.top()),
+            Pos2::new(x + SPLITTER_HALF_WIDTH, workbench.bottom()),
+        );
+        self.titlebar_exclusions.push(hit);
+        let ui = ui.new_child(UiBuilder::new().layer_id(layer).max_rect(hit));
+        let id = splitter_id();
+        let response = ui
+            .interact(hit, id, Sense::CLICK | Sense::DRAG)
+            .on_hover_and_drag_cursor(CursorIcon::ResizeHorizontal);
+        let active = response.dragged() || response.is_pointer_button_down_on();
+        let hover = motion::hover(ui.ctx(), id.with("hover"), active || response.hovered());
+        let press = motion::toggle(ui.ctx(), id.with("press"), active);
+        if hover > 0.0 {
+            let color = self.palette.violet.gamma_multiply(0.45 * hover);
+            ui.painter().vline(x, hit.y_range(), Stroke::new(1.0 + press, color));
         }
     }
 
@@ -3126,7 +3213,7 @@ impl App {
 
     fn current_meta(&self) -> Option<&SessionMeta> {
         let id = self.view_session.as_deref()?;
-        // The header, the sidebar and the log ask several times a frame; remember where the open
+        // The header, the menu and the log ask several times a frame; remember where the open
         // conversation sits and re-check it by id, so a long index is scanned once, not per call.
         if let Some(index) = self.current_index.get()
             && let Some(session) = self.sessions.get(index)
@@ -3623,7 +3710,7 @@ impl App {
     }
 
     fn invalidate_session_index(&mut self) {
-        self.sidebar_rows.valid = false;
+        self.menubar_rows.valid = false;
         self.invalidate_session_queries();
     }
 
@@ -3631,8 +3718,8 @@ impl App {
         self.session_revision = self.session_revision.wrapping_add(1);
         self.activity_badges = None;
         self.archive_rows.invalidate();
-        self.sidebar_filter_last_query.clear();
-        self.sidebar_filter_search.invalidate();
+        self.menubar_filter_last_query.clear();
+        self.menubar_filter_search.invalidate();
         self.palette_search.invalidate();
     }
 
@@ -3662,7 +3749,7 @@ impl App {
         {
             index.removed.insert(meta.id.clone());
         }
-        self.sidebar_rows.update_one(&meta);
+        self.menubar_rows.update_one(&meta);
         update_session_index(&mut self.sessions, meta);
         self.invalidate_session_queries();
     }
@@ -3792,7 +3879,7 @@ impl App {
     }
 
     fn new_conversation_with_project(&mut self, folder: Option<String>) {
-        self.keep_project_in_sidebar();
+        self.keep_project_in_menubar();
         self.dismiss_model_picker();
         self.discard_pending_final();
         self.clear_reading_state();
@@ -3817,7 +3904,7 @@ impl App {
         self.welcome_picker = None;
         self.context_menu = None;
         self.context_focus_before = None;
-        self.close_sidebar_filter();
+        self.close_menubar_filter();
         self.focus_composer = true;
         self.nav_open = false;
         self.pick_files_requested = false;
@@ -4242,7 +4329,7 @@ impl App {
     }
 
     fn open_session(&mut self, id: &str) {
-        self.keep_project_in_sidebar();
+        self.keep_project_in_menubar();
         let already_open = self.view_session.as_deref() == Some(id);
         if !already_open && !self.sessions.iter().any(|session| session.id == id) {
             self.reload_session(id);
@@ -4254,7 +4341,7 @@ impl App {
         self.dismiss_model_picker();
         self.context_menu = None;
         self.context_focus_before = None;
-        self.close_sidebar_filter();
+        self.close_menubar_filter();
         self.clear_session_unread(id);
         self.focus_composer = true;
         self.nav_open = false;
@@ -4414,11 +4501,14 @@ impl App {
     }
 
     fn overlay_open(&self) -> bool {
+        self.menu.is_some() || self.sheet_open()
+    }
+
+    fn sheet_open(&self) -> bool {
         self.command_palette.is_some()
             || self.activity_open
             || self.workspace_open
             || self.archived_open
-            || self.menu.is_some()
             || self.rename_dialog.is_some()
             || self.delete_dialog.is_some()
             || self.branch_chip.new_branch_open
@@ -4430,9 +4520,9 @@ impl App {
     }
 
     /// True while every click in the top strip must stay client-side. Menus, sheets and the
-    /// sliding overlay sidebar dismiss on a click there; a native caption would move the window.
+    /// sliding overlay menubar dismiss on a click there; a native caption would move the window.
     fn caption_suspended(&self) -> bool {
-        self.context_menu.is_some() || self.any_modal() || self.nav_open || self.sidebar_overlay_progress > 0.001
+        self.context_menu.is_some() || self.any_modal() || self.nav_open || self.menubar_overlay_progress > 0.001
     }
 
     /// Turn the recorded interactive rectangles into native caption hit-test regions. The title
@@ -4470,14 +4560,21 @@ impl App {
         self.paths.root().join("webview2")
     }
 
-    /// Full occlusion only. The Workbench selector clips the native child in place.
-    pub(super) fn preview_blocked(&self) -> bool {
-        self.drop_blocked() || self.splash.is_some()
+    // A popup captures input, but only a sheet or a covering layer hides the HWND.
+    fn preview_interactive(&self) -> bool {
+        !self.preview_occluded() && !self.preview_menu_open()
     }
 
-    /// The Preview rectangle the Workbench assigned this frame, unless something covers it.
+    pub(super) fn preview_menu_open(&self) -> bool {
+        self.context_menu.is_some() || self.menu.is_some() || self.workbench.selector_open()
+    }
+
+    pub(super) fn preview_occluded(&self) -> bool {
+        self.settings.is_some() || self.sheet_open() || self.model_picker_open || self.nav_open || self.splash.is_some()
+    }
+
     pub(super) fn preview_surface(&self) -> Option<super::PreviewSurface> {
-        self.preview_surface.filter(|_| !self.preview_blocked())
+        self.preview_surface.filter(|_| !self.preview_occluded())
     }
 
     pub(super) fn preview_context(&mut self) {
@@ -4488,10 +4585,29 @@ impl App {
         self.workbench.preview_tabs()
     }
 
-    /// The Shell reports a WebView2 startup/content failure here for the Preview tab to show.
-    pub(super) fn update_preview_state(&mut self, ctx: &Context, state: barehand_platform::webview::PreviewSnapshot) {
+    pub(super) fn update_preview_state(
+        &mut self,
+        ctx: &Context,
+        mut state: barehand_platform::webview::PreviewSnapshot,
+    ) {
+        let request = state.menu.take();
         self.workbench.update_preview_state(ctx, state, self.cfg.language);
         self.preview_notices();
+        if let Some(request) = request
+            && self.workbench.open
+            && self.preview_interactive()
+            && let Some(surface) = self.preview_surface
+            && (request.id, request.generation) == (surface.id, surface.generation)
+            && let Some(url) = self.preview_tabs().url_for(surface)
+        {
+            let scale = ctx.pixels_per_point();
+            let offset = Vec2::new(request.point[0] as f32, request.point[1] as f32);
+            let anchor = surface.rect.min + offset / scale;
+            let menu = super::preview::page_menu(request, anchor, url, self.cfg.language, self.view_session.is_some());
+            self.focus_composer = false;
+            Self::release_text_focus(ctx);
+            self.show_context_menu(ctx, menu);
+        }
     }
 
     pub(super) fn preview_notices(&mut self) {
@@ -4515,26 +4631,26 @@ impl App {
         }
     }
 
-    fn open_sidebar_filter(&mut self) {
-        self.close_sidebar_filter();
-        self.sidebar_history.clear();
-        self.sidebar_filter_open = true;
-        self.sidebar_filter_focus = true;
+    fn open_menubar_filter(&mut self) {
+        self.close_menubar_filter();
+        self.menubar_history.clear();
+        self.menubar_filter_open = true;
+        self.menubar_filter_focus = true;
         self.focus_composer = false;
         self.dismiss_model_picker();
         self.welcome_picker = None;
     }
 
-    fn close_sidebar_filter(&mut self) {
-        self.sidebar_filter_open = false;
-        self.sidebar_filter_focus = false;
-        self.sidebar_filter_scroll = 0.0;
-        self.sidebar_filter_scroll_max = 0.0;
-        self.sidebar_filter.clear();
-        self.sidebar_filter_rows.clear();
-        self.sidebar_filter_projects.clear();
-        self.sidebar_filter_last_query.clear();
-        self.sidebar_filter_search.invalidate();
+    fn close_menubar_filter(&mut self) {
+        self.menubar_filter_open = false;
+        self.menubar_filter_focus = false;
+        self.menubar_filter_scroll = 0.0;
+        self.menubar_filter_scroll_max = 0.0;
+        self.menubar_filter.clear();
+        self.menubar_filter_rows.clear();
+        self.menubar_filter_projects.clear();
+        self.menubar_filter_last_query.clear();
+        self.menubar_filter_search.invalidate();
     }
 
     /// A context menu belongs to the surface it was opened on; another surface taking over
@@ -4612,8 +4728,6 @@ impl App {
         self.menu = Some(overlays::MenuState::project(project, anchor));
     }
 
-    /// Release any text field before a context menu takes the keyboard. Otherwise Enter meant
-    /// for the menu would first submit the composer underneath.
     fn release_text_focus(ctx: &Context) {
         ctx.memory_mut(|memory| {
             if let Some(focused) = memory.focused() {
@@ -4636,9 +4750,8 @@ impl App {
         if self.context_menu.is_none() {
             self.context_focus_before = ctx.memory(|memory| memory.focused());
         }
-        if !menu.selection {
-            // A selection menu must leave the TextEdit focused; otherwise its highlight
-            // disappears as soon as the menu opens.
+        // A collapsed TextEdit selection still owns a visible caret.
+        if !menu.selection && !menu.editor.is_some_and(|id| ctx.memory(|m| m.has_focus(id))) {
             Self::release_text_focus(ctx);
         }
         self.menu = None;
@@ -4744,36 +4857,49 @@ impl App {
 
     // Resolve once per click, never on hover or during text layout. All menu items
     // (including Copy path and the Files tree) then agree on the same location.
-    fn request_link_menu(&mut self, ctx: &Context, mut request: LinkMenuRequest) {
+    fn request_link_menu(&mut self, ctx: &Context, request: LinkMenuRequest) {
         self.reply_link = Default::default();
-        if let LinkTarget::Local { path, explicit: false } = &request.target
-            && let Some(cwd) = self.current_folder()
-            && let Ok(relative) = path.strip_prefix(cwd)
-            && let Some(session) = self
-                .view_session
-                .as_deref()
-                .and_then(|id| self.paths.session_dir(id).ok())
-            && let Some(candidate) = super::file_links::session_candidate(relative, &session)
-            && let Some(queue) = self.workbench.queue_mut()
-        {
-            self.reply_link.request(queue, move |_| {
-                if let LinkTarget::Local { path, .. } = &mut request.target
-                    && super::file_links::session_fallback(path, &candidate, &session).is_some()
-                {
-                    *path = candidate;
-                }
-                request
+        let LinkTarget::Local { path, explicit } = &request.target else {
+            return self.open_link_menu(ctx, request, None);
+        };
+        let roots = self.local_link_roots();
+        let fallback = self
+            .current_folder()
+            .filter(|_| !explicit)
+            .and_then(|cwd| path.strip_prefix(cwd).ok())
+            .and_then(|relative| {
+                let session = self.paths.session_dir(self.view_session.as_deref()?).ok()?;
+                Some((relative.to_owned(), session))
             });
-        } else {
-            self.open_link_menu(ctx, request);
+        if fallback.is_none() && super::file_links::link_outside_roots(path, &roots) {
+            return self.open_link_menu(ctx, request, None);
         }
+        let Some(queue) = self.workbench.queue_mut() else {
+            return self.open_link_menu(ctx, request, None);
+        };
+        self.reply_link.request(queue, move |cancel| {
+            let mut request = request;
+            let url = if let LinkTarget::Local { path, .. } = &mut request.target {
+                let fallback = fallback
+                    .as_ref()
+                    .map(|(relative, session)| (relative.as_path(), session.as_path()));
+                super::file_links::resolve_reply_file(path, &roots, fallback)
+                    .ok()
+                    .filter(|_| !cancel.load(Ordering::Relaxed))
+                    .as_deref()
+                    .and_then(barehand_platform::webview::preview_file_url)
+            } else {
+                None
+            };
+            (request, url)
+        });
     }
 
-    fn open_link_menu(&mut self, ctx: &Context, request: LinkMenuRequest) {
+    fn open_link_menu(&mut self, ctx: &Context, request: LinkMenuRequest, preview: Option<String>) {
         let language = self.cfg.language;
         let mut menu = ContextMenu::new(request.anchor);
         menu.heading = Some(t(language, "Link", "链接").to_owned());
-        match &request.target {
+        match request.target {
             LinkTarget::Web(url) => {
                 menu.item(
                     t(language, "Copy link", "复制链接"),
@@ -4781,20 +4907,10 @@ impl App {
                     None,
                     ContextAction::Copy(url.clone()),
                 );
-                menu.item(
-                    t(language, "Open in Preview", "在Preview打开"),
-                    Some("panel"),
-                    None,
-                    ContextAction::OpenLinkPreview(request.target.clone()),
-                );
-                menu.item(
-                    t(language, "Open in browser", "在浏览器中打开"),
-                    Some("external"),
-                    None,
-                    ContextAction::OpenLinkExternal(request.target),
-                );
+                menu.open_in_workbench(language, url.clone());
+                menu.open_in_browser(language, url);
             }
-            LinkTarget::Local { path, explicit } => {
+            LinkTarget::Local { ref path, ref explicit } => {
                 let outside = super::file_links::link_outside_roots(path, &self.local_link_roots());
                 if outside {
                     if let Some(name) = path.file_name() {
@@ -4805,8 +4921,11 @@ impl App {
                         t(language, "Show in Files", "在文件中显示"),
                         Some("file"),
                         None,
-                        ContextAction::OpenLinkPreview(request.target.clone()),
+                        ContextAction::ShowInFiles(path.clone()),
                     );
+                    if let Some(url) = preview {
+                        menu.open_in_workbench(language, url);
+                    }
                     menu.item(
                         t(language, "Open in default app", "在默认应用中打开"),
                         Some("external"),
@@ -4844,7 +4963,7 @@ impl App {
             return;
         }
         let language = self.cfg.language;
-        let id = Id::unique("composer-input");
+        let id = self.composer_input(ctx);
         let mut menu = editor_menu(ctx, anchor, language, id, &self.composer, false);
         menu.separator();
         menu.item(
@@ -4892,9 +5011,10 @@ impl App {
                 }
                 self.preview_notices();
             }
+            ContextAction::Page(command) => command.select(),
             ContextAction::ComposerCut => self.composer_cut(ctx),
             ContextAction::ComposerCopy => self.composer_copy(ctx),
-            ContextAction::ComposerPaste => self.composer_paste(ctx),
+            ContextAction::ComposerPaste => self.composer_paste(ctx, false, None),
             ContextAction::ComposerSelectAll => self.composer_select_all(ctx),
             ContextAction::ComposerUndo => self.composer_history_step(ctx, false),
             ContextAction::ComposerRedo => self.composer_history_step(ctx, true),
@@ -4927,14 +5047,12 @@ impl App {
                 }
                 quote.push('\n');
                 self.context_focus_before = None;
-                editor_insert(
-                    ctx,
-                    Id::unique("composer-input"),
-                    &mut self.composer,
-                    &quote,
-                    Insertion::Append,
-                );
+                let input_id = self.composer_input(ctx);
+                editor_insert(ctx, input_id, &mut self.composer, &quote, Insertion::Append);
                 self.focus_composer = true;
+                if !ctx.input(|i| i.focused) {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
                 self.persist_drafts();
                 self.finish_text_drag(ctx);
                 ctx.request_repaint();
@@ -4945,11 +5063,11 @@ impl App {
                     .clear_selection();
                 ctx.request_repaint();
             }
-            ContextAction::OpenLinkPreview(LinkTarget::Local { path, .. }) => {
+            ContextAction::ShowInFiles(path) => {
                 self.workbench.show_file(path);
                 ctx.request_repaint();
             }
-            ContextAction::OpenLinkPreview(LinkTarget::Web(url)) => self.open_in_workbench(url),
+            ContextAction::OpenInWorkbench(url) => self.open_in_workbench(url),
             ContextAction::OpenLinkExternal(LinkTarget::Local { path, .. }) => {
                 self.start_link_action(ctx, path, false, barehand_platform::system::open_path);
             }
@@ -4978,8 +5096,18 @@ impl App {
         }
     }
 
-    fn composer_selection(&self, ctx: &Context) -> Option<&str> {
-        editor_selection(ctx, Id::unique("composer-input"), &self.composer)
+    // Native paste can arrive after navigation but before the incoming editor's first frame.
+    fn composer_input(&mut self, ctx: &Context) -> Id {
+        let id = Id::unique("composer-input");
+        if self.composer_state_owner.as_deref() != Some(self.draft_id()) {
+            self.adopt_draft_edit_state(ctx, id, self.draft_key());
+        }
+        id
+    }
+
+    fn composer_selection(&mut self, ctx: &Context) -> Option<&str> {
+        let id = self.composer_input(ctx);
+        editor_selection(ctx, id, &self.composer)
     }
 
     /// Give the composer editor the draft `owner`'s state, parking the outgoing draft's selection
@@ -5022,10 +5150,7 @@ impl App {
 
     /// Take one step through the composer's own history, the same one Ctrl+Z and Ctrl+Y take.
     fn composer_history_step(&mut self, ctx: &Context, redo: bool) {
-        if self.composer_state_owner.as_deref() != Some(self.draft_id()) {
-            return;
-        }
-        let id = Id::unique("composer-input");
+        let id = self.composer_input(ctx);
         if !editor_history_step(ctx, id, &mut self.composer, redo) {
             return;
         }
@@ -5035,7 +5160,7 @@ impl App {
         ctx.request_repaint();
     }
 
-    fn composer_copy(&self, ctx: &Context) {
+    fn composer_copy(&mut self, ctx: &Context) {
         if let Some(selected) = self.composer_selection(ctx) {
             ctx.copy_text(selected.to_owned());
         }
@@ -5048,32 +5173,21 @@ impl App {
         }
     }
 
-    fn composer_paste(&mut self, ctx: &Context) {
-        self.composer_paste_from_host(ctx, false);
-    }
-
     pub(super) fn terminal_wants_keys(&self) -> bool {
         self.workbench.terminal_focused() && !self.any_modal() && self.splash.is_none() && !self.model_picker_open
     }
 
     pub(super) fn composer_wants_clipboard_paste(&self, ctx: &Context) -> bool {
-        !self.any_modal()
+        !self.drop_blocked()
             && self.splash.is_none()
-            && !self.model_picker_open
             && !self.workbench.terminal_focused()
             && (self.focus_composer || ctx.memory(|memory| memory.has_focus(Id::unique("composer-input"))))
     }
 
-    pub(super) fn composer_paste_from_host(&mut self, ctx: &Context, prefer_text: bool) {
+    pub(super) fn composer_paste(&mut self, ctx: &Context, prefer_text: bool, events: Option<&mut Vec<egui::Event>>) {
         use barehand_platform::clipboard::{Paste, read_paste};
-        match read_paste(prefer_text) {
-            Ok(Paste::Text(text)) if !text.is_empty() => {
-                if text.contains("\r\n") {
-                    self.composer_insert_text(ctx, &text.replace("\r\n", "\n"));
-                } else {
-                    self.composer_insert_text(ctx, &text);
-                }
-            }
+        match read_paste(prefer_text, self.imports.remaining_items(self.draft_id())) {
+            Ok(Paste::Text(text)) if !text.is_empty() => self.paste_text(ctx, text, events),
             Ok(Paste::Files(paths)) => self.attach_paths(ctx, paths),
             Ok(Paste::Image(image)) => self.queue_attachment(ctx, attachments::Import::Image(image)),
             Ok(Paste::Wave(bytes)) => self.queue_attachment(
@@ -5089,19 +5203,31 @@ impl App {
         ctx.request_repaint();
     }
 
+    fn paste_text(&mut self, ctx: &Context, text: String, events: Option<&mut Vec<egui::Event>>) {
+        let text = if text.contains("\r\n") {
+            text.replace("\r\n", "\n")
+        } else {
+            text
+        };
+        if let Some(events) = events {
+            // Keep keyboard paste behind pending selection and caret changes. The menu
+            // runs after the editor and must instead edit its preserved selection directly.
+            events.push(egui::Event::Paste(text));
+        } else {
+            self.composer_insert_text(ctx, &text);
+        }
+    }
+
     fn composer_insert_text(&mut self, ctx: &Context, text: &str) {
-        editor_insert(
-            ctx,
-            Id::unique("composer-input"),
-            &mut self.composer,
-            text,
-            Insertion::Selection,
-        );
+        let input_id = self.composer_input(ctx);
+        editor_insert(ctx, input_id, &mut self.composer, text, Insertion::Selection);
+        self.history_nav = None;
         self.focus_composer = true;
     }
 
     fn composer_select_all(&mut self, ctx: &Context) {
-        egui::text_edit::TextEditState::select_all(ctx, Id::unique("composer-input"), &self.composer);
+        let id = self.composer_input(ctx);
+        egui::text_edit::TextEditState::select_all(ctx, id, &self.composer);
         self.focus_composer = true;
     }
 
@@ -5280,7 +5406,7 @@ impl App {
 
     fn new_conversation_in_project(&mut self, folder: &str) {
         let Some(project) = projects::by_path(&self.cfg.projects, folder) else {
-            self.notice_l("That project is no longer in the sidebar.", "该项目已不在侧栏中。");
+            self.notice_l("That project is no longer in the menu.", "该项目已不在菜单中。");
             return;
         };
         // The send worker checks the actual directory again before publication.
@@ -5357,7 +5483,7 @@ impl App {
             self.new_conversation();
         }
         self.save_config();
-        self.notice_l("Project removed from the sidebar.", "项目已从侧栏移除。");
+        self.notice_l("Project removed from the menu.", "项目已从菜单移除。");
     }
 
     fn poll_project_detach(&mut self) {
@@ -5381,7 +5507,6 @@ impl App {
         }
     }
 
-    /// Roots used to classify local links for display, without filesystem probes.
     fn local_link_roots(&self) -> Vec<PathBuf> {
         let session = self
             .view_session
@@ -5577,12 +5702,26 @@ impl App {
         }
     }
 
+    fn undo_latest(&mut self) {
+        let Some(id) = &self.view_session else {
+            self.notice_l("There is no session yet.", "还没有会话。");
+            return;
+        };
+        if self.workers.contains_key(id) {
+            self.notice_l("This waits until the model is done.", "这会等到模型完成后再发送。");
+            return;
+        }
+        self.refresh_view_paths();
+        self.workbench
+            .show_changes_undo(self.view_paths.images.parent(), self.view_paths.cwd.as_deref());
+    }
+
     fn show_context_view(&mut self, id: &str) {
         if self.view_session.as_deref() != Some(id) {
             self.open_session(id);
         }
         if self.view_session.as_deref() == Some(id) {
-            self.workbench.show_context();
+            self.workbench.show(workbench::Tab::Context);
         }
     }
 
@@ -5797,30 +5936,32 @@ impl App {
     }
 
     fn attach_paths(&mut self, ctx: &Context, paths: Vec<PathBuf>) {
-        for path in paths {
-            self.queue_attachment(ctx, attachments::Import::Path(path));
-        }
-    }
-
-    fn attach_pasted_image(&mut self, ctx: &Context, image: Arc<egui::ColorImage>) {
-        self.queue_attachment(ctx, attachments::Import::Pixels(image));
+        self.queue_attachments(ctx, paths.into_iter().map(attachments::Import::Path));
     }
 
     fn queue_attachment(&mut self, ctx: &Context, source: attachments::Import) {
+        self.queue_attachments(ctx, std::iter::once(source));
+    }
+
+    fn queue_attachments(&mut self, ctx: &Context, sources: impl ExactSizeIterator<Item = attachments::Import>) {
+        let count = sources.len() as u64;
+        if count == 0 {
+            return;
+        }
         let key = self
             .view_session
             .as_deref()
             .or(self.pending_folder.as_deref())
             .unwrap_or_default();
-        if !self.imports.push(key, self.next_attachment_id, source) {
+        if self.imports.push(key, self.next_attachment_id, sources) {
+            self.next_attachment_id = self.next_attachment_id.wrapping_add(count);
+            self.focus_composer = true;
+        } else {
             self.notice_l(
                 "Too many attachments waiting. Try a smaller batch.",
                 "等待处理的附件过多，请分批添加。",
             );
-            return;
         }
-        self.next_attachment_id = self.next_attachment_id.wrapping_add(1);
-        self.focus_composer = true;
         ctx.request_repaint();
     }
 
@@ -5927,6 +6068,7 @@ impl App {
         turn.prompt_cache_key = Some(prompt_cache_key(&turn.session_id));
         turn.setup = connection.setup();
         turn.engine = self.engine.clone();
+        turn.resettable_stream = true;
         turn.set_network_limits(
             self.cfg.request_max_retries,
             self.cfg.stream_max_retries,
@@ -5939,6 +6081,15 @@ impl App {
         Ok(turn)
     }
 
+    fn set_composer_caret(&mut self, ctx: &Context, caret: usize) {
+        let id = self.composer_input(ctx);
+        let mut state = egui::text_edit::TextEditState::load(ctx, id).unwrap_or_default();
+        state
+            .cursor
+            .set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(caret))));
+        state.store(ctx, id);
+    }
+
     fn accept_mention(&mut self, ctx: &Context, index: Option<usize>) -> bool {
         let caret = match index {
             Some(index) => self.mention.accept(&mut self.composer, index),
@@ -5947,12 +6098,7 @@ impl App {
         let Some(caret) = caret else {
             return false;
         };
-        let input_id = Id::unique("composer-input");
-        let mut state = egui::text_edit::TextEditState::load(ctx, input_id).unwrap_or_default();
-        state
-            .cursor
-            .set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(caret))));
-        state.store(ctx, input_id);
+        self.set_composer_caret(ctx, caret);
         self.history_nav = None;
         ctx.request_repaint();
         true
@@ -5973,12 +6119,7 @@ impl App {
             slash::Accepted::Builtin(command) => (0, Some(command)),
             slash::Accepted::Message { caret } => (caret, None),
         };
-        let input_id = Id::unique("composer-input");
-        let mut state = egui::text_edit::TextEditState::load(ctx, input_id).unwrap_or_default();
-        state
-            .cursor
-            .set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(caret))));
-        state.store(ctx, input_id);
+        self.set_composer_caret(ctx, caret);
         self.mention.clear();
         self.history_nav = None;
         self.focus_composer = true;
@@ -6079,22 +6220,12 @@ impl App {
             Command::Effort => self.open_model_chooser(ctx, false),
             Command::Diff => {
                 if self.view_session.is_some() {
-                    self.workbench.show_changes();
+                    self.workbench.show(workbench::Tab::Changes);
                 } else {
                     self.notice_l("There is no session yet.", "还没有会话。");
                 }
             }
-            Command::Undo => {
-                let Some(id) = self.view_session.clone() else {
-                    self.notice_l("There is no session yet.", "还没有会话。");
-                    return;
-                };
-                if self.workers.contains_key(&id) {
-                    self.notice_l("This waits until the model is done.", "这会等到模型完成后再发送。");
-                    return;
-                }
-                self.workbench.show_changes_undo();
-            }
+            Command::Undo => self.undo_latest(),
             Command::Rewind => self.open_rewind_latest(ctx),
             Command::Context => {
                 let Some(id) = self.view_session.clone() else {
@@ -6352,7 +6483,10 @@ impl App {
                     Rect::from_center_size(center, Vec2::splat(11.0)),
                     Color32::WHITE,
                     barehand_ui::icons::GlyphStyle {
-                        weight: Some(2.8),
+                        weight: Some(match mark {
+                            ToastMark::Success | ToastMark::Failure => 3.4,
+                            ToastMark::Warning => 2.8,
+                        }),
                         fill: false,
                     },
                 );
@@ -6468,9 +6602,9 @@ impl App {
 
     // Header
 
-    fn draw_header(&mut self, ui: &mut Ui, main_rect: Rect, window_right: f32, drawer_left: f32, menu_weight: f32) {
-        // A docked drawer shortens the main column; only an overlay covers its header.
-        let tools_reveal = header_tool_opacity(main_rect.right() - drawer_left);
+    fn draw_header(&mut self, ui: &mut Ui, main_rect: Rect, window_right: f32, workbench_left: f32, menu_weight: f32) {
+        // A docked workbench shortens the main column; only an overlay covers its header.
+        let tools_reveal = header_tool_opacity(main_rect.right() - workbench_left);
         let palette = self.palette;
         let ctx = ui.ctx().clone();
         let painter = ui.painter().clone();
@@ -6482,14 +6616,14 @@ impl App {
         let control_step = 34.0;
         let controls_left = window_right - CAPTION_WIDTH;
         let controls_top = (header_height - control_width) * 0.5;
-        // The drawer's tab strip owns the title strip to the right of the page; a right click
-        // there belongs to the drawer, not to the header menu.
-        let header_context_right = drawer_left.min(controls_left) - 4.0;
+        // The workbench's tab strip owns the title strip to the right of the page; a right click
+        // there belongs to the workbench, not to the header menu.
+        let header_context_right = workbench_left.min(controls_left) - 4.0;
         let header_context_rect =
             Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(header_context_right, header.bottom()));
-        // Share the sidebar fraction between the menu button and the title inset.
+        // Share the menu fraction between the menu button and the title inset.
         let menu_weight = menu_weight.clamp(0.0, 1.0);
-        // The same eased coverage that fades the tools takes the button away, so a drawer
+        // The same eased coverage that fades the tools takes the button away, so a workbench
         // arriving mid-fade finishes the fade instead of cutting it.
         let menu_reveal = menu_weight * tools_reveal;
         let show_menu = menu_reveal > 0.0;
@@ -6537,7 +6671,7 @@ impl App {
                         self.focus_composer = false;
                     }
                 } else {
-                    self.cfg.window.sidebar_visible = true;
+                    self.cfg.window.menubar_visible = true;
                     self.save_config();
                     self.nav_open = false;
                 }
@@ -6627,7 +6761,7 @@ impl App {
             let title_rect =
                 Rect::from_min_size(title_pos, Vec2::new(title_galley.size().x.max(24.0), HEADER_TITLE_LINE));
             // The rename target answers clicks only while the title is still showing; once the
-            // eased drawer edge has covered it, the selector above owns that strip instead.
+            // eased workbench edge has covered it, the selector above owns that strip instead.
             let hit = title_rect.expand2(Vec2::new(4.0, 2.0));
             title_hit = Some(hit);
             let title_response = ui
@@ -6653,12 +6787,10 @@ impl App {
             }
         }
 
-        // Head tools: session menu, workspace overview, right panel. 30 x 30 buttons, 20 px glyphs.
-        let panel_icon = if self.workbench.open { "panelCollapse" } else { "panel" };
         let tools: [(&str, &str, bool); 3] = [
             ("header-more", "moreVertical", !self.view_new),
             ("header-workspace", "overview", true),
-            ("header-panel", panel_icon, true),
+            ("header-workbench", "panel", true),
         ];
         let branch_x = tools_left;
         if branch_visible {
@@ -6693,7 +6825,7 @@ impl App {
         let mut x = tools_left + branch_width + branch_gap;
         for (id, icon, enabled) in tools {
             // The selector always reserves a slot for the collapse button, even mid-slide.
-            let reveal = if id == "header-panel" { 1.0 } else { tools_reveal };
+            let reveal = if id == "header-workbench" { 1.0 } else { tools_reveal };
             if reveal <= 0.0 {
                 x += 34.0;
                 continue;
@@ -6713,14 +6845,14 @@ impl App {
                 palette.faint
             };
             let glyph_rect = centered_square(rect, 20.0);
-            if id == "header-panel" {
-                // The panel glyph cross-fades between its expanded and collapsed marks on the
+            if id == "header-workbench" {
+                // The workbench glyph cross-fades between its expanded and collapsed marks on the
                 // shared quick clock, like the project row's folder glyph.
-                let open_t = motion::toggle(&ctx, response.id.with("panel-open"), self.workbench.open);
+                let open_t = motion::toggle(&ctx, response.id.with("workbench-open"), self.workbench.open);
                 self.icons.paint_icon_faded(
                     &ctx,
                     &painter,
-                    "panel",
+                    icon,
                     glyph_rect,
                     color.gamma_multiply(reveal),
                     1.0 - open_t,
@@ -6747,7 +6879,7 @@ impl App {
                     "header-workspace" => {
                         self.open_workspace();
                     }
-                    "header-panel" => {
+                    "header-workbench" => {
                         self.workbench.toggle();
                     }
                     _ => {}
@@ -6756,7 +6888,7 @@ impl App {
             let hint = match id {
                 "header-more" => t(self.cfg.language, "Session menu", "对话菜单"),
                 "header-workspace" => t(self.cfg.language, "Workspace overview", "工作区概览"),
-                "header-panel" if self.workbench.open => t(self.cfg.language, "Collapse workbench", "收起工作台"),
+                "header-workbench" if self.workbench.open => t(self.cfg.language, "Collapse workbench", "收起工作台"),
                 _ => t(self.cfg.language, "Expand workbench", "展开工作台"),
             };
             response.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(hint);
@@ -6880,25 +7012,13 @@ impl App {
 
     // Welcome
 
-    fn welcome_log_geometry(&self, main_rect: Rect) -> (f32, f32) {
-        let (left, width, _) = self.welcome_dock_geometry(main_rect);
-        (left, width)
-    }
-
-    fn welcome_dock_geometry(&self, main_rect: Rect) -> (f32, f32, f32) {
-        // #dock pads 32 on both sides, or 14 on narrow windows; its children are max 760.
-        let narrow = main_rect.width() <= 760.0;
-        let pad = if narrow { 14.0 } else { 32.0 };
-        let available = (main_rect.width() - pad * 2.0).max(0.0);
-        let width = available.min(conversation::LOG_COLUMN_MAX);
-        let x = main_rect.left() + pad + (available - width) * 0.5;
-        (x, width, pad)
-    }
-
-    /// Measure at the settled width to avoid oscillating placeholder line counts.
-    fn settled_dock_width(&self, settled_main_width: f32, height: f32) -> f32 {
-        self.welcome_dock_geometry(Rect::from_min_size(Pos2::ZERO, Vec2::new(settled_main_width, height)))
-            .1
+    fn dock_width(width: f32) -> f32 {
+        let pad = if width <= conversation::LOG_COLUMN_MAX {
+            14.0
+        } else {
+            32.0
+        };
+        (width - pad * 2.0).clamp(0.0, conversation::LOG_COLUMN_MAX)
     }
 
     fn composer_line_height(&self) -> f32 {
@@ -7098,7 +7218,7 @@ impl App {
     }
 
     /// Animate the clip, not the scroll area's viewport or the text's wrap width.
-    fn animated_composer(&self, ctx: &Context, layout: &ComposerLayout) -> (f32, f32) {
+    fn animated_composer(ctx: &Context, layout: &ComposerLayout) -> (f32, f32) {
         (
             motion::scalar_with(
                 ctx,
@@ -7272,11 +7392,10 @@ impl App {
         let layer = ui.layer_id();
         let mark = motion::mark(&ctx, layer);
         ui.multiply_opacity(entrance.opacity(&ctx));
-        let (content_x, content_w) = self.welcome_log_geometry(main_rect);
-        let center_x = content_x + content_w * 0.5;
-        let (dock_x, dock_w, _dock_pad) = self.welcome_dock_geometry(main_rect);
+        let center_x = main_rect.center().x;
+        let content_w = Self::dock_width(main_rect.width());
 
-        // Size to the usable pane when the sidebar/workbench consumes the rest of the window.
+        // Size to the usable pane when the menu/workbench consumes the rest of the window.
         let title_size = (main_rect.width() * 0.024).clamp(24.0, 32.0);
         let title_line = title_size * 1.25;
         let lede_line = 14.0 * BODY_LINE;
@@ -7341,9 +7460,9 @@ impl App {
             setup_w,
             Some(note_line),
         );
-        let measure_dock_w = self.settled_dock_width(settled_width, main_rect.height());
+        let measure_dock_w = Self::dock_width(settled_width);
         let composer = self.composer_layout(&ctx, main_rect, measure_dock_w, 0.0);
-        let (composer_h, composer_tray) = self.animated_composer(&ctx, &composer);
+        let (composer_h, composer_tray) = Self::animated_composer(&ctx, &composer);
         let hint_h = 24.0;
         let dock_h = composer_h + hint_h + 18.0;
         let layout = setup_layout(
@@ -7400,7 +7519,7 @@ impl App {
                 );
 
                 let setup_top = title_top + title_line + layout.title_gap;
-                let setup_x = content_x + (content_w - setup_w) * 0.5;
+                let setup_x = center_x - setup_w * 0.5;
                 let tiles_top = setup_top + lede.size().y + layout.tile_gap;
                 paint_galley(&painter, Pos2::new(center_x - lede.size().x * 0.5, setup_top), lede);
                 for (index, (id, name, detail)) in tiles.into_iter().enumerate() {
@@ -7425,7 +7544,10 @@ impl App {
             });
         self.draw_composer(
             ui,
-            Rect::from_min_size(Pos2::new(dock_x, composer_top), Vec2::new(dock_w, composer_h)),
+            Rect::from_min_size(
+                Pos2::new(center_x - content_w * 0.5, composer_top),
+                Vec2::new(content_w, composer_h),
+            ),
             composer,
             composer_tray,
         );
@@ -7588,9 +7710,8 @@ impl App {
         if self.any_modal() {
             self.welcome_picker = None;
         }
-        let (content_x, content_w) = self.welcome_log_geometry(main_rect);
-        let center_x = content_x + content_w * 0.5;
-        let (dock_x, dock_w, _) = self.welcome_dock_geometry(main_rect);
+        let center_x = main_rect.center().x;
+        let content_w = Self::dock_width(main_rect.width());
         let brand_w = (content_w * 0.7).min(300.0);
         let brand_img_h = brand_w / LOCKUP_ASPECT;
         let brand_box_h = brand_img_h + 5.05;
@@ -7598,9 +7719,9 @@ impl App {
         let tagline_img_h = tagline_w / TAGLINE_ASPECT;
         let welcome_h = 24.0 + brand_box_h + 22.0 + tagline_img_h + 22.0 + 34.5;
         let log_h = 20.0 + welcome_h + 24.0;
-        let measure_dock_w = self.settled_dock_width(settled_width, main_rect.height());
+        let measure_dock_w = Self::dock_width(settled_width);
         let composer = self.composer_layout(&ctx, main_rect, measure_dock_w, 0.0);
-        let (composer_h, composer_tray) = self.animated_composer(&ctx, &composer);
+        let (composer_h, composer_tray) = Self::animated_composer(&ctx, &composer);
         let dock_h = composer_h + 24.0 + 18.0;
         let (body_rect, composer_top) = welcome_regions(main_rect, HEADER_HEIGHT, log_h, dock_h);
         let painter = ui.painter().with_clip_rect(body_rect.intersect(ui.clip_rect()));
@@ -7640,7 +7761,10 @@ impl App {
         self.draw_welcome_project_chip(&mut body, chip_top, center_x, content_w);
         self.draw_composer(
             ui,
-            Rect::from_min_size(Pos2::new(dock_x, composer_top), Vec2::new(dock_w, composer_h)),
+            Rect::from_min_size(
+                Pos2::new(center_x - content_w * 0.5, composer_top),
+                Vec2::new(content_w, composer_h),
+            ),
             composer,
             composer_tray,
         );
@@ -7748,7 +7872,7 @@ impl App {
         let palette = self.palette;
         let ctx = ui.ctx().clone();
         let height = main_rect.height();
-        let measure_dock_w = self.settled_dock_width(settled_width, main_rect.height());
+        let measure_dock_w = Self::dock_width(settled_width);
         let (dock_x, dock_w) = session_slide_dock(main_rect, measure_dock_w, self.slide_in_flight);
         // Wrap once at the destination. Interpolate one shared inset rather than
         // centering the new wrap width in the still-moving viewport on frame one.
@@ -7791,7 +7915,7 @@ impl App {
         );
         let outbox_gap = OUTBOX_GAP * outbox_presence;
         let composer = self.composer_layout(&ctx, main_rect, measure_dock_w, outbox_h + outbox_gap);
-        let (composer_height, composer_tray) = self.animated_composer(&ctx, &composer);
+        let (composer_height, composer_tray) = Self::animated_composer(&ctx, &composer);
         let dock_h = outbox_h + outbox_gap + composer_height + 24.0 + 18.0;
         let dock_top = main_rect.bottom() - dock_h;
         let dock_rect = Rect::from_min_size(Pos2::new(dock_x, dock_top), Vec2::new(dock_w, dock_h));
@@ -7847,7 +7971,7 @@ impl App {
             let log_mark = motion::mark(&ctx, log_layer);
             ui.scope_builder(
                 egui::UiBuilder::new()
-                    // A sidebar or header changing its widget count must not
+                    // A menubar or header changing its widget count must not
                     // change the identity of this session's scroll container.
                     .scope_id(base_id.with("viewport"))
                     .max_rect(log_rect)
@@ -7860,6 +7984,10 @@ impl App {
                         ui.multiply_opacity(if stage.leaving < 1.0 { 0.0 } else { stage.arriving });
                     }
                     conversation::install_log_scroll_style(ui);
+                    if self.workbench.open && main_rect.right() < ui.ctx().content_rect().right() {
+                        let scroll = &mut ui.spacing_mut().scroll;
+                        scroll.bar_outer_margin = scroll.bar_outer_margin.max(SPLITTER_HALF_WIDTH);
+                    }
                     let pointer_on_log =
                         over_log && ctx.input(|input| input.pointer.primary_down() || input.pointer.primary_released());
                     // Pin the offset only on the click frame. A fold then pushes later content
@@ -8237,11 +8365,12 @@ impl App {
             // A covering surface dismisses the picker, applying whatever was staged in it.
             self.dismiss_model_picker();
         }
-        let input_id = Id::unique("composer-input");
+        let input_id = self.composer_input(&ctx);
         // Gaps between controls must not hit selected log text behind the card.
         ui.interact(card_rect, input_id.with("card"), Sense::CLICK);
         let editor_active = !modal_open && !self.model_picker_open;
-        let composer_focused = editor_active && ctx.memory(|memory| memory.has_focus(input_id));
+        let owns_menu = self.context_menu.as_ref().and_then(|menu| menu.editor) == Some(input_id);
+        let composer_focused = editor_active && !owns_menu && ctx.memory(|memory| memory.has_focus(input_id));
         let slash_active = self.slash.is_active() && composer_focused;
         let mention_active = !slash_active && self.mention.is_active() && composer_focused;
         if slash_active || mention_active {
@@ -8296,9 +8425,6 @@ impl App {
             );
         }
 
-        if self.composer_state_owner.as_deref() != Some(self.draft_id()) {
-            self.adopt_draft_edit_state(&ctx, input_id, self.draft_key());
-        }
         if self.focus_composer && !modal_open {
             ctx.memory_mut(|memory| memory.request_focus(input_id));
             self.focus_composer = false;
@@ -8413,7 +8539,7 @@ impl App {
         if self.history_nav.as_ref().is_some_and(|nav| self.composer != nav.shown) {
             self.history_nav = None;
         }
-        if !modal_open && ctx.memory(|memory| memory.has_focus(input_id)) {
+        if composer_focused {
             let (up, down) = ctx.input(|input| {
                 let plain =
                     !input.modifiers.shift && !input.modifiers.alt && !input.modifiers.ctrl && !input.modifiers.command;
@@ -8447,12 +8573,7 @@ impl App {
                     if eligible {
                         let history = sent_history_entries(&self.view_items, &self.sent_history);
                         if history_step(history, &mut self.history_nav, &mut self.composer, older) {
-                            let chars = self.composer.chars().count();
-                            let mut state = egui::text_edit::TextEditState::load(&ctx, input_id).unwrap_or_default();
-                            state
-                                .cursor
-                                .set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(chars))));
-                            state.store(&ctx, input_id);
+                            self.set_composer_caret(&ctx, self.composer.chars().count());
                             ctx.input_mut(|input| {
                                 input.events.retain(|event| {
                                     !matches!(
@@ -8472,50 +8593,44 @@ impl App {
             }
         }
 
-        // Popup clicks reach TextEdit before the popup handles release. Losing focus
-        // here collapses the selection that Cut, Copy and Paste are about to use.
-        let popup_open =
-            slash_active || mention_active || self.context_menu.as_ref().is_some_and(|menu| menu.selection);
-        let surrender = popup_open.then(|| {
-            ctx.options_mut(|options| {
-                let previous = options.input_options.surrender_focus_on;
-                options.input_options.surrender_focus_on = egui::SurrenderFocusOn::Never;
-                previous
-            })
+        // The opening press can land in card padding, outside TextEdit itself.
+        let context_press = secondary_press(&ctx).filter(|&position| {
+            !modal_open && (text_rect.contains(position) || (editor_active && card_rect.contains(position)))
         });
-        let editor = composer_editor(
-            ui,
-            text_rect,
-            input_id,
-            self.composer_state_owner.as_deref().unwrap_or_default(),
-            &mut self.composer,
-            egui::TextFormat::simple(
-                FontId::new(self.cfg.font_size, reading_family(self.cfg.font)),
-                palette.ink,
-            ),
-            bar_top,
-        );
+        let popup_open = slash_active || mention_active || context_press.is_some();
+        let editor = with_popup_focus(&ctx, popup_open, || {
+            composer_editor(
+                ui,
+                text_rect,
+                input_id,
+                self.composer_state_owner.as_deref().unwrap_or_default(),
+                &mut self.composer,
+                egui::TextFormat::simple(
+                    FontId::new(self.cfg.font_size, reading_family(self.cfg.font)),
+                    palette.ink,
+                ),
+                bar_top,
+            )
+        });
         widgets::paint_scroll_fades(&painter.with_clip_rect(text_rect), &editor, card_fill);
         let response = editor.inner.response.response;
-        if let Some(previous) = surrender {
-            ctx.options_mut(|options| options.input_options.surrender_focus_on = previous);
-        }
         if response.changed() {
             ctx.request_repaint();
         }
-        if !modal_open
-            && let Some(position) = secondary_press(&ctx)
-            && (text_rect.contains(position) || (!self.model_picker_open && card_rect.contains(position)))
-        {
+        let anchor = context_press.or_else(|| {
+            (composer_focused && ctx.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::F10)))
+                .then_some(text_rect.left_bottom())
+        });
+        if let Some(position) = anchor {
             self.open_composer_context(&ctx, position);
         }
-        let focused = ctx.memory(|memory| memory.has_focus(input_id));
-        let owns_menu = self.context_menu.as_ref().and_then(|menu| menu.editor) == Some(input_id);
+        let focused = response.has_focus();
+        let owns_menu = owns_menu || anchor.is_some();
         let highlighted = editor_active && (focused || owns_menu || editor.inner.drop_preview);
         let focus = motion::toggle(&ctx, Id::unique("composer-focus"), highlighted);
         painter.set(shadow, composer_shadow(card_rect, focus));
 
-        let popup_focus = editor_active && focused && ctx.input(|input| input.focused);
+        let popup_focus = editor_active && !owns_menu && focused && ctx.input(|input| input.focused);
         let caret = if popup_focus {
             editor
                 .inner
@@ -9463,7 +9578,7 @@ fn paint_composer_hint(ctx: &Context, painter: &egui::Painter, pos: Pos2, parts:
     });
 }
 
-fn sidebar_session_height(density: Density) -> f32 {
+fn menubar_session_height(density: Density) -> f32 {
     13.5 * BODY_LINE + if density == Density::Compact { 6.0 } else { 10.0 }
 }
 
@@ -9593,7 +9708,7 @@ fn refresh_find_snapshot(find: &mut find::State, source: &mut Weak<Vec<ConvItem>
     find.refresh_budgeted(items, FIND_ROWS_PER_FRAME)
 }
 
-fn sidebar_page_key(kind: PageKind) -> &'static str {
+fn menubar_page_key(kind: PageKind) -> &'static str {
     match kind {
         PageKind::Conversations => "conversations",
         PageKind::Sessions => "sessions",
@@ -9601,21 +9716,21 @@ fn sidebar_page_key(kind: PageKind) -> &'static str {
     }
 }
 
-fn sidebar_view_all_id(kind: PageKind, project: Option<&str>) -> Id {
-    Id::unique(("sidebar-view-all", sidebar_page_key(kind), project.unwrap_or("")))
+fn menubar_view_all_id(kind: PageKind, project: Option<&str>) -> Id {
+    Id::unique(("menubar-view-all", menubar_page_key(kind), project.unwrap_or("")))
 }
 
-fn sidebar_project_head_id(path: &str) -> Id {
+fn menubar_project_head_id(path: &str) -> Id {
     Id::unique(("project-head", path))
 }
 
-fn sidebar_session_row_id(id: &str) -> Id {
+fn menubar_session_row_id(id: &str) -> Id {
     Id::unique(("session-row", id))
 }
 
 /// Search the full group before slicing a history page.
-fn sidebar_history_matches(
-    rows: &SidebarRows,
+fn menubar_history_matches(
+    rows: &MenubarRows,
     kind: PageKind,
     project: Option<&str>,
     query: &str,
@@ -9634,26 +9749,26 @@ fn sidebar_history_matches(
     }
     let group = rows.history_sessions(kind, project)?;
     Some((
-        sidebar_history::filter_indices(group.iter().map(|row| row.title.as_str()), query),
+        menubar_history::filter_indices(group.iter().map(|row| row.title.as_str()), query),
         group.len(),
     ))
 }
 
 fn first_history_match(
-    rows: &SidebarRows,
+    rows: &MenubarRows,
     kind: PageKind,
     project: Option<&str>,
     query: &str,
     labels: &crate::ui_state::UiState,
-) -> SidebarActions {
+) -> MenubarActions {
     let query = query.trim().to_lowercase();
-    let mut actions = SidebarActions::default();
+    let mut actions = MenubarActions::default();
     if kind == PageKind::Projects {
         if let Some(project) = rows.projects.iter().find(|p| labels.matches_project(p, &query)) {
             actions.browse = Some((
                 PageKind::Sessions,
                 Some(project.path.clone()),
-                NavSource::keyboard(sidebar_project_head_id(&project.path)),
+                NavSource::keyboard(menubar_project_head_id(&project.path)),
             ));
         }
     } else if let Some(group) = rows.history_sessions(kind, project) {
@@ -9665,7 +9780,7 @@ fn first_history_match(
     actions
 }
 
-fn sidebar_view_all_label(language: Language, kind: PageKind) -> &'static str {
+fn menubar_view_all_label(language: Language, kind: PageKind) -> &'static str {
     match kind {
         PageKind::Conversations => t(language, "View all conversations", "查看全部对话"),
         PageKind::Sessions => t(language, "View all sessions", "查看全部对话"),
@@ -9673,7 +9788,7 @@ fn sidebar_view_all_label(language: Language, kind: PageKind) -> &'static str {
     }
 }
 
-fn sidebar_history_empty_label(language: Language, kind: PageKind, searching: bool) -> &'static str {
+fn menubar_history_empty_label(language: Language, kind: PageKind, searching: bool) -> &'static str {
     if searching {
         return t(language, "No matches", "没有匹配项");
     }
@@ -9684,19 +9799,19 @@ fn sidebar_history_empty_label(language: Language, kind: PageKind, searching: bo
     }
 }
 
-fn sidebar_history_period_label(language: Language, period: sidebar_history::HistoryPeriod) -> &'static str {
+fn menubar_history_period_label(language: Language, period: menubar_history::HistoryPeriod) -> &'static str {
     match period {
-        sidebar_history::HistoryPeriod::Today => t(language, "Today", "今天"),
-        sidebar_history::HistoryPeriod::Yesterday => t(language, "Yesterday", "昨天"),
-        sidebar_history::HistoryPeriod::Previous7Days => t(language, "Previous 7 days", "此前 7 天"),
-        sidebar_history::HistoryPeriod::Earlier => t(language, "Earlier", "更早"),
+        menubar_history::HistoryPeriod::Today => t(language, "Today", "今天"),
+        menubar_history::HistoryPeriod::Yesterday => t(language, "Yesterday", "昨天"),
+        menubar_history::HistoryPeriod::Previous7Days => t(language, "Previous 7 days", "此前 7 天"),
+        menubar_history::HistoryPeriod::Earlier => t(language, "Earlier", "更早"),
     }
 }
 
-fn paint_history_period(canvas: &SidebarCanvas<'_>, y: &mut f32, text: &str, palette: Palette) {
+fn paint_history_period(canvas: &MenubarCanvas<'_>, y: &mut f32, text: &str, palette: Palette) {
     let (ui, ctx, painter, x, width) = (&*canvas.ui, canvas.ctx, canvas.painter, canvas.x, canvas.width);
     let line_h = 11.5 * BODY_LINE;
-    let head = Rect::from_min_size(Pos2::new(x, *y), Vec2::new(width, SIDEBAR_HISTORY_PERIOD_HEIGHT));
+    let head = Rect::from_min_size(Pos2::new(x, *y), Vec2::new(width, menubar_history::PERIOD_HEIGHT));
     if ui.is_rect_visible(head) {
         let galley = layout_text(
             ctx,
@@ -9708,15 +9823,15 @@ fn paint_history_period(canvas: &SidebarCanvas<'_>, y: &mut f32, text: &str, pal
         );
         paint_galley(
             painter,
-            Pos2::new(x + 8.0, *y + (SIDEBAR_HISTORY_PERIOD_HEIGHT - line_h) * 0.5),
+            Pos2::new(x + 8.0, *y + (menubar_history::PERIOD_HEIGHT - line_h) * 0.5),
             galley,
         );
     }
-    *y += SIDEBAR_HISTORY_PERIOD_HEIGHT;
+    *y += menubar_history::PERIOD_HEIGHT;
 }
 
 /// Working conversations take priority over finished ones that have not been looked at.
-fn conversations_activity(rows: &[SidebarSession]) -> (usize, usize) {
+fn conversations_activity(rows: &[MenubarSession]) -> (usize, usize) {
     let working = rows.iter().filter(|row| row.busy).count();
     let fresh = rows.iter().filter(|row| row.unread && !row.busy).count();
     (working, fresh)
@@ -9777,6 +9892,35 @@ pub(super) fn editor_insert(ctx: &Context, id: Id, buffer: &mut String, text: &s
     ctx.memory_mut(|memory| memory.request_focus(id));
 }
 
+/// The menu draws after the focused editor. Reserve its keys (especially Enter
+/// and arrows) and discard editing events without disturbing pointer input.
+fn take_editor_keys(input: &mut egui::InputState) -> Vec<egui::Event> {
+    use egui::Event::{Copy, Cut, Ime, Key, Paste, PasteImage, Text};
+    input
+        .events
+        .extract_if(.., |event| {
+            matches!(
+                event,
+                Key { .. } | Text(_) | Ime(_) | Paste(_) | PasteImage(_) | Cut | Copy
+            )
+        })
+        .filter(|event| matches!(event, Key { .. }))
+        .collect()
+}
+
+/// Presses on a popup are outside its TextEdit. Keep the native caret/selection
+/// live until the popup has handled release, without claiming an unfocused field.
+fn with_popup_focus<R>(ctx: &Context, open: bool, draw: impl FnOnce() -> R) -> R {
+    if !open {
+        return draw();
+    }
+    let previous =
+        ctx.options_mut(|o| std::mem::replace(&mut o.input_options.surrender_focus_on, egui::SurrenderFocusOn::Never));
+    let result = draw();
+    ctx.options_mut(|o| o.input_options.surrender_focus_on = previous);
+    result
+}
+
 pub(super) fn editor_selection<'a>(ctx: &Context, id: Id, text: &'a str) -> Option<&'a str> {
     let state = egui::text_edit::TextEditState::load(ctx, id)?;
     let range = state.cursor.char_range().filter(|r| !r.is_empty())?;
@@ -9800,82 +9944,22 @@ pub(super) fn editor_menu(
         ContextMenu::new(anchor)
     };
     menu.editor = Some(id);
-    let entries = [
-        (
-            Edit::Undo,
-            t(language, "Undo", "撤销"),
-            Some("undo"),
-            "Ctrl+Z",
-            undo,
-            ContextAction::ComposerUndo,
-        ),
-        (
-            Edit::Redo,
-            t(language, "Redo", "重做"),
-            Some("redo"),
-            "Ctrl+Y",
-            redo,
-            ContextAction::ComposerRedo,
-        ),
-        (
-            Edit::Cut,
-            t(language, "Cut", "剪切"),
-            Some("cut"),
-            "Ctrl+X",
-            selected,
-            ContextAction::ComposerCut,
-        ),
-        (
-            Edit::Copy,
-            t(language, "Copy", "复制"),
-            Some("copy"),
-            "Ctrl+C",
-            selected,
-            ContextAction::ComposerCopy,
-        ),
-        (
-            Edit::Paste,
-            t(language, "Paste", "粘贴"),
-            Some("paste"),
-            "Ctrl+V",
-            true,
-            ContextAction::ComposerPaste,
-        ),
-        (
-            Edit::SelectAll,
-            t(language, "Select all", "全选"),
-            None,
-            "Ctrl+A",
-            !text.is_empty(),
-            ContextAction::ComposerSelectAll,
-        ),
-    ];
-    for (action, label, icon, shortcut, enabled, composer) in entries {
-        if matches!(action, Edit::Cut | Edit::SelectAll) {
-            menu.separator();
-        }
-        let shortcut = Some(shortcut.to_owned());
-        if enabled {
-            menu.item(
-                label,
-                icon,
-                shortcut,
-                if address {
-                    ContextAction::Address(id, action)
-                } else {
-                    composer
-                },
-            );
+    for (edit, enabled, composer) in [
+        (Edit::Undo, undo, ContextAction::ComposerUndo),
+        (Edit::Redo, redo, ContextAction::ComposerRedo),
+        (Edit::Cut, selected, ContextAction::ComposerCut),
+        (Edit::Copy, selected, ContextAction::ComposerCopy),
+        (Edit::Paste, true, ContextAction::ComposerPaste),
+        (Edit::SelectAll, !text.is_empty(), ContextAction::ComposerSelectAll),
+    ] {
+        let action = if address {
+            ContextAction::Address(id, edit)
         } else {
-            menu.disabled(label, icon, shortcut);
-        }
-        if action == Edit::Paste && address {
-            menu.item(
-                t(language, "Paste and go", "粘贴并转到"),
-                None,
-                None,
-                ContextAction::Address(id, Edit::PasteGo),
-            );
+            composer
+        };
+        menu.edit(language, edit, enabled.then_some(action));
+        if edit == Edit::Paste && address {
+            menu.edit(language, Edit::PasteGo, Some(ContextAction::Address(id, Edit::PasteGo)));
         }
     }
     menu
@@ -9996,7 +10080,7 @@ fn back_to_latest_is_a_flight(remaining: f32, viewport_height: f32) -> bool {
     viewport_height > 0.0 && remaining > viewport_height
 }
 
-/// Only the portion of the drawer overlapping the main column fades its header.
+/// Only the portion of the workbench overlapping the main column fades its header.
 fn header_tool_opacity(overlap: f32) -> f32 {
     1.0 - ((overlap - CAPTION_WIDTH) / 98.0).clamp(0.0, 1.0)
 }
@@ -10379,7 +10463,7 @@ fn layout_text_tracking(
     ctx.fonts_mut(|fonts| fonts.layout_job(job))
 }
 
-fn filtered_sidebar_projects(projects: &[Project], query: &str, labels: &crate::ui_state::UiState) -> Vec<Project> {
+fn filtered_menubar_projects(projects: &[Project], query: &str, labels: &crate::ui_state::UiState) -> Vec<Project> {
     let query = query.trim().to_lowercase();
     if query.is_empty() {
         return Vec::new();
@@ -10394,7 +10478,7 @@ fn filtered_sidebar_projects(projects: &[Project], query: &str, labels: &crate::
 }
 
 fn queued_outgoing_text(message: &outbox::WaitingMessage, supports_audio: bool) -> String {
-    let mut text = message.text.clone();
+    let mut text = message.prompt().to_owned();
     append_queued_attachments(&mut text, message, supports_audio);
     text
 }
@@ -10424,7 +10508,7 @@ fn fitted_session_effort(
     fitted_effort(meta.effort.as_deref(), connection, choice, config).1
 }
 
-/// The chip, direct sends, side chat and queued follow-ups use the same fitted value.
+/// The chip, direct sends and queued follow-ups use the same fitted value.
 fn fitted_effort(
     saved: Option<&str>,
     connection: &ResolvedConnection,
@@ -10597,13 +10681,13 @@ fn normalized_path_key(path: &str) -> Option<String> {
     (!key.is_empty()).then_some(key)
 }
 
-fn filter_sidebar_sessions(
+fn filter_menubar_sessions(
     sessions: &[SessionMeta],
     projects: &[Project],
     hits: &[ContentHit],
     query: &str,
     labels: &crate::ui_state::UiState,
-) -> Vec<SidebarFilterSession> {
+) -> Vec<MenubarFilterSession> {
     let query = query.trim().to_lowercase();
     if query.is_empty() {
         return Vec::new();
@@ -10640,7 +10724,7 @@ fn filter_sidebar_sessions(
                 project.to_owned()
             }
         };
-        rows.push(SidebarFilterSession {
+        rows.push(MenubarFilterSession {
             id: session.id.clone(),
             title,
             detail,

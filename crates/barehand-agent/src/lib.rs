@@ -8,6 +8,7 @@
 pub mod context;
 pub mod history;
 pub mod hooks;
+mod o200k;
 mod runtime;
 mod snapshots;
 
@@ -464,6 +465,8 @@ pub struct TurnConfig {
     pub retry: RetryPolicy,
     /// HTTP request retries before stream output starts; `None` uses `retry.max_attempts`.
     pub request_max_retries: Option<u32>,
+    /// The host discards provisional deltas on `Retrying`. Append-only clients must leave this off.
+    pub resettable_stream: bool,
     /// Stream retries after output started or a stream truncated; `None` uses `retry.max_attempts`.
     pub stream_max_retries: Option<u32>,
     /// Anthropic only: refresh the prompt cache this many seconds after the last request began
@@ -529,6 +532,7 @@ impl TurnConfig {
             retry: RetryPolicy::default(),
             request_max_retries: None,
             stream_max_retries: None,
+            resettable_stream: false,
             cache_keepalive_s: 240,
             cache_keepalive_max: None,
             retry_budget: None,

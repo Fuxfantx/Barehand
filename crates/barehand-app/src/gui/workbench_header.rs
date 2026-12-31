@@ -48,16 +48,26 @@ impl<T> Default for ValueSwap<T> {
     }
 }
 
-/// Retargetable crossfade weights `(value, alpha)` for one value changing in place, with the
-/// current value last so it paints on top. Every visible value keeps its exact current alpha
-/// when the target changes mid-flight (a reversal back to A or a third value C), and the weights
-/// sum to 1 on every leg so the label never dips toward blank. Eased on `motion::ENTER_SECONDS`
-/// with `motion::ease`; a first appearance is printed at rest and reduced motion snaps cleanly.
-pub(super) fn swap_layers<T: Clone + PartialEq + Send + Sync + 'static>(
+/// The caller already has the current value. Only outgoing layers need owned snapshots.
+pub(super) struct Swap<T> {
+    pub outgoing: Vec<(T, f32)>,
+    pub alpha: f32,
+}
+
+impl<T> Swap<T> {
+    #[cfg(test)]
+    pub(super) fn with_current(mut self, current: T) -> Vec<(T, f32)> {
+        self.outgoing.push((current, self.alpha));
+        self.outgoing
+    }
+}
+
+pub(super) fn swap_layers<T: Clone + Send + Sync + 'static>(
     ctx: &egui::Context,
     id: Id,
-    current: T,
-) -> Vec<(T, f32)> {
+    matches: impl Fn(&T) -> bool,
+    snapshot: impl FnOnce() -> T,
+) -> Swap<T> {
     let now = ctx.input(|input| input.time);
     let enabled = motion::enabled(ctx);
     let state_key = id.with("value-swap");
@@ -66,26 +76,38 @@ pub(super) fn swap_layers<T: Clone + PartialEq + Send + Sync + 'static>(
         // An unchanged label/glyph is already at rest, even on the second frame after creation.
         // Do not copy the entry vector, retain another texture or start a repaint clock for it.
         if let [only] = state.entries.as_slice()
-            && only.value == current
+            && matches(&only.value)
             && only.alpha0 == 1.0
             && only.target == 1.0
         {
-            return (vec![(current, 1.0)], false);
+            return (
+                Swap {
+                    outgoing: Vec::new(),
+                    alpha: 1.0,
+                },
+                false,
+            );
         }
         if state.entries.is_empty() || !enabled {
             state.started = now;
             state.entries.clear();
             state.entries.push(SwapEntry {
-                value: current.clone(),
+                value: snapshot(),
                 alpha0: 1.0,
                 target: 1.0,
             });
-            return (vec![(current, 1.0)], false);
+            return (
+                Swap {
+                    outgoing: Vec::new(),
+                    alpha: 1.0,
+                },
+                false,
+            );
         }
         let active_target_is_current = state
             .entries
             .iter()
-            .any(|entry| entry.target == 1.0 && entry.value == current);
+            .any(|entry| entry.target == 1.0 && matches(&entry.value));
         if !active_target_is_current {
             // Retarget from each item's currently displayed alpha, never from its old endpoint.
             let elapsed = (now - state.started).max(0.0);
@@ -93,11 +115,11 @@ pub(super) fn swap_layers<T: Clone + PartialEq + Send + Sync + 'static>(
             for entry in &mut state.entries {
                 let alpha = (entry.alpha0 + (entry.target - entry.alpha0) * eased).clamp(0.0, 1.0);
                 entry.alpha0 = alpha;
-                entry.target = if entry.value == current { 1.0 } else { 0.0 };
+                entry.target = if matches(&entry.value) { 1.0 } else { 0.0 };
             }
-            if !state.entries.iter().any(|entry| entry.value == current) {
+            if !state.entries.iter().any(|entry| entry.target == 1.0) {
                 state.entries.push(SwapEntry {
-                    value: current.clone(),
+                    value: snapshot(),
                     alpha0: 0.0,
                     target: 1.0,
                 });
@@ -107,7 +129,7 @@ pub(super) fn swap_layers<T: Clone + PartialEq + Send + Sync + 'static>(
         let elapsed = (now - state.started).max(0.0);
         let progress = (elapsed / f64::from(motion::ENTER_SECONDS)) as f32;
         let eased = motion::ease(progress);
-        let mut outgoing = Vec::with_capacity(state.entries.len());
+        let mut outgoing = Vec::with_capacity(state.entries.len() - 1);
         let mut incoming = 0.0;
         state.entries.retain_mut(|entry| {
             let alpha = (entry.alpha0 + (entry.target - entry.alpha0) * eased).clamp(0.0, 1.0);
@@ -124,8 +146,13 @@ pub(super) fn swap_layers<T: Clone + PartialEq + Send + Sync + 'static>(
             }
             true
         });
-        outgoing.push((current, incoming));
-        (outgoing, progress < 1.0)
+        (
+            Swap {
+                outgoing,
+                alpha: incoming,
+            },
+            progress < 1.0,
+        )
     });
     if animating {
         ctx.request_repaint();
@@ -133,10 +160,17 @@ pub(super) fn swap_layers<T: Clone + PartialEq + Send + Sync + 'static>(
     layers
 }
 
-/// Crossfade a label's wording on `motion::ENTER_SECONDS`. Returns `(wording, alpha)` layers to
-/// paint at the same position, outgoing wording first and the current wording last.
-pub(super) fn text_swap(ctx: &egui::Context, id: Id, text: &str) -> Vec<(String, f32)> {
-    swap_layers(ctx, id, text.to_owned())
+pub(super) fn text_swap(ctx: &egui::Context, id: Id, text: &str) -> Swap<String> {
+    swap_layers(ctx, id, |old: &String| old == text, || text.to_owned())
+}
+
+impl Swap<String> {
+    pub(super) fn labels<'a>(&'a self, text: &'a str) -> impl Iterator<Item = (&'a str, f32)> {
+        self.outgoing
+            .iter()
+            .map(|(value, alpha)| (value.as_str(), *alpha))
+            .chain(std::iter::once((text, self.alpha)))
+    }
 }
 
 impl Header<'_> {
@@ -233,17 +267,16 @@ impl Header<'_> {
         let x = left + leading;
         let title_limit = (available - reserved).max(0.0);
         let title_swap = text_swap(ui.ctx(), base.with("title-swap"), self.title);
-        let title_last = title_swap.len().saturating_sub(1);
         let mut title_used: f32 = 0.0;
-        for (index, (wording, alpha)) in title_swap.iter().enumerate() {
+        for (index, (wording, alpha)) in title_swap.labels(self.title).enumerate() {
             let used = paint_text(
                 x,
                 title_limit,
                 wording,
                 title_font.clone(),
                 palette.ink,
-                *alpha,
-                index == title_last,
+                alpha,
+                index == title_swap.outgoing.len(),
             );
             title_used = title_used.max(used);
         }
@@ -254,7 +287,7 @@ impl Header<'_> {
             if limit >= 1.0 {
                 let status_x = x + title_used + GAP;
                 let status_swap = text_swap(ui.ctx(), base.with("status-swap"), status);
-                for (wording, alpha) in &status_swap {
+                for (wording, alpha) in status_swap.labels(status) {
                     paint_text(
                         status_x,
                         limit,
@@ -422,7 +455,7 @@ mod tests {
                 ..Default::default()
             },
             |ui| {
-                layers = text_swap(ui.ctx(), id, text);
+                layers = text_swap(ui.ctx(), id, text).with_current(text.to_owned());
             },
         );
         output.textures_delta.clear();

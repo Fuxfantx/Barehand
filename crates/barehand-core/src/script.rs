@@ -223,7 +223,7 @@ mod tests {
         let mut registry = ShellRegistry::new();
         let seven = inst("PowerShell", "7.5.2", r"C:\Program Files\PowerShell\7\pwsh.exe", true);
         registry.upsert(seven.clone());
-        registry.upsert(seven.clone());
+        registry.upsert(seven);
         assert_eq!(registry.all().len(), 1);
         registry.upsert(inst("PowerShell", "7.6.0", r"C:\Other\pwsh.exe", false));
         assert_eq!(registry.resolve_default().unwrap().version, "7.5.2");

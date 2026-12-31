@@ -74,7 +74,7 @@ pub fn paint_scroll_fades<R>(painter: &Painter, scroll: &egui::scroll_area::Scro
     );
 }
 
-/// Shared by the pickers and sidebar. Reserve icon space inside the field, not by
+/// Shared by the pickers and menubar. Reserve icon space inside the field, not by
 /// squeezing a themed text edit into a smaller, independently painted rectangle.
 pub const SEARCH_HEIGHT: f32 = 36.0;
 pub const SEARCH_INSET: egui::Margin = egui::Margin {
@@ -570,7 +570,7 @@ pub fn paint_segmented(
     clicked
 }
 
-/// Sidebar and picker rows share a fixed trailing hit target. Only the ink travels;
+/// Menubar and picker rows share a fixed trailing hit target. Only the ink travels;
 /// neither the hit box nor the neighbouring label changes width on hover.
 pub fn trailing_action(ui: &Ui, row: &Response, id: Id) -> Response {
     use egui::emath::GuiRounding as _;

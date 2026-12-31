@@ -35,7 +35,7 @@ If `-d` selects it explicitly or as the default, Barehand reports a configuratio
 model remains available for interactive use.
 
 `barehand -d <TRANSCRIPT>` runs **one headless turn** with the same agent runtime as the GUI, but without
-a window or a sidebar session. It is intended for orchestrators (including another Barehand conversation).
+a window or a session in the menu. It is intended for orchestrators (including another Barehand conversation).
 
 ### Try a task
 

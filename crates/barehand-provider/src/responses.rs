@@ -1150,7 +1150,8 @@ mod tests {
                 input_tokens: 90,
                 cached_tokens: 45,
                 output_tokens: 4,
-                reasoning_tokens: 2
+                reasoning_tokens: 2,
+                ..Usage::default()
             }
         );
     }
@@ -1552,7 +1553,7 @@ mod tests {
             json!({"type": "response.output_item.added", "output_index": 0, "item": message("Hello")}),
             json!({"type": "response.output_text.delta", "output_index": 0, "delta": "Hello"}),
             json!({"type": "response.output_item.done", "output_index": 0, "item": message("Hello")}),
-            json!({"type": "response.output_item.added", "output_index": 1, "item": tool.clone()}),
+            json!({"type": "response.output_item.added", "output_index": 1, "item": tool}),
             json!({"type": "response.output_item.done", "output_index": 1, "item": tool}),
             json!({"type": "response.completed", "response": {"status": "completed", "output": [],
                 "usage": {"input_tokens": 5, "output_tokens": 1}}}),

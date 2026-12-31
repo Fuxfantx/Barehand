@@ -288,6 +288,7 @@ pub fn run(args: &DelegateArgs, config: &Config, paths: &Paths, console: &mut Co
     turn.tools = vec![shell_tool(&turn.cwd)];
     turn.engine = Some(engine);
     turn.retry = RetryPolicy::default();
+    turn.resettable_stream = true;
     turn.set_network_limits(
         config.request_max_retries,
         config.stream_max_retries,

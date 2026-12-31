@@ -2,30 +2,33 @@
 use std::ffi::c_void;
 use std::path::Path;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_FAVICON_IMAGE_FORMAT_PNG, COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN,
     COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL,
     COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
-    CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2, ICoreWebView2_15, ICoreWebView2_19,
-    ICoreWebView2Controller, ICoreWebView2Environment, ICoreWebView2EnvironmentOptions,
+    COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC, CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2,
+    ICoreWebView2_11, ICoreWebView2_15, ICoreWebView2_19, ICoreWebView2ContextMenuRequestedEventArgs,
+    ICoreWebView2Controller, ICoreWebView2Deferral, ICoreWebView2Environment, ICoreWebView2EnvironmentOptions,
 };
 use webview2_com::{
-    AcceleratorKeyPressedEventHandler, CoTaskMemPWSTR, CreateCoreWebView2ControllerCompletedHandler,
-    CreateCoreWebView2EnvironmentCompletedHandler, DocumentTitleChangedEventHandler, FaviconChangedEventHandler,
-    GetFaviconCompletedHandler, HistoryChangedEventHandler, NavigationCompletedEventHandler,
-    NavigationStartingEventHandler, NewWindowRequestedEventHandler, SourceChangedEventHandler,
+    AcceleratorKeyPressedEventHandler, CoTaskMemPWSTR, ContextMenuRequestedEventHandler,
+    CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
+    DocumentTitleChangedEventHandler, FaviconChangedEventHandler, FocusChangedEventHandler, GetFaviconCompletedHandler,
+    HistoryChangedEventHandler, NavigationCompletedEventHandler, NavigationStartingEventHandler,
+    NewWindowRequestedEventHandler, SourceChangedEventHandler,
 };
-use windows::Win32::Foundation::{E_POINTER, HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Foundation::{E_POINTER, HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{CombineRgn, CreateRectRgn, CreateRoundRectRgn, RGN_DIFF, RGN_ERROR, SetWindowRgn};
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetKeyState, SetFocus, VK_CONTROL, VK_MENU, VK_SHIFT};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DestroyWindow, DispatchMessageW, GetMessageW, MSG, PM_NOREMOVE, PeekMessageW, PostThreadMessageW,
-    SW_HIDE, SW_SHOWNA, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos, ShowWindow, TranslateMessage, WS_CHILD,
-    WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
+    CreateWindowExW, DestroyWindow, DispatchMessageW, GetForegroundWindow, GetMessageW, MSG, PM_NOREMOVE, PeekMessageW,
+    PostThreadMessageW, SW_HIDE, SW_SHOWNA, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos, ShowWindow, TranslateMessage,
+    WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
 };
 use windows::core::Interface;
 use windows::core::{BOOL, Owned, PCWSTR, PWSTR, w};
@@ -54,13 +57,11 @@ pub struct PreviewTabSnapshot {
     pub title: String,
     pub can_go_back: bool,
     pub can_go_forward: bool,
-    pub loading: bool,
     pub error: Option<String>,
     /// A PNG returned by WebView2's own favicon cache, if the site has one.
     pub favicon: Option<Vec<u8>>,
 }
 
-/// Latest states only, not a navigation log. At most two live views and one pending popup.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PreviewShortcut {
     Address,
@@ -73,11 +74,27 @@ pub enum PreviewShortcut {
     Forward,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 pub struct PreviewSnapshot {
     pub tabs: Vec<PreviewTabSnapshot>,
     pub popup: Option<(u64, String)>,
     pub shortcut: Option<(u64, PreviewShortcut)>,
+    pub menu: Option<PageMenu>,
+}
+
+impl PreviewSnapshot {
+    fn tab_mut(&mut self, id: u64) -> &mut PreviewTabSnapshot {
+        if let Some(at) = self.tabs.iter().position(|s| s.id == id) {
+            return &mut self.tabs[at];
+        }
+        if self.tabs.len() >= MAX_LIVE_VIEWS {
+            self.tabs.remove(0);
+        }
+        self.tabs.push_mut(PreviewTabSnapshot {
+            id,
+            ..Default::default()
+        })
+    }
 }
 
 #[derive(Default)]
@@ -94,10 +111,9 @@ struct Activation {
     url: String,
     generation: u64,
     action: PreviewAction,
-    retained: Vec<u64>,
 }
 
-/// The selector's full rounded rectangle in physical pixels relative to the preview.
+/// A popup's full rounded rectangle in physical pixels relative to the preview.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MenuCutout {
     pub edges: [i32; 4],
@@ -109,6 +125,7 @@ struct Layout {
     origin: [i32; 2],
     size: [i32; 2],
     menu: Option<MenuCutout>,
+    input_blocked: bool,
 }
 
 #[derive(Default)]
@@ -137,23 +154,15 @@ impl Pending {
     }
 
     fn retain_tabs(&mut self, retained: &[u64]) {
-        // A close can overtake the first navigation while the runtime starts. Do not
-        // recreate the closed tab or prune newer tabs using an older activation's list.
-        if let Some(request) = &mut self.activation {
-            if request.id != 0 && !retained.contains(&request.id) {
-                self.activation = None;
-            } else {
-                request.retained.clear();
-                request.retained.extend_from_slice(retained);
-            }
+        // A close can overtake the first navigation while the runtime starts.
+        if self.activation.as_ref().is_some_and(|a| !retained.contains(&a.id)) {
+            self.activation = None;
         }
         self.retained = Some(retained.to_vec());
     }
 
     fn supersedes(&self, id: u64) -> bool {
-        self.close
-            || self.activation.is_some()
-            || (id != 0 && self.retained.as_ref().is_some_and(|ids| !ids.contains(&id)))
+        self.close || self.activation.is_some() || self.retained.as_ref().is_some_and(|ids| !ids.contains(&id))
     }
 
     fn has_work(&self) -> bool {
@@ -184,7 +193,12 @@ pub struct PreviewHost {
 }
 
 impl PreviewHost {
-    pub fn new(parent: isize, user_data: &Path, wake: Box<dyn Fn() + Send + 'static>) -> Result<Self, String> {
+    pub fn new(
+        parent: isize,
+        user_data: &Path,
+        markdown: MarkdownRenderer,
+        wake: Box<dyn Fn() + Send + 'static>,
+    ) -> Result<Self, String> {
         let pending = Arc::new(Mutex::new(Pending::default()));
         let updates = Arc::new(Mutex::new(Updates::default()));
         let error = Arc::new(Mutex::new(None));
@@ -198,7 +212,7 @@ impl PreviewHost {
             .name("barehand-webview".into())
             .spawn(move || {
                 let wake: Rc<dyn Fn()> = Rc::from(wake as Box<dyn Fn()>);
-                let result = run_preview(parent, &data, &thread_pending, thread_updates, wake.clone());
+                let result = run_preview(parent, &data, &thread_pending, thread_updates, wake.clone(), markdown);
                 if let Ok(mut pending) = thread_pending.lock() {
                     pending.thread_id = 0;
                 }
@@ -218,20 +232,13 @@ impl PreviewHost {
         })
     }
 
-    /// The preview area in physical pixels, as a top-left origin and a size.
-    ///
-    /// A controller is a child window, which Windows cannot make larger than MAX_CONTROLLER_PIXELS
-    /// in either direction; a bigger preview is shown scaled down by the same rule every frame.
-    pub fn set_area(&self, origin: [i32; 2], size: [i32; 2]) {
-        self.set_layout(origin, size, None);
-    }
-
-    /// Coalesce position, size and cutout as one unit, even during a drawer slide.
-    pub fn set_layout(&self, origin: [i32; 2], size: [i32; 2], menu: Option<MenuCutout>) {
+    /// Coalesce position, size and cutout as one unit, even during a workbench slide.
+    pub fn set_layout(&self, origin: [i32; 2], size: [i32; 2], menu: Option<MenuCutout>, input_blocked: bool) {
         let layout = Layout {
             origin,
             size: size.map(|n| n.clamp(0, MAX_CONTROLLER_PIXELS)),
             menu,
+            input_blocked,
         };
         if let Ok(mut sent) = self.sent.lock()
             && sent.layout != Some(layout)
@@ -239,11 +246,6 @@ impl PreviewHost {
             sent.layout = Some(layout);
             self.post(|p| p.layout = Some(layout));
         }
-    }
-
-    /// [`Self::set_area`] with edges instead of a size.
-    pub fn set_bounds(&self, left: i32, top: i32, right: i32, bottom: i32) {
-        self.set_area([left, top], [right.saturating_sub(left), bottom.saturating_sub(top)]);
     }
 
     pub fn set_visible(&self, visible: bool) {
@@ -258,14 +260,18 @@ impl PreviewHost {
 
     /// Select a stable UI tab. Generation changes represent explicit user commands, not frames.
     pub fn activate(&self, id: u64, url: &str, generation: u64, action: PreviewAction, retained: &[u64]) {
-        if url.len() > MAX_URL_BYTES {
+        if id == 0 || url.len() > MAX_URL_BYTES {
             return;
         }
         if let Ok(mut sent) = self.sent.lock() {
             let retained = &retained[..retained.len().min(MAX_BROWSER_TABS)];
             // Compare borrowed values before allocating: an idle frame does not rebuild strings.
             if sent.activation.as_ref().is_some_and(|a| {
-                a.id == id && a.generation == generation && a.action == action && a.url == url && a.retained == retained
+                a.id == id
+                    && a.generation == generation
+                    && a.action == action
+                    && a.url == url
+                    && sent.retained == retained
             }) {
                 return;
             }
@@ -274,29 +280,25 @@ impl PreviewHost {
                 url: url.to_owned(),
                 generation,
                 action,
-                retained: retained.to_vec(),
             };
-            sent.retained.clone_from(&activation.retained);
+            sent.retained.clear();
+            sent.retained.extend_from_slice(retained);
             sent.activation = Some(activation.clone());
             self.post(|p| {
-                p.retained = None;
                 p.activation = Some(activation);
+                p.retain_tabs(retained);
             });
         }
     }
 
-    /// Prune closed tabs even if the selected tab is empty or the drawer is hidden.
+    /// Prune closed tabs even if the selected tab is empty or the workbench is hidden.
     pub fn retain_tabs(&self, retained: &[u64]) {
         if let Ok(mut sent) = self.sent.lock() {
             let retained = &retained[..retained.len().min(MAX_BROWSER_TABS)];
             if sent.retained == retained {
                 return;
             }
-            if sent
-                .activation
-                .as_ref()
-                .is_some_and(|a| a.id != 0 && !retained.contains(&a.id))
-            {
+            if sent.activation.as_ref().is_some_and(|a| !retained.contains(&a.id)) {
                 sent.activation = None;
             }
             sent.retained.clear();
@@ -328,6 +330,7 @@ impl PreviewHost {
                 .collect(),
             popup: updates.state.popup.take(),
             shortcut: updates.state.shortcut.take(),
+            menu: updates.state.menu.take(),
         })
     }
 
@@ -428,16 +431,28 @@ impl Drop for Viewport {
 struct LiveView {
     id: u64,
     generation: Rc<std::cell::Cell<u64>>,
-    requested_url: String,
     visible: bool,
     memory_low: bool,
     layout: Option<Layout>,
     viewport: Viewport,
     controller: ICoreWebView2Controller,
     webview: ICoreWebView2,
-    office: OfficeSlot,
+    document: Rc<DocumentSlot>,
+    menu: MenuSlot,
 }
 impl LiveView {
+    // Hide the host before WebView2 clears its child; otherwise the STATIC
+    // control's system-colour background can be exposed during Close.
+    fn hide_viewport(&mut self) {
+        self.menu.take();
+        if self.visible {
+            unsafe {
+                let _ = ShowWindow(self.viewport.0, SW_HIDE);
+            }
+            self.visible = false;
+        }
+    }
+
     fn set_layout(&mut self, layout: Layout) -> Result<(), String> {
         let resized = self.layout.is_none_or(|old| old.size != layout.size);
         let moved = self.layout.is_none_or(|old| old.origin != layout.origin);
@@ -469,9 +484,9 @@ impl LiveView {
             if moved {
                 let _ = self.controller.NotifyParentWindowPositionChanged();
             }
-            if old_menu.is_some() != layout.menu.is_some() {
-                // A click outside the selector belongs to egui, not the page behind it.
-                let _ = EnableWindow(self.viewport.0, layout.menu.is_none());
+            if self.layout.is_some_and(|old| old.input_blocked) != layout.input_blocked {
+                // A click outside a popup belongs to egui, not the page behind it.
+                let _ = EnableWindow(self.viewport.0, !layout.input_blocked);
             }
         }
         if old_menu != layout.menu || (resized && layout.menu.is_some()) {
@@ -484,7 +499,8 @@ impl LiveView {
 
 impl Drop for LiveView {
     fn drop(&mut self) {
-        self.office.take();
+        self.hide_viewport();
+        self.document.pending.take();
         unsafe {
             let _ = self.controller.Close();
         }
@@ -507,6 +523,7 @@ fn run_preview(
     pending: &Mutex<Pending>,
     updates: SharedUpdates,
     wake: Rc<dyn Fn()>,
+    markdown: MarkdownRenderer,
 ) -> Result<(), String> {
     unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }
         .ok()
@@ -532,6 +549,7 @@ fn run_preview(
         let commands = loop {
             for view in &views {
                 complete_preview(view);
+                complete_menu(view);
             }
             let mut p = pending.lock().map_err(|_| "WebView2 command mailbox poisoned.")?;
             if p.thread_id == 0 || p.has_work() {
@@ -559,24 +577,15 @@ fn run_preview(
         if let Some(show) = commands.visible {
             visible = show;
         }
-        if let Some(retained) = commands.retained {
-            views.retain(|view| view.id == 0 || retained.contains(&view.id));
-        }
+        let mut retained = commands.retained;
         if let Some(request) = commands.activation {
-            views.retain(|view| {
-                (view.id == 0 || request.retained.contains(&view.id))
-                // File navigation permission belongs to a document, not a reusable tab ID.
-                && !(request.id == 0 && view.id == 0 && view.requested_url != request.url)
-            });
             let existing = views.iter().position(|view| view.id == request.id);
             if let Some(at) = existing {
-                let mut view = views.remove(at);
+                let view = views.remove(at);
                 if view.generation.get() != request.generation {
-                    view.office.take();
+                    view.document.pending.take();
+                    view.menu.take();
                     view.generation.set(request.generation);
-                    if request.action == PreviewAction::Navigate {
-                        view.requested_url.clone_from(&request.url);
-                    }
                     unsafe {
                         match request.action {
                             PreviewAction::Navigate => navigate(&view.webview, &request.url)?,
@@ -594,6 +603,11 @@ fn run_preview(
                 }
                 views.push(view);
             } else {
+                // Make room before constructing a new controller. A warm switch
+                // instead keeps its predecessor until the replacement is shown.
+                if let Some(ids) = retained.take() {
+                    views.retain(|view| ids.contains(&view.id));
+                }
                 if views.len() == MAX_LIVE_VIEWS {
                     views.remove(0);
                 }
@@ -621,48 +635,49 @@ fn run_preview(
                 let view = LiveView {
                     id: request.id,
                     generation: Rc::new(std::cell::Cell::new(request.generation)),
-                    requested_url: request.url,
                     visible: false,
                     memory_low: false,
                     layout: None,
                     viewport,
                     controller,
                     webview,
-                    office: OfficeSlot::default(),
+                    document: Default::default(),
+                    menu: MenuSlot::default(),
                 };
-                if request.id != 0 {
-                    install_office_preview(&view, env, updates.clone(), wake.clone()).map_err(|e| e.to_string())?;
-                }
+                install_document_preview(&view, env, updates.clone(), wake.clone(), markdown)
+                    .map_err(|e| e.to_string())?;
                 unsafe { view.controller.SetIsVisible(false) }.map_err(|e| e.to_string())?;
                 if superseded()? {
                     continue;
                 }
-                install_events(
-                    &view.webview,
-                    view.id,
-                    view.generation.clone(),
-                    updates.clone(),
-                    wake.clone(),
-                    &view.requested_url,
-                )?;
-                install_shortcuts(&view.controller, view.id, updates.clone(), wake.clone())?;
-                navigate(&view.webview, &view.requested_url)?;
+                install_events(&view, updates.clone(), wake.clone())?;
+                install_shortcuts(&view, parent, updates.clone(), wake.clone())?;
+                navigate(&view.webview, &request.url)?;
                 views.push(view);
             }
             active = Some(request.id);
         }
-        for view in &mut views {
+        // The active controller is last in LRU order. Show it before retiring its predecessor.
+        for view in views.iter_mut().rev() {
+            if retained.as_ref().is_some_and(|ids| !ids.contains(&view.id)) {
+                continue;
+            }
             let show = visible && Some(view.id) == active;
             if Some(view.id) == active && view.layout != Some(layout) {
                 view.set_layout(layout)?;
             }
             unsafe {
                 if view.visible != show {
+                    if !show {
+                        view.hide_viewport();
+                    }
                     view.controller
                         .SetIsVisible(show)
                         .map_err(|e| format!("WebView2 visibility: {e}"))?;
-                    let _ = ShowWindow(view.viewport.0, if show { SW_SHOWNA } else { SW_HIDE });
-                    view.visible = show;
+                    if show {
+                        let _ = ShowWindow(view.viewport.0, SW_SHOWNA);
+                        view.visible = true;
+                    }
                 }
                 // A hidden controller keeps its page and state, but asks WebView2 to trim its
                 // renderer's memory. Showing it again restores normal priority. Older runtimes
@@ -675,7 +690,10 @@ fn run_preview(
                 }
             }
         }
-        if views.is_empty() && environment.is_some() {
+        if let Some(retained) = retained {
+            views.retain(|view| retained.contains(&view.id));
+        }
+        if views.is_empty() {
             environment = None;
         }
         // Publish eviction as well as navigation, so suspended tabs lose stale history controls.
@@ -744,7 +762,6 @@ fn read_state(
     generation: u64,
     updates: &SharedUpdates,
     wake: &Rc<dyn Fn()>,
-    loading: Option<bool>,
     error: Option<String>,
 ) {
     let url = read_string(|p| unsafe { webview.Source(p) });
@@ -757,17 +774,7 @@ fn read_state(
         let _ = webview.CanGoForward(&mut forward);
     }
     update(updates, wake, |state| {
-        let at = state.tabs.iter().position(|s| s.id == id).unwrap_or_else(|| {
-            if state.tabs.len() >= MAX_LIVE_VIEWS {
-                state.tabs.remove(0);
-            }
-            state.tabs.push(PreviewTabSnapshot {
-                id,
-                ..Default::default()
-            });
-            state.tabs.len() - 1
-        });
-        let tab = &mut state.tabs[at];
+        let tab = state.tab_mut(id);
         tab.generation = generation;
         if url.len() <= MAX_URL_BYTES {
             tab.url = url;
@@ -775,22 +782,13 @@ fn read_state(
         tab.title = title;
         tab.can_go_back = back.as_bool();
         tab.can_go_forward = forward.as_bool();
-        if let Some(loading) = loading {
-            tab.loading = loading;
-        }
         if error.is_some() {
             tab.error = error;
         }
     });
 }
 
-fn is_web_url(url: &str) -> bool {
-    url.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("http://"))
-        || url.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://"))
-}
-
-/// Browser tabs defer URI handling to WebView2, not ShellExecute. A standalone
-/// document viewer is still pinned to the file the user selected and its fragments.
+/// Browser tabs defer URI handling to WebView2, not ShellExecute.
 pub fn browser_uri(url: &str) -> bool {
     if url.len() > MAX_URL_BYTES || url.chars().any(char::is_control) {
         return false;
@@ -799,52 +797,65 @@ pub fn browser_uri(url: &str) -> bool {
         return false;
     };
     let mut chars = scheme.bytes();
-    matches!(chars.next(),Some(b) if b.is_ascii_alphabetic())
+    chars.next().is_some_and(|b| b.is_ascii_alphabetic())
         && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'-' | b'.'))
         && !scheme.eq_ignore_ascii_case("javascript")
         && !scheme.eq_ignore_ascii_case("vbscript")
 }
 
-fn allowed_navigation(url: &str, file: Option<&str>) -> bool {
-    browser_uri(url) && file.is_none_or(|file| is_web_url(url) || url.split('#').next() == file.split('#').next())
-}
+mod local;
+use local::Content;
+pub use local::preview_file_url;
 
-use std::sync::atomic::{AtomicBool, Ordering};
-type OfficeSlot = std::rc::Rc<std::cell::Cell<Option<OfficeRequest>>>;
+pub const MAX_MARKDOWN_SOURCE: usize = 2 * 1024 * 1024;
+
+/// Called on the document reader, never on the UI or WebView thread.
+pub type MarkdownRenderer = fn(&Path, &AtomicBool) -> Result<String, String>;
+
+#[derive(Default)]
+struct DocumentSlot {
+    navigation: std::cell::RefCell<String>,
+    pending: std::cell::Cell<Option<DocumentRequest>>,
+}
 
 // COM requests and their deferrals remain on the WebView STA. Only owned text
 // crosses to the bounded, lazily started reader. A new navigation drops the slot.
-struct OfficeRequest {
+struct DocumentRequest {
     args: webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2WebResourceRequestedEventArgs,
-    deferral: webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Deferral,
+    deferral: ICoreWebView2Deferral,
     env: ICoreWebView2Environment,
     cancelled: Arc<AtomicBool>,
-    result: std::sync::mpsc::Receiver<Result<String, crate::office::Error>>,
+    result: mpsc::Receiver<Result<Content, String>>,
     generation: u64,
     updates: SharedUpdates,
     wake: Rc<dyn Fn()>,
     responded: bool,
 }
 
-impl OfficeRequest {
-    fn respond(&mut self, html: &str) -> windows::core::Result<()> {
+const HTML_HEADERS: PCWSTR = w!(
+    "Content-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nContent-Security-Policy: default-src 'none'; img-src data:; style-src 'unsafe-inline'; sandbox\r\nX-Content-Type-Options: nosniff"
+);
+const TEXT_HEADERS: PCWSTR = w!(
+    "Content-Type: text/plain; charset=utf-8\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: default-src 'none'; sandbox"
+);
+
+impl DocumentRequest {
+    fn respond(&mut self, bytes: &[u8], headers: PCWSTR) -> windows::core::Result<()> {
         use windows::Win32::UI::Shell::SHCreateMemStream;
-        use windows::core::w;
         unsafe {
-            let stream = SHCreateMemStream(Some(html.as_bytes()));
-            let response=self.env.CreateWebResourceResponse(stream.as_ref(),200,w!("OK"),
-              w!("Content-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nContent-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; sandbox\r\nX-Content-Type-Options: nosniff"))?;
+            let stream = SHCreateMemStream(Some(bytes)).ok_or_else(|| windows::core::Error::from(E_POINTER))?;
+            let response = self.env.CreateWebResourceResponse(&stream, 200, w!("OK"), headers)?;
             self.args.SetResponse(&response)?;
         }
         self.responded = true;
         Ok(())
     }
 }
-impl Drop for OfficeRequest {
+impl Drop for DocumentRequest {
     fn drop(&mut self) {
         self.cancelled.store(true, Ordering::Relaxed);
         if !self.responded {
-            let _ = self.respond("<!doctype html>");
+            let _ = self.respond(b"<!doctype html>", HTML_HEADERS);
         }
         unsafe {
             let _ = self.deferral.Complete();
@@ -852,24 +863,23 @@ impl Drop for OfficeRequest {
     }
 }
 
-struct OfficeJob {
+struct DocumentJob {
     uri: String,
-    kind: crate::office::Format,
     cancelled: Arc<AtomicBool>,
-    reply: std::sync::mpsc::SyncSender<Result<String, crate::office::Error>>,
+    reply: mpsc::SyncSender<Result<Content, String>>,
 }
 
-fn document_reader() -> std::io::Result<std::sync::mpsc::SyncSender<OfficeJob>> {
-    let (tx, rx) = std::sync::mpsc::sync_channel::<OfficeJob>(MAX_LIVE_VIEWS);
+fn document_reader(markdown: MarkdownRenderer) -> std::io::Result<mpsc::SyncSender<DocumentJob>> {
+    let (tx, rx) = mpsc::sync_channel::<DocumentJob>(MAX_LIVE_VIEWS);
     let sta = unsafe { GetCurrentThreadId() };
     std::thread::Builder::new()
-        .name("barehand-office".into())
+        .name("barehand-document".into())
         .spawn(move || {
             for job in rx {
                 if job.cancelled.load(Ordering::Relaxed) {
                     continue;
                 }
-                let result = crate::office::render(&job.uri, job.kind, &job.cancelled);
+                let result = local::read(&job.uri, markdown, &job.cancelled);
                 if job.reply.try_send(result).is_ok() {
                     unsafe {
                         let _ = PostThreadMessageW(sta, WM_APP, WPARAM(0), LPARAM(0));
@@ -881,20 +891,25 @@ fn document_reader() -> std::io::Result<std::sync::mpsc::SyncSender<OfficeJob>> 
 }
 
 fn complete_preview(view: &LiveView) {
-    use std::sync::mpsc::TryRecvError;
-    let Some(mut req) = view.office.take() else { return };
+    let Some(mut req) = view.document.pending.take() else {
+        return;
+    };
     if req.generation != view.generation.get() {
         return;
     }
     let message = match req.result.try_recv() {
-        Err(TryRecvError::Empty) => {
-            view.office.set(Some(req));
+        Err(mpsc::TryRecvError::Empty) => {
+            view.document.pending.set(Some(req));
             return;
         }
-        Ok(Ok(html)) if req.respond(&html).is_ok() => return,
-        Ok(Err(crate::office::Error::Cancelled)) => return,
-        Ok(Err(crate::office::Error::TooLarge)) => "This document is too large for an in-browser preview.",
-        _ => "Could not preview this Office document. Open it with the system app instead.",
+        Ok(Ok(Content::Native)) => {
+            req.responded = true;
+            return;
+        }
+        Ok(Ok(Content::Html(html))) if req.respond(html.as_bytes(), HTML_HEADERS).is_ok() => return,
+        Ok(Ok(Content::Text(bytes))) if req.respond(&bytes, TEXT_HEADERS).is_ok() => return,
+        Ok(Err(message)) => message,
+        _ => "Could not preview this document. Open it with the system app instead.".into(),
     };
     read_state(
         &view.webview,
@@ -902,22 +917,25 @@ fn complete_preview(view: &LiveView) {
         req.generation,
         &req.updates,
         &req.wake,
-        Some(false),
-        Some(message.to_owned()),
+        Some(message),
     );
 }
 
-fn install_office_preview(
+fn without_fragment(uri: &str) -> &str {
+    uri.split_once('#').map_or(uri, |(url, _)| url)
+}
+
+fn install_document_preview(
     view: &LiveView,
     env: ICoreWebView2Environment,
     updates: SharedUpdates,
     wake: Rc<dyn Fn()>,
+    markdown: MarkdownRenderer,
 ) -> windows::core::Result<()> {
     use webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT;
     use webview2_com::WebResourceRequestedEventHandler;
-    use windows::core::w;
     let mut token = 0;
-    let slot = view.office.clone();
+    let slot = view.document.clone();
     let generation = view.generation.clone();
     let reader = std::cell::OnceCell::new();
     unsafe {
@@ -928,17 +946,19 @@ fn install_office_preview(
                 let Some(args) = args else { return Ok(()) };
                 let request = args.Request()?;
                 let uri = read_string(|p| request.Uri(p));
-                let Some(kind) = crate::office::format(&uri) else {
+                // DOCUMENT also includes iframes. Only intercept the top-level file,
+                // once, so a frame cannot replace its parent's pending response.
+                if slot.navigation.borrow().as_str() != without_fragment(&uri) {
                     return Ok(());
-                };
-                let (reply, result) = std::sync::mpsc::sync_channel(1);
-                let job = OfficeJob {
+                }
+                slot.navigation.borrow_mut().clear();
+                let (reply, result) = mpsc::sync_channel(1);
+                let job = DocumentJob {
                     uri,
-                    kind,
                     cancelled: Arc::default(),
                     reply,
                 };
-                let pending = OfficeRequest {
+                let pending = DocumentRequest {
                     args: args.clone(),
                     deferral: args.GetDeferral()?,
                     env: env.clone(),
@@ -949,8 +969,8 @@ fn install_office_preview(
                     wake: wake.clone(),
                     responded: false,
                 };
-                slot.set(Some(pending));
-                if let Ok(tx) = reader.get_or_init(document_reader) {
+                slot.pending.set(Some(pending));
+                if let Ok(tx) = reader.get_or_init(|| document_reader(markdown)) {
                     let _ = tx.try_send(job);
                 }
                 Ok(())
@@ -961,32 +981,248 @@ fn install_office_preview(
     Ok(())
 }
 
-fn install_events(
-    webview: &ICoreWebView2,
+/// The UI receives only bounded target metadata and opaque, single-request commands.
+/// WebView2 executes the command in the original frame, including in editable fields.
+#[derive(Debug, Default)]
+pub struct PageMenu {
+    pub id: u64,
+    pub generation: u64,
+    /// Physical pixels relative to the controller, not the main window.
+    pub point: [i32; 2],
+    pub editable: bool,
+    /// Empty for editable or oversized selections. Native Copy still operates on the original.
+    pub selection: Option<String>,
+    pub link: Option<String>,
+    pub commands: Vec<(String, Option<PageCommand>)>,
+    pub input: Option<PageMenuInput>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PageMenuKey {
+    Dismiss,
+    Up,
+    Down,
+    Home,
+    End,
+    Enter,
+}
+
+impl PageMenuKey {
+    fn from_virtual_key(key: u32) -> Option<Self> {
+        match key {
+            0x1B | 0x09 => Some(Self::Dismiss),
+            0x26 => Some(Self::Up),
+            0x28 => Some(Self::Down),
+            0x24 => Some(Self::Home),
+            0x23 => Some(Self::End),
+            0x0D => Some(Self::Enter),
+            _ => None,
+        }
+    }
+}
+
+/// Native focus stays with the page. Keys live only as long as this menu's deferral.
+#[derive(Debug)]
+pub struct PageMenuInput {
+    keys: mpsc::Receiver<PageMenuKey>,
+    _reply: Arc<MenuReply>,
+}
+
+impl PageMenuInput {
+    pub fn poll(&self) -> Option<PageMenuKey> {
+        match self.keys.try_recv() {
+            Ok(key) => Some(key),
+            Err(mpsc::TryRecvError::Empty) => None,
+            Err(mpsc::TryRecvError::Disconnected) => Some(PageMenuKey::Dismiss),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct PageCommand {
+    id: i32,
+    reply: Arc<MenuReply>,
+}
+
+impl PageCommand {
+    pub fn select(self) {
+        self.reply.selected.store(self.id, Ordering::Relaxed);
+    }
+}
+
+// Dropping a menu without selecting a command also completes its deferral.
+#[derive(Debug)]
+struct MenuReply {
+    selected: AtomicI32,
+    result: mpsc::Sender<i32>,
+    sta: u32,
+}
+
+impl Drop for MenuReply {
+    fn drop(&mut self) {
+        if self.result.send(*self.selected.get_mut()).is_ok() {
+            unsafe {
+                let _ = PostThreadMessageW(self.sta, WM_APP, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+}
+
+type MenuSlot = Rc<std::cell::Cell<Option<DeferredMenu>>>;
+
+struct DeferredMenu {
+    args: ICoreWebView2ContextMenuRequestedEventArgs,
+    deferral: ICoreWebView2Deferral,
+    result: mpsc::Receiver<i32>,
+    keys: mpsc::SyncSender<PageMenuKey>,
+}
+
+impl Drop for DeferredMenu {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.deferral.Complete();
+        }
+    }
+}
+
+fn complete_menu(view: &LiveView) {
+    // The UI can release the command before its next layout re-enables the HWND.
+    if view.layout.is_some_and(|layout| layout.input_blocked) {
+        return;
+    }
+    let Some(menu) = view.menu.take() else { return };
+    match menu.result.try_recv() {
+        Ok(id) if id >= 0 && view.visible => unsafe {
+            let _ = view.controller.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+            let _ = menu.args.SetSelectedCommandId(id);
+        },
+        Err(mpsc::TryRecvError::Empty) => view.menu.set(Some(menu)),
+        _ => {}
+    }
+}
+
+fn page_menu(
+    args: ICoreWebView2ContextMenuRequestedEventArgs,
+    slot: &MenuSlot,
     id: u64,
-    generation: Rc<std::cell::Cell<u64>>,
-    updates: SharedUpdates,
-    wake: Rc<dyn Fn()>,
-    initial: &str,
-) -> Result<(), String> {
-    let file = (id == 0 && initial.starts_with("file:")).then(|| initial.to_owned());
+    generation: u64,
+) -> windows::core::Result<PageMenu> {
+    unsafe {
+        args.SetHandled(true)?;
+        let target = args.ContextMenuTarget()?;
+        let mut point = POINT::default();
+        args.Location(&mut point)?;
+        let (mut editable, mut selection, mut link) = (BOOL::default(), BOOL::default(), BOOL::default());
+        target.IsEditable(&mut editable)?;
+        target.HasSelection(&mut selection)?;
+        target.HasLinkUri(&mut link)?;
+        let selection = selection.as_bool().then(|| {
+            if !editable.as_bool() {
+                let text = read_string(|p| target.SelectionText(p));
+                if text.len() <= 64 * 1024 {
+                    return text;
+                }
+            }
+            String::new()
+        });
+        let link = link
+            .as_bool()
+            .then(|| read_string(|p| target.LinkUri(p)))
+            .filter(|url| url.len() <= MAX_URL_BYTES && crate::system::is_web_address(url));
+        let items = args.MenuItems()?;
+        let mut count = 0;
+        items.Count(&mut count)?;
+        let (tx, result) = mpsc::channel();
+        let reply = Arc::new(MenuReply {
+            selected: AtomicI32::new(-1),
+            result: tx,
+            sta: GetCurrentThreadId(),
+        });
+        let count = count.min(64);
+        let mut commands = Vec::with_capacity(count as usize);
+        for index in 0..count {
+            let item = items.GetValueAtIndex(index)?;
+            let name = read_string(|p| item.Name(p));
+            if name.is_empty() || name.len() > 64 {
+                continue;
+            }
+            let mut command = -1;
+            let mut enabled = BOOL::default();
+            item.CommandId(&mut command)?;
+            item.IsEnabled(&mut enabled)?;
+            let action = (enabled.as_bool() && command >= 0).then(|| PageCommand {
+                id: command,
+                reply: reply.clone(),
+            });
+            commands.push((name, action));
+        }
+        let (keys, input) = mpsc::sync_channel(8);
+        slot.set(Some(DeferredMenu {
+            keys,
+            deferral: args.GetDeferral()?,
+            args,
+            result,
+        }));
+        Ok(PageMenu {
+            input: Some(PageMenuInput {
+                keys: input,
+                _reply: reply,
+            }),
+            id,
+            generation,
+            point: [point.x, point.y],
+            editable: editable.as_bool(),
+            selection,
+            link,
+            commands,
+        })
+    }
+}
+
+fn install_events(view: &LiveView, updates: SharedUpdates, wake: Rc<dyn Fn()>) -> Result<(), String> {
+    let webview = &view.webview;
+    let id = view.id;
+    let generation = view.generation.clone();
     let mut token = 0;
     unsafe {
         if let Ok(settings) = webview.Settings() {
-            let _ = settings.SetAreDefaultContextMenusEnabled(false);
             let _ = settings.SetAreDevToolsEnabled(false);
         }
+        // ContextMenuRequested requires default menus enabled. Older runtimes retain
+        // their native menu rather than losing every editing command.
+        if let Ok(modern) = webview.cast::<ICoreWebView2_11>() {
+            let (u, w, g, slot) = (updates.clone(), wake.clone(), generation.clone(), view.menu.clone());
+            modern
+                .add_ContextMenuRequested(
+                    &ContextMenuRequestedEventHandler::create(Box::new(move |_, args| {
+                        if let Some(args) = args {
+                            let menu = page_menu(args, &slot, id, g.get())?;
+                            update(&u, &w, |state| state.menu = Some(menu));
+                        }
+                        Ok(())
+                    })),
+                    &mut token,
+                )
+                .map_err(|e| e.to_string())?;
+        }
+        let menu = view.menu.clone();
+        let document = view.document.clone();
         let (u, w, g) = (updates.clone(), wake.clone(), generation.clone());
         webview
             .add_NavigationStarting(
                 &NavigationStartingEventHandler::create(Box::new(move |_sender, args| {
+                    menu.take();
                     if let Some(args) = args {
                         let url = read_string(|p| args.Uri(p));
-                        if !allowed_navigation(&url, file.as_deref()) {
+                        document.pending.take();
+                        document.navigation.borrow_mut().clear();
+                        if url.get(..5).is_some_and(|scheme| scheme.eq_ignore_ascii_case("file:")) {
+                            document.navigation.borrow_mut().push_str(without_fragment(&url));
+                        }
+                        if !browser_uri(&url) {
                             args.SetCancel(true)?;
                             update(&u, &w, |state| {
                                 if let Some(tab) = state.tabs.iter_mut().find(|tab| tab.id == id) {
-                                    tab.loading = false;
                                     tab.error = Some("This address cannot be opened in this view.".into());
                                 }
                             });
@@ -994,22 +1230,11 @@ fn install_events(
                         }
                     }
                     update(&u, &w, |state| {
-                        let at = state.tabs.iter().position(|s| s.id == id).unwrap_or_else(|| {
-                            if state.tabs.len() >= MAX_LIVE_VIEWS {
-                                state.tabs.remove(0);
-                            }
-                            state.tabs.push(PreviewTabSnapshot {
-                                id,
-                                ..Default::default()
-                            });
-                            state.tabs.len() - 1
-                        });
-                        let tab = &mut state.tabs[at];
+                        let tab = state.tab_mut(id);
                         if tab.generation != g.get() {
                             tab.url.clear();
                         }
                         tab.generation = g.get();
-                        tab.loading = true;
                         tab.error = None;
                         tab.favicon = None;
                     });
@@ -1040,7 +1265,7 @@ fn install_events(
             .add_SourceChanged(
                 &SourceChangedEventHandler::create(Box::new(move |sender, _| {
                     if let Some(view) = sender {
-                        read_state(&view, id, g.get(), &u, &w, None, None);
+                        read_state(&view, id, g.get(), &u, &w, None);
                     }
                     Ok(())
                 })),
@@ -1052,7 +1277,7 @@ fn install_events(
             .add_HistoryChanged(
                 &HistoryChangedEventHandler::create(Box::new(move |sender, _| {
                     if let Some(view) = sender {
-                        read_state(&view, id, g.get(), &u, &w, None, None);
+                        read_state(&view, id, g.get(), &u, &w, None);
                     }
                     Ok(())
                 })),
@@ -1064,7 +1289,7 @@ fn install_events(
             .add_DocumentTitleChanged(
                 &DocumentTitleChangedEventHandler::create(Box::new(move |sender, _| {
                     if let Some(view) = sender {
-                        read_state(&view, id, g.get(), &u, &w, None, None);
+                        read_state(&view, id, g.get(), &u, &w, None);
                     }
                     Ok(())
                 })),
@@ -1091,7 +1316,6 @@ fn install_events(
                             g.get(),
                             &u,
                             &w,
-                            Some(false),
                             (!success.as_bool() && status != COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED).then(
                                 || "The page could not be loaded. Check the address or connection and reload.".into(),
                             ),
@@ -1111,7 +1335,7 @@ fn install_events(
                         // Only user-initiated popups become tabs; never spawn unmanaged windows.
                         let mut user = BOOL(0);
                         let _ = args.IsUserInitiated(&mut user);
-                        if user.as_bool() && allowed_navigation(&url, None) {
+                        if user.as_bool() && browser_uri(&url) {
                             update(&updates, &wake, |state| {
                                 if state.popup.is_none() {
                                     state.popup = Some((id, url));
@@ -1187,15 +1411,25 @@ fn read_favicon(stream: &windows::Win32::System::Com::IStream) -> Option<Vec<u8>
     (!bytes.is_empty()).then_some(bytes)
 }
 
-fn install_shortcuts(
-    controller: &ICoreWebView2Controller,
-    id: u64,
-    updates: SharedUpdates,
-    wake: Rc<dyn Fn()>,
-) -> Result<(), String> {
+fn install_shortcuts(view: &LiveView, parent: isize, updates: SharedUpdates, wake: Rc<dyn Fn()>) -> Result<(), String> {
     let mut token = 0;
     unsafe {
-        controller
+        let slot = view.menu.clone();
+        let notify = wake.clone();
+        view.controller
+            .add_LostFocus(
+                &FocusChangedEventHandler::create(Box::new(move |_, _| {
+                    if GetForegroundWindow().0 as isize != parent && slot.take().is_some() {
+                        notify();
+                    }
+                    Ok(())
+                })),
+                &mut token,
+            )
+            .map_err(|e| e.to_string())?;
+        let id = view.id;
+        let slot = view.menu.clone();
+        view.controller
             .add_AcceleratorKeyPressed(
                 &AcceleratorKeyPressedEventHandler::create(Box::new(move |_, args| {
                     let Some(args) = args else {
@@ -1210,6 +1444,15 @@ fn install_shortcuts(
                     }
                     let mut key = 0;
                     args.VirtualKey(&mut key)?;
+                    if let Some(menu) = slot.take() {
+                        let sent = PageMenuKey::from_virtual_key(key).is_some_and(|k| menu.keys.try_send(k).is_ok());
+                        slot.set(Some(menu));
+                        args.SetHandled(true)?;
+                        if sent {
+                            wake();
+                        }
+                        return Ok(());
+                    }
                     let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
                     let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
                     let alt = GetKeyState(VK_MENU.0 as i32) < 0;
@@ -1229,10 +1472,6 @@ fn install_shortcuts(
                         (0x27, false, true) => PreviewShortcut::Forward,
                         _ => return Ok(()),
                     };
-                    // Files keep their native document keyboard commands.
-                    if id == 0 {
-                        return Ok(());
-                    }
                     args.SetHandled(true)?;
                     update(&updates, &wake, |state| {
                         if state.shortcut.is_none() {
@@ -1249,13 +1488,6 @@ fn install_shortcuts(
 
 fn wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
-/// The preview's physical-pixel geometry from the window's own physical rectangle: the
-/// top-left corner of the client area and its size. winit reports both, so no frame arithmetic
-/// (and no scale conversion) is involved.
-pub fn physical_area(outer: (i32, i32), inner: (i32, i32)) -> ([i32; 2], [i32; 2]) {
-    ([outer.0, outer.1], [inner.0, inner.1])
 }
 
 fn create_environment(user_data: &Path) -> Result<ICoreWebView2Environment, String> {
@@ -1325,7 +1557,7 @@ mod tests {
             "data:text/html,a",
             "mailto:test@example.org",
         ] {
-            assert!(allowed_navigation(url, None), "{url}");
+            assert!(browser_uri(url), "{url}");
         }
         for url in [
             "javascript:alert(1)",
@@ -1334,28 +1566,15 @@ mod tests {
             "no scheme",
             "1bad:scheme",
         ] {
-            assert!(!allowed_navigation(url, None), "{url}");
+            assert!(!browser_uri(url), "{url}");
         }
-        assert!(!allowed_navigation(
-            &format!("https://a/{}", "x".repeat(MAX_URL_BYTES)),
-            None
-        ));
+        assert!(!browser_uri(&format!("https://a/{}", "x".repeat(MAX_URL_BYTES))));
     }
 
     #[test]
     fn only_hidden_preview_views_ask_for_low_memory() {
         assert_eq!(memory_target_level(true), COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL);
         assert_eq!(memory_target_level(false), COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW);
-    }
-
-    #[test]
-    fn file_permissions_cover_only_the_requested_document_and_its_fragments() {
-        let file = "file:///C:/workspace/one.html";
-        assert!(allowed_navigation(file, Some(file)));
-        assert!(allowed_navigation(&format!("{file}#section"), Some(file)));
-        assert!(!allowed_navigation("file:///C:/workspace/two.html", Some(file)));
-        assert!(!allowed_navigation("file:///C:/workspace/one.html.bak", Some(file)));
-        assert!(allowed_navigation("https://example.org", Some(file)));
     }
 
     #[test]
@@ -1370,7 +1589,7 @@ mod tests {
             pending.layout = Some(Layout {
                 origin,
                 size,
-                menu: None,
+                ..Default::default()
             });
             pending.visible = Some(i % 2 == 0);
             pending.retained = Some(vec![1, 2]);
@@ -1397,6 +1616,7 @@ mod tests {
         let host = PreviewHost::new(
             0,
             Path::new("invalid\0profile"),
+            |_, _| unreachable!(),
             Box::new(move || {
                 let _ = tx.send(());
             }),
@@ -1408,6 +1628,17 @@ mod tests {
             rx.recv_timeout(std::time::Duration::from_secs(5)),
             Err(mpsc::RecvTimeoutError::Disconnected)
         );
+    }
+
+    #[test]
+    fn switching_and_pruning_are_one_command_even_when_the_tab_list_changes_again() {
+        let host = unstarted_host();
+        host.activate(1, "https://first.invalid", 1, PreviewAction::Navigate, &[1, 2]);
+        host.activate(2, "https://second.invalid", 1, PreviewAction::Navigate, &[2]);
+        host.retain_tabs(&[2, 3]);
+        let mut pending = host.pending.lock().unwrap();
+        assert_eq!(pending.activation.take().unwrap().id, 2);
+        assert_eq!(pending.retained.take().unwrap(), [2, 3]);
     }
 
     #[test]
@@ -1431,6 +1662,35 @@ mod tests {
         assert_eq!(batch.activation.unwrap().id, 3);
         assert_eq!(p.thread_id, 7);
         assert!(!p.has_work());
+    }
+
+    #[test]
+    fn only_the_original_menu_receives_its_command_or_cancellation() {
+        let request = || {
+            let (tx, rx) = mpsc::channel();
+            let reply = Arc::new(MenuReply {
+                selected: AtomicI32::new(-1),
+                result: tx,
+                sta: 0,
+            });
+            (
+                PageCommand {
+                    id: 43,
+                    reply: reply.clone(),
+                },
+                PageCommand { id: 91, reply },
+                rx,
+            )
+        };
+        let (first, other, result) = request();
+        let (old, cancelled, previous) = request();
+        first.select();
+        drop(other);
+        drop(old);
+        drop(cancelled);
+        assert_eq!(result.try_recv(), Ok(43));
+        assert_eq!(previous.try_recv(), Ok(-1));
+        assert_eq!(result.try_recv(), Err(mpsc::TryRecvError::Disconnected));
     }
 
     #[test]
@@ -1458,28 +1718,20 @@ mod tests {
     #[test]
     fn a_preview_larger_than_a_child_window_can_be_is_shrunk_to_the_limit() {
         let host = unstarted_host();
-        host.set_bounds(i32::MIN, i32::MAX, i32::MAX, i32::MIN);
+        host.set_layout([0, 0], [i32::MAX, i32::MIN], None, false);
         assert_eq!(
             host.sent.lock().unwrap().layout.unwrap().size,
             [MAX_CONTROLLER_PIXELS, 0]
         );
-        host.set_area([0, 0], [9000, 40]);
+        host.set_layout([0, 0], [9000, 40], None, false);
         let sent = host.sent.lock().unwrap().layout.unwrap();
         assert_eq!(sent.size, [MAX_CONTROLLER_PIXELS, 40]);
-        host.set_area([0, 0], [5_000, 20_000]);
+        host.set_layout([0, 0], [5_000, 20_000], None, false);
         let sent = host.sent.lock().unwrap().layout.unwrap();
         assert_eq!(sent.size, [5_000, MAX_CONTROLLER_PIXELS]);
         // A normal window is passed through untouched, so scrolling does not change its size.
-        host.set_area([10, 20], [800, 600]);
+        host.set_layout([10, 20], [800, 600], None, false);
         let sent = host.sent.lock().unwrap().layout.unwrap();
         assert_eq!((sent.origin, sent.size), ([10, 20], [800, 600]));
-    }
-
-    #[test]
-    fn the_child_area_is_the_window_s_physical_client_rect() {
-        // The window's physical outer corner and the client size it reports, both unchanged.
-        assert_eq!(physical_area((900, 700), (800, 600)), ([900, 700], [800, 600]));
-        // Resizing keeps the origin and takes the new client size.
-        assert_eq!(physical_area((900, 700), (1024, 768)), ([900, 700], [1024, 768]));
     }
 }

@@ -18,7 +18,12 @@ use windows::Win32::System::Threading::{
 };
 use windows::core::PCWSTR;
 
-pub(crate) use crate::sys::io_err;
+/// A Win32 error with the operation and numeric code in its text.
+pub(crate) fn io_err(error: windows::core::Error, what: &str) -> io::Error {
+    let text = error.to_string();
+    let code = windows::core::HRESULT::from(error).0 & 0xFFFF;
+    io::Error::other(format!("{what}: {text} (win32 {code})"))
+}
 
 fn wide_nul(text: &str) -> Vec<u16> {
     let mut out: Vec<u16> = text.encode_utf16().filter(|c| *c != 0).collect();

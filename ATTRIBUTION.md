@@ -21,6 +21,7 @@ the vendored code and in [`LICENSES/`](LICENSES/).
 | `%WINDIR%\Fonts\{segoeui.ttf,segoeuib.ttf,consola.ttf,msyh.ttc}` | Microsoft | Microsoft licence | **not copied or shipped**: loaded from the running system at start-up |
 | `webview2-com`, `webview2-com-macros`, `webview2-com-sys` | [webview2-rs](https://raw.githubusercontent.com/wravery/webview2-rs/edc2caf886175ccaebe86078c9cfe1ae2a187328/LICENSE) | MIT | Rust bindings; see [license text](LICENSES/webview2-rs-MIT.txt) |
 | the WebView2 loader selected by `webview2-com-sys` | Microsoft | Microsoft WebView2 licence | the prebuilt loader library for Workbench browser tabs; no loader DLL is redistributed |
+| `crates/barehand-agent/src/o200k.bin` | [OpenAI tiktoken](https://github.com/openai/tiktoken/blob/main/tiktoken_ext/openai_public.py) | [MIT](LICENSES/tiktoken-MIT.txt) | numeric o200k_base merge rules for offline shell receipt counts; [source and layout](docs/o200k.md) |
 
 ## Provenance notes
 
@@ -33,7 +34,7 @@ the vendored code and in [`LICENSES/`](LICENSES/).
 * **The mark and wordmark.** The mark is the bowl of the wordmark's `b`, mirrored vertically so the
   counter sits lower right. The nine bloom inks and two widened radii are Barehand's; the remaining
   geometry is FreeHand's, under the MIT licence. The icon generator reads the same tables, so the window
-  icon and the sidebar mount cannot drift apart.
+  icon and the menubar mount cannot drift apart.
 
 ## Not taken
 

@@ -111,8 +111,16 @@ pub fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
 }
 
 /// `HH:MM:SS` for elapsed seconds.
-pub fn clock(seconds: u64) -> String {
-    format!("{:02}:{:02}:{:02}", seconds / 3600, (seconds % 3600) / 60, seconds % 60)
+pub fn clock(seconds: u64) -> impl std::fmt::Display {
+    std::fmt::from_fn(move |f| {
+        write!(
+            f,
+            "{:02}:{:02}:{:02}",
+            seconds / 3600,
+            (seconds % 3600) / 60,
+            seconds % 60
+        )
+    })
 }
 
 #[cfg(test)]

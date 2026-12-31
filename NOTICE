@@ -11,14 +11,14 @@ project. FreeHand is a trademark of Microsoft Corporation.
 Derived artwork
 --------------------------------------------------------------------------------
 
-Application icon, sidebar mark and splash film
+Application icon, menubar mark and splash film
   Derived from FreeHand's `src/freehand/web/favicon.svg`, `logo-on-{light,dark}.svg` and `splash.svg`
   (MIT, Copyright (c) Microsoft Corporation). The still mark is the bowl of the wordmark's `b`, mirrored
   vertically in its own bounding box so the counters sit lower right; the splash film mark is FreeHand's
   one-contour splash outline and pen trace. The nine bloom centres, paint order, stop ramps and the
   rounded plate geometry are FreeHand's; the nine bloom inks and the widened b2 and b7 radii are
   Barehand's. The icon generator and splash read the same tables as the running application, so the
-  window icon and the sidebar mark cannot drift apart.
+  window icon and the menubar mark cannot drift apart.
 
 Wordmark
   The word "Barehand". The contours of `a r e h n d` come from FreeHand's wordmark path; the `B` is
@@ -48,7 +48,7 @@ Provider marks
   affiliation with or endorsement by those owners. See LICENSES/LobeHub-MIT.txt.
 
 Design measurements
-  Barehand's colour tokens, type sizes, spacing, sidebar width, reading column and component geometry
+  Barehand's colour tokens, type sizes, spacing, menubar width, reading column and component geometry
   are measured from FreeHand's CSS and design rules (MIT) and re-expressed in our own palette and theme
   files. The native implementation of those measurements is Barehand's.
 

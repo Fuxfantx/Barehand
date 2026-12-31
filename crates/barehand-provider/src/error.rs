@@ -53,6 +53,8 @@ pub struct ProviderError {
     pub status: Option<u16>,
     /// Whether another attempt could succeed.
     pub retryable: bool,
+    /// Failure signalled by an error event, not by the HTTP response or EOF.
+    pub stream_event: bool,
     /// Whether the transport could not reach the service (DNS, connect or network failure).
     pub connection_failure: bool,
     /// Wait suggested by the provider.
@@ -67,6 +69,7 @@ impl ProviderError {
             message: message.into(),
             status: None,
             retryable: false,
+            stream_event: false,
             connection_failure: false,
             retry_after: None,
         }
@@ -164,6 +167,7 @@ impl ProviderError {
             message: error.to_string(),
             status: None,
             retryable: error.retryable() && error.kind != HttpErrorKind::Cancelled,
+            stream_event: false,
             connection_failure,
             retry_after: error.retry_after,
         }
@@ -334,6 +338,8 @@ fn classify_error(
         || status.is_some_and(|s| s < 500 && !is_retryable_status(s))
     {
         ProviderErrorKind::InvalidRequest
+    } else if event_name.is_some() && code.eq_ignore_ascii_case("upstream_stream_break") {
+        ProviderErrorKind::Disconnected
     } else {
         ProviderErrorKind::Server
     };
@@ -341,7 +347,10 @@ fn classify_error(
         && !is_terminal_code(&code)
         && matches!(
             kind,
-            ProviderErrorKind::RateLimit | ProviderErrorKind::Overloaded | ProviderErrorKind::Server
+            ProviderErrorKind::RateLimit
+                | ProviderErrorKind::Overloaded
+                | ProviderErrorKind::Server
+                | ProviderErrorKind::Disconnected
         )
         && status.is_none_or(is_retryable_status);
     let fallback = || match status {
@@ -360,6 +369,7 @@ fn classify_error(
         },
         status,
         retryable,
+        stream_event: event_name.is_some(),
         connection_failure: false,
         retry_after: retry_after.filter(|_| retryable),
     }

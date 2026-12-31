@@ -28,7 +28,7 @@ use crate::math_render::{markdown_options, prepare_markdown, restore_code_dollar
 
 use super::attachments::AttachmentImages;
 use super::reply_images::{ReplyImage, thumbnail_path};
-use super::selectable::{LayoutBands, WrappedLine, line_top, measure_lines};
+use super::selectable::{LayoutBands, WrappedLine, line_cell, line_top, measure_lines};
 use super::syntax::{Highlighter, LexState, SyntaxKind};
 
 #[path = "math.rs"]
@@ -1379,11 +1379,7 @@ fn local_link_source(url: &str) -> Option<PathBuf> {
     if !is_local_link_syntax(raw) {
         return None;
     }
-    if raw.get(..5).is_some_and(|prefix| prefix.eq_ignore_ascii_case("file:")) {
-        return file_url_path(raw);
-    }
-    let decoded = percent_decode(raw.split(['#', '?']).next()?)?;
-    (!decoded.is_empty()).then(|| PathBuf::from(decoded))
+    barehand_platform::system::decode_link_path(raw)
 }
 
 /// Resolve a Markdown link against `base` and report whether it explicitly named an absolute
@@ -1411,45 +1407,6 @@ fn has_non_drive_scheme(url: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
 }
 
-fn file_url_path(url: &str) -> Option<PathBuf> {
-    let rest = url.get(5..)?;
-    let rest = rest.split(['#', '?']).next().unwrap_or(rest);
-    if rest.is_empty() {
-        return None;
-    }
-    if let Some(after) = rest.strip_prefix("//") {
-        let (host, path) = match after.find('/') {
-            Some(index) => (&after[..index], &after[index..]),
-            None => (after, "/"),
-        };
-        if host.len() == 2 && host.as_bytes()[0].is_ascii_alphabetic() && host.as_bytes()[1] == b':' {
-            return percent_decode(&format!("{host}{path}")).map(PathBuf::from);
-        }
-        if !host.is_empty() && !host.eq_ignore_ascii_case("localhost") {
-            let host = percent_decode(host)?;
-            let path = percent_decode(path)?;
-            return Some(PathBuf::from(format!("\\\\{host}{}", path.replace('/', "\\"))));
-        }
-        return local_file_url_path(path);
-    }
-    local_file_url_path(rest)
-}
-
-fn local_file_url_path(path: &str) -> Option<PathBuf> {
-    let decoded = percent_decode(path)?;
-    if decoded.is_empty() {
-        return None;
-    }
-    if let Some(rest) = decoded.strip_prefix('/')
-        && rest.len() >= 2
-        && rest.as_bytes()[0].is_ascii_alphabetic()
-        && rest.as_bytes()[1] == b':'
-    {
-        return Some(PathBuf::from(rest));
-    }
-    Some(PathBuf::from(decoded))
-}
-
 const REPLY_IMAGE_HEIGHT: f32 = 200.0;
 
 fn fit_image(size: Vec2, width: f32) -> Vec2 {
@@ -1459,36 +1416,6 @@ fn fit_image(size: Vec2, width: f32) -> Vec2 {
     let max_width = width.clamp(1.0, 400.0);
     let scale = (max_width / size.x).min(REPLY_IMAGE_HEIGHT / size.y).min(1.0);
     Vec2::new((size.x * scale).max(1.0), (size.y * scale).max(1.0))
-}
-
-fn percent_decode(input: &str) -> Option<String> {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] == b'%'
-            && index + 2 < bytes.len()
-            && let (Some(high), Some(low)) = (hex_value(bytes[index + 1]), hex_value(bytes[index + 2]))
-        {
-            out.push((high << 4) | low);
-            index += 3;
-            continue;
-        }
-        out.push(bytes[index]);
-        index += 1;
-    }
-    String::from_utf8(out)
-        .ok()
-        .filter(|text| !text.contains(['\0', '\r', '\n']))
-}
-
-fn hex_value(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
 }
 
 fn link_at_char<'a>(spans: &'a [Span], math: Option<&PreparedMath>, index: usize) -> Option<&'a str> {
@@ -2237,7 +2164,7 @@ impl<'resources> Renderer<'resources> {
         }
         if (response.hovered() || response.clicked()) && text.spans.iter().any(|span| span.link_url.is_some()) {
             Self::interact_link(ui, &response, |pointer| {
-                self.link_at_pointer(text.spans, text.math.as_ref(), galley, pointer? - rect.min)
+                Self::link_at_pointer(text.spans, text.math.as_ref(), galley, pointer? - rect.min)
                     .and_then(|url| self.link_target(url))
             });
         }
@@ -2322,7 +2249,6 @@ impl<'resources> Renderer<'resources> {
     }
 
     fn link_at_pointer<'a>(
-        &self,
         spans: &'a [Span],
         math: Option<&PreparedMath>,
         galley: &Galley,
@@ -2549,7 +2475,10 @@ impl<'resources> Renderer<'resources> {
         let (rect, _) = ui.allocate_exact_size(Vec2::new(width, total_height), Sense::hover());
         painter.rect_filled(rect, 10.0, self.palette.codebg);
         painter.rect_stroke(rect, 10.0, Stroke::new(1.0, self.palette.hair), StrokeKind::Inside);
-        let bar_top = rect.top() + border;
+        // Pin the controls below the log's top fade, but keep row geometry in document space.
+        let origin = rect.top() + border + bar_height + pre_top;
+        let bar_top =
+            (ui.clip_rect().top() + widgets::EDGE_FADE).clamp(rect.top() + border, rect.bottom() - border - bar_height);
         let text = egui::WidgetText::from(
             egui::RichText::new(if label.is_empty() { "Code" } else { label })
                 .font(FontId::new(11.5, fonts::regular()))
@@ -2581,8 +2510,6 @@ impl<'resources> Renderer<'resources> {
             Vec2::new(28.0, 28.0),
         );
         let copy = ui.interact(copy_rect, copy_id, Sense::click());
-        // The copy control follows the shared hover grammar on the control clock: the quiet wash
-        // and the ink colour both ease in and out, while the copy glyph keeps its own crossfade.
         let hover = barehand_ui::motion::hover(ui.ctx(), copy_id.with("hover"), copy.hovered() || copy.has_focus());
         if hover > 0.0 {
             painter.rect_filled(copy_rect, 6.6, self.palette.hover.gamma_multiply(hover));
@@ -2604,7 +2531,11 @@ impl<'resources> Renderer<'resources> {
         }
         copy.on_hover_cursor(CursorIcon::PointingHand);
 
-        let origin = bar_top + bar_height + pre_top;
+        let painter = painter.with_clip_rect(rect.with_min_y(bar_top + bar_height));
+        let body = rect.with_min_y(origin - pre_top).with_max_y(rect.bottom() - border);
+        let mut lines = ui.new_child(egui::UiBuilder::new().max_rect(body));
+        lines.set_clip_rect(painter.clip_rect());
+        let ui = &mut lines;
         let mut next = 0;
         for index in LayoutBands::new(ui).lines(rows, origin) {
             ui.skip_ahead_auto_ids(index - next);
@@ -2637,20 +2568,12 @@ impl<'resources> Renderer<'resources> {
                 Color32::PLACEHOLDER,
             );
             super::selectable::mark_chrome(ui, chrome);
-            if let Some(galley) = galley {
-                // A glyph wider than the block (an indivisible run, a wide CJK glyph in a narrow
-                // column) is not clipped by the galley's own wrap. Clip its paint, hit area and
-                // selection to the block, as the table clips each cell to its column.
-                let line_pos = Pos2::new(rect.left() + border + pre_left + gutter + 10.0, y);
-                let extent = rect.size().max(galley.size() + line_pos.to_vec2());
-                let mut line_ui = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_size(rect.min, extent)));
-                line_ui.set_clip_rect(ui.clip_rect().intersect(rect));
-                super::selectable::galley_at(&mut line_ui, line_pos, galley);
-            } else {
-                ui.skip_ahead_auto_ids(1);
-            }
+            let line_pos = Pos2::new(rect.left() + border + pre_left + gutter + 10.0, y);
+            let cell = line_cell(body, rows, origin, index);
+            let galley =
+                galley.unwrap_or_else(|| painter.layout_no_wrap(String::new(), mono.clone(), self.palette.ink));
+            super::selectable::galley_in_cell(ui, cell, line_pos, galley);
         }
-        ui.skip_ahead_auto_ids(rows.len() - next);
     }
 
     fn list(&mut self, ui: &mut Ui, ordered: bool, start: u64, items: &[ListItem], width: f32) {
@@ -2845,7 +2768,7 @@ impl<'resources> Renderer<'resources> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::temp_dir as temp_root;
+    use crate::test_support::{click_at, temp_dir as temp_root};
 
     fn test_renderer<'a>(tag: &str, icons: &'a mut IconCache) -> Renderer<'a> {
         Renderer::new(Palette::light(), FontChoice::System, 14.0, Id::unique(tag), icons)
@@ -3216,6 +3139,79 @@ mod tests {
     }
 
     #[test]
+    fn code_copy_pins_to_the_viewport_and_copies_even_the_offscreen_lines() {
+        let ctx = egui::Context::default();
+        fonts::install(&ctx);
+        let mut icons = IconCache::default();
+        let code = "first\n".to_owned() + &"body\n".repeat(100) + "last";
+        let id = Id::unique((Id::unique("pinned"), "md-code-copy", 0u32));
+        let mut frame = |top: f32, events| {
+            let input = egui::RawInput {
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                ui.set_clip_rect(ui.clip_rect().with_min_y(top).with_max_y(top + 200.0));
+                test_renderer("pinned", &mut icons).code(ui, "rust", &code, 400.0);
+            });
+            output.textures_delta.clear();
+            (ctx.read_response(id).unwrap().rect, output)
+        };
+        let (button, _) = frame(400.0, vec![]);
+        let (moved, output) = frame(800.0, vec![]);
+        assert_eq!(moved.top() - button.top(), 400.0);
+        for shape in &output.shapes {
+            if let egui::Shape::Text(text) = &shape.shape
+                && text.galley.job.text == "body"
+            {
+                assert!(shape.clip_rect.top() >= moved.bottom());
+            }
+        }
+        let (_, clicked) = frame(800.0, click_at(moved.center()));
+        assert!(
+            clicked
+                .platform_output
+                .commands
+                .iter()
+                .any(|cmd| matches!(cmd, egui::OutputCommand::CopyText(text) if text == &code))
+        );
+        let (leaving, _) = frame(2080.0, vec![]);
+        assert!(leaving.top() < 2080.0, "the toolbar must leave with its block");
+    }
+
+    #[test]
+    fn code_drag_starts_in_whitespace_and_skips_chrome() {
+        for (from, to, expected) in [
+            ((350.0, 47.0), (6.0, 47.0), "first"),
+            ((350.0, 67.0), (350.0, 87.0), "last"),
+            ((8.0, 47.0), (350.0, 87.0), "first\n\nlast"),
+        ] {
+            let ctx = egui::Context::default();
+            barehand_ui::install(&ctx, false);
+            fonts::install(&ctx);
+            let mut icons = IconCache::default();
+            let mut frame = |events| {
+                ctx.run_ui(
+                    egui::RawInput {
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        test_renderer("code-drag", &mut icons).code(ui, "rs", "first\n\nlast", 360.0);
+                    },
+                )
+                .drop_without_applying_deltas();
+            };
+            frame(vec![]);
+            frame(click_at(Pos2::from(from))[..2].to_vec());
+            frame(vec![egui::Event::PointerMoved(Pos2::from(to))]);
+            frame(click_at(Pos2::from(to))[2..].to_vec());
+            let selection = ctx.plugin::<egui::text_selection::LabelSelectionState>();
+            assert_eq!(selection.lock().selected_text().as_deref(), Some(expected));
+        }
+    }
+
+    #[test]
     fn narrow_code_blocks_clip_glyph_paint_to_the_block() {
         let ctx = egui::Context::default();
         fonts::install(&ctx);
@@ -3393,31 +3389,6 @@ mod tests {
         assert!(!is_local_link_syntax("mailto:someone@example.com"));
         assert!(!is_local_link_syntax("#section"));
         assert!(!is_local_link_syntax("//example.com/path"));
-    }
-
-    #[test]
-    fn file_urls_become_local_paths() {
-        assert_eq!(
-            file_url_path("file:///C:/Users/A%20B/doc.md"),
-            Some(PathBuf::from("C:/Users/A B/doc.md"))
-        );
-        assert_eq!(
-            file_url_path("file://localhost/C:/Users/doc.md"),
-            Some(PathBuf::from("C:/Users/doc.md"))
-        );
-        assert_eq!(
-            file_url_path("file://example/share/doc.md"),
-            Some(PathBuf::from("\\\\example\\share\\doc.md"))
-        );
-    }
-
-    #[test]
-    fn percent_decoding_is_utf8_and_leaves_bad_escapes_alone() {
-        assert_eq!(percent_decode("A%20B").as_deref(), Some("A B"));
-        assert_eq!(percent_decode("%E4%B8%AD%E6%96%87").as_deref(), Some("中文"));
-        assert_eq!(percent_decode("100%").as_deref(), Some("100%"));
-        assert_eq!(percent_decode("%ZZ").as_deref(), Some("%ZZ"));
-        assert_eq!(percent_decode("%FF"), None);
     }
 
     #[test]
@@ -3778,17 +3749,8 @@ mod tests {
             ("![Figure](fixture.png)", true, None),
         ] {
             let pos = Pos2::new(4.0, 10.0);
-            let button = |pressed| egui::Event::PointerButton {
-                pos,
-                button: egui::PointerButton::Primary,
-                pressed,
-                modifiers: egui::Modifiers::NONE,
-            };
             let mut opened = false;
-            for events in [
-                vec![],
-                vec![egui::Event::PointerMoved(pos), button(true), button(false)],
-            ] {
+            for events in [vec![], click_at(pos)] {
                 ctx.run_ui(
                     egui::RawInput {
                         events,
@@ -4326,14 +4288,14 @@ mod tests {
                                         assert_eq!(super::super::selectable::char_at_pointer(galley, p), Some(index));
                                         let expected = link_at_char(spans, None, index);
                                         assert_eq!(
-                                            renderer.link_at_pointer(spans, None, galley, p),
+                                            Renderer::link_at_pointer(spans, None, galley, p),
                                             expected
                                         );
                                     }
                                     index += 1;
                                 }
                                 let blank = Vec2::new(width + 20.0, row.pos.y + row.size.y * 0.5);
-                                assert_eq!(renderer.link_at_pointer(spans, None, galley, blank), None);
+                                assert_eq!(Renderer::link_at_pointer(spans, None, galley, blank), None);
                                 index += usize::from(row.ends_with_newline);
                             }
                             if source.starts_with("prose") {

@@ -1,17 +1,8 @@
-//! The dock's arithmetic, with no `egui` interaction in it: what fits, where a click landed, how far a
-//! wheel moved, what a double-click selects.
-//!
-//! Everything here is a pure function of plain numbers. That is what makes the family testable headlessly
-//! — a scroll clamp, a hit test and a word range all have an assertion that needs no window — and it is
-//! what keeps [`crate::draw`] to the one job a frame has: ask the model, then paint what it said.
-//!
-//! The only numbers these functions supply themselves are the multiplicative identity and the model's own
-//! published bounds. Every size they compare against arrives as an argument, from `barehand-terminal::theme` or from
-//! `barehand-terminal`'s measured cell.
+//! Terminal layout, hit testing and selection in physical columns.
 
-use bh_shterm::cell::char_width;
-use bh_shterm::render::Grid;
-use bh_shterm::{FlatCell, Selection};
+use crate::cell::char_width;
+use crate::render::Grid;
+use crate::{FlatCell, Selection};
 use egui::{Pos2, Rect, Vec2};
 
 /// The widest grid the model will honour, read from its own clamp
@@ -50,7 +41,7 @@ pub fn grid_size(avail: Vec2, cell: Vec2) -> (u16, u16) {
 }
 
 /// Clamp a requested scroll offset to what the screen can show. `max` is
-/// [`bh_shterm::Screen::max_scroll`]: every row of history, and zero while the alternate buffer is up.
+/// [`crate::Screen::max_scroll`]: every row of history, and zero while the alternate buffer is up.
 ///
 /// A negative request lands on `0` — the live prompt — rather than wrapping. That wrap is the classic
 /// `usize` bug here: `0 - 1` on an unsigned row count is `usize::MAX`, which the model then clamps to the
@@ -141,25 +132,29 @@ pub fn cell_at(grid: &Grid, pos: Pos2) -> Option<FlatCell> {
 /// not bytes: a wide glyph is two columns and one character.
 #[must_use]
 pub fn word_range(text: &str, col: u16) -> (u16, u16) {
+    word_span(text.chars().map(|ch| (ch, char_width(ch))), col).unwrap_or((col, col))
+}
+
+/// Unlike a collapsed drag, an explicitly selected one-letter word is copyable.
+pub(crate) fn word_span(glyphs: impl Iterator<Item = (char, u16)>, col: u16) -> Option<(u16, u16)> {
     let mut start = 0;
     let mut end = 0u16;
-    for c in text.chars() {
-        let width = char_width(c);
+    for (ch, width) in glyphs {
         if width == 0 {
             continue;
         }
-        if !is_word_char(c) {
+        if !is_word_char(ch) {
             if end > col {
                 break;
             }
             start = end.saturating_add(width);
             if start > col {
-                return (col, col);
+                return None;
             }
         }
         end = end.saturating_add(width);
     }
-    if end > col { (start, end - 1) } else { (col, col) }
+    (end > col).then(|| (start, end - 1))
 }
 
 /// The first and last column of a row's text, for a triple-click line selection.
@@ -179,14 +174,10 @@ pub fn select_word(row_text: &str, head: FlatCell) -> Selection {
     }
 }
 
-/// Whether a selection covers anything at all.
-///
-/// A one-cell click is a caret placement, not a selection: drawing a highlight under it makes the pane
-/// look like it holds text ready to copy, when copying it would yield one character the user did not mean.
+/// Whether a drag spans more than a point.
 #[must_use]
 pub fn is_non_empty(sel: &Selection) -> bool {
-    let (r0, c0, r1, c1) = sel.bounds();
-    r0 != r1 || c0 != c1
+    sel.anchor != sel.head
 }
 
 /// The scrollbar thumb as `(travel, length)` fractions of the track: `travel` is how far down the track
@@ -290,7 +281,7 @@ mod tests {
         let cell = Vec2::new(1.0, 1.0);
         assert_eq!(grid_size(Vec2::new(1.0e9, 1.0e9), cell), (MAX_COLS, MAX_ROWS));
         // And the clamp is the model's own bound, so a resize it receives is a resize it applies.
-        let mut term = bh_shterm::Terminal::new(10, 4);
+        let mut term = crate::Terminal::new(10, 4);
         term.resize(MAX_COLS, MAX_ROWS);
         assert_eq!((term.screen().cols(), term.screen().rows()), (MAX_COLS, MAX_ROWS));
     }

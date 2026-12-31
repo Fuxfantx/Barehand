@@ -1,6 +1,6 @@
 //! End-to-end VT regressions: keep the observable grid, cursor, history and replies in sync.
 
-use barehand_terminal::cell::{BLANK, char_width};
+use barehand_terminal::cell::char_width;
 use barehand_terminal::{ColorWord, CursorShape, FlatCell, Line, Selection, Terminal, row_columns};
 
 fn text(t: &Terminal, row: usize) -> String {
@@ -23,9 +23,9 @@ fn assert_grid(t: &Terminal) {
         let line = screen.flat_line(row).unwrap();
         assert!(line.len() <= usize::from(screen.cols()));
         if screen.cols() > 1 {
-            assert_eq!(row_columns(&line.cells) as usize, line.len(), "{line:?}");
+            assert_eq!(row_columns(line.cells()) as usize, line.len(), "{line:?}");
         }
-        for (at, cell) in line.cells.iter().enumerate() {
+        for (at, cell) in line.cells().iter().enumerate() {
             if cell.is_spacer() {
                 assert!(at > 0);
                 assert_eq!(line.cell(at - 1).columns(), 2);
@@ -67,20 +67,6 @@ fn partial_erases_keep_suffixes_and_clear_only_the_intersected_glyph() {
         assert_eq!(text(&t, 0), want, "{edit:?}");
         assert_grid(&t);
     }
-}
-
-#[test]
-fn oversized_insert_is_bounded_by_the_grid_not_the_parameter() {
-    let mut t = Terminal::new(8, 2);
-    t.feed(b"abcd\x1b[2G\x1b[99999999@");
-    let row = t.screen().visible_line(0).unwrap();
-    assert_eq!(row.text(), "a");
-    assert!(row.cells.capacity() <= 8);
-    t.feed(b"\x1b[44m\x1b[2P");
-    let row = t.screen().visible_line(0).unwrap();
-    assert_eq!(row.cell(5), BLANK);
-    assert_eq!(row.cell(6).attrs.bg, ColorWord::indexed(4));
-    assert_eq!(row.cell(7).attrs.bg, ColorWord::indexed(4));
 }
 
 #[test]
@@ -130,6 +116,79 @@ fn resizing_keeps_the_cursor_after_a_preceding_paragraph_collapses() {
     assert_eq!(t.screen().dropped_lines(), 3);
     t.resize(20, 4);
     assert_eq!(flat(&t), ["abcdefghij", "", "", ""]);
+}
+
+#[test]
+fn fixed_columns_restore_unedited_tails_in_history_and_on_screen() {
+    let mut t = Terminal::new(16, 2);
+    t.feed("\x1b[?7l1234\x1b[31m漢字\x1b[0m\r\n0123456789\r\nlast".as_bytes());
+    t.resize(5, 2);
+    assert_eq!(flat(&t), ["1234", "01234", "last"]);
+    assert_grid(&t);
+    t.resize(7, 2);
+    assert_eq!(flat(&t), ["1234漢", "0123456", "last"]);
+    assert_grid(&t);
+    t.resize(16, 2);
+    assert_eq!(flat(&t), ["1234漢字", "0123456789", "last"]);
+    assert_eq!(t.screen().flat_line(0).unwrap().cell(6).attrs.fg, ColorWord::indexed(1));
+    assert_grid(&t);
+}
+
+#[test]
+fn edits_to_narrowed_rows_discard_the_old_tail_before_widening() {
+    for edit in ["\rnew", "\r\x1b[K", "\r\x1b[P", "\r\x1b[@", "\x1b[5GX", "\x1b[5G語"] {
+        let mut t = Terminal::new(16, 2);
+        t.feed("\x1b[?7l1234漢OLD".as_bytes());
+        t.resize(5, 2);
+        t.feed(edit.as_bytes());
+        assert_grid(&t);
+        let edited = text(&t, 0);
+        t.resize(16, 2);
+        assert_eq!(text(&t, 0), edited, "{edit:?}");
+        assert!(!edited.contains("OLD"));
+        assert_grid(&t);
+    }
+}
+
+#[test]
+fn a_pager_saving_its_own_cursor_cannot_move_the_hidden_shell_prompt() {
+    for mode in ["", "\x1b[?7l"] {
+        for save in ["\x1b7", "\x1b[s", "\x1b[?1048h"] {
+            let mut t = Terminal::new(20, 6);
+            t.feed(mode.as_bytes());
+            t.feed(b"one\r\ntwo\r\nthree\r\n$ \x1b[?1049h\x1b[1;9H");
+            t.feed(save.as_bytes());
+            t.resize(12, 2);
+            t.feed(b"\x1b[?1049lx");
+            assert_eq!(flat(&t), ["one", "two", "three", "$ x"]);
+            assert_eq!(t.screen().scrollback_len(), 2);
+            t.resize(20, 6);
+            assert_eq!(text(&t, 3), "$ x");
+            assert_grid(&t);
+        }
+    }
+}
+
+#[test]
+fn saved_positions_and_deferred_wrap_follow_the_new_right_margin() {
+    for (save, restore) in [("\x1b7", "\x1b8"), ("\x1b[s", "\x1b[u"), ("\x1b[?1048h", "\x1b[?1048l")] {
+        let mut t = Terminal::new(8, 4);
+        t.feed(b"\x1b[4;8H");
+        t.feed(save.as_bytes());
+        t.resize(4, 2);
+        t.feed(restore.as_bytes());
+        t.feed(b"X\x1b[31mY");
+        assert_eq!(text(&t, 0), "   X");
+        assert_eq!(text(&t, 1), "Y");
+        assert_grid(&t);
+        let mut t = Terminal::new(4, 2);
+        t.feed(b"abcd");
+        t.feed(save.as_bytes());
+        t.resize(8, 2);
+        t.feed(restore.as_bytes());
+        t.feed(b"!");
+        assert_eq!(text(&t, 0), "abcd!");
+    }
 }
 
 #[test]

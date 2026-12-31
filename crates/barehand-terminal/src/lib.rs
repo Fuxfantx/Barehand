@@ -1,24 +1,4 @@
-//! `barehand-terminal`: FreeHand's terminal emulation, in Rust.
-//!
-//! # Why this crate exists
-//!
-//! FreeHand's embedded terminal dock renders a real terminal, and upstream delegates the emulation to
-//! **`@xterm/xterm`** — a JavaScript VT100-family emulator driving a `<div>`. Three facts make that
-//! unusable here:
-//!
-//! * A shipped binary should stay small and native rather than bundle a JS terminal runtime.
-//! * The system webview is reserved, by the project's own rule, for *"a browser we genuinely need"* — the
-//!   HTML preview and the builtin browser. Session content in a webview is exactly the drift that rule
-//!   exists to prevent, and a terminal pane is session content.
-//! * `barehand-terminal` already owns the child, the ConPTY handle and the byte ring, and it measured the one thing
-//!   an emulator must get right: with `PSEUDOCONSOLE_INHERIT_CURSOR`, conhost opens by emitting
-//!   `ESC [ 6 n` and **withholds the program's output until a report arrives**
-//!   (`barehand-terminal/src/pty.rs`, measured: 4 bytes in, nothing out). A pane that cannot *answer* keeps
-//!   that flag permanently unavailable. So the upstream dependency's name is worth reading for scope, not
-//!   for reuse: whatever `xterm` does, this crate has to do in Rust — including the answering half `xterm`
-//!   gets for free because it *is* the terminal.
-//!
-//! # The three pieces
+//! Native ConPTY host, streaming VT parser, screen model and egui terminal dock.
 //!
 //! * [`parser::Parser`] — a byte-driven state machine that survives any split: torn UTF-8, a half-read CSI,
 //!   an unterminated OSC. It cannot panic and does not allocate per byte.
@@ -49,14 +29,12 @@
     reason = "Win32 ConPTY and process-attribute FFI for the terminal child; the VT model is safe"
 )]
 
-extern crate self as bh_shterm;
-
 pub mod cell;
 pub mod dock;
 pub mod envblock;
 pub mod geom;
 pub mod i18n;
-pub mod job;
+mod job;
 pub mod keys;
 pub mod motion;
 pub mod parser;
@@ -65,7 +43,6 @@ pub mod pty;
 pub mod reflow;
 pub mod render;
 pub mod screen;
-pub mod sys;
 pub mod theme;
 mod transcript;
 
@@ -98,7 +75,7 @@ pub fn draw(ui: &mut Ui, term: &mut Terminal, dock: &mut Dock, io: &mut Io<'_>) 
 /// Drain a terminal tab that is not being painted this frame.
 ///
 /// Every live tab must be pumped once per frame, or a child waiting for a terminal reply stalls
-/// while the user is looking at another tab or has the drawer closed.
+/// while the user is looking at another tab or has the workbench closed.
 #[must_use = "the report is the only signal that a child is sitting on an unanswered query"]
 pub fn pump(term: &mut Terminal, pty: &mut dyn PtyTrait, dock: &mut Dock, read_limit: usize) -> Drain {
     dock.pump(term, pty, read_limit)
@@ -293,7 +270,7 @@ mod tests {
             // Attributes too: a colour that only appears when its SGR lands in one read is the bug.
             let attrs = |s: &Screen| {
                 s.flat_line(r)
-                    .map(|l| l.cells.iter().map(|c| c.attrs).collect::<Vec<_>>())
+                    .map(|l| l.cells().iter().map(|c| c.attrs).collect::<Vec<_>>())
             };
             assert_eq!(attrs(a), attrs(b), "{name}: attrs of flat row {r}");
         }
@@ -1014,12 +991,12 @@ mod tests {
         for i in 0..flat {
             let Some(l) = s.flat_line(i) else { continue };
             assert!(
-                l.cells.len() <= usize::from(s.cols()),
+                l.len() <= usize::from(s.cols()),
                 "row {i} holds {} cells on a {}-column screen",
-                l.cells.len(),
+                l.len(),
                 s.cols()
             );
-            cells += l.cells.len();
+            cells += l.len();
         }
         assert!(cells <= usize::from(s.cols()) * flat, "{cells} cells");
         assert!(s.pending_reply() <= MAX_REPLY, "reply queue: {}", s.pending_reply());
@@ -1174,7 +1151,7 @@ mod tests {
         let mut t2 = Terminal::new(10, 2);
         t2.feed("漢".as_bytes());
         assert_eq!(t2.screen().cursor().col, 2);
-        assert_eq!(t2.screen().visible_line(0).unwrap().cells.len(), 2);
+        assert_eq!(t2.screen().visible_line(0).unwrap().len(), 2);
     }
 
     #[test]
@@ -1392,7 +1369,7 @@ mod tests {
         // Every row stayed inside the one column it had.
         for i in 0..t.screen().flat_len() {
             if let Some(l) = t.screen().flat_line(i) {
-                assert!(l.cells.len() <= 1, "a row outgrew a 1-column screen: {:?}", l.text());
+                assert!(l.len() <= 1, "a row outgrew a 1-column screen: {:?}", l.text());
             }
         }
         t.resize(80, 24);

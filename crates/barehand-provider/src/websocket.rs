@@ -312,6 +312,7 @@ impl Connection {
                     .socket
                     .receive_text(deadline.min(self.opened + LIFETIME), cancel)
                     .map_err(|error| sink.transport_error(error))?;
+                sink.decode.arrival = Some(Instant::now());
                 let value = decode_event(ApiStyle::Responses, &data)?;
                 let kind = value["type"].as_str().unwrap_or("");
                 if value["stream_id"].as_str().is_some_and(|s| !s.is_empty()) {

@@ -1,14 +1,14 @@
-//! Compact sidebar only. Reordering never writes session metadata or changes history pagination.
+//! Compact menubar only. Reordering never writes session metadata or changes history pagination.
 
 use super::*;
-use barehand_core::config::SidebarLimits;
+use barehand_core::config::MenubarLimits;
 
 pub(super) const PINNED: &str = "pinned";
 pub(super) const LOOSE: &str = "conversations";
 
 #[derive(Default)]
 pub(super) struct Compact {
-    limits: Option<SidebarLimits>,
+    limits: Option<MenubarLimits>,
     pub(super) pinned: Vec<usize>,
     pub(super) loose: Vec<usize>,
     pub(super) projects: Vec<usize>,
@@ -21,18 +21,18 @@ impl Compact {
     }
 }
 
-impl SidebarRows {
+impl MenubarRows {
     /// Reuse the preview until membership, badges, selection or limits change. User recency
     /// decides *which* rows get a slot. New arrivals keep their natural slots, and only the
     /// surviving members of a manually arranged group trade places.
-    pub(super) fn prepare_compact(&mut self, limits: SidebarLimits, state: &crate::ui_state::UiState) {
+    pub(super) fn prepare_compact(&mut self, limits: MenubarLimits, state: &crate::ui_state::UiState) {
         if self.compact.limits == Some(limits) {
             return;
         }
-        let fill = |out: &mut Vec<usize>, key: &str, group: &[SidebarSession], limit, selected| {
+        let fill = |out: &mut Vec<usize>, key: &str, group: &[MenubarSession], limit, selected| {
             out.clear();
-            out.extend(sidebar_history::recent_indices(group.len(), limit, selected));
-            let Some(order) = state.sidebar_order.get(key) else {
+            out.extend(menubar_history::recent_indices(group.len(), limit, selected));
+            let Some(order) = state.menubar_order.get(key) else {
                 return;
             };
             let rank: HashMap<_, _> = order.iter().enumerate().map(|(i, id)| (id.as_str(), i)).collect();
@@ -58,9 +58,9 @@ impl SidebarRows {
             self.selected_row.filter(|_| self.selected_project.is_none()),
         );
         compact.projects.clear();
-        compact.projects.extend(sidebar_history::recent_indices(
+        compact.projects.extend(menubar_history::recent_indices(
             self.projects.len(),
-            limits.projects.min(barehand_core::config::SIDEBAR_LIMIT_MAX) as usize,
+            limits.projects.min(barehand_core::config::MENUBAR_LIMIT_MAX) as usize,
             self.selected_project,
         ));
         compact.sessions.resize_with(compact.projects.len(), Vec::new);
@@ -158,9 +158,9 @@ impl Drag {
             if edge != 0.0 && clip.x_range().contains(self.pointer.x) {
                 let dt = ctx.input(|i| i.stable_dt.min(0.05));
                 let scroll =
-                    (app.sidebar_scroll + edge.clamp(-1.0, 1.0) * dt * 480.0).clamp(0.0, app.sidebar_scroll_max);
-                if app.sidebar_scroll != scroll {
-                    app.sidebar_scroll = scroll;
+                    (app.menubar_scroll + edge.clamp(-1.0, 1.0) * dt * 480.0).clamp(0.0, app.menubar_scroll_max);
+                if app.menubar_scroll != scroll {
+                    app.menubar_scroll = scroll;
                     ctx.request_repaint();
                 }
             }
@@ -168,12 +168,12 @@ impl Drag {
             // Keep sampling to remove the lifted plate exactly once at rest, even for a drop on center.
             ctx.request_repaint();
         }
-        app.sidebar_drag = Some(self);
+        app.menubar_drag = Some(self);
     }
 }
 
 /// Index and animated offset of the lifted item and its neighbours. Paint the lifted one last
-/// on the sidebar's own layer so that it obeys the same clip, drawer transform and opacity.
+/// on the menu's own layer so that it obeys the same clip, workbench transform and opacity.
 #[derive(Default)]
 pub(super) struct Placement {
     lifted: Option<usize>,

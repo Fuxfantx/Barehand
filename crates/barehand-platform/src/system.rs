@@ -1,7 +1,7 @@
 //! The few Windows preference queries the host needs before its first frame.
 
-use std::os::windows::ffi::{OsStrExt, OsStringExt};
-use std::path::Path;
+use std::os::windows::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
 use windows::Win32::Foundation::{FILETIME, RPC_E_CHANGED_MODE, SYSTEMTIME};
 use windows::Win32::Security::Cryptography::{BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom};
 use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
@@ -226,35 +226,99 @@ pub fn is_web_address(url: &str) -> bool {
     })
 }
 
-/// Decode a user-selected WebView file URI without treating fragments as path
-/// characters or applying percent decoding twice. No filesystem access here.
-pub fn file_path(uri: &str) -> Result<std::path::PathBuf, String> {
-    use windows::core::{HSTRING, PWSTR};
-    let uri = uri.split(['#', '?']).next().unwrap_or("");
-    if !uri.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("file:")) || uri.contains('\0') || uri.contains("%00") {
-        return Err("Not a file URL.".into());
+/// Resolve WebView2's UTF-8 escapes exactly once. PathCreateFromUrlW treats
+/// escaped bytes as single characters, which corrupts non-ASCII file names.
+pub fn file_path(uri: &str) -> Result<PathBuf, String> {
+    file_url_path(uri)
+        .filter(|path| path.is_absolute())
+        .ok_or_else(|| "Invalid absolute file URL.".into())
+}
+
+/// Decode a local Markdown destination. Scheme and root checks belong to the caller.
+pub fn decode_link_path(raw: &str) -> Option<PathBuf> {
+    if raw.get(..5).is_some_and(|prefix| prefix.eq_ignore_ascii_case("file:")) {
+        return file_url_path(raw);
     }
-    let mut path = vec![0u16; uri.len().min(32767) + 1];
-    let mut len = path.len() as u32;
-    unsafe {
-        windows::Win32::UI::Shell::PathCreateFromUrlW(&HSTRING::from(uri), PWSTR(path.as_mut_ptr()), &mut len, 0)
+    let decoded = percent_decode(raw.split(['#', '?']).next()?)?;
+    (!decoded.is_empty()).then(|| PathBuf::from(decoded))
+}
+
+fn file_url_path(url: &str) -> Option<PathBuf> {
+    if !url.get(..5)?.eq_ignore_ascii_case("file:") {
+        return None;
     }
-    .map_err(|e| e.to_string())?;
-    let path = path
-        .get(..len as usize)
-        .filter(|s| !s.is_empty() && !s.contains(&0))
-        .ok_or("Invalid file path.")?;
-    let path = std::path::PathBuf::from(std::ffi::OsString::from_wide(path));
-    if path.is_absolute() {
-        Ok(path)
-    } else {
-        Err("A local file URL must be absolute.".into())
+    let rest = &url[5..];
+    let rest = rest.split(['#', '?']).next().unwrap_or(rest);
+    if rest.is_empty() {
+        return None;
+    }
+    if let Some(after) = rest.strip_prefix("//") {
+        let (host, path) = match after.find('/') {
+            Some(index) => (&after[..index], &after[index..]),
+            None => (after, "/"),
+        };
+        if host.len() == 2 && host.as_bytes()[0].is_ascii_alphabetic() && host.as_bytes()[1] == b':' {
+            return percent_decode(&format!("{host}{path}")).map(PathBuf::from);
+        }
+        if !host.is_empty() && !host.eq_ignore_ascii_case("localhost") {
+            let host = percent_decode(host)?;
+            if host.contains(['/', '\\', ':', '?']) {
+                return None;
+            }
+            let path = percent_decode(path)?;
+            return Some(PathBuf::from(format!("\\\\{host}{}", path.replace('/', "\\"))));
+        }
+        return local_file_url_path(path);
+    }
+    local_file_url_path(rest)
+}
+
+fn local_file_url_path(path: &str) -> Option<PathBuf> {
+    let decoded = percent_decode(path)?;
+    if decoded.is_empty() {
+        return None;
+    }
+    if let Some(rest) = decoded.strip_prefix('/')
+        && rest.len() >= 2
+        && rest.as_bytes()[0].is_ascii_alphabetic()
+        && rest.as_bytes()[1] == b':'
+    {
+        return Some(PathBuf::from(rest));
+    }
+    Some(PathBuf::from(decoded))
+}
+
+fn percent_decode(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%'
+            && index + 2 < bytes.len()
+            && let (Some(high), Some(low)) = (hex_value(bytes[index + 1]), hex_value(bytes[index + 2]))
+        {
+            out.push((high << 4) | low);
+            index += 3;
+            continue;
+        }
+        out.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8(out)
+        .ok()
+        .filter(|text| !text.contains(['\0', '\r', '\n']))
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
     }
 }
 
-/// `UrlCreateFromPathW` is the Windows answer for a local-file URL. The old helper reimplemented
-/// that encoding in Rust; this one does not have to know which characters the shell considers
-/// reserved.
+/// Encode a local path using Windows shell URL escaping.
 pub fn path_url(path: &Path) -> Result<String, String> {
     let wide = shell_path(path)?;
     let mut url = vec![0u16; (wide.len() * 3 + 16).clamp(256, 65_536)];
@@ -563,6 +627,45 @@ mod tests {
         assert_eq!(local_today().len(), 10);
         // The combined form is exactly the date followed by the time.
         assert_eq!(local_datetime(1_700_000_000.0), format!("{date} {text}"));
+    }
+
+    #[test]
+    fn file_urls_become_local_paths() {
+        assert_eq!(
+            file_url_path("file:///C:/Users/A%20B/doc.md"),
+            Some(PathBuf::from("C:/Users/A B/doc.md"))
+        );
+        assert_eq!(
+            file_url_path("file://localhost/C:/Users/doc.md"),
+            Some(PathBuf::from("C:/Users/doc.md"))
+        );
+        assert_eq!(
+            file_url_path("file://example/share/doc.md"),
+            Some(PathBuf::from("\\\\example\\share\\doc.md"))
+        );
+    }
+
+    #[test]
+    fn percent_decoding_is_utf8_and_leaves_bad_escapes_alone() {
+        assert_eq!(percent_decode("A%20B").as_deref(), Some("A B"));
+        assert_eq!(percent_decode("%E4%B8%AD%E6%96%87").as_deref(), Some("中文"));
+        assert_eq!(percent_decode("100%").as_deref(), Some("100%"));
+        assert_eq!(percent_decode("%ZZ").as_deref(), Some("%ZZ"));
+        assert_eq!(percent_decode("%FF"), None);
+    }
+
+    #[test]
+    fn webview_utf8_escapes_are_not_ansi_or_decoded_twice() {
+        let url = "file:///C:/%E6%B5%8B%E8%AF%95/a%20%23%20%2520.md?unused#anchor";
+        assert_eq!(file_path(url).unwrap(), Path::new(r"C:\测试\a # %20.md"));
+        for invalid in [
+            "file:relative.md",
+            "https://example.test",
+            "file:///C:/%00.md",
+            "file:///C:/%FF",
+        ] {
+            assert!(file_path(invalid).is_err());
+        }
     }
 
     #[test]

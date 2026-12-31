@@ -250,6 +250,7 @@ mod tests {
                 input_tokens: Some(4),
                 cached_tokens: None,
                 output_tokens: Some(9),
+                decode_s: 0.0,
             },
         ]
     }
@@ -418,6 +419,7 @@ mod tests {
                 input_tokens: Some(4),
                 cached_tokens: None,
                 output_tokens: Some(9),
+                decode_s: 0.0,
             },
         ];
         let single = encode_batch(&events[..1]).unwrap();

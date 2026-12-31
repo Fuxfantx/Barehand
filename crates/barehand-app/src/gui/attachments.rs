@@ -170,7 +170,9 @@ impl Import {
                 pasted_image(ctx, id, decoded, Some(bytes))
             }
             Self::Image(ClipboardImage::Dib(bytes)) => {
-                let rgba = clipboard::dib_to_rgba(&bytes).ok_or("Invalid clipboard bitmap")?;
+                let rgba = clipboard::dib_to_rgba_with_limits(&bytes, MAX_DECODE_EDGE, MAX_DECODE_PIXELS)
+                    .ok_or("Invalid or oversized clipboard bitmap")?;
+                drop(bytes);
                 pasted_image(ctx, id, image::DynamicImage::ImageRgba8(rgba), None)
             }
             Self::Pixels(image) => image_attachment_from_color_image(ctx, id, &image),
@@ -193,6 +195,7 @@ impl Import {
 
 struct Batch {
     draft: String,
+    bytes: usize,
     items: Vec<(u64, Import)>,
 }
 
@@ -246,22 +249,51 @@ impl Imports {
             || self.queued.iter().any(|batch| batch.draft == key)
     }
 
-    pub fn push(&mut self, draft: &str, id: u64, source: Import) -> bool {
-        let bytes = source.resident_bytes();
-        if self.queued_bytes.saturating_add(bytes) > 128 * 1024 * 1024 {
+    pub fn remaining_items(&self, draft: &str) -> usize {
+        const MAX_ITEMS: usize = 256;
+        let queued = self
+            .queued
+            .iter()
+            .filter(|batch| batch.draft == draft)
+            .map(|batch| batch.items.len())
+            .sum();
+        MAX_ITEMS.saturating_sub(queued)
+    }
+
+    /// Admit one user action atomically, even when it joins an existing draft batch.
+    pub fn push(
+        &mut self,
+        draft: &str,
+        first_id: u64,
+        sources: impl IntoIterator<Item = Import, IntoIter: ExactSizeIterator>,
+    ) -> bool {
+        let sources = sources.into_iter();
+        let count = sources.len();
+        if count == 0 || count > self.remaining_items(draft) {
             return false;
         }
         if self.queued.back().is_none_or(|batch| batch.draft != draft) {
             self.queued.push_back(Batch {
                 draft: draft.to_owned(),
-                items: Vec::new(),
+                bytes: 0,
+                items: Vec::with_capacity(count),
             });
         }
         let batch = self.queued.back_mut().expect("batch just created");
-        if batch.items.len() >= 256 {
-            return false;
+        let before = batch.items.len();
+        let mut bytes = 0usize;
+        for (index, source) in sources.enumerate() {
+            bytes = bytes.saturating_add(source.resident_bytes());
+            if self.queued_bytes.saturating_add(bytes) > 128 * 1024 * 1024 {
+                batch.items.truncate(before);
+                if before == 0 {
+                    self.queued.pop_back();
+                }
+                return false;
+            }
+            batch.items.push((first_id.wrapping_add(index as u64), source));
         }
-        batch.items.push((id, source));
+        batch.bytes += bytes;
         self.queued_bytes += bytes;
         true
     }
@@ -278,11 +310,7 @@ impl Imports {
         let Some(batch) = self.queued.pop_front() else {
             return Ok(());
         };
-        self.queued_bytes -= batch
-            .items
-            .iter()
-            .map(|(_, source)| source.resident_bytes())
-            .sum::<usize>();
+        self.queued_bytes -= batch.bytes;
         let mut images = existing
             .iter()
             .filter(|a| matches!(a.kind, PendingKind::Image(_) | PendingKind::ReturnedImage { .. }))
@@ -885,7 +913,7 @@ pub fn audio_mime(extension: &str) -> &'static str {
     }
 }
 
-pub fn is_image_path(path: &Path) -> bool {
+fn is_image_path(path: &Path) -> bool {
     image_extension(path).is_some()
 }
 
@@ -906,15 +934,13 @@ pub fn image_mime(extension: &str) -> &'static str {
     }
 }
 
-/// Named text formats FreeHand sends as fenced contents rather than local paths.
 fn is_text_path(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
         return false;
     };
-    let name = name.to_ascii_lowercase();
     if ["makefile", "dockerfile", "license", "readme", "gemfile", "procfile"]
         .iter()
-        .any(|known| name == *known)
+        .any(|known| name.eq_ignore_ascii_case(known))
     {
         return true;
     }
@@ -1153,14 +1179,43 @@ mod tests {
     }
 
     #[test]
+    fn changing_drafts_does_not_reset_a_queued_drops_limit() {
+        let mut queue = Imports::default();
+        let file = || Import::Path("a".into());
+        let limit = queue.remaining_items("one");
+        assert!(queue.push("one", 0, (0..limit).map(|_| file())));
+        assert!(queue.push("two", 300, [file()]));
+        assert!(!queue.push("one", 301, [file()]));
+        assert_eq!(queue.remaining_items("two"), limit - 1);
+    }
+
+    #[test]
+    fn an_over_budget_drop_never_queues_just_the_first_file() {
+        let mut queue = Imports::default();
+        let file = || Import::Path("a".into());
+        assert!(queue.push("one", 1, [file()]));
+        let left = queue.remaining_items("one");
+        assert!(!queue.push("one", 2, (0..left + 1).map(|_| file())));
+        assert_eq!(queue.remaining_items("one"), left);
+        assert_eq!(queue.remaining_items("two"), left + 1);
+        queue.queued_bytes = 128 * 1024 * 1024 - 1;
+        for draft in ["one", "two"] {
+            assert!(!queue.push(draft, 2, [file(), file()]));
+            assert_eq!(queue.queued.len(), 1);
+            assert_eq!(queue.queued[0].items.len(), 1);
+            assert_eq!(queue.queued[0].bytes, 1);
+        }
+    }
+
+    #[test]
     fn adopting_a_first_session_moves_both_active_and_queued_imports() {
         let ctx = Context::default();
         let mut queue = Imports::default();
         let source = || Import::Pixels(Arc::new(ColorImage::filled([1, 1], Color32::WHITE)));
-        assert!(queue.push("C:/a", 1, source()));
+        assert!(queue.push("C:/a", 1, [source()]));
         queue.start(&ctx, &[]).unwrap();
-        assert!(queue.push("C:/b", 2, source()));
-        assert!(queue.push("C:/a", 3, source()));
+        assert!(queue.push("C:/b", 2, [source()]));
+        assert!(queue.push("C:/a", 3, [source()]));
         queue.adopt_draft("C:/a", "created");
         assert!(!queue.pending("C:/a"));
         assert_eq!(queue.active.as_ref().unwrap().0, "created");
@@ -1174,12 +1229,18 @@ mod tests {
         let mut queue = Imports::default();
         let png = png_bytes(12, 12);
         let address = png.as_ptr();
-        assert!(queue.push("first", 6, Import::Image(ClipboardImage::Png(png))));
-        assert!(queue.push("first", 7, Import::Image(ClipboardImage::Png(vec![0; 8]))));
+        assert!(queue.push(
+            "first",
+            6,
+            [
+                Import::Image(ClipboardImage::Png(png)),
+                Import::Image(ClipboardImage::Png(vec![0; 8]))
+            ]
+        ));
         assert!(queue.push(
             "other",
             8,
-            Import::Pixels(Arc::new(ColorImage::filled([4, 4], Color32::WHITE)))
+            [Import::Pixels(Arc::new(ColorImage::filled([4, 4], Color32::WHITE)))]
         ));
         assert_eq!(queue.next_draft(), Some("first"));
         queue.start(&ctx, &[]).unwrap();

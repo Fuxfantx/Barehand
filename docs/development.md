@@ -54,7 +54,7 @@ cargo test --locked -p winit --lib native_pan_recontact_and_pinch -- --ignored
 cargo test --locked -p barehand-terminal --test pty -- --ignored --test-threads=1
 cargo test --locked -p barehand-app --lib -- shell_shared::tests workbench::tests --ignored --test-threads=1
 # Headless text/layout fixtures, not desktop GPU frame times
-cargo test --locked -p barehand-app --lib sidebar_frame_cost_at_twenty_thousand -- --ignored --nocapture --test-threads=1
+cargo test --locked -p barehand-app --lib menubar_frame_cost_at_twenty_thousand -- --ignored --nocapture --test-threads=1
 cargo test --locked -p barehand-app --lib -- twenty_thousand_turns_only structural_cache_reuses_twenty --nocapture --test-threads=1
 cargo test --locked -p barehand-app --lib perf10_code_block_render -- --ignored --nocapture
 # Search budgets, appended journals and cancellation; reviewed rewind vs. explicit restore

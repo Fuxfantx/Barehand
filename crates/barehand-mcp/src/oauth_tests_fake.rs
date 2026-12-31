@@ -237,7 +237,7 @@ fn serve(
         .split_once('?')
         .map(|(_, query)| parse_form(query))
         .unwrap_or_default();
-    let (status, payload, extra) = respond(recorded.clone(), &path, &query, behavior);
+    let (status, payload, extra) = respond(recorded, &path, &query, behavior);
     let raw = payload
         .map(|value| serde_json::to_vec(&value).unwrap_or_default())
         .unwrap_or_default();

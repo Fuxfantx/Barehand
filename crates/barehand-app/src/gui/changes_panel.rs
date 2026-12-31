@@ -153,7 +153,7 @@ pub(crate) struct ChangesState {
     /// still cancel pending departure cache entries.
     last_ctx: Option<Context>,
     /// Fingerprint of the released patch, so reopening the same checkpoint keeps expanded files
-    /// without retaining the patch and parsed diffs while the drawer is closed.
+    /// without retaining the patch and parsed diffs while the workbench is closed.
     released_patch: Option<(Option<u32>, usize, u64)>,
     error: Option<String>,
     undo: Option<Undo>,
@@ -276,7 +276,7 @@ impl ChangesState {
         self.needs_refresh = true;
     }
 
-    /// Drop the selected patch and parsed file diffs while the drawer is closed. The checkpoint
+    /// Drop the selected patch and parsed file diffs while the workbench is closed. The checkpoint
     /// list, selection and expanded-file indices remain; the next open reloads the same checkpoint
     /// and knows not to collapse it.
     pub(crate) fn release_payloads(&mut self) {
@@ -292,7 +292,7 @@ impl ChangesState {
             self.released_patch = Some((self.selected, len, hash));
         }
         self.diffs.clear();
-        // A departure ghost belongs to the closed frame; the drawer has left.
+        // A departure ghost belongs to the closed frame; the workbench has left.
         self.cancel_departure();
         self.table_rect = None;
         self.last_departure_viewport = None;
@@ -314,7 +314,9 @@ impl ChangesState {
     }
 
     /// Refresh and open the undo confirmation for the latest checkpoint.
-    pub(crate) fn request_undo_latest(&mut self) {
+    pub(crate) fn request_undo_latest(&mut self, session: &Path, workdir: &Path) {
+        // Bind now: the next workbench frame may already belong to another conversation.
+        self.set_context(Some(session), Some(workdir));
         // Drop any older choice so the read the refresh queues resolves to the latest turn and the
         // confirmation that opens for it cannot be paired with a previously selected patch.
         self.drop_queued_read();
@@ -879,7 +881,7 @@ fn changes_list_width(full_width: f32) -> f32 {
 }
 
 fn changes_columns(width: f32) -> [f32; 3] {
-    // Preserve the wide layout. On narrow drawers release the 14px breathing room first,
+    // Preserve the wide layout. On narrow workbenches release the 14px breathing room first,
     // then share the remainder without ever painting counts under the disclosure chevron.
     let available = (width - 18.0).max(0.0);
     let status = (available * 0.2).min(26.0);
@@ -2155,7 +2157,7 @@ mod tests {
         assert_eq!(state.selected, Some(1));
         assert_eq!(state.entries.len(), 1);
         assert!(state.expanded.contains(&0), "the expanded file survives the release");
-        assert!(state.needs_refresh, "opening the drawer must read the patch again");
+        assert!(state.needs_refresh, "opening the workbench must read the patch again");
 
         let land = state.slot.fill();
         land(Ok(readout));
@@ -2625,11 +2627,25 @@ mod tests {
     }
 
     #[test]
+    fn undo_latest_never_follows_a_switch_before_the_next_frame() {
+        let mut state = ChangesState::default();
+        let work = Path::new("work");
+        let session = Path::new("first");
+        state.request_undo_latest(session, work);
+        state.set_context(Some(session), Some(work));
+        assert!(state.auto_confirm);
+        state.set_context(Some(Path::new("second")), Some(work));
+        assert!(!state.auto_confirm);
+        state.request_undo_latest(session, work);
+        state.set_context(Some(session), Some(Path::new("other")));
+        assert!(!state.auto_confirm);
+    }
+
+    #[test]
     fn undo_latest_previews_the_loaded_table_instead_of_parking_it_as_a_ghost() {
         let (root, work, session, _, _) = file_revert_fixture();
         let mut state = ChangesState::default();
-        state.set_context(Some(&session), Some(&work));
-        state.request_undo_latest();
+        state.request_undo_latest(&session, &work);
         state.needs_refresh = false;
         let land = state.slot.fill();
         land(ChangesState::read(&session, &work, state.selected, false, None));

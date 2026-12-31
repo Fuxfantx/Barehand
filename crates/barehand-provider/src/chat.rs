@@ -230,8 +230,9 @@ impl ChatState {
             let name = function["name"].as_str().unwrap_or_default();
             let entry = self.tools.resolve(index, id, !name.is_empty())?;
             entry.name.push_str(name);
-            if let Some(arguments) = function["arguments"].as_str() {
+            if let Some(arguments) = function["arguments"].as_str().filter(|s| !s.is_empty()) {
                 entry.arguments.push_str(arguments);
+                sink.on_partial_output();
             }
             if !entry.announced && !entry.id.is_empty() && !entry.name.is_empty() {
                 entry.announced = true;

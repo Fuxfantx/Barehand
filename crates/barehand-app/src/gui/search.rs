@@ -81,7 +81,7 @@ pub(super) struct HistorySearch {
 }
 
 /// A disposable projection of searchable journal messages (`user`/`steer`/`assistant`),
-/// shared by the command palette and sidebar search. Only extracted text is kept, never raw JSON.
+/// shared by the command palette and menubar search. Only extracted text is kept, never raw JSON.
 pub(super) struct SearchCorpus {
     state: Mutex<CorpusState>,
     ready: Condvar,
@@ -972,10 +972,10 @@ mod tests {
         assert_eq!(run_search(&mut palette, &ctx, &store, "%_done").len(), 1);
 
         // A second HistorySearch sharing the corpus also reads nothing from journals.
-        let mut sidebar = HistorySearch::with_corpus(Arc::clone(&corpus));
-        assert_eq!(run_search(&mut sidebar, &ctx, &store, "录制").len(), 1);
-        assert_eq!(run_search(&mut sidebar, &ctx, &store, "。").len(), 1);
-        let hidden = run_search(&mut sidebar, &ctx, &store, "hiddenarch");
+        let mut menubar = HistorySearch::with_corpus(Arc::clone(&corpus));
+        assert_eq!(run_search(&mut menubar, &ctx, &store, "录制").len(), 1);
+        assert_eq!(run_search(&mut menubar, &ctx, &store, "。").len(), 1);
+        let hidden = run_search(&mut menubar, &ctx, &store, "hiddenarch");
         assert_eq!(hidden.len(), 1);
         assert_eq!(hidden[0].0, archived.id, "archived sessions stay searchable");
         assert_eq!(query_corpus(&corpus, &store, "100%_done").len(), 1);
@@ -1098,7 +1098,7 @@ mod tests {
         }
         assert_eq!(
             query_corpus(&corpus, &store, "tornneedle"),
-            vec![(meta.id.clone(), "tornneedle".to_owned())]
+            vec![(meta.id, "tornneedle".to_owned())]
         );
         assert_eq!(corpus.opens.load(Ordering::Relaxed), opens_after_first + 1);
         assert_eq!(
@@ -1174,7 +1174,7 @@ mod tests {
                         len: 0,
                     },
                     offset: 0,
-                    texts: vec![text.clone()],
+                    texts: vec![text],
                     bytes: cost,
                     last_used: 0,
                 },

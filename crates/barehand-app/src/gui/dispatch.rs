@@ -2,6 +2,8 @@
 
 use super::*;
 use crate::gui::background::Worker;
+use barehand_core::config::{SideChatContext, SideChatEffort, SideChatModel};
+use barehand_core::models::{efforts_for_model, fit_side_chat_effort};
 
 /// The outer turn boundary owns provisional attachments and the trim receipt.
 /// Return only after the receipt has entered the same FIFO as the turn events.
@@ -402,7 +404,7 @@ impl App {
             let mut meta = self.store.new_interactive_meta("");
             if let Some(folder) = &self.pending_folder {
                 let Some(project) = projects::by_path(&self.cfg.projects, folder) else {
-                    self.notice_l("That project is no longer in the sidebar.", "该项目已不在侧栏中。");
+                    self.notice_l("That project is no longer in the menu.", "该项目已不在菜单中。");
                     return;
                 };
                 meta.project = Some(project.name.clone());
@@ -620,7 +622,7 @@ impl App {
         }
         let message = SteerMessage {
             id: existing.id,
-            text: existing.text.clone(),
+            text: existing.prompt().to_owned(),
             attachments_text,
             images: std::mem::take(&mut prepared.images),
             audio: std::mem::take(&mut prepared.audio),
@@ -751,7 +753,7 @@ impl App {
     }
 
     fn finish_direct_send(&mut self, send: DirectSend, mut prepared: SendPrepared) {
-        self.keep_project_in_sidebar();
+        self.keep_project_in_menubar();
         // First-send images belong to the published session even before InputAccepted.
         // Preserve their names before direct_text moves non-native images into the prompt.
         let published_images = send.was_new.then(|| prepared.image_names.clone());
@@ -890,7 +892,9 @@ impl App {
             };
             typed = message;
         }
-        let Some(choice) = self.model_for_send() else { return };
+        let Some(choice) = self.side_model_for_send() else {
+            return;
+        };
         let worker_id = self.next_side_worker;
         self.next_side_worker = worker_id.wrapping_add(1).max(1);
         let cancel = match self.spawn_side_worker(&choice, &key, worker_id, typed) {
@@ -935,6 +939,66 @@ impl App {
         }
     }
 
+    pub(super) fn side_model_for_send(&mut self) -> Option<ModelChoice> {
+        if self.cfg.side_chat_model == SideChatModel::Session {
+            return self.model_for_send();
+        }
+        // Never send inherited conversation history to a fallback provider if the
+        // configured default has become unavailable.
+        let choice = match self.cfg.default_model() {
+            Some(reference) => resolve_model(&self.connections, &reference).ok(),
+            None => default_model(&self.connections, &self.cfg),
+        };
+        if choice.is_none() {
+            self.notice_l(
+                "Set up a default model for Side Chat in Settings.",
+                "请在设置中为过问配置可用的默认模型。",
+            );
+        }
+        choice
+    }
+
+    pub(super) fn prepare_side_turn(
+        &self,
+        choice: &ModelChoice,
+        key: &str,
+        temp_dir: &Path,
+        name: &str,
+    ) -> Result<(TurnConfig, Option<barehand_core::session::SessionFiles>), String> {
+        let meta = self.current_meta().filter(|meta| meta.id == key);
+        if !self.view_new && meta.is_none() {
+            return Err(t(
+                self.cfg.language,
+                "That conversation is no longer available.",
+                "该对话已不存在。",
+            )
+            .into());
+        }
+        let source = if !self.view_new && self.cfg.side_chat_context == SideChatContext::Inherit {
+            Some(self.store.files(key).map_err(|error| error.to_string())?)
+        } else {
+            None
+        };
+        // Only the session model uses its pinned connection. Default uses the live profile,
+        // even when the two models belong to the same provider.
+        let session = self.cfg.side_chat_model == SideChatModel::Session;
+        let mut turn = self.gui_turn(
+            meta.filter(|_| session),
+            choice,
+            None,
+            temp_dir.join("transcript.json"),
+            self.current_folder().map(PathBuf::from).unwrap_or_default(),
+            format!("side-chat-{name}"),
+        )?;
+        let fit = |level| fit_side_chat_effort(level, &efforts_for_model(turn.style, &choice.model.efforts));
+        turn.effort = match self.cfg.side_chat_effort {
+            SideChatEffort::Medium => fit("medium"),
+            SideChatEffort::Current if session => self.effort_options(choice).1,
+            SideChatEffort::Current => self.current_effort().as_deref().and_then(fit),
+        };
+        Ok((turn, source))
+    }
+
     fn spawn_side_worker(
         &self,
         choice: &ModelChoice,
@@ -942,31 +1006,9 @@ impl App {
         worker_id: u64,
         text: String,
     ) -> Result<CancelToken, String> {
-        let meta = self.current_meta().filter(|meta| meta.id == key);
-        let source = if self.view_new {
-            None
-        } else {
-            if meta.is_none() {
-                return Err(t(
-                    self.cfg.language,
-                    "That conversation is no longer available.",
-                    "该对话已不存在。",
-                )
-                .into());
-            }
-            Some(self.store.files(key).map_err(|error| error.to_string())?)
-        };
         let name = format!("{}-{worker_id}", std::process::id());
         let temp_dir = self.paths.root().join("side-chat").join(&name);
-        let cwd = self.current_folder().map(PathBuf::from).unwrap_or_default();
-        let mut turn = self.gui_turn(
-            meta,
-            choice,
-            self.effort_options(choice).1,
-            temp_dir.join("transcript.json"),
-            cwd,
-            format!("side-chat-{name}"),
-        )?;
+        let (mut turn, source) = self.prepare_side_turn(choice, key, &temp_dir, &name)?;
         let prepare_context = self.turn_context(source.as_ref().map(|files| files.journal()));
         let cancel = CancelToken::new();
         let worker_cancel = cancel.clone();
@@ -1103,7 +1145,15 @@ impl App {
             });
             (outbox::WaitingMode::Storing, Vec::new())
         };
-        self.remember_sent(text.clone());
+        let text = if self.composer.trim() == text {
+            self.remember_sent(text);
+            std::mem::take(&mut self.composer)
+        } else {
+            // A custom slash command has already expanded to its actual message.
+            self.composer.clear();
+            self.remember_sent(text.clone());
+            text
+        };
         self.next_waiting_id = self.next_waiting_id.wrapping_add(1);
         self.waiting
             .entry(session_id.to_owned())
@@ -1115,7 +1165,6 @@ impl App {
                 attachments,
             });
         self.history_nav = None;
-        self.composer.clear();
         self.mention.clear();
         self.slash.clear();
         self.focus_composer = true;
@@ -1433,7 +1482,11 @@ impl App {
                 &outcome.summary,
             );
         }
-        self.live.remove(&session_id);
+        let finished = now_unix();
+        let decode_tps = self
+            .live
+            .remove(&session_id)
+            .and_then(|turn| turn.decode.tps(turn.started, finished));
         if current {
             self.history.handoff = None;
         }
@@ -1465,8 +1518,9 @@ impl App {
                 let before = persisted_final_replies(&self.view_items, self.history.rows, text);
                 self.append_view_item(ConvItem::Assistant {
                     text: text.to_owned(),
-                    ts: now_unix(),
+                    ts: finished,
                     final_reply: true,
+                    decode_tps,
                 });
                 self.pending_final = Some(PendingFinalReply {
                     text: text.to_owned(),
@@ -1619,7 +1673,7 @@ impl App {
             .entry(meta.id.clone())
             .or_default()
             .generated(expected, title);
-        self.sidebar_rows.update_one(meta);
+        self.menubar_rows.update_one(meta);
         self.invalidate_session_queries();
     }
 

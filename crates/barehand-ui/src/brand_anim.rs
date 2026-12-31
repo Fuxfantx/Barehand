@@ -16,7 +16,7 @@ pub const OUTLINE: &str = "M 14.37 22.24C 23.51 24.91 34.27 34.5 38.64 42.88C 40
 /// The web page's own timings, `src/freehand/web/splash.js:37`, verbatim:
 ///
 /// ```text
-///   // milliseconds, after the film's 28.0 to 31.0 s, then the flight to the sidebar
+///   // milliseconds, after the film's 28.0 to 31.0 s, then the flight to the menu
 ///   const T = { draw: [100, 1600], shift: [1300, 2600], word: [1700, 3000], move: [3300, 4150] };
 /// ```
 ///
@@ -28,7 +28,7 @@ pub const DRAW_TO_MS: f32 = 1600.0;
 /// The frame the mark steps aside for the name, `T.shift`, and the name's own wipe, `T.word`.
 pub const SHIFT_MS: [f32; 2] = [1300.0, 2600.0];
 pub const WORD_MS: [f32; 2] = [1700.0, 3000.0];
-/// The flight to the sidebar's logo, `T.move`.
+/// The flight to the menu's logo, `T.move`.
 pub const MOVE_MS: [f32; 2] = [3300.0, 4150.0];
 /// The mark grows by this much before it steps aside: `const GROW = 1.34` (`splash.js:65`).
 pub const GROW: f32 = 1.34;

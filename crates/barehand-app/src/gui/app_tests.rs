@@ -1,7 +1,7 @@
 //! Application-level regression tests.
 
 use super::*;
-use crate::test_support::temp_dir as test_app_root;
+use crate::test_support::{click_at, temp_dir as test_app_root};
 use barehand_core::paths::Paths;
 use barehand_core::session::{append_journal, read_journal};
 
@@ -640,6 +640,49 @@ fn completion_accepts_only_unmodified_enter_or_tab() {
 }
 
 #[test]
+fn native_text_paste_follows_queued_input_and_respects_overlays() {
+    let (mut app, root) = test_app("paste-order");
+    let ctx = Context::default();
+    barehand_ui::install(&ctx, false);
+    motion::set_enabled(&ctx, false);
+    app.splash_considered = true;
+    app.splash = None;
+    app.composer = "old".into();
+    let frame = |app: &mut App, events| {
+        ctx.run_ui(
+            egui::RawInput {
+                events,
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(980.0, 760.0))),
+                ..Default::default()
+            },
+            |ui| app.ui(ui),
+        )
+        .drop_without_applying_deltas();
+    };
+    frame(&mut app, vec![]);
+    frame(&mut app, vec![]);
+    assert!(app.composer_wants_clipboard_paste(&ctx));
+    let mut events = vec![egui::Event::Key {
+        key: egui::Key::A,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::COMMAND | egui::Modifiers::CTRL,
+    }];
+    app.paste_text(&ctx, "中\r\nB".into(), Some(&mut events));
+    events.push(egui::Event::Text("!".into()));
+    assert_eq!(app.composer, "old");
+    frame(&mut app, events);
+    assert_eq!(app.composer, "中\nB!");
+    app.composer_select_all(&ctx);
+    app.paste_text(&ctx, "menu".into(), None);
+    assert_eq!(app.composer, "menu");
+    app.nav_open = true;
+    assert!(!app.composer_wants_clipboard_paste(&ctx));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
 fn the_composer_menu_takes_the_same_undo_and_redo_steps_as_the_keyboard() {
     let ctx = Context::default();
     fonts::install(&ctx);
@@ -671,6 +714,27 @@ fn the_composer_menu_takes_the_same_undo_and_redo_steps_as_the_keyboard() {
     assert_eq!(editor_history(&ctx, id, &text), (true, true));
     assert!(editor_history_step(&ctx, id, &mut text, true));
     assert_eq!(text, "ab");
+}
+
+#[test]
+fn native_edit_before_the_first_frame_uses_the_incoming_drafts_selection_and_undo() {
+    let (mut app, root) = test_app("draft-native-edit");
+    let ctx = Context::default();
+    app.composer = "old".into();
+    app.composer_select_all(&ctx);
+    app.stash_draft();
+    app.pending_folder = Some(root.to_string_lossy().into_owned());
+    app.restore_draft();
+    app.composer = "新草稿".into();
+    app.composer_insert_text(&ctx, "!");
+    assert_eq!(app.composer, "新草稿!");
+    app.composer_history_step(&ctx, false);
+    assert_eq!(app.composer, "新草稿");
+    app.stash_draft();
+    app.pending_folder = None;
+    app.restore_draft();
+    assert_eq!(app.composer_selection(&ctx), Some("old"));
+    let _ = std::fs::remove_dir_all(root);
 }
 
 #[test]
@@ -802,11 +866,11 @@ fn the_composer_keeps_its_caret_keys_and_owns_escape() {
 }
 
 #[test]
-fn the_sidebar_filter_keeps_its_caret_keys_and_owns_escape() {
-    let (mut app, root) = test_app("sidebar-filter-keys");
+fn the_menubar_filter_keeps_its_caret_keys_and_owns_escape() {
+    let (mut app, root) = test_app("menubar-filter-keys");
     let ctx = Context::default();
     fonts::install(&ctx);
-    let id = Id::unique("sidebar-session-filter");
+    let id = Id::unique("menubar-session-filter");
     let key = |key: egui::Key| egui::Event::Key {
         key,
         physical_key: None,
@@ -824,13 +888,13 @@ fn the_sidebar_filter_keeps_its_caret_keys_and_owns_escape() {
             },
             |ui| {
                 let painter = ui.painter().clone();
-                app.draw_sidebar_filter(ui, &ctx, &painter, 10.0, 10.0, 300.0);
+                app.draw_menubar_filter(ui, &ctx, &painter, 10.0, 10.0, 300.0);
             },
         );
         output.textures_delta.clear();
     };
-    app.sidebar_filter_open = true;
-    app.sidebar_filter_focus = true;
+    app.menubar_filter_open = true;
+    app.menubar_filter_focus = true;
     frame(&mut app, 0.0, vec![]);
     frame(&mut app, 0.1, vec![]);
     frame(&mut app, 0.2, vec![egui::Event::Text("abc".into())]);
@@ -843,11 +907,11 @@ fn the_sidebar_filter_keeps_its_caret_keys_and_owns_escape() {
         .and_then(|state| state.cursor.char_range())
         .map(|range| range.primary.index.0);
     assert_eq!(cursor, Some(2), "Left moved the caret one character");
-    assert_eq!(app.sidebar_filter, "abc");
+    assert_eq!(app.menubar_filter, "abc");
     frame(&mut app, 0.4, vec![key(egui::Key::Escape)]);
     assert!(
         ctx.memory(|memory| memory.has_focus(id)),
-        "the filter owns Escape until the sidebar reads it"
+        "the filter owns Escape until the menu reads it"
     );
     let _ = std::fs::remove_dir_all(root);
 }
@@ -1043,7 +1107,7 @@ fn composer_stroke_tracks_drop_preview_and_its_own_menu_without_claiming_focus()
     assert_eq!(frame(&mut app, inside, true, None), palette.edge);
     assert_eq!(frame(&mut app, outside, true, None), palette.edge);
     assert_eq!(frame(&mut app, inside, false, Some(true)), palette.edge);
-    assert!(!ctx.memory(|m| m.has_focus(id)), "the menu owns keyboard input");
+    assert!(ctx.memory(|m| m.has_focus(id)), "the editor still paints its caret");
     assert_eq!(frame(&mut app, outside, false, Some(false)), palette.edge);
     assert_eq!(frame(&mut app, outside, false, None), palette.edge);
     app.dismiss_transient_menus(&ctx);
@@ -1805,6 +1869,7 @@ fn twenty_thousand_turn_timeline_is_cached_and_pixel_bounded() {
             text: String::new(),
             ts: 0.0,
             final_reply: true,
+            decode_tps: None,
         });
     }
     let mut items = Arc::new(source);
@@ -1836,7 +1901,7 @@ fn twenty_thousand_turn_timeline_is_cached_and_pixel_bounded() {
 }
 
 #[test]
-fn sidebar_cache_refreshes_badges_in_place_and_reuses_titles() {
+fn menubar_cache_refreshes_badges_in_place_and_reuses_titles() {
     let projects = vec![Project {
         name: "Project".into(),
         path: "C:/work".into(),
@@ -1865,7 +1930,7 @@ fn sidebar_cache_refreshes_badges_in_place_and_reuses_titles() {
             ..SessionMeta::default()
         },
     ];
-    let mut rows = SidebarRows::default();
+    let mut rows = MenubarRows::default();
     rows.prepare(&sessions, &projects, false);
     assert_eq!(rows.loose[0].id, "newer");
     assert_eq!(rows.project_rows[0][0].id, "project");
@@ -1941,10 +2006,10 @@ fn activity_packs_only_visible_badges_against_the_shortcut_edge() {
                 screen_rect: Some(area),
                 ..Default::default()
             },
-            |ui| app.draw_sidebar_layer(ui, sidebar_docked_layer(), area, 1.0, true),
+            |ui| app.draw_menubar_layer(ui, menubar_docked_layer(), area, 1.0, true),
         );
         output.textures_delta.clear();
-        let row = ctx.read_response(Id::unique("sidebar-activity")).unwrap().rect;
+        let row = ctx.read_response(Id::unique("menubar-activity")).unwrap().rect;
         let mut labels = Vec::new();
         let mut dots = Vec::new();
         let mut edge = None;
@@ -2028,8 +2093,8 @@ fn activity_packs_only_visible_badges_against_the_shortcut_edge() {
 }
 
 #[test]
-fn sidebar_navigation_optical_axes() {
-    let (mut app, root) = test_app("sidebar-navigation");
+fn menubar_navigation_optical_axes() {
+    let (mut app, root) = test_app("menubar-navigation");
     for language in [Language::English, Language::Chinese] {
         app.cfg.language = language;
         for scale in [1.0, 1.25, 1.5, 1.75, 2.0, 2.25] {
@@ -2047,7 +2112,7 @@ fn sidebar_navigation_optical_axes() {
                         events: vec![egui::Event::PointerMoved(pointer)],
                         ..Default::default()
                     },
-                    |ui| app.draw_sidebar_layer(ui, sidebar_docked_layer(), area, 1.0, true),
+                    |ui| app.draw_menubar_layer(ui, menubar_docked_layer(), area, 1.0, true),
                 )
             };
             let frame = draw(Pos2::ZERO);
@@ -2055,7 +2120,7 @@ fn sidebar_navigation_optical_axes() {
             let mut reference = None;
             let mut last_bottom = None;
             let mut label_column = None;
-            for (id, gap) in [("sidebar-new", 0.0), ("sidebar-search", 3.0), ("sidebar-activity", 1.0)] {
+            for (id, gap) in [("menubar-new", 0.0), ("menubar-search", 3.0), ("menubar-activity", 1.0)] {
                 let row = ctx.read_response(Id::unique(id)).unwrap().rect;
                 if let Some(bottom) = last_bottom {
                     assert!(f32::abs((row.top() - bottom - gap) * scale) <= 0.51);
@@ -2087,7 +2152,7 @@ fn sidebar_navigation_optical_axes() {
                     }
                 }
                 // The diagonal A overhangs the optical column by one point.
-                if id == "sidebar-activity" && language == Language::English {
+                if id == "menubar-activity" && language == Language::English {
                     left += scale;
                 }
                 assert!(left - icon.right() >= 12.0 * scale - 0.01);
@@ -2122,7 +2187,7 @@ fn sidebar_navigation_optical_axes() {
                         .unwrap_or(Color32::TRANSPARENT)
                 };
                 let idle = surface(&frame);
-                assert_eq!(idle.a() > 0, id == "sidebar-new");
+                assert_eq!(idle.a() > 0, id == "menubar-new");
                 let hovered = draw(row.center());
                 assert_ne!(idle, surface(&hovered), "{id} hover");
                 hovered.drop_without_applying_deltas();
@@ -2135,8 +2200,8 @@ fn sidebar_navigation_optical_axes() {
 }
 
 #[test]
-fn sidebar_session_hover_reuses_the_age_slot() {
-    let (mut app, root) = test_app("sidebar-axes");
+fn menubar_session_hover_reuses_the_age_slot() {
+    let (mut app, root) = test_app("menubar-axes");
     let ctx = Context::default();
     barehand_ui::install(&ctx, false);
     fonts::install(&ctx);
@@ -2144,7 +2209,7 @@ fn sidebar_session_hover_reuses_the_age_slot() {
     app.cfg.language = Language::English;
     app.sessions.push(SessionMeta {
         id: "slot".into(),
-        title: "A long session title that needs truncation in this sidebar".into(),
+        title: "A long session title that needs truncation in this menubar".into(),
         updated: now_unix() - 125.0,
         ..Default::default()
     });
@@ -2166,7 +2231,7 @@ fn sidebar_session_hover_reuses_the_age_slot() {
         ("Capitals of Korea", 1.5),
         ("Capital of France is Paris", 8.5),
     ];
-    app.cfg.sidebar_limits.conversations = 10;
+    app.cfg.menubar_limits.conversations = 10;
     for (title, days) in examples {
         app.sessions.push(SessionMeta {
             id: title.into(),
@@ -2184,7 +2249,7 @@ fn sidebar_session_hover_reuses_the_age_slot() {
                 events: vec![egui::Event::PointerMoved(pointer)],
                 ..Default::default()
             },
-            |ui| app.draw_sidebar_layer(ui, sidebar_docked_layer(), area, 1.0, true),
+            |ui| app.draw_menubar_layer(ui, menubar_docked_layer(), area, 1.0, true),
         );
         output.textures_delta.clear();
         output
@@ -2203,7 +2268,7 @@ fn sidebar_session_hover_reuses_the_age_slot() {
         let frame = draw(Pos2::ZERO);
         let atlas = ctx.fonts(|fonts| fonts.image());
         for id in ["slot", "selected"].into_iter().chain(examples.map(|(title, _)| title)) {
-            let row_id = sidebar_session_row_id(id);
+            let row_id = menubar_session_row_id(id);
             let row = ctx.read_response(row_id).unwrap().rect;
             let button = ctx.read_response(row_id.with("more")).unwrap().rect;
             let axis = (row.center().y * scale).round();
@@ -2246,7 +2311,7 @@ fn sidebar_session_hover_reuses_the_age_slot() {
             assert_eq!(ctx.read_response(row_id.with("more")).unwrap().rect, button);
         }
     }
-    let row = sidebar_session_row_id("slot");
+    let row = menubar_session_row_id("slot");
     let slot = ctx.read_response(row.with("more")).unwrap().rect;
     let menu_center = |frame: &egui::FullOutput| {
         frame.shapes.iter().find_map(|shape| match &shape.shape {
@@ -2302,9 +2367,9 @@ fn sidebar_session_hover_reuses_the_age_slot() {
 }
 
 #[test]
-fn sidebar_drags_move_only_siblings_and_leave_history_ranked() {
+fn menubar_drags_move_only_siblings_and_leave_history_ranked() {
     use egui::{Event, Modifiers, PointerButton};
-    let (mut app, root) = test_app("sidebar-reorder");
+    let (mut app, root) = test_app("menubar-reorder");
     let ctx = Context::default();
     barehand_ui::install(&ctx, false);
     fonts::install(&ctx);
@@ -2336,7 +2401,7 @@ fn sidebar_drags_move_only_siblings_and_leave_history_ranked() {
                 ..Default::default()
             },
             |ui| {
-                app.draw_sidebar_layer(ui, sidebar_docked_layer(), area, 1.0, true);
+                app.draw_menubar_layer(ui, menubar_docked_layer(), area, 1.0, true);
             },
         )
         .drop_without_applying_deltas();
@@ -2353,7 +2418,7 @@ fn sidebar_drags_move_only_siblings_and_leave_history_ranked() {
         };
         frame(app, vec![Event::PointerMoved(a), button(a, true)]);
         frame(app, vec![Event::PointerMoved(b)]);
-        assert!(app.sidebar_drag.is_some(), "expected drag from {a:?} to {b:?}");
+        assert!(app.menubar_drag.is_some(), "expected drag from {a:?} to {b:?}");
         if cancel {
             frame(
                 app,
@@ -2372,46 +2437,46 @@ fn sidebar_drags_move_only_siblings_and_leave_history_ranked() {
             assert_eq!(center(source).y < center(target).y, b.y < a.y);
         }
     };
-    let row = sidebar_session_row_id;
+    let row = menubar_session_row_id;
     drag(&mut app, row("a"), row("b"), true);
-    assert!(app.ui_state.sidebar_order.is_empty());
+    assert!(app.ui_state.menubar_order.is_empty());
     drag(&mut app, row("a"), row("b"), false);
     drag(&mut app, row("e"), row("c"), false);
     drag(&mut app, row("f"), row("g"), false);
     drag(
         &mut app,
-        sidebar_project_head_id(r"C:\One"),
-        sidebar_project_head_id(r"C:\Two"),
+        menubar_project_head_id(r"C:\One"),
+        menubar_project_head_id(r"C:\Two"),
         false,
     );
     assert_eq!(app.cfg.projects[0].name, "Two");
     assert_eq!(app.folded_projects.len(), 1);
-    assert_eq!(app.ui_state.sidebar_order["pinned"], ["b", "a"]);
-    assert_eq!(app.ui_state.sidebar_order["conversations"], ["e", "c", "d"]);
-    assert_eq!(app.ui_state.sidebar_order[r"C:\One"], ["g", "f"]);
-    assert_eq!(app.sidebar_rows.loose[0].id, "c");
+    assert_eq!(app.ui_state.menubar_order["pinned"], ["b", "a"]);
+    assert_eq!(app.ui_state.menubar_order["conversations"], ["e", "c", "d"]);
+    assert_eq!(app.ui_state.menubar_order[r"C:\One"], ["g", "f"]);
+    assert_eq!(app.menubar_rows.loose[0].id, "c");
     assert!(app.view_session.is_none());
     motion::set_enabled(&ctx, true);
     drag(&mut app, row("e"), row("d"), false);
     for _ in 0..24 {
         frame(&mut app, vec![]);
     }
-    assert!(app.sidebar_drag.is_none());
+    assert!(app.menubar_drag.is_none());
     assert!(center(row("e")).y > center(row("d")).y);
     let _ = std::fs::remove_dir_all(root);
 }
 
 #[cfg(windows)]
 #[test]
-fn sidebar_history_focus_and_view_all_session_activation() {
+fn menubar_history_focus_and_view_all_session_activation() {
     use egui::{Event, Key, Modifiers};
-    let (mut app, root) = test_app("sidebar-history-focus");
+    let (mut app, root) = test_app("menubar-history-focus");
     let path = root.to_string_lossy().into_owned();
     app.cfg.projects.push(Project {
         name: "Demo".into(),
         path: path.clone(),
     });
-    app.cfg.sidebar_limits.sessions = 1;
+    app.cfg.menubar_limits.sessions = 1;
     let active = app.store.create(&path).unwrap();
     let other = app.store.create(&path).unwrap();
     app.index_session(active.clone());
@@ -2429,7 +2494,7 @@ fn sidebar_history_focus_and_view_all_session_activation() {
             ..Default::default()
         };
         ctx.run_ui(input, |ui| {
-            app.draw_sidebar_layer(ui, sidebar_docked_layer(), area, 1.0, true)
+            app.draw_menubar_layer(ui, menubar_docked_layer(), area, 1.0, true)
         })
         .drop_without_applying_deltas();
     };
@@ -2450,12 +2515,12 @@ fn sidebar_history_focus_and_view_all_session_activation() {
             click_at(row.rect.center())
         };
         frame(app, events);
-        assert!(app.sidebar_history.has_pending());
+        assert!(app.menubar_history.has_pending());
         frame(app, vec![]);
         ctx.memory(|memory| memory.focused())
     };
-    let all = sidebar_view_all_id(PageKind::Sessions, Some(&path));
-    let back = sidebar_history::history_back_id;
+    let all = menubar_view_all_id(PageKind::Sessions, Some(&path));
+    let back = menubar_history::history_back_id;
     frame(&mut app, vec![]);
     assert_eq!(activate(&mut app, all, None), None);
     assert_eq!(activate(&mut app, back(0), None), None);
@@ -2469,7 +2534,7 @@ fn sidebar_history_focus_and_view_all_session_activation() {
     // Exercise the actual View all sessions row, not just open_session directly.
     assert_eq!(activate(&mut app, all, None), None);
     let click_session = |app: &mut App, id: &str| {
-        let row = ctx.read_response(sidebar_session_row_id(id)).unwrap();
+        let row = ctx.read_response(menubar_session_row_id(id)).unwrap();
         frame(app, click_at(row.rect.center()));
         frame(app, vec![]);
     };
@@ -2517,11 +2582,11 @@ fn project_tools_keep_hover_and_tooltips_while_the_pointer_stays_on_either_butto
             ..Default::default()
         };
         ctx.run_ui(input, |ui| {
-            app.draw_sidebar_layer(ui, sidebar_docked_layer(), area, 1.0, true)
+            app.draw_menubar_layer(ui, menubar_docked_layer(), area, 1.0, true)
         })
         .drop_without_applying_deltas();
     };
-    let head = sidebar_project_head_id(&path);
+    let head = menubar_project_head_id(&path);
     for enabled in [false, true] {
         motion::set_enabled(&ctx, enabled);
         frame(Some(Pos2::ZERO));
@@ -2547,9 +2612,9 @@ fn project_tools_keep_hover_and_tooltips_while_the_pointer_stays_on_either_butto
 }
 
 #[test]
-#[ignore = "manual 20,000-conversation sidebar timings; run with --ignored --nocapture"]
-fn sidebar_frame_cost_at_twenty_thousand_conversations() {
-    let (mut app, root) = test_app("sidebar-benchmark");
+#[ignore = "manual 20,000-conversation menubar timings; run with --ignored --nocapture"]
+fn menubar_frame_cost_at_twenty_thousand_conversations() {
+    let (mut app, root) = test_app("menubar-benchmark");
     let ctx = Context::default();
     barehand_ui::install(&ctx, false);
     fonts::install(&ctx);
@@ -2567,18 +2632,18 @@ fn sidebar_frame_cost_at_twenty_thousand_conversations() {
     app.view_new = false;
     app.view_session = Some("s_19999".into());
     app.invalidate_session_index();
-    assert!(app.sidebar_history.request_push(
+    assert!(app.menubar_history.request_push(
         PageKind::Conversations,
         None,
-        NavSource::keyboard(sidebar_view_all_id(PageKind::Conversations, None)),
+        NavSource::keyboard(menubar_view_all_id(PageKind::Conversations, None)),
         0.0
     ));
-    app.sidebar_history.apply_pending().unwrap();
+    app.menubar_history.apply_pending().unwrap();
     let mut extent = 0.0_f32;
     for mode in ["compact", "deep"] {
         let mut samples = Vec::with_capacity(100);
         for frame in 0..110 {
-            let page = app.sidebar_history.current_mut().unwrap();
+            let page = app.menubar_history.current_mut().unwrap();
             page.pages = 400;
             page.scroll = 360_000.0 + (frame % 12) as f32 * 8.0;
             let now = Instant::now();
@@ -2589,11 +2654,11 @@ fn sidebar_frame_cost_at_twenty_thousand_conversations() {
                 },
                 |ui| {
                     if mode == "deep" {
-                        app.draw_sidebar_history(ui, &ctx, area, 10.0, 290.0);
+                        app.draw_menubar_history(ui, &ctx, area, 10.0, 290.0);
                     } else {
                         let mut y = 0.0;
-                        app.draw_sidebar_sections(
-                            &mut SidebarCanvas {
+                        app.draw_menubar_sections(
+                            &mut MenubarCanvas {
                                 ui,
                                 ctx: &ctx,
                                 painter: &ctx.layer_painter(egui::LayerId::background()),
@@ -2613,7 +2678,7 @@ fn sidebar_frame_cost_at_twenty_thousand_conversations() {
             if frame >= 10 {
                 samples.push(elapsed);
                 if mode == "deep" {
-                    let max = app.sidebar_history.current().unwrap().scroll_max;
+                    let max = app.menubar_history.current().unwrap().scroll_max;
                     if frame == 10 {
                         extent = max;
                     }
@@ -2631,8 +2696,8 @@ fn sidebar_frame_cost_at_twenty_thousand_conversations() {
 }
 
 #[test]
-fn sidebar_point_updates_match_a_fresh_index_and_leave_stable_badges_alone() {
-    let (mut app, root) = test_app("sidebar-delta");
+fn menubar_point_updates_match_a_fresh_index_and_leave_stable_badges_alone() {
+    let (mut app, root) = test_app("menubar-delta");
     app.cfg.projects.push(Project {
         name: "folder".into(),
         path: "C:/work".into(),
@@ -2650,14 +2715,14 @@ fn sidebar_point_updates_match_a_fresh_index_and_leave_stable_badges_alone() {
     app.view_new = false;
     app.view_session = Some("row_5".into());
     app.composer = "in progress".into();
-    app.sidebar_rows = app.sidebar_rows_snapshot();
-    let row = |id: &str| app.sidebar_rows.loose.iter().find(|row| row.id == id).unwrap();
+    app.menubar_rows = app.menubar_rows_snapshot();
+    let row = |id: &str| app.menubar_rows.loose.iter().find(|row| row.id == id).unwrap();
     assert!(row("row_3").failed && row("row_3").unread);
     assert!(row("row_5").draft);
-    let generation = app.sidebar_rows.generation;
-    let title = app.sidebar_rows.loose[0].title.as_ptr();
-    app.sidebar_rows = app.sidebar_rows_snapshot();
-    assert_eq!(app.sidebar_rows.generation, generation);
+    let generation = app.menubar_rows.generation;
+    let title = app.menubar_rows.loose[0].title.as_ptr();
+    app.menubar_rows = app.menubar_rows_snapshot();
+    assert_eq!(app.menubar_rows.generation, generation);
     let mut meta = app.current_meta().unwrap().clone();
     for (pinned, archived, cwd) in [
         (true, false, ""),
@@ -2669,10 +2734,10 @@ fn sidebar_point_updates_match_a_fresh_index_and_leave_stable_badges_alone() {
         meta.archived = archived;
         meta.cwd = cwd.into();
         app.index_session(meta.clone());
-        app.sidebar_rows = app.sidebar_rows_snapshot();
-        let rows = &app.sidebar_rows;
+        app.menubar_rows = app.menubar_rows_snapshot();
+        let rows = &app.menubar_rows;
         assert_eq!(rows.loose[0].title.as_ptr(), title);
-        let mut fresh = SidebarRows {
+        let mut fresh = MenubarRows {
             status: rows.status.clone(),
             ..Default::default()
         };
@@ -2687,7 +2752,7 @@ fn sidebar_point_updates_match_a_fresh_index_and_leave_stable_badges_alone() {
     app.composer.clear();
     app.unread.clear();
     app.failed_sessions.clear();
-    let rows = app.sidebar_rows_snapshot();
+    let rows = app.menubar_rows_snapshot();
     assert!(rows.status.is_empty());
     assert!(
         rows.loose
@@ -2733,11 +2798,11 @@ fn history_pages_search_the_whole_group_before_the_sixty_row_slice() {
         pinned: true,
         ..SessionMeta::default()
     });
-    let mut rows = SidebarRows::default();
+    let mut rows = MenubarRows::default();
     rows.prepare(&sessions, &projects, false);
 
     let labels = crate::ui_state::UiState::default();
-    let (matches, total) = sidebar_history_matches(&rows, PageKind::Conversations, None, "loose 63", &labels).unwrap();
+    let (matches, total) = menubar_history_matches(&rows, PageKind::Conversations, None, "loose 63", &labels).unwrap();
     assert_eq!(
         first_history_match(&rows, PageKind::Conversations, None, "LOOSE 63", &labels)
             .open
@@ -2752,15 +2817,15 @@ fn history_pages_search_the_whole_group_before_the_sixty_row_slice() {
     assert_eq!(matches.len(), 1);
     assert_eq!(rows.loose[matches[0]].id, "loose-63");
     assert_eq!(total, 70, "pinned rows stay out of the conversations page");
-    assert_eq!(sidebar_history::HISTORY_PAGE_ROWS, 60);
+    assert_eq!(menubar_history::HISTORY_PAGE_ROWS, 60);
 
     let (matches, total) =
-        sidebar_history_matches(&rows, PageKind::Sessions, Some("C:/work"), "PROJECT 64", &labels).unwrap();
+        menubar_history_matches(&rows, PageKind::Sessions, Some("C:/work"), "PROJECT 64", &labels).unwrap();
     assert_eq!(matches.len(), 1);
     assert_eq!(rows.project_rows[0][matches[0]].id, "project-64");
     assert_eq!(total, 65);
 
-    let (matches, total) = sidebar_history_matches(&rows, PageKind::Projects, None, "  work ", &labels).unwrap();
+    let (matches, total) = menubar_history_matches(&rows, PageKind::Projects, None, "  work ", &labels).unwrap();
     assert_eq!(matches, vec![0]);
     assert_eq!(total, 2);
 }
@@ -3084,6 +3149,7 @@ fn appended_journal_batches_extend_partial_find_and_timeline_indexes() {
         text: "needle".into(),
         ts: 1.0,
         final_reply: true,
+        decode_tps: None,
     };
     let mut initial = vec![history_note("prefix"); FIND_ROWS_PER_FRAME * 2];
     initial[0] = reply();
@@ -3603,6 +3669,32 @@ fn tray_chips_reserve_the_remove_button_before_truncating_long_file_names() {
 }
 
 #[test]
+fn queued_input_keeps_indentation_on_take_back_and_failed_dispatch() {
+    let (mut app, root) = test_app("queue-whitespace");
+    let ctx = Context::default();
+    let session = app.store.create("").unwrap().id;
+    app.view_session = Some(session.clone());
+    app.view_new = false;
+    let raw = "\n  if ready:\n    run()  \n";
+    for take_back in [true, false] {
+        app.composer = raw.into();
+        app.waiting.insert(session.clone(), vec![]);
+        app.send_current(&ctx);
+        assert!(app.composer.is_empty());
+        let message = &app.waiting[&session][0];
+        assert_eq!(queued_outgoing_text(message, false), raw.trim());
+        assert_eq!(outbox::preview(message, Language::English), "if ready:");
+        if take_back {
+            app.take_back_waiting(&session, message.id, &ctx);
+        } else {
+            assert!(!app.start_next_waiting(&ctx, &session));
+        }
+        assert_eq!(app.composer, raw);
+    }
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
 fn an_image_reserves_its_queue_position_before_its_worker_lands_and_survives_shutdown() {
     let (mut app, root) = test_app("outbox-write");
     let ctx = Context::default();
@@ -3914,7 +4006,7 @@ fn startup_index_preserves_live_edits_archive_delete_and_unread_without_reopenin
     }
     assert_eq!(app.composer, "new draft");
     assert!(app.view_new && app.view_session.is_none());
-    assert_eq!(app.manual_unread, HashSet::from([unread.id.clone()]));
+    assert_eq!(app.manual_unread, HashSet::from([unread.id]));
     assert_eq!(app.unread, app.manual_unread);
     assert_eq!(app.sessions.len(), 2);
     drain_profile(&mut app, &ctx);
@@ -4344,8 +4436,8 @@ fn draft_snapshots_keep_text_and_files_only() {
 }
 
 #[test]
-fn sidebar_uses_recency_then_id_regardless_of_badges() {
-    let row = |id: &str, busy, unread, draft, updated| SidebarSession {
+fn menubar_uses_recency_then_id_regardless_of_badges() {
+    let row = |id: &str, busy, unread, draft, updated| MenubarSession {
         id: id.to_owned(),
         title: id.to_owned(),
         updated,
@@ -4361,13 +4453,13 @@ fn sidebar_uses_recency_then_id_regardless_of_badges() {
         row("unread", false, true, false, 1.0),
         row("busy", true, false, false, 1.0),
     ];
-    rows.sort_unstable_by(SidebarSession::order);
+    rows.sort_unstable_by(MenubarSession::order);
     let order: Vec<&str> = rows.iter().map(|row| row.id.as_str()).collect();
     assert_eq!(order, ["rest", "busy", "draft", "unread"]);
 }
 
 #[test]
-fn sidebar_and_activity_share_one_index_until_rows_or_badges_change() {
+fn menubar_and_activity_share_one_index_until_rows_or_badges_change() {
     let (mut app, root) = test_app("badge-cache");
     let first = app.store.create("work").unwrap();
     let second = app.store.create("work").unwrap();
@@ -4391,7 +4483,7 @@ fn sidebar_and_activity_share_one_index_until_rows_or_badges_change() {
 
 #[test]
 fn folded_conversations_prioritize_working_over_unread() {
-    let row = |id: &str, busy, unread| SidebarSession {
+    let row = |id: &str, busy, unread| MenubarSession {
         id: id.to_owned(),
         title: id.to_owned(),
         updated: 1.0,
@@ -4618,11 +4710,11 @@ fn project_rename_is_searchable_without_rewriting_history_or_another_folder() {
     assert_eq!(app.store.load(&session.id).unwrap().project.as_deref(), Some("Demo"));
     for query in ["新名字", "demo"] {
         assert_eq!(
-            filtered_sidebar_projects(&app.cfg.projects, query, &app.ui_state).len(),
+            filtered_menubar_projects(&app.cfg.projects, query, &app.ui_state).len(),
             1
         );
         for projects in [&app.cfg.projects[..], &[]] {
-            let rows = filter_sidebar_sessions(std::slice::from_ref(&session), projects, &[], query, &app.ui_state);
+            let rows = filter_menubar_sessions(std::slice::from_ref(&session), projects, &[], query, &app.ui_state);
             assert_eq!(rows[0].id, session.id);
             assert!(rows[0].detail.contains("新名字"));
         }
@@ -4701,7 +4793,13 @@ fn reply_menu_prefers_workspace_then_session_and_cancels_on_navigation() {
             assert!(app.reply_link.pending() && Instant::now() < deadline);
             thread::yield_now();
         };
+        let (reply, url) = reply;
         assert_eq!(reply.target, target(expected));
+        let url = url.expect("the resolved report is a previewable file");
+        assert_eq!(
+            barehand_platform::system::file_path(&url).unwrap(),
+            expected.join("report.md")
+        );
     }
     app.request_link_menu(&ctx, request);
     app.new_conversation();
@@ -4729,6 +4827,7 @@ fn local_file_and_directory_menus_preserve_the_target() {
                 target: target.clone(),
                 anchor: Pos2::ZERO,
             },
+            None,
         );
         let menu = app.context_menu.take().unwrap();
         let action = |label: &str| {
@@ -4845,8 +4944,8 @@ fn queued_file_attachments_become_part_of_the_next_prompt() {
 }
 
 #[test]
-fn sidebar_filter_matches_titles_projects_and_archived_content() {
-    let root = test_app_root("sidebar-filter");
+fn menubar_filter_matches_titles_projects_and_archived_content() {
+    let root = test_app_root("menubar-filter");
     let work = root.join("Work");
     std::fs::create_dir_all(&work).unwrap();
     let projects = vec![Project {
@@ -4883,7 +4982,7 @@ fn sidebar_filter_matches_titles_projects_and_archived_content() {
     }];
     let labels = crate::ui_state::UiState::default();
     let titles = |query: &str| -> Vec<String> {
-        filter_sidebar_sessions(
+        filter_menubar_sessions(
             &sessions,
             &projects,
             if query == "needle" { &hits } else { &[] },
@@ -4899,7 +4998,7 @@ fn sidebar_filter_matches_titles_projects_and_archived_content() {
     assert_eq!(titles("site"), vec!["2"]);
     assert_eq!(titles("needle"), vec!["3"]);
     assert!(titles("missing").is_empty());
-    let archived = filter_sidebar_sessions(&sessions, &projects, &hits, "needle", &labels);
+    let archived = filter_menubar_sessions(&sessions, &projects, &hits, "needle", &labels);
     assert!(archived[0].detail.contains("archived"));
     assert!(archived[0].detail.contains("the needle appears"));
     let clipped = [ContentHit {
@@ -4907,17 +5006,17 @@ fn sidebar_filter_matches_titles_projects_and_archived_content() {
         line: "a clipped preview…".into(),
     }];
     assert_eq!(
-        filter_sidebar_sessions(&sessions, &projects, &clipped, "a very long search query", &labels)[0].id,
+        filter_menubar_sessions(&sessions, &projects, &clipped, "a very long search query", &labels)[0].id,
         "3"
     );
     assert_eq!(
-        filtered_sidebar_projects(&projects, "work", &labels)
+        filtered_menubar_projects(&projects, "work", &labels)
             .iter()
             .map(|project| project.name.as_str())
             .collect::<Vec<_>>(),
         vec!["Work"]
     );
-    assert!(filtered_sidebar_projects(&projects, "gone", &labels).is_empty());
+    assert!(filtered_menubar_projects(&projects, "gone", &labels).is_empty());
     let _ = std::fs::remove_dir_all(root);
 }
 
@@ -4925,15 +5024,15 @@ fn sidebar_filter_matches_titles_projects_and_archived_content() {
 fn narrow_navigation_never_consumes_the_reading_column() {
     for width in [420.0, 720.0, 760.0] {
         for preferred in [false, true] {
-            for drawer in [false, true] {
-                assert!(!dock_sidebar(width, preferred, drawer));
+            for workbench in [false, true] {
+                assert!(!dock_menubar(width, preferred, workbench));
             }
         }
     }
-    assert!(dock_sidebar(1120.0, true, false));
-    assert!(!dock_sidebar(1120.0, true, true));
-    assert!(dock_sidebar(1600.0, true, true));
-    assert!(!dock_sidebar(1600.0, false, false));
+    assert!(dock_menubar(1120.0, true, false));
+    assert!(!dock_menubar(1120.0, true, true));
+    assert!(dock_menubar(1600.0, true, true));
+    assert!(!dock_menubar(1600.0, false, false));
 }
 
 #[test]
@@ -5016,7 +5115,7 @@ fn session_log_never_presents_the_old_offset_with_a_new_wrap_width() {
             })
             .collect(),
     ));
-    // The drawer changes the wrap width before the visible edge starts travelling.
+    // The workbench changes the wrap width before the visible edge starts travelling.
     let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(960.0, 720.0));
     let frame = |app: &mut App, width| {
         let output = ctx.run_ui(
@@ -5052,28 +5151,28 @@ fn session_log_never_presents_the_old_offset_with_a_new_wrap_width() {
 }
 
 #[test]
-fn workbench_opening_does_not_rewrap_the_log_while_the_sidebar_slides() {
+fn workbench_opening_does_not_rewrap_the_log_while_the_menubar_slides() {
     use crate::gui::conversation::log_column;
 
-    let sidebar = 264.0;
-    let drawer_preferred = 420.0;
+    let menubar = 264.0;
+    let workbench_preferred = 420.0;
     for width in [1280.0, 1320.0, 1600.0] {
-        // Closed Workbench: the sidebar is docked (for these widths).
-        let sidebar_before = if dock_sidebar(width, true, false) { sidebar } else { 0.0 };
-        let (_, main_before) = main_drawer_widths(width, 0.0, sidebar_before);
+        // Closed Workbench: the menu is docked (for these widths).
+        let menubar_before = if dock_menubar(width, true, false) { menubar } else { 0.0 };
+        let main_before = main_settled_width(width, 0.0, menubar_before);
         let before = log_column(main_before, main_before);
         assert_eq!(
             before.content_width, 760.0,
             "the test widths start with a capped log column ({width})"
         );
 
-        // Open Workbench at or below 1320: the sidebar leaves as an overlay. Above it, the
-        // sidebar stays docked. Either way the settled column is still at its 760 px cap.
-        let sidebar_after = if dock_sidebar(width, true, true) { sidebar } else { 0.0 };
-        let (_, main_after) = main_drawer_widths(
+        // Open Workbench at or below 1320: the menu leaves as an overlay. Above it, the
+        // menubar stays docked. Either way the settled column is still at its 760 px cap.
+        let menubar_after = if dock_menubar(width, true, true) { menubar } else { 0.0 };
+        let main_after = main_settled_width(
             width,
-            drawer_settled_width(width, sidebar_after, drawer_preferred),
-            sidebar_after,
+            workbench_settled_width(width, menubar_after, workbench_preferred),
+            menubar_after,
         );
         let after = log_column(main_after, main_after);
         assert_eq!(
@@ -5081,28 +5180,28 @@ fn workbench_opening_does_not_rewrap_the_log_while_the_sidebar_slides() {
             "opening the Workbench must not move a capped column below its cap ({width})"
         );
 
-        // Walk the sidebar animation, including the frame where the drawer has already
-        // taken its width but the departing sidebar still narrows the page. The wrap width
+        // Walk the menu animation, including the frame where the workbench has already
+        // taken its width but the departing menubar still narrows the page. The wrap width
         // must stay at the settled value on every frame.
-        let sidebar_stays = dock_sidebar(width, true, true);
+        let menubar_stays = dock_menubar(width, true, true);
         for progress in [1.0, 0.75, 0.5, 0.25, 0.0] {
-            let sidebar_layout = if sidebar_stays {
-                sidebar_after
+            let menubar_layout = if menubar_stays {
+                menubar_after
             } else {
-                sidebar_before * progress
+                menubar_before * progress
             };
-            let visible = (main_after + sidebar_after - sidebar_layout).max(0.0);
+            let visible = (main_after + menubar_after - menubar_layout).max(0.0);
             let column = log_column(main_after, visible);
             assert_eq!(
                 column.content_width, after.content_width,
-                "the log rewrapped mid-slide at window width {width}, sidebar progress {progress}"
+                "the log rewrapped mid-slide at window width {width}, menubar progress {progress}"
             );
         }
     }
 
-    // A narrower window settles below the cap. That is one reflow when the drawer opens, but
-    // the in-between frames keep the settled wrap width instead of following the sidebar.
-    let settled = main_drawer_widths(1120.0, drawer_settled_width(1120.0, 0.0, drawer_preferred), 0.0).1;
+    // A narrower window settles below the cap. That is one reflow when the workbench opens, but
+    // the in-between frames keep the settled wrap width instead of following the menu.
+    let settled = main_settled_width(1120.0, workbench_settled_width(1120.0, 0.0, workbench_preferred), 0.0);
     let column = log_column(settled, settled);
     assert!(column.content_width < 760.0);
     for visible in [settled - 264.0, settled - 132.0, settled] {
@@ -5118,23 +5217,20 @@ fn workbench_opening_does_not_rewrap_the_log_while_the_sidebar_slides() {
 fn workbench_slide_moves_log_and_composer_without_a_jump_or_rewrap() {
     let window_right = 1440.0;
     let target_width = 420.0;
-    let sidebar = 264.0;
+    let menubar = 264.0;
     let measure_dock_w = 700.0;
     for progress in [0.0, 0.05, 0.2, 0.4, 0.6, 0.8, 0.95, 1.0] {
         let (main_right, translate_x) = workbench_slide_geometry(window_right, target_width, progress, false);
-        let drawer_left_on_screen = window_right - target_width + translate_x;
+        let workbench_left_on_screen = window_right - target_width + translate_x;
         assert!(
-            (main_right - drawer_left_on_screen).abs() < 1e-4,
-            "page right edge and drawer left edge must meet at progress {progress}"
+            (main_right - workbench_left_on_screen).abs() < 1e-4,
+            "page right edge and workbench left edge must meet at progress {progress}"
         );
-        let main_rect = Rect::from_min_max(Pos2::new(sidebar, 0.0), Pos2::new(main_right, 800.0));
+        let main_rect = Rect::from_min_max(Pos2::new(menubar, 0.0), Pos2::new(main_right, 800.0));
         let (dock_x, dock_w) = session_slide_dock(main_rect, measure_dock_w, true);
         assert_eq!(dock_w, measure_dock_w, "Composer never rewraps mid-slide");
-        assert!(
-            dock_x >= main_rect.left(),
-            "the Composer never slides under the sidebar"
-        );
-        // At rest the box is clamped to the page instead of being covered by the drawer.
+        assert!(dock_x >= main_rect.left(), "the Composer never slides under the menu");
+        // At rest the box is clamped to the page instead of being covered by the workbench.
         let (_, rest_w) = session_slide_dock(main_rect, measure_dock_w, false);
         assert!(rest_w <= main_rect.width().max(1.0));
     }
@@ -5146,21 +5242,21 @@ fn workbench_slide_moves_log_and_composer_without_a_jump_or_rewrap() {
     assert_eq!(open_right, window_right - target_width);
     assert_eq!(open_dx, 0.0);
 
-    // Narrow screens keep the page in place and overlay-slide the drawer instead.
+    // Narrow screens keep the page in place and overlay-slide the workbench instead.
     for progress in [0.0, 0.5, 1.0] {
         let (main_right, dx) = workbench_slide_geometry(420.0, 420.0, progress, true);
         assert_eq!(main_right, 420.0);
         assert!((420.0 - 420.0 + dx - (420.0 - 420.0 * progress)).abs() < 1e-4);
     }
 
-    // The exit slide keeps the width the drawer settled at. Sizing it from the closed layout
-    // (which has no drawer) collapses it to zero on the click frame, and the page jumps back
+    // The exit slide keeps the width the workbench settled at. Sizing it from the closed layout
+    // (which has no workbench) collapses it to zero on the click frame, and the page jumps back
     // with no animation at all.
-    let settled = drawer_settled_width(window_right, sidebar, target_width);
+    let settled = workbench_settled_width(window_right, menubar, target_width);
     assert!(settled > 0.0);
-    let (_, open_main) = main_drawer_widths(window_right, settled, sidebar);
-    let (_, closed_main) = main_drawer_widths(window_right, 0.0, sidebar);
-    assert!(closed_main > open_main, "closing the drawer widens the page");
+    let open_main = main_settled_width(window_right, settled, menubar);
+    let closed_main = main_settled_width(window_right, 0.0, menubar);
+    assert!(closed_main > open_main, "closing the workbench widens the page");
     for progress in [1.0, 0.75, 0.5, 0.25, 0.0] {
         let (main_right, translate_x) = workbench_slide_geometry(window_right, settled, progress, false);
         let expected = window_right - settled * progress;
@@ -5582,7 +5678,7 @@ fn composer_hint_crossfades_when_its_state_changes() {
 
 #[test]
 fn header_tools_fade_under_the_eased_overlay_edge_instead_of_snapping() {
-    // First frame of the slide: the eased drawer has covered nothing yet, so the tools are
+    // First frame of the slide: the eased workbench has covered nothing yet, so the tools are
     // fully shown and the selector does not own the strip.
     assert_eq!(header_tool_opacity(0.0), 1.0);
     // The fade begins only once the edge has reached the tools, and completes when the edge
@@ -5598,7 +5694,7 @@ fn header_tools_fade_under_the_eased_overlay_edge_instead_of_snapping() {
 
 #[cfg(windows)]
 #[test]
-fn workbench_selector_clips_the_live_page_through_entrance_and_exit() {
+fn workbench_menus_clip_the_live_page_through_entrance_and_exit() {
     let (mut app, root) = test_app("selector-preview");
     let ctx = Context::default();
     barehand_ui::install(&ctx, false);
@@ -5623,8 +5719,7 @@ fn workbench_selector_clips_the_live_page_through_entrance_and_exit() {
             |ui| app.ui(ui),
         )
         .drop_without_applying_deltas();
-        app.preview_surface()
-            .expect("the selector must not hide the native page")
+        app.preview_surface().expect("a popup must not hide the native page")
     };
     frame(&mut app, vec![]);
     let initial = frame(&mut app, vec![]);
@@ -5656,6 +5751,59 @@ fn workbench_selector_clips_the_live_page_through_entrance_and_exit() {
         step(vec![]);
     }
     assert!(step(vec![]).is_none());
+    app.open_header_context(&ctx, Pos2::new(80.0, 24.0), false);
+    for _ in 0..4 {
+        let page = frame(&mut app, vec![]);
+        assert_eq!(
+            (page.id, page.generation, page.rect),
+            (initial.id, initial.generation, initial.rect)
+        );
+        assert!(app.preview_menu_open() && !app.preview_interactive());
+        assert!(!page.menu.is_some_and(|rect| rect.intersects(page.rect)));
+    }
+    app.dismiss_transient_menus(&ctx);
+    for _ in 0..14 {
+        frame(&mut app, vec![]);
+    }
+
+    use barehand_platform::webview::{PageMenu, PreviewSnapshot};
+    let request = |generation| PreviewSnapshot {
+        menu: Some(PageMenu {
+            id: initial.id,
+            generation,
+            point: [45, 67],
+            selection: Some("Selected text".into()),
+            commands: vec![("copy".to_owned(), None)],
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    app.update_preview_state(&ctx, request(initial.generation + 1));
+    assert!(app.context_menu.is_none(), "late menu for a replaced document");
+    app.update_preview_state(&ctx, request(initial.generation));
+    assert_eq!(
+        app.context_menu.as_ref().unwrap().anchor,
+        initial.rect.min + Vec2::new(45., 67.)
+    );
+    frame(&mut app, vec![]);
+    let entering = frame(&mut app, vec![]).menu.unwrap();
+    for _ in 0..14 {
+        frame(&mut app, vec![]);
+    }
+    let panel = frame(&mut app, vec![]).menu.unwrap();
+    assert!(panel.intersects(initial.rect) && entering.width() < panel.width());
+    assert_eq!(panel, app.context_menu.as_ref().unwrap().panel);
+    let cite = ctx.read_response(Id::unique(("context-menu-item", 1usize))).unwrap();
+    frame(&mut app, click_at(cite.rect.center()));
+    assert!(!app.preview_menu_open());
+    assert_eq!(app.composer, "> Selected text\n\n");
+    frame(&mut app, vec![]);
+    let exiting = frame(&mut app, vec![]).menu.unwrap();
+    assert!(exiting.width() < panel.width());
+    for _ in 0..14 {
+        frame(&mut app, vec![]);
+    }
+    assert!(frame(&mut app, vec![]).menu.is_none());
     app.activity_open = true;
     assert!(app.preview_surface().is_none(), "full overlays still cover the page");
     app.shutdown();
@@ -5703,7 +5851,7 @@ fn docked_workbench_keeps_the_session_header_and_every_layout_can_collapse() {
             let _ = frame(&mut app, Vec::new());
         }
         let output = frame(&mut app, Vec::new());
-        let panel = ctx.read_response(Id::unique("header-panel")).unwrap().rect;
+        let panel = ctx.read_response(Id::unique("header-workbench")).unwrap().rect;
         let selector = app.workbench.selector_rect.unwrap();
         assert!(panel.right() <= width - CAPTION_WIDTH);
         if width > 760.0 {
@@ -5936,6 +6084,7 @@ fn assistant_reply(text: &str, final_reply: bool, ts: f64) -> ConvItem {
         text: text.to_owned(),
         ts,
         final_reply,
+        decode_tps: None,
     }
 }
 
@@ -6107,8 +6256,8 @@ fn a_failed_model_connection_switch_is_reported_instead_of_falling_back_to_the_o
         "{error:?}"
     );
     // The same switch prepares normally once `second` is connected again.
-    let prepared = prepare_next_waiting(meta.clone(), &switch_connections(true), &config, true)
-        .expect("the connected switch prepares");
+    let prepared =
+        prepare_next_waiting(meta, &switch_connections(true), &config, true).expect("the connected switch prepares");
     assert_eq!(prepared.choice.reference.provider, "second");
     // A connection that no longer exists at all is an error too, not a fallback.
     let removed = test_meta("gone", "new-model", None);
@@ -6206,7 +6355,7 @@ fn a_queued_turn_fits_a_stale_effort_to_the_new_model_and_keeps_persistent_only_
     // `persistent` is offered only on a Responses connection listing it, and falls back
     // otherwise.
     let persistent_model = test_model("resp-model", Some(1_000_000), &["low", "high", "persistent"]);
-    let mut responses = test_connection("second", "deepseek", true, vec![persistent_model.clone()]);
+    let mut responses = test_connection("second", "deepseek", true, vec![persistent_model]);
     responses.style = barehand_core::models::ApiStyle::Responses;
     let prepared = prepare_next_waiting(
         test_meta("second", "resp-model", Some("persistent")),
@@ -6311,6 +6460,7 @@ fn ctrl_f_scope_toggle_end_to_end_finds_unfolds_and_scrolls_to_work_matches() {
             text: format!("Earlier answer {turn}: the plan stays the same, step by step."),
             ts: turn as f64 + 0.5,
             final_reply: true,
+            decode_tps: None,
         });
     }
     let tool_index = items.len() + 2;
@@ -6327,6 +6477,7 @@ fn ctrl_f_scope_toggle_end_to_end_finds_unfolds_and_scrolls_to_work_matches() {
             text: "Working on it.".into(),
             ts: 1.0,
             final_reply: false,
+            decode_tps: None,
         },
         ConvItem::Tool {
             id: tool_symbol,
@@ -6346,6 +6497,7 @@ fn ctrl_f_scope_toggle_end_to_end_finds_unfolds_and_scrolls_to_work_matches() {
             text: "Release is ready.".into(),
             ts: 4.0,
             final_reply: true,
+            decode_tps: None,
         },
         ConvItem::TurnEnd {
             status: "completed".into(),
@@ -6578,8 +6730,8 @@ fn find_scope_glyph_paints_chat_by_default_and_list_only_when_widened() {
 #[cfg(windows)]
 #[test]
 fn workbench_slide_answers_on_the_click_and_leaves_nothing_to_snap_at_rest() {
-    // 1600 keeps the sidebar docked, so only the drawer moves. 1120 is the reported case: the
-    // page is narrow enough that opening the drawer would rewrap the transcript.
+    // 1600 keeps the menu docked, so only the workbench moves. 1120 is the reported case: the
+    // page is narrow enough that opening the workbench would rewrap the transcript.
     for window_width in [1600.0_f32, 1120.0_f32] {
         let root = test_app_root("slide");
         let ctx = Context::default();
@@ -6596,8 +6748,8 @@ fn workbench_slide_answers_on_the_click_and_leaves_nothing_to_snap_at_rest() {
         );
         app.splash = None;
         app.splash_considered = true;
-        app.cfg.window.sidebar_visible = true;
-        app.cfg.window.drawer_width = 500.0;
+        app.cfg.window.menubar_visible = true;
+        app.cfg.window.workbench_width = 500.0;
         app.view_session = Some("slide-session".to_owned());
         app.view_new = false;
         app.replace_view_items(Arc::new(vec![
@@ -6613,6 +6765,7 @@ fn workbench_slide_answers_on_the_click_and_leaves_nothing_to_snap_at_rest() {
                 text: "an answer long enough to wrap across more than one line of the log column".into(),
                 ts: 1.0,
                 final_reply: true,
+                decode_tps: None,
             },
             ConvItem::TurnEnd {
                 status: "completed".into(),
@@ -6651,16 +6804,16 @@ fn workbench_slide_answers_on_the_click_and_leaves_nothing_to_snap_at_rest() {
         let (closed_right, closed_layout, closed_left) = sample(&app);
         assert!(!app.workbench.open);
 
-        let drawer_width = drawer_settled_width(
+        let workbench_width = workbench_settled_width(
             window_width,
-            if dock_sidebar(window_width, true, true) {
+            if dock_menubar(window_width, true, true) {
                 264.0
             } else {
                 0.0
             },
             500.0,
         );
-        assert!(drawer_width > 0.0);
+        assert!(workbench_width > 0.0);
 
         // --- open ---
         app.workbench.open = true;
@@ -6710,13 +6863,13 @@ fn workbench_slide_answers_on_the_click_and_leaves_nothing_to_snap_at_rest() {
             );
         }
         assert!(
-            ((closed_right - open_right) - drawer_width).abs() < 40.0,
-            "the page gave up {} px for a {drawer_width} px drawer",
+            ((closed_right - open_right) - workbench_width).abs() < 40.0,
+            "the page gave up {} px for a {workbench_width} px workbench",
             closed_right - open_right
         );
         assert!(
             (open_layout - closed_layout).abs() < 0.01 || open_layout < closed_layout,
-            "an opened drawer may only narrow the settled column"
+            "an opened workbench may only narrow the settled column"
         );
 
         // --- close ---
@@ -6781,31 +6934,101 @@ fn workbench_slide_answers_on_the_click_and_leaves_nothing_to_snap_at_rest() {
     }
 }
 
-/// A click helper shared by the pointer-driven tests.
 #[cfg(windows)]
-pub(super) fn click_at(pos: Pos2) -> Vec<egui::Event> {
-    vec![
-        egui::Event::PointerMoved(pos),
-        egui::Event::PointerButton {
-            pos,
-            button: egui::PointerButton::Primary,
-            pressed: true,
-            modifiers: egui::Modifiers::NONE,
-        },
-        egui::Event::PointerButton {
-            pos,
-            button: egui::PointerButton::Primary,
-            pressed: false,
-            modifiers: egui::Modifiers::NONE,
-        },
-    ]
+#[test]
+fn workbench_splitter_tracks_drag_resets_and_preserves_preferences_on_narrow_screens() {
+    let (mut app, root) = test_app("workbench-splitter");
+    let ctx = Context::default();
+    barehand_ui::install(&ctx, false);
+    fonts::install(&ctx);
+    motion::set_enabled(&ctx, true);
+    app.splash = None;
+    app.splash_considered = true;
+    app.workbench.open = true;
+    app.view_new = false;
+    app.view_session = Some("resize".into());
+    let mut time = 10.0;
+    let mut frame = |app: &mut App, width, events| {
+        time += 1.0 / 60.0;
+        ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 900.0))),
+                time: Some(time),
+                events,
+                ..Default::default()
+            },
+            |ui| app.ui(ui),
+        )
+        .drop_without_applying_deltas();
+    };
+    let seam = || ctx.read_response(splitter_id()).unwrap().rect.center();
+    let wide = 1600.0;
+    for _ in 0..4 {
+        frame(&mut app, wide, vec![]);
+    }
+    assert_eq!(seam().x, 1100.0);
+    let press = Pos2::new(seam().x - 3.0, HEADER_HEIGHT * 0.5);
+    assert!(ctx.read_response(splitter_id()).unwrap().interact_rect.contains(press));
+    assert!(!app.titlebar_regions.iter().any(|region| region.contains(press)));
+    let pointer = press - Vec2::new(120.0, 0.0);
+    frame(&mut app, wide, click_at(press)[..2].to_vec());
+    frame(&mut app, wide, vec![egui::Event::PointerMoved(pointer)]);
+    frame(&mut app, wide, vec![]);
+    assert_eq!(app.cfg.window.workbench_width, 500.0, "no config writes while tracking");
+    assert!(seam().x > 980.0 && seam().x < 1100.0, "eased drag: {:?}", seam());
+    frame(&mut app, wide, click_at(pointer)[2..].to_vec());
+    assert_eq!(app.cfg.window.workbench_width, 620.0);
+    for _ in 0..18 {
+        frame(&mut app, wide, vec![]);
+    }
+    assert_eq!(seam().x, 980.0);
+    assert!((app.conversation_viewport.unwrap().right() - seam().x).abs() < 1.0);
+    frame(&mut app, 1120.0, vec![]);
+    assert!((seam().x - 649.6).abs() < 0.01);
+    for _ in 0..30 {
+        frame(&mut app, 1120.0, vec![]);
+    }
+    assert!(!app.slide_in_flight);
+    frame(&mut app, 720.0, vec![]);
+    assert!(ctx.read_response(splitter_id()).is_none());
+    assert_eq!(app.workbench_settled_width, 640.0);
+    for _ in 0..18 {
+        frame(&mut app, wide, vec![]);
+    }
+    assert_eq!(seam().x, 980.0);
+    for _ in 0..2 {
+        frame(&mut app, wide, click_at(seam()));
+    }
+    assert_eq!(app.cfg.window.workbench_width, WindowState::DEFAULT_WORKBENCH_WIDTH);
+    for _ in 0..4 {
+        frame(&mut app, wide, vec![]);
+    }
+    assert!(seam().x > 1040.0 && seam().x < 1100.0, "non-linear reset: {:?}", seam());
+    for _ in 0..16 {
+        frame(&mut app, wide, vec![]);
+    }
+    assert_eq!(seam().x, 1100.0);
+    assert!(!app.slide_in_flight);
+    // Reduced motion snaps, and a fresh profile read gets the custom width.
+    motion::set_enabled(&ctx, false);
+    let press = seam();
+    frame(&mut app, wide, click_at(press)[..2].to_vec());
+    frame(&mut app, wide, vec![egui::Event::PointerMoved(pointer)]);
+    assert_eq!(seam().x, pointer.x);
+    frame(&mut app, wide, click_at(pointer)[2..].to_vec());
+    app.shutdown();
+    assert_eq!(
+        Config::load(&app.paths).unwrap().window.workbench_width,
+        wide - pointer.x
+    );
+    let _ = std::fs::remove_dir_all(root);
 }
 
-/// The whole drawer layer moves with the slide, so its controls must answer the pointer where
+/// The whole workbench layer moves with the slide, so its controls must answer the pointer where
 /// they are drawn, not where they will settle.
 #[cfg(windows)]
 #[test]
-fn a_moving_drawer_answers_clicks_where_it_is_painted() {
+fn a_moving_workbench_answers_clicks_where_it_is_painted() {
     let root = test_app_root("slide-hit");
     let ctx = Context::default();
     barehand_ui::install(&ctx, false);
@@ -6853,12 +7076,15 @@ fn a_moving_drawer_answers_clicks_where_it_is_painted() {
     for _ in 0..3 {
         step(&mut app);
     }
-    let layer = egui::LayerId::new(egui::Order::Background, Id::unique("workbench-drawer-layer"));
+    let layer = egui::LayerId::new(egui::Order::Background, Id::unique("workbench-layer"));
     let translation = ctx
         .layer_transform_to_global(layer)
-        .expect("the drawer layer carries the slide transform")
+        .expect("the workbench layer carries the slide transform")
         .translation;
-    assert!(translation.x > 40.0, "mid-slide the drawer is offset: {translation:?}");
+    assert!(
+        translation.x > 40.0,
+        "mid-slide the workbench is offset: {translation:?}"
+    );
     let selector = app.workbench.selector_rect.expect("selector painted");
     let painted = selector.center() + Vec2::new(translation.x, 0.0);
     let hits = ctx.widget_hits_at(painted);
@@ -6871,16 +7097,16 @@ fn a_moving_drawer_answers_clicks_where_it_is_painted() {
     assert_ne!(
         settled.click.map(|widget| widget.id),
         Some(Id::unique("workbench-selector")),
-        "the chip's resting place is not its live target while the drawer is still moving"
+        "the chip's resting place is not its live target while the workbench is still moving"
     );
     let _ = std::fs::remove_dir_all(root);
 }
 
-/// The narrow sidebar travels on its own layer transform too: its controls must answer the
+/// The narrow menubar travels on its own layer transform too: its controls must answer the
 /// pointer where they are drawn for the whole slide, not at the x they will settle at.
 #[cfg(windows)]
 #[test]
-fn a_moving_overlay_sidebar_answers_clicks_where_it_is_painted() {
+fn a_moving_overlay_menubar_answers_clicks_where_it_is_painted() {
     let root = test_app_root("overlay-hit");
     let ctx = Context::default();
     barehand_ui::install(&ctx, false);
@@ -6928,33 +7154,33 @@ fn a_moving_overlay_sidebar_answers_clicks_where_it_is_painted() {
     for _ in 0..3 {
         step(&mut app);
     }
-    let layer = sidebar_overlay_layer();
+    let layer = menubar_overlay_layer();
     let translation = ctx
         .layer_transform_to_global(layer)
-        .expect("the overlay sidebar layer carries the slide transform")
+        .expect("the overlay menubar layer carries the slide transform")
         .translation;
     assert!(
         translation.x < -40.0,
-        "mid-slide the overlay sidebar is offset: {translation:?}"
+        "mid-slide the overlay menubar is offset: {translation:?}"
     );
     let width = (screen.width() * 0.86).clamp(210.0, 300.0).min(screen.width());
-    let nav_width = width - SIDEBAR_PAD * 2.0;
+    let nav_width = width - MENUBAR_PAD * 2.0;
     let row_height = 13.0 * BODY_LINE + 18.0;
-    let local = Pos2::new(SIDEBAR_PAD + nav_width * 0.5, HEADER_HEIGHT + 8.0 + row_height * 0.5);
+    let local = Pos2::new(MENUBAR_PAD + nav_width * 0.5, HEADER_HEIGHT + 8.0 + row_height * 0.5);
     let painted = local + translation;
     let hits = ctx.widget_hits_at(painted);
     assert_eq!(
         hits.click.map(|widget| widget.id),
-        Some(Id::unique("sidebar-new")),
+        Some(Id::unique("menubar-new")),
         "the pointer over the painted nav row must reach it mid-slide"
     );
     let settled = ctx.widget_hits_at(local);
     assert_ne!(
         settled.click.map(|widget| widget.id),
-        Some(Id::unique("sidebar-new")),
+        Some(Id::unique("menubar-new")),
         "the row's resting place is not its live target while the overlay is still moving"
     );
-    // Once the slide is over and the sidebar layer is hidden, its old hit target must be
+    // Once the slide is over and the menu layer is hidden, its old hit target must be
     // released instead of intercepting a pointer press over the page.
     app.nav_open = false;
     for _ in 0..40 {
@@ -6963,15 +7189,15 @@ fn a_moving_overlay_sidebar_answers_clicks_where_it_is_painted() {
     let closed = ctx.widget_hits_at(local);
     assert_ne!(
         closed.click.map(|widget| widget.id),
-        Some(Id::unique("sidebar-new")),
-        "the closed overlay sidebar must not keep answering the pointer at its old position"
+        Some(Id::unique("menubar-new")),
+        "the closed overlay menubar must not keep answering the pointer at its old position"
     );
     let _ = std::fs::remove_dir_all(root);
 }
 
 /// The three window buttons must answer with the Workbench open, in both the wide and the
-/// narrow layout. The drawer paints on a layer above the page, and a scope registers its own
-/// rectangle as a hover target: one scope spanning the whole drawer used to cover the window
+/// narrow layout. The workbench paints on a layer above the page, and a scope registers its own
+/// rectangle as a hover target: one scope spanning the whole workbench used to cover the window
 /// controls, and egui stops looking for widgets below the top-most layer under the pointer.
 #[cfg(windows)]
 #[test]
@@ -7084,6 +7310,7 @@ fn a_timeline_jump_travels_once_and_never_past_an_edge() {
             ),
             ts: turn as f64 + 0.5,
             final_reply: true,
+            decode_tps: None,
         });
         items.push(ConvItem::TurnEnd {
             status: "completed".into(),
@@ -7292,6 +7519,53 @@ fn a_timeline_jump_travels_once_and_never_past_an_edge() {
 }
 
 #[test]
+fn side_chat_configures_history_model_and_effort_independently_of_the_main_turn() {
+    use barehand_core::config::{SideChatContext, SideChatEffort, SideChatModel};
+    let (mut app, root) = test_app("side-options");
+    app.connections = switch_connections(true);
+    app.cfg.default_model = Some("second/new-model".into());
+    let mut meta = test_meta("first", "old-model", Some("low"));
+    meta.id = app.store.create("work").unwrap().id;
+    app.view_new = false;
+    app.view_session = Some(meta.id.clone());
+    app.sessions = vec![meta.clone()];
+    let prepare = |app: &mut App| {
+        let choice = app.side_model_for_send().unwrap();
+        app.prepare_side_turn(&choice, &meta.id, &root, "test").unwrap()
+    };
+    let (turn, source) = prepare(&mut app);
+    assert_eq!(
+        source.unwrap().transcript(),
+        app.store.files(&meta.id).unwrap().transcript()
+    );
+    assert_eq!(turn.model, "old-model");
+    assert_eq!(turn.effort.as_deref(), Some("low"));
+
+    app.cfg.side_chat_context = SideChatContext::Fresh;
+    app.cfg.side_chat_effort = SideChatEffort::Medium;
+    let (turn, source) = prepare(&mut app);
+    assert!(source.is_none());
+    assert_eq!(turn.effort.as_deref(), Some("high"));
+
+    app.cfg.side_chat_model = SideChatModel::Default;
+    app.cfg.side_chat_context = SideChatContext::Inherit;
+    let (turn, source) = prepare(&mut app);
+    assert!(source.is_some());
+    assert_eq!(turn.model, "new-model");
+    assert_eq!(turn.base_url, app.connections[1].base_url);
+    assert_eq!(turn.effort.as_deref(), Some("medium"));
+
+    app.cfg.side_chat_effort = SideChatEffort::Current;
+    app.connections[1].models[0].efforts = vec!["high".into(), "medium".into()];
+    assert_eq!(prepare(&mut app).0.effort.as_deref(), Some("medium"));
+    assert_eq!(app.current_effort().as_deref(), Some("low"));
+    app.connections[1].connected = false;
+    assert!(app.side_model_for_send().is_none());
+    app.shutdown();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
 fn automatic_titles_use_the_default_model_at_its_lowest_effort() {
     let connections = vec![
         test_connection(
@@ -7462,6 +7736,182 @@ fn trim_receipts_link_to_the_originating_session_only_in_the_background() {
 }
 
 #[test]
+fn composer_menu_preserves_the_insertion_point_and_owns_keys_even_in_the_padding() {
+    use egui::text::{CCursor, CCursorRange};
+    let (mut app, root) = test_app("menu-caret");
+    let ctx = Context::default();
+    barehand_ui::install(&ctx, false);
+    fonts::install(&ctx);
+    motion::set_enabled(&ctx, false);
+    app.splash_considered = true;
+    app.splash = None;
+    app.composer = "A中🦀B\nnext".into();
+    let frame = |app: &mut App, events| {
+        ctx.run_ui(
+            egui::RawInput {
+                events,
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(980.0, 760.0))),
+                ..Default::default()
+            },
+            |ui| app.ui(ui),
+        )
+        .drop_without_applying_deltas();
+    };
+    for _ in 0..3 {
+        frame(&mut app, vec![]);
+    }
+    let id = Id::unique("composer-input");
+    let mut state = egui::TextEdit::load_state(&ctx, id).unwrap();
+    let caret = CCursorRange::one(CCursor::new(2));
+    state.cursor.set_char_range(Some(caret));
+    state.store(&ctx, id);
+    ctx.memory_mut(|m| m.request_focus(id));
+    frame(&mut app, vec![]);
+    let key = |key| egui::Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let padding = ctx.read_response(id.with("card")).unwrap().rect.left_center() + Vec2::new(7., 0.);
+    for pos in [ctx.read_response(id).unwrap().rect.center(), padding] {
+        for pressed in [true, false] {
+            frame(
+                &mut app,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Secondary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+            assert_eq!(app.context_menu.as_ref().unwrap().editor, Some(id));
+            assert!(ctx.memory(|m| m.has_focus(id)));
+        }
+        frame(
+            &mut app,
+            vec![
+                key(egui::Key::End),
+                egui::Event::Text("!".into()),
+                egui::Event::Paste("!".into()),
+            ],
+        );
+        assert_eq!(
+            egui::TextEdit::load_state(&ctx, id).unwrap().cursor.char_range(),
+            Some(caret)
+        );
+        assert_eq!(app.composer, "A中🦀B\nnext");
+        frame(&mut app, vec![key(egui::Key::Escape)]);
+        assert!(app.context_menu.is_none());
+        assert!(ctx.memory(|m| m.has_focus(id)));
+        frame(&mut app, vec![]);
+    }
+    let mut shortcut = key(egui::Key::F10);
+    if let egui::Event::Key { modifiers, .. } = &mut shortcut {
+        modifiers.shift = true;
+    }
+    frame(&mut app, vec![shortcut]);
+    assert_eq!(app.context_menu.as_ref().unwrap().editor, Some(id));
+    frame(
+        &mut app,
+        vec![egui::Event::PointerMoved(Pos2::ZERO), key(egui::Key::Enter)],
+    );
+    assert_eq!(app.composer, "A中🦀B\nnext");
+    assert!(app.context_menu.is_some());
+    app.dismiss_transient_menus(&ctx);
+    frame(&mut app, vec![egui::Event::Text("!".into())]);
+    assert_eq!(app.composer, "A中!🦀B\nnext");
+    drop(app);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn session_links_offer_workbench_only_for_resolved_renderable_targets() {
+    use crate::gui::context_menu::ContextRow;
+    let (mut app, root) = test_app("file-preview");
+    let ctx = Context::default();
+    let path = root.join("review #1.PDF");
+    let unsupported = root.join("archive.txt");
+    std::fs::write(&path, b"%PDF-1.7\n").unwrap();
+    std::fs::write(&unsupported, b"PK\x03\x04\0\0").unwrap();
+    for (language, label) in [
+        (Language::English, "Open in workbench"),
+        (Language::Chinese, "在工作台中打开"),
+    ] {
+        app.cfg.language = language;
+        for (target, expected) in [
+            (
+                LinkTarget::Local {
+                    path: unsupported.clone(),
+                    explicit: true,
+                },
+                None,
+            ),
+            (
+                LinkTarget::Local {
+                    path: root.clone(),
+                    explicit: false,
+                },
+                None,
+            ),
+            (
+                LinkTarget::Local {
+                    path: path.clone(),
+                    explicit: true,
+                },
+                Some(barehand_platform::system::path_url(&path).unwrap()),
+            ),
+            (
+                LinkTarget::Web("https://example.test/doc".into()),
+                Some("https://example.test/doc".into()),
+            ),
+        ] {
+            app.request_link_menu(
+                &ctx,
+                LinkMenuRequest {
+                    target,
+                    anchor: Pos2::ZERO,
+                },
+            );
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while app.reply_link.pending() {
+                if let Some((request, preview)) = app.reply_link.take() {
+                    app.open_link_menu(&ctx, request, preview);
+                    break;
+                }
+                assert!(Instant::now() < deadline);
+                thread::yield_now();
+            }
+            let action = app
+                .context_menu
+                .take()
+                .unwrap()
+                .rows
+                .into_iter()
+                .find_map(|row| match row {
+                    ContextRow::Item(item) if item.label == label => item.action,
+                    _ => None,
+                });
+            let count = app.preview_tabs().retained().len();
+            if let Some(expected) = expected {
+                let action = action.unwrap();
+                assert!(matches!(&action, ContextAction::OpenInWorkbench(url) if *url == expected));
+                app.handle_context_action(&ctx, action);
+                assert_eq!(app.preview_tabs().retained().len(), count + 1);
+            } else {
+                assert!(action.is_none());
+            }
+        }
+    }
+    drop(app);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
 fn composer_menu_cut_keeps_the_selection_across_press_and_release() {
     let (mut app, root) = test_app("menu-cut");
     let ctx = Context::default();
@@ -7505,7 +7955,7 @@ fn composer_menu_cut_keeps_the_selection_across_press_and_release() {
     for _ in 0..3 {
         let _ = frame(&mut app, vec![]);
     }
-    let index = app.context_menu.as_ref().unwrap().rows.iter().position(|row| matches!(row, crate::gui::context_menu::ContextRow::Item(item) if matches!(item.action, Some(ContextAction::ComposerCut)) && !item.disabled)).unwrap();
+    let index = app.context_menu.as_ref().unwrap().rows.iter().position(|row| matches!(row, crate::gui::context_menu::ContextRow::Item(item) if matches!(item.action, Some(ContextAction::ComposerCut)))).unwrap();
     let cut = ctx.read_response(Id::unique(("context-menu-item", index))).unwrap();
     let mut press = click_at(cut.rect.center());
     let release = press.pop().unwrap();
@@ -7557,7 +8007,7 @@ fn archive_refuses_while_a_worker_runs_or_an_import_is_pending() {
     // A pending attachment import for the same conversation blocks archiving too.
     assert!(
         app.imports
-            .push(&meta.id, 1, attachments::Import::Path(PathBuf::from("C:\\gone.txt")))
+            .push(&meta.id, 1, [attachments::Import::Path(PathBuf::from("C:\\gone.txt"))])
     );
     app.archive_session(&meta.id);
     assert!(!app.store.load(&meta.id).unwrap().archived);
@@ -7654,7 +8104,7 @@ fn the_context_menu_and_overlays_block_file_drops() {
 }
 
 #[test]
-fn the_immediate_sidebar_filter_never_requires_project_folders_to_exist() {
+fn the_immediate_menubar_filter_never_requires_project_folders_to_exist() {
     let projects = vec![Project {
         name: "Work".to_owned(),
         path: "Z:\\barehand\\missing-project-folder".to_owned(),
@@ -7676,7 +8126,7 @@ fn the_immediate_sidebar_filter_never_requires_project_folders_to_exist() {
         },
     ];
     // The project folder does not exist, yet matching works from the normalized path map.
-    let rows = filter_sidebar_sessions(&sessions, &projects, &[], "work", &Default::default());
+    let rows = filter_menubar_sessions(&sessions, &projects, &[], "work", &Default::default());
     assert_eq!(
         rows.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(),
         ["by-folder", "labelled"]
@@ -7702,7 +8152,7 @@ fn take_back_of_queued_audio_restores_a_native_audio_attachment() {
                 extension: "wav".to_owned(),
                 format: "wav".to_owned(),
                 mime: "audio/wav".to_owned(),
-                path: path.clone(),
+                path,
             }),
             outbox::WaitingAttachment::File(attachments::PendingFile {
                 name: "report.pdf".to_owned(),
@@ -7832,7 +8282,7 @@ fn a_failed_media_batch_only_removes_new_files_and_success_uses_original_bytes()
 fn worker_media_preparation_stores_native_audio_and_quotes_it_without_audio_support() {
     let root = test_app_root("media-worker");
     let paths = Paths::rooted(&root);
-    let store = SessionStore::new(paths.clone());
+    let store = SessionStore::new(paths);
     let session = store.create("").unwrap();
     let clip = root.join("meeting.wav");
     std::fs::write(&clip, b"RIFF....WAVE").unwrap();
@@ -8325,7 +8775,7 @@ fn selecting_a_session_in_a_project_does_not_keep_the_project_plate() {
     meta.updated = now_unix();
     app.store.save_meta(&meta).unwrap();
     app.index_session(meta.clone());
-    app.view_session = Some(meta.id.clone());
+    app.view_session = Some(meta.id);
     app.view_new = false;
     app.replace_view_items(Arc::new(vec![ConvItem::User {
         text: "a question".into(),
@@ -8366,7 +8816,7 @@ fn selecting_a_session_in_a_project_does_not_keep_the_project_plate() {
                 }
                 _ => None,
             })
-            // The window title repeats both names above the sidebar. The sidebar row is the
+            // The window title repeats both names above the menu. The menubar row is the
             // lowest occurrence.
             .max_by(|a, b| a.y.total_cmp(&b.y))
     };

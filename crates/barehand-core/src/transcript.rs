@@ -327,91 +327,23 @@ pub fn is_message(item: &Value, role: &str) -> bool {
     })
 }
 
-/// The first system message's index and text.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SystemEntry {
-    /// Position in the item list.
-    pub index: usize,
-    /// Text of the first system message.
-    pub text: String,
-}
-
-/// Find the first system entry; later ones are never inspected by the inspection rule.
-pub fn first_system_entry(items: &[Value]) -> Option<SystemEntry> {
-    items.iter().enumerate().find_map(|(index, item)| {
-        if is_message(item, "system") {
-            Some(SystemEntry {
-                index,
-                text: text_of(item),
-            })
-        } else {
-            None
-        }
-    })
-}
-
-/// What the injection rule saw.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SystemState {
-    /// The first system entry has non-empty text; it is used verbatim.
-    Present(String),
-    /// A first system entry exists but its text is empty.
-    Malformed,
-    /// No system entry exists.
-    Absent,
-}
-
-/// Classify the transcript's system prompt.
-pub fn system_state(items: &[Value]) -> SystemState {
-    match first_system_entry(items) {
-        Some(entry) if !entry.text.trim().is_empty() => SystemState::Present(entry.text),
-        Some(_) => SystemState::Malformed,
-        None => SystemState::Absent,
-    }
-}
-
-/// The text of every system message, joined with blank lines, in file order. Used as the system
-/// prompt on the wire; the first entry's presence alone decides injection.
+/// Non-empty system messages in wire order, separated by blank lines.
 pub fn all_system_text(items: &[Value]) -> Option<String> {
-    let mut parts = Vec::new();
-    for item in items {
-        if is_message(item, "system") {
-            let text = text_of(item);
-            if !text.trim().is_empty() {
-                parts.push(text);
-            }
-        }
+    let mut parts = items
+        .iter()
+        .filter(|item| is_message(item, "system"))
+        .map(message_text)
+        .filter(|text| !text.trim().is_empty());
+    let mut text = parts.next()?.into_owned();
+    for part in parts {
+        text.push_str("\n\n");
+        text.push_str(&part);
     }
-    if parts.is_empty() {
-        None
-    } else {
-        Some(parts.join("\n\n"))
-    }
+    Some(text)
 }
 
-/// The system prompt to use for a request. Only the first system entry is ever used, so a
-/// transcript that somehow carries more than one can still never put two prompts on the wire.
-pub fn system_prompt(items: &[Value]) -> Option<String> {
-    first_system_entry(items)
-        .map(|entry| entry.text)
-        .filter(|text| !text.trim().is_empty())
-}
-
-/// Make the transcript's one system entry be exactly the prompt this model needs.
-///
-/// The system prompt is derived state, not editable content: its text depends on the transcript
-/// path, the context window and the model's input type, and nothing else in the document may
-/// change it. Every case the old marker tried to detect is the same case — *the file's system
-/// entry is not what this model needs* — so it is handled by one rule instead of a fingerprint:
-///
-/// * no system entry (never injected, or deleted) — insert the generated one at the front;
-/// * a system entry whose text differs (a different model's modality tier, a different context
-///   window, an empty entry, or an accidental third-party rewrite) — replace its text in place;
-/// * more than one system entry — keep the first and remove the rest.
-///
-/// The entry keeps its position, so a transcript that starts with something else still starts
-/// with that something else. Nothing is merged: a stale or foreign prompt is discarded, never
-/// concatenated with the correct one. Returns whether the document changed.
+/// Replace the first system message in place, or insert one at the front.
+/// Remove duplicate prompts and report whether the transcript changed.
 pub fn sync_system_prompt(
     items: &mut Vec<Value>,
     transcript_path: &Path,
@@ -617,12 +549,6 @@ pub fn image_parts(item: &Value) -> impl Iterator<Item = (&str, &str)> {
         })
 }
 
-pub fn images_of(item: &Value) -> Vec<(String, String)> {
-    image_parts(item)
-        .map(|(url, detail)| (url.into(), detail.into()))
-        .collect()
-}
-
 /// Identical retention policy for manual trimming and the context-full retry.
 pub fn trim_context(items: &mut Vec<Value>) -> Option<ContextTrim> {
     let tools = summarize_old_tool_calls(items, 3);
@@ -674,17 +600,7 @@ fn meter_note_turn(item: &Value) -> Option<u32> {
     if !is_message(item, "developer") {
         return None;
     }
-    // Canonical developer messages contain one text part. Avoid copying the
-    // full system prompt (potentially megabytes) just to check its prefix.
-    let joined;
-    let text = match item.get("content")? {
-        Value::String(s) => s.as_str(),
-        Value::Array(parts) if parts.len() == 1 => parts[0].get("text")?.as_str()?,
-        _ => {
-            joined = text_of(item);
-            &joined
-        }
-    };
+    let text = message_text(item);
     let rest = text.trim_start().strip_prefix("[Turn ")?;
     let (number, rest) = rest.split_once(']')?;
     if number.is_empty() || !number.bytes().all(|byte| byte.is_ascii_digit()) {
@@ -914,64 +830,100 @@ fn json_size(item: &Value) -> usize {
     serde_json::to_writer(&mut bytes, item).map_or(0, |()| bytes.0)
 }
 
-/// A short human line for the meter the framework appends after every turn.
+pub enum MeterKind {
+    Turn(u32),
+    Reminder,
+}
+
+pub const PROGRESS_REMINDER: &str =
+    "If work remains, briefly update the user on your findings and next steps; give the final answer otherwise.";
+
+/// Both kinds report a snapshot of the current user turn, not lifetime usage.
 pub fn meter_note(
-    turn: u32,
+    kind: MeterKind,
     context_tokens: u64,
     context_window: u32,
     uncached_tokens: u64,
     output_tokens: u64,
     elapsed_secs: f64,
 ) -> String {
-    format!(
-        "[Turn {turn}] Context {} · Uncached {} · Out {} · Elapsed {}",
-        context_percent(context_tokens, context_window),
+    use std::fmt::Write as _;
+    let mut note = String::with_capacity(
+        80 + match kind {
+            MeterKind::Turn(_) => 0,
+            MeterKind::Reminder => PROGRESS_REMINDER.len() + 1,
+        },
+    );
+    match kind {
+        MeterKind::Turn(turn) => write!(note, "[Turn {turn}]").unwrap(),
+        MeterKind::Reminder => note.push_str("[Reminder]"),
+    }
+    let percent = context_tokens as f64 * 100.0 / f64::from(context_window.max(1));
+    let rounded = (percent * 10.0).round() / 10.0;
+    write!(
+        note,
+        " Context {rounded}% · Uncached {} · Out {} · Elapsed {}",
         compact_tokens(uncached_tokens),
         compact_tokens(output_tokens),
         crate::time::clock(elapsed_secs.max(0.0).round() as u64)
     )
-}
-
-/// The share of the model's context window in use, as a whole percentage when possible and
-/// otherwise one decimal (`20%`, `45.6%`). The context window is required before a turn runs.
-fn context_percent(context_tokens: u64, context_window: u32) -> String {
-    let window = u64::from(context_window.max(1));
-    let percent = context_tokens as f64 * 100.0 / window as f64;
-    let rounded = (percent * 10.0).round() / 10.0;
-    if (rounded - rounded.round()).abs() < 1e-9 {
-        format!("{rounded:.0}%")
-    } else {
-        format!("{rounded:.1}%")
+    .unwrap();
+    if matches!(kind, MeterKind::Reminder) {
+        note.push('\n');
+        note.push_str(PROGRESS_REMINDER);
     }
+    note
 }
 
-/// The highest `[Turn N]` meter note already in the transcript. A missing run counter must not
-/// make the next turn repeat an earlier turn number in the meter.
+/// An edited instruction is not ours to remove, even if it kept the heading.
+pub fn is_progress_reminder(text: &str) -> bool {
+    let Some((fields, PROGRESS_REMINDER)) = text
+        .strip_prefix("[Reminder] Context ")
+        .and_then(|line| line.split_once('\n'))
+    else {
+        return false;
+    };
+    let Some((percent, fields)) = fields.split_once("% · Uncached ") else {
+        return false;
+    };
+    let Some((input, fields)) = fields.split_once(" · Out ") else {
+        return false;
+    };
+    let Some((output, time)) = fields.split_once(" · Elapsed ") else {
+        return false;
+    };
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let decimal = |s: &str, places| {
+        s.split_once('.')
+            .is_some_and(|(n, f)| digits(n) && f.len() == places && digits(f))
+    };
+    let tokens = |s: &str| {
+        digits(s)
+            || s.strip_suffix('k').is_some_and(|s| decimal(s, 1))
+            || s.strip_suffix('M').is_some_and(|s| decimal(s, 2))
+    };
+    let mut parts = time.split(':');
+    let minute_or_second = |s: &str| s.len() == 2 && digits(s) && s < "60";
+    (digits(percent) || decimal(percent, 1))
+        && tokens(input)
+        && tokens(output)
+        && parts.next().is_some_and(|s| s.len() >= 2 && digits(s))
+        && parts.next().is_some_and(minute_or_second)
+        && parts.next().is_some_and(minute_or_second)
+        && parts.next().is_none()
+}
+
+/// A missing run counter must not cause an earlier turn number to be reused.
 pub fn last_meter_turn(items: &[Value]) -> u32 {
-    items
-        .iter()
-        .filter(|item| is_message(item, "developer"))
-        .filter_map(|item| {
-            let text = text_of(item);
-            let rest = text.trim_start().strip_prefix("[Turn ")?;
-            let (number, _) = rest.split_once(']')?;
-            if number.is_empty() || !number.bytes().all(|byte| byte.is_ascii_digit()) {
-                return None;
-            }
-            number.parse().ok()
-        })
-        .max()
-        .unwrap_or(0)
+    items.iter().filter_map(meter_note_turn).max().unwrap_or(0)
 }
 
-fn compact_tokens(tokens: u64) -> String {
-    if tokens >= 1_000_000 {
-        format!("{:.2}M", tokens as f64 / 1_000_000.0)
-    } else if tokens >= 1_000 {
-        format!("{:.1}k", tokens as f64 / 1_000.0)
-    } else {
-        tokens.to_string()
-    }
+fn compact_tokens(tokens: u64) -> impl std::fmt::Display {
+    std::fmt::from_fn(move |f| match tokens {
+        0..1_000 => write!(f, "{tokens}"),
+        1_000..1_000_000 => write!(f, "{:.1}k", tokens as f64 / 1_000.0),
+        _ => write!(f, "{:.2}M", tokens as f64 / 1_000_000.0),
+    })
 }
 
 #[cfg(test)]
@@ -1060,21 +1012,37 @@ mod tests {
     }
 
     #[test]
+    fn reminder_reuses_the_turn_meter_with_exactly_one_line_break() {
+        let note = |kind| meter_note(kind, 12345, 100_000, 1_200, 2_340_000, 3599.7);
+        let reminder = note(MeterKind::Reminder);
+        assert_eq!(
+            reminder,
+            "[Reminder] Context 12.3% · Uncached 1.2k · Out 2.34M · Elapsed 01:00:00\nIf work remains, briefly update the user on your findings and next steps; give the final answer otherwise."
+        );
+        let turn = note(MeterKind::Turn(42));
+        assert_eq!(
+            reminder.lines().next().unwrap().strip_prefix("[Reminder]"),
+            turn.strip_prefix("[Turn 42]")
+        );
+        assert!(is_progress_reminder(&reminder));
+    }
+
+    #[test]
     fn the_turn_meter_is_a_compact_single_line() {
         assert_eq!(
-            meter_note(4, 12_300, 100_000, 800, 120, 3.0),
+            meter_note(MeterKind::Turn(4), 12_300, 100_000, 800, 120, 3.0),
             "[Turn 4] Context 12.3% · Uncached 800 · Out 120 · Elapsed 00:00:03"
         );
         assert_eq!(
-            meter_note(1, 0, 100_000, 0, 0, 0.0),
+            meter_note(MeterKind::Turn(1), 0, 100_000, 0, 0, 0.0),
             "[Turn 1] Context 0% · Uncached 0 · Out 0 · Elapsed 00:00:00"
         );
         assert_eq!(
-            meter_note(2, 20_000, 100_000, 0, 0, 1.0),
+            meter_note(MeterKind::Turn(2), 20_000, 100_000, 0, 0, 1.0),
             "[Turn 2] Context 20% · Uncached 0 · Out 0 · Elapsed 00:00:01"
         );
         assert_eq!(
-            meter_note(3, 456, 1_000, 0, 0, 1.0),
+            meter_note(MeterKind::Turn(3), 456, 1_000, 0, 0, 1.0),
             "[Turn 3] Context 45.6% · Uncached 0 · Out 0 · Elapsed 00:00:01"
         );
     }
@@ -1083,7 +1051,7 @@ mod tests {
     fn reused_provider_ids_do_not_protect_unrelated_older_calls() {
         let pair = [
             function_call("0", "shell", r#"{"command":"noop"}"#),
-            function_call_output("0", "text\n[exit 1, 0.1s]"),
+            function_call_output("0", "text\n[exit 1, 17 tok, 0.1s]"),
         ];
         let mut items = [pair.clone(), pair.clone()].concat();
         assert!(summarize_old_tool_calls(&mut items, 1));
@@ -1212,7 +1180,7 @@ mod tests {
     fn sync_repairs_legacy_wording_and_removes_the_old_suffix_once() {
         let mut items = Vec::new();
         sync(&mut items, "128K", InputType::Text);
-        let prompt = system_prompt(&items).unwrap();
+        let prompt = all_system_text(&items).unwrap();
         assert!(prompt.contains("executes your tool calls"));
         assert!(prompt.ends_with("To finalize, reply with the deliverable and where, without calling a tool."));
         let legacy = prompt.replace("executes your", "execute your") + "\n\nExtra instructions.";
@@ -1227,7 +1195,7 @@ mod tests {
     fn a_missing_prompt_is_injected_and_then_left_alone() {
         let mut items = vec![user_message("hello", &[])];
         assert!(sync(&mut items, "128K", InputType::Text));
-        let text = first_system_entry(&items).unwrap().text;
+        let text = all_system_text(&items).unwrap();
         assert!(text.contains("minimal loop sends you the conversation"));
         assert!(!text.contains("input_image"));
         assert!(!sync(&mut items, "128K", InputType::Text));
@@ -1237,20 +1205,20 @@ mod tests {
     fn the_prompt_follows_the_models_modalities_and_context_window() {
         let mut items = vec![user_message("hi", &[])];
         assert!(sync(&mut items, "128K", InputType::TextImages));
-        assert!(first_system_entry(&items).unwrap().text.contains("input_image"));
-        assert!(!first_system_entry(&items).unwrap().text.contains("input_audio"));
+        assert!(all_system_text(&items).unwrap().contains("input_image"));
+        assert!(!all_system_text(&items).unwrap().contains("input_audio"));
 
         assert!(sync(&mut items, "128K", InputType::Full));
-        let text = first_system_entry(&items).unwrap().text;
+        let text = all_system_text(&items).unwrap();
         assert!(text.contains("input_image"));
         assert!(text.contains("input_audio"));
         assert!(!sync(&mut items, "128K", InputType::Full));
 
         assert!(sync(&mut items, "1M", InputType::Full));
-        assert!(first_system_entry(&items).unwrap().text.contains("Context 1M,"));
+        assert!(all_system_text(&items).unwrap().contains("Context 1M,"));
 
         assert!(sync(&mut items, "1M", InputType::Text));
-        let text = first_system_entry(&items).unwrap().text;
+        let text = all_system_text(&items).unwrap();
         assert!(!text.contains("input_image"));
         assert!(!text.contains("input_audio"));
     }
@@ -1260,7 +1228,7 @@ mod tests {
         let mut items = vec![system_message("my edited prompt"), user_message("hi", &[])];
         assert!(sync(&mut items, "128K", InputType::Text));
         assert_eq!(items.len(), 2);
-        let text = first_system_entry(&items).unwrap().text;
+        let text = all_system_text(&items).unwrap();
         assert!(text.starts_with("You are an agent inside Barehand"));
         assert!(!text.contains("my edited prompt"));
     }
@@ -1277,7 +1245,7 @@ mod tests {
         let systems = items.iter().filter(|item| is_message(item, "system")).count();
         assert_eq!(systems, 1);
         // The surviving entry stays where the first one was.
-        assert_eq!(first_system_entry(&items).unwrap().index, 1);
+        assert!(is_message(&items[1], "system"));
         assert!(text_of(&items[1]).starts_with("You are an agent inside Barehand"));
         assert_eq!(items.len(), 3);
     }
@@ -1317,7 +1285,7 @@ mod tests {
     #[test]
     fn developer_notes_are_not_system_prompts() {
         let items = vec![developer_note("not a prompt"), user_message("hi", &[])];
-        assert_eq!(system_state(&items), SystemState::Absent);
+        assert!(all_system_text(&items).is_none());
     }
 
     #[test]
@@ -1345,8 +1313,7 @@ mod tests {
     #[test]
     fn images_are_extracted() {
         let item = user_message("see", &[("data:image/png;base64,AAAA".into(), "auto".into())]);
-        assert_eq!(images_of(&item).len(), 1);
-        assert_eq!(images_of(&item)[0].0, "data:image/png;base64,AAAA");
+        assert!(image_parts(&item).eq([("data:image/png;base64,AAAA", "auto")]));
     }
 
     #[test]
@@ -1364,6 +1331,7 @@ mod tests {
             developer_note("[Turn 7] Context 40% · Uncached 2.0k · Out 8 · Elapsed 0:02"),
             user_message("[Turn 99] not a meter note", &[]),
             developer_note("[Turn later] malformed"),
+            developer_note("[Turn 99] unrelated bracketed note"),
         ];
         assert_eq!(last_meter_turn(&items), 7);
         assert_eq!(last_meter_turn(&[user_message("hello", &[])]), 0);

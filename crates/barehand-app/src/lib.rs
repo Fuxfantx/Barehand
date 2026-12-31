@@ -146,6 +146,25 @@ pub(crate) fn file_size_text(bytes: u64) -> String {
     }
 }
 
+pub(crate) fn binary_size_text(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    const TB: f64 = GB * 1024.0;
+    let value = bytes as f64;
+    if value < KB {
+        format!("{bytes} B")
+    } else if value < MB {
+        format!("{:.1} KB", value / KB)
+    } else if value < GB {
+        format!("{:.1} MB", value / MB)
+    } else if value < TB {
+        format!("{:.2} GB", value / GB)
+    } else {
+        format!("{:.2} TB", value / TB)
+    }
+}
+
 /// Read a regular file through one handle. Recheck the actual byte count in case the file
 /// grows between metadata and EOF. Used by both GUI attachments and headless exports.
 pub(crate) fn read_bounded(path: &std::path::Path, limit: usize) -> Result<Vec<u8>, String> {

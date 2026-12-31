@@ -85,12 +85,18 @@ impl WaitingAttachment {
 pub struct WaitingMessage {
     /// Stable host id, echoed by the agent when a steering message is injected.
     pub id: u64,
-    /// Message text.
+    /// Keep the editor's whitespace for take-back and failed sends.
     pub text: String,
     /// Queue or steering.
     pub mode: WaitingMode,
     /// Images and files to send with the message.
     pub attachments: Vec<WaitingAttachment>,
+}
+
+impl WaitingMessage {
+    pub fn prompt(&self) -> &str {
+        self.text.trim()
+    }
 }
 
 /// What the outbox asks the host to do after it finishes painting.
@@ -264,7 +270,7 @@ fn image_rows_height(count: usize, width: f32) -> f32 {
 
 /// The line shown when a queued message is collapsed.
 pub fn preview(message: &WaitingMessage, language: Language) -> Cow<'_, str> {
-    let first = message.text.lines().next().unwrap_or("").trim();
+    let first = message.prompt().lines().next().unwrap_or("").trim_end();
     if !first.is_empty() {
         return first.into();
     }

@@ -40,7 +40,7 @@ Tips that prevent common surprises:
 
 ### Settings → General → Conversation
 
-- **Progress updates** controls the reminder sent during long stretches of quiet tool work. **Off** sends none. **Inject only** keeps the reminder in the transcript. **On** (default) includes it in the request that needs it, not in saved conversation history. At most three reminders are sent in a quiet stretch, at intervals of ten model steps or two minutes. A visible progress message resets the count.
+- **Progress updates** controls the reminder sent during long stretches of quiet tool work. **Off** sends none. **Inject only** keeps the reminder in the transcript. **On** (default) includes it in the request that needs it, not in saved conversation history. The first line shows the same context, uncached input, output and elapsed-time counters as the end-of-turn meter, sampled so far. A reminder is skipped if it would overflow the context window. At most three reminders are sent in a quiet stretch, at intervals of ten model steps or two minutes. A visible progress message resets the count.
 - **Name conversations automatically** can be off, use the first message and reply (default), or follow each accepted user message. Hover or focus the single-message and stacked-message icons to see their labels. A queued message does not count until sent. Manual names are never replaced.
 - **Reasoning summaries** use the same selectable text, spacing and colors as ordinary reasoning. Each summary starts on a new line; strong emphasis is rendered in bold.
 
@@ -63,16 +63,16 @@ Barehand's agent contract differs from traditional tool-calling harnesses:
   Global instruction files, `CLAUDE.md` and Skills are not read.
 - **Project vs. loose conversation.** Choosing a configured project sets the working folder to that project (or a subfolder you open inside it).
   A non-project conversation gets a managed working folder under `<Barehand home>\conversations\<id>`.
-  Removing a project from the sidebar only removes the project label from its conversations; it never deletes your folder.
+  Removing a project from the menu only removes the project label from its conversations; it never deletes your folder.
 - **Settings → Workspaces → Trim.** **Space used** counts managed folders and private file snapshots, including snapshots of projects. A `+` means the count is incomplete. Confirm **Trim** to compact snapshots and permanently remove data no longer needed for undo. It keeps working files and all checkpoints still used by conversations, branches or Trash. Busy stores are skipped. There is no scheduled cleanup or age limit.
 - **Move** adds a workspace's files to a new project. Enter the full path of a new folder outside the workspace. Barehand creates missing parent folders but won't overwrite an existing destination. **Copy** leaves the originals in place and skips `.git`. **Move** closes the workspace terminals and leaves an empty folder behind, so old links may break. Neither option moves the conversation or its history. Shared workspaces can only be copied.
-- **Rename a project.** Choose **Rename** from its sidebar menu or focus the project and press **F2**. Press **Enter** to save, **Esc** to cancel, or clear the name to restore the default. This changes only the display name. Search accepts both the display name and the folder name.
+- **Rename a project.** Choose **Rename** from its context menu or focus the project and press **F2**. Press **Enter** to save, **Esc** to cancel, or clear the name to restore the default. This changes only the display name. Search accepts both the display name and the folder name.
 - **New conversation drafts.** **Ctrl+N** follows the project of the visible conversation. Each project keeps its own unsent text and attachments, even when two projects have the same name. Choose **Conversations** on the welcome screen for the separate loose draft, including a shared new-conversation draft saved by an older version.
-- **Reorder the sidebar.** Drag a conversation, project, or conversation within its project to reorder that group. The drop preview uses Barehand’s eased, non-linear motion; the order is a sidebar preference only and does not change project membership or chronological **View all** results.
-- **Provider shortcut.** Turn off **Settings → Appearance → Interface → Show provider in sidebar** to hide the icon and name next to Settings. This does not change the active model or connection.
-- **Sidebar preview lengths.** In **Settings → Appearance → Sidebar**, use −/+, drag a number or click it to type a value from 1 to 60. Changes take effect immediately. **Reset** restores 3 loose conversations, 6 sessions per expanded project and 4 projects. Pinned, search and **View all** are not limited. A selected item outside the preview still replaces the last row of its list.
+- **Reorder the menu.** Drag a conversation, project, or conversation within its project to reorder that group. The drop preview uses Barehand’s eased, non-linear motion; the order is a menubar preference only and does not change project membership or chronological **View all** results.
+- **Provider shortcut.** Turn off **Settings → Appearance → Interface → Show provider in menu** to hide the icon and name next to Settings. This does not change the active model or connection.
+- **Menu preview lengths.** In **Settings → Appearance → Menu**, use −/+, drag a number or click it to type a value from 1 to 60. Changes take effect immediately. **Reset** restores 3 loose conversations, 6 sessions per expanded project and 4 projects. Pinned, search and **View all** are not limited. A selected item outside the preview still replaces the last row of its list.
 - **Images in replies.** Click a linked image to open the destination’s link menu, or a standalone local image to view it. Barehand saves a thumbnail, not a backup: the viewer shows the original if its preview still matches, otherwise the saved thumbnail. A branch keeps previews through the selected reply. Web images appear as text links and are never downloaded automatically.
-- **Local links.** Click a file or folder to see its menu. For paths in the working folder, managed worktrees, session folder or system temp folder, choose **Show in Files**, **Open in default app**, **Show in Explorer** or **Copy path**. **Show in Explorer** selects a file or opens a folder directly. Outside those folders you can copy the path, but Explorer can only open a folder or select a file at an explicitly named absolute location, without symlink or `..` redirection.
+- **Local links.** Click a file or folder to see its menu. For paths in the working folder, managed worktrees, session folder or system temp folder, choose **Show in Files**, **Open in default app**, **Show in Explorer** or **Copy path**. **Open in workbench** is also available for supported files. **Show in Explorer** selects a file or opens a folder directly. Outside those folders you can copy the path, but Explorer can only open a folder or select a file at an explicitly named absolute location, without symlink or `..` redirection.
 - **Settings → About → Where things are** also has
   **Open file** for `config.json`, which waits for pending saves and creates `{}` only if the file does not exist. If you edit the file externally, restart Barehand before changing settings in the window. When Barehand detects a different file on disk it leaves that version in place instead of saving over it.
 
@@ -85,15 +85,17 @@ Barehand's agent contract differs from traditional tool-calling harnesses:
 - **Model changes while queued:** if you pick another model, effort or connection while a turn is running, queued follow-ups use the new model, effort and connection before they are sent. If that new connection cannot be used (disconnected, missing API key, missing context window), the queued message is **returned unsent to the composer** with an explanation rather than being sent to the previous model.
 - Images taken back from the queue load in their original positions. Wait for them to finish loading before sending. If an image is unavailable, remove it or add a replacement before sending the rest of the message.
 - **Steer with Undo guarantee:** the first turn of a new session starts its file checkpoint in the background and waits at most 5 seconds at its first shell command (a turn that cannot get a checkpoint in time runs with a notice that this turn cannot be undone). Every later turn prepares its checkpoint before the model starts; if that checkpoint cannot be prepared, the turn stops before your message is sent rather than running without undo.
-- Automatic retries are configurable under **Settings → General → Task Execution** (request retries, empty-stream retries, stream silence timeout, retry budget and **Wait for the network**). Once any reply text, reasoning, summary or tool call has started streaming, automatic replay stops to avoid mixed or duplicated actions. While a retry is in flight, an amber-tinted notice with a warning mark shows its countdown; a failed turn shows a red warning mark beside ordinary readable text and a quiet **Try again** button.
+- Automatic retries are configurable under **Settings → General → Task Execution** (request retries, stream retries, stream silence timeout, retry budget and **Wait for the network**). An ambiguous disconnect after output starts stops the turn. If an Anthropic stream explicitly reports a transient error, the desktop app and delegates can discard the provisional output and retry within the stream limit. No tool from the failed attempt runs. While a retry is in flight, an amber-tinted notice with a warning mark shows its countdown; a failed turn shows a red warning mark beside ordinary readable text and a quiet **Try again** button.
 - **Leave mode** (first row under **Settings → General → Task Execution**) keeps Windows awake while tasks are running: **Off** (normal power policy), **Prevent sleep** (system stays awake, screen may turn off) or **Keep awake** (system and display stay on). It applies while GUI turns are running or while any headless `barehand -d` instance is active.
 - If the model's context window fills up, Barehand first tries reducing the *transcript* (keeping the latest three tool-call groups verbatim and shortening older commands to `[summarized] <description>` plus a pointer to `journal.jsonl`, and pruning old meter notes). Your visible journal and UI keep the full commands and outputs. If the context still does not fit, the turn ends with a Context Full error.
 
 ### Side Chat (`Ctrl+Enter`)
 
-Side Chat uses a temporary transcript separate from the main conversation. It creates no sidebar entry and does not append its messages to the main journal. It can still run commands in the same working folder and change real files. A blank conversation with no project uses a temporary working folder instead.
+Side Chat uses a temporary transcript separate from the main conversation. It creates no menubar entry and does not append its messages to the main journal. It can still run commands in the same working folder and change real files. A blank conversation with no project uses a temporary working folder instead.
 
-- Press **Ctrl+Enter** with text in the composer to ask a side question. Side Chat uses the composer's currently selected model and effort, and refuses attachments.
+- Press **Ctrl+Enter** with text in the composer to ask a side question. Side Chat is text-only.
+- **Settings → General → Side Chat** lets you use the session model or the default provider’s default model, start fresh or inherit the main conversation, and choose **Medium** or the model selector’s **Current** effort. The defaults are **Session**, **Inherit current**, and **Current**. If the chosen level is unavailable, Side Chat prefers the next higher supported level.
+- **New** omits the main transcript and journal reference, not the working folder or project instructions. **Inherit current** sends a copy of the conversation to the selected model, which may be on a different provider.
 - Only one Side Chat worker runs per lane at a time. Clearing the input and pressing **Ctrl+Enter** while a lane is running cancels it.
 - While the composer input is empty, the lane's progress and final reply appear in the composer's placeholder area. Typing anything in the composer immediately takes precedence. Switching to another conversation discards a finished reply when its composer leaves the screen; lanes do not survive an app restart.
 - Pressing **Ctrl+Enter** with an **empty** composer and an idle lane runs the **Side Chat default prompt** (a local note-taking / memory-dreaming pass that maintains the `# Thoughts` section of `AGENTS.md` and suggests five next steps). You can edit or disable this empty-send behaviour under **Settings → General → Side Chat**.
@@ -103,10 +105,12 @@ Side Chat uses a temporary transcript separate from the main conversation. It cr
 - **Attachments:** paste with `Ctrl+V` (or the right-click Paste menu), drag files onto the composer, or attach files through the picker. Pasting checks the clipboard in priority order: files copied in Explorer (`CF_HDROP`, native audio/image files attach directly as media and other files attach as ordinary file attachments), then a native clipboard image or audio clip (`CF_WAVE`), then plain text insertion.
   - `Shift+Insert` also pastes. Use `Ctrl+Shift+V` for **text only**. Files and images are prepared in the background; the Send button shows progress. You can switch conversations while they load. They stay with the draft that requested them.
   - For Text-only models, attached images/audio are omitted from native media parts on the wire and given as local file paths where applicable. Text+Images models receive image data; Full-modality models can also receive audio inline on protocols that support audio (`wav`/`mp3`). Switching to a narrower-modality model omits unsupported image/audio parts only from outgoing model requests — they stay in `transcript.json` and are automatically included again when you switch back to a model that supports them.
-  - Typing `@` at the start of a word suggests files in the current working folder (bounded listing; hidden and build folders skipped).
+  - Typing `@` at the start of a word suggests files in the current working folder (bounded listing; hidden and build folders skipped). Use either `/` or `\` in a path. The list shows up to 30 suggestions, with filename matches first.
 - **Slash commands:** `/new`, `/add-dir`, `/remove-dir`, `/model`, `/effort`, `/diff`, `/undo`, `/rewind`, `/context`, `/rename`, `/export`, `/copy`, `/pin`, `/archive`, `/mcp`, `/settings`, `/help` (`Ctrl+/`) and more are built in. Press `/` in the composer to browse them.
   - `/init` and `/review` are message commands, and you can add your own Markdown files to `<Barehand home>\commands\` (by default `%USERPROFILE%\.barehand\commands`). File names become command names (use simple names without spaces). Project-level `.barehand/commands` or `.freehand/commands` folders are **not** scanned, and personal commands never replace built-in app slash commands.
   - `!` shell-prefixed chat commands are not supported; run shell commands in the Workbench Terminal.
+- A final reply shows local time and average decode speed, e.g. **14:32 · 26.4 tok/s**. This is the total reported output tokens divided by the total observed decode time for the turn, including tool-call and reasoning steps. A continuation without a new prompt keeps the previous steps. Waiting for the first output, running tools and retry delays do not count. Only calls with both token counts and a measurable interval contribute. If no calls were timed but output counts are available, **~12.3 tok/s** estimates throughput over the whole turn, from the user message to completion, including first-output latency, tools and retries. **— tok/s** means there is not enough data for either rate.
+- Hover over a sent message to see its local send time next to the message actions. When scrolling through a long code block, **Copy** stays at the top and copies the entire block.
 - **Cite selected log text.** Right-click a selection in the Session Log and choose **Cite in Composer** to append a quoted, undoable block to the composer without losing the existing draft selection.
 - **Find (`Ctrl+F`):** by default searches user messages, steered messages and final replies; click the bubble icon on the left of the find bar (it switches to a list icon) to search the whole journal including reasoning, tool calls, notes and intermediate steps. Closing and reopening find resets to the default scope. Matches unfold work that hides the current match and highlight the matched glyphs.
 - **Reasoning summaries:** click **Reasoning · 2 Phases** to read a provider’s summary, then click the heading again to collapse it. The number counts summary parts, not individual paragraphs. Older conversations without part counts use paragraph breaks as an estimate. Barehand’s own notes start with `[BH]`; a yellow dot and yellow text flag warnings such as a rejected transcript edit.
@@ -137,22 +141,26 @@ Barehand separates **conversation history** from **file changes**.
 
 ## Workbench tabs
 
-The right-side Workbench has a single selector at the top: **Changes**, **Context**, **Files**, **Git**, **Shell**, plus any open browser tabs and **New tab**. When the panel fills a narrow window, use the arrow next to Minimize to return to the conversation.
+Drag the divider between the Session Log and the docked Workbench to resize it. Double-click the divider to restore the default width. Barehand remembers your preference, limits the visible width to fit the window and uses an overlay on narrow screens.
+
+The right-side Workbench has a single selector at the top: **Changes**, **Context**, **Files**, **Git**, **Shell**, plus any open browser tabs and **New tab**. When the Workbench fills a narrow window, use the arrow next to Minimize to return to the conversation.
 
 - **Changes** — per-turn diffs and file undo.
 - **Context** — inspect `transcript.json` with item kinds, estimated token counts and previews. While visible it updates automatically when the transcript changes. Confirm **Trim** while idle or working. During a turn it runs before the next model call or at turn end, without interrupting the current call or splitting a tool batch. It uses the context-full fallback: older tool commands become descriptions and outputs become exit codes. The last three tool groups, latest meter and complete Session Log are preserved. Choose **Copy path**, then paste the path into an external editor's Open dialog.
-- **Files** — browse the working folder and session data, filter by name, or run an explicit `package.json` script in the terminal. **Open** (also double-click) uses the Windows default application. **Open in workbench** opens a file in a Browser tab instead. Other actions include **Open in editor**, **Save a copy**, **Show in Explorer** and **Copy path**.
+- **Files** — browse the working folder and session data, filter by relative path, or run an explicit `package.json` script in the terminal. The filter accepts `/` and `\`, skips `.git` folders and searches beyond the 2,000 entries shown per folder. It checks up to 10,000 entries and shows up to 200 matches. A notice indicates an incomplete search, including folders that could not be read. **Open** (also double-click) uses the Windows default application. **Open in workbench** appears for supported files and opens them in a Browser tab. Other actions include **Open in editor**, **Save a copy**, **Show in Explorer** and **Copy path**.
 - **Git** — stage/unstage, diffs, commit, branch switch/create/delete, fetch/pull/push, stash/pop, discard, remotes and worktrees. Pull requests use the GitHub CLI (`gh`) when installed, otherwise offer to open GitHub's compare page.
   - Git actions run in the background against the folder where you started them. Switching tabs or conversations does not redirect an action to a different repository. Wait for a running file operation to finish before starting another one.
-  - Barehand invokes the system `git` on `PATH`. Your Git configuration, hooks, content filters and signing settings still apply.
+  - If Git rejects a quick commit, reopening the action in the same working folder offers your edited message. This is separate from the staged-commit draft in the Git tab.
+- Barehand invokes the system `git` on `PATH`. Your Git configuration, hooks, content filters and signing settings still apply.
   - Push targets the displayed branch. Review unfamiliar repositories before using Git actions because hooks and filters can execute code.
 - **Shell (Terminal)** — opens PowerShell on demand when you first use the tab, launch a project script or the model needs the shared shell. A text-only exchange does not start PowerShell just to reserve a terminal. Hiding the panel does not stop running commands. By default you can see and type in the same terminal the shell tool uses. With `shell_environment_policy` in `config.json`, model commands run in separate filtered processes instead (the Terminal keeps its own environment).
 - **Browser tabs (`New tab`)** — temporary tabs hosted by WebView2. Enter a URL, a file URI or an absolute Windows path. Quoted paths and UNC paths work. Bare local hosts default to HTTP; public sites default to HTTPS. WebView2 and Windows decide which protocols can open and may ask for a handler. Script bookmarks do not run.
   - Right-click the address or press `Shift+F10` for the standard editing commands and **Paste and go**. Notices appear as toasts.
+  - Right-click the page for navigation, address and document actions. Right-click a link, image, selection or editable field for its own commands. In a conversation, **Cite in Composer** inserts selected page text as a quote without sending it.
   - Local DOCX, XLSX and PPTX files and their macro-enabled counterparts get a read-only text and table preview. Sheets and slides follow the document's order. Use **Open with the system app** for full formatting or older formats. The preview does not run macros, recalculate formulas or upload the file.
   - Up to 8 tabs per conversation context; only the **2 most recently used** WebView2 pages stay live. Selecting an evicted tab reloads its last URL — unsaved form inputs, JavaScript state and back/forward history on that page are lost. (Hidden pages are also placed in a low-memory target.)
   - The WebView2 profile is isolated from your normal browser but is **persistent, not incognito**; cookies and cache survive in that profile.
-  - Browser tabs handle user-initiated popups; unsolicited popups are blocked. Model links in replies still offer **Open in Preview** or **Open in browser** rather than navigating immediately.
+  - Browser tabs handle user-initiated popups; unsolicited popups are blocked. Web links in the Session Log offer **Open in workbench** or **Open in browser** rather than navigating immediately.
 
 ## Window, close confirmation and notifications
 
@@ -171,13 +179,13 @@ Eleven actions are remappable in **Settings → Shortcuts**. Only non-default ch
 | Go anywhere (switcher) | `Ctrl+K` |
 | Settings | `Ctrl+,` |
 | Find in conversation | `Ctrl+F` |
-| Show or hide sidebar | `Ctrl+B` |
+| Show or hide the menu | `Ctrl+B` |
 | Files (Workbench) | `Alt+1` |
 | Git (Workbench) | `Alt+2` |
-| Terminal (Workbench) | `Ctrl+J` |
+| Shell (Workbench) | `Ctrl+J` |
 | Activity / Tasks | `Alt+4` |
 | Health / About | `Alt+5` |
-| Side panel (Workbench drawer) | `Ctrl+Alt+B` |
+| Show or hide the workbench | `Ctrl+Alt+B` |
 
 Fixed shortcuts shown in Settings (not remappable):
 
@@ -189,7 +197,7 @@ Fixed shortcuts shown in Settings (not remappable):
 | `Enter` / `Shift+Enter` | Send or queue / New line |
 | `Esc` | Stop a reply (or dismiss an open popup) |
 | `Ctrl+Enter` | Send Side Chat; with empty input, stop a running Side Chat or run the Side Chat default prompt |
-| Browser tab controls | `Ctrl+L`, `Ctrl+T`, `Ctrl+W`, `Ctrl+Tab`, `Ctrl+Shift+Tab`, `Ctrl+R`/`F5`, `Alt+Left`/`Alt+Right` when Preview is focused |
+| Browser tab controls | `Ctrl+L`, `Ctrl+T`, `Ctrl+W`, `Ctrl+Tab`, `Ctrl+Shift+Tab`, `Ctrl+R`/`F5`, `Alt+Left`/`Alt+Right` when the Browser tab is focused |
 
 ## Everyday problems and where to look
 

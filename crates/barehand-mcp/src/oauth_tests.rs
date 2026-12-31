@@ -72,6 +72,34 @@ fn no_browser() -> LoginOptions {
 }
 
 #[test]
+fn watcher_reports_add_and_removal_without_token_data() {
+    let store = TempStore::new("watch");
+    let cancel = CancelToken::new();
+    let (send, recv) = std::sync::mpsc::channel();
+    let path = store.path.clone();
+    let stop = cancel.clone();
+    let watch = std::thread::spawn(move || watch_sign_ins_at(&path, &stop, |entries| send.send(entries).is_ok()));
+    let next = || recv.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(next().is_empty());
+    let saved = Saved {
+        url: "https://docs.example".into(),
+        access_token: "test".into(),
+        ..Default::default()
+    };
+    let expected = BTreeMap::from([("docs".into(), saved.url.clone())]);
+    save(
+        &store.path,
+        &BTreeMap::from([("docs".into(), saved), ("empty".into(), Saved::default())]),
+    )
+    .unwrap();
+    assert_eq!(next(), expected);
+    std::fs::remove_file(&store.path).unwrap();
+    assert!(next().is_empty());
+    cancel.cancel();
+    watch.join().unwrap();
+}
+
+#[test]
 fn nested_file_guard_does_not_unregister_the_outer_lease() {
     let store = TempStore::new("nested-lease");
     let path = store.context().lock_path();
@@ -264,8 +292,9 @@ fn a_full_sign_in_registers_a_client_does_pkce_and_saves_the_tokens() {
     assert_eq!(saved.token_endpoint, format!("{}/token", fake.base));
     assert!(entry_in(&data, "docs", &fake.url).is_some());
     assert!(entry_in(&data, "docs", &format!("{}/other", fake.url)).is_none());
-    assert!(forget_in(&context, "docs").unwrap());
-    assert!(!forget_in(&context, "docs").unwrap());
+    assert!(!forget_in(&context, "docs", Some("https://another.example")).unwrap());
+    assert!(forget_in(&context, "docs", Some(&fake.url)).unwrap());
+    assert!(!forget_in(&context, "docs", None).unwrap());
 }
 
 // ---- the callback's state and error handling ------------------------------------------------ //
@@ -273,7 +302,7 @@ fn a_full_sign_in_registers_a_client_does_pkce_and_saves_the_tokens() {
 fn run_login(store: &TempStore, fake: &Fake, header: Option<String>) -> Result<LoginOutcome, OAuthError> {
     let context = store.context();
     let (tx, rx) = std::sync::mpsc::channel::<String>();
-    let login_context = context.clone();
+    let login_context = context;
     let login_url = fake.url.clone();
     let options = LoginOptions {
         open_browser: false,
@@ -322,7 +351,7 @@ fn a_callback_with_the_wrong_state_is_refused_and_nothing_is_saved() {
     let store = TempStore::new("state-wrong");
     let context = store.context();
     let (tx, rx) = std::sync::mpsc::channel::<String>();
-    let login_context = context.clone();
+    let login_context = context;
     let login_url = fake.url.clone();
     let handle = std::thread::spawn(move || {
         login_in(&login_context, "docs", &spec(&login_url), no_browser(), &mut |text| {
@@ -355,7 +384,7 @@ fn a_refused_sign_in_is_reported_with_the_servers_reason() {
     let store = TempStore::new("refused");
     let context = store.context();
     let (tx, rx) = std::sync::mpsc::channel::<String>();
-    let login_context = context.clone();
+    let login_context = context;
     let login_url = fake.url.clone();
     let handle = std::thread::spawn(move || {
         login_in(&login_context, "docs", &spec(&login_url), no_browser(), &mut |text| {
@@ -521,7 +550,7 @@ fn renew_with_auto_signin_logs_in_again_when_the_refresh_is_refused() {
     fake.revoke_all();
     fake.change(|behavior| behavior.refresh_ok = false);
     let (tx, rx) = std::sync::mpsc::channel::<String>();
-    let renew_context = context.clone();
+    let renew_context = context;
     let renew_url = fake.url.clone();
     let handle = std::thread::spawn(move || {
         renew_in(

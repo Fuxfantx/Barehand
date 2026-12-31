@@ -116,8 +116,11 @@ impl AnthropicState {
                         }
                     }
                     "input_json_delta" => {
-                        if let Some(partial) = delta.get("partial_json").and_then(Value::as_str) {
+                        if let Some(partial) = delta.get("partial_json").and_then(Value::as_str)
+                            && !partial.is_empty()
+                        {
                             self.tools.entry(index).or_default().partial_json.push_str(partial);
+                            sink.on_partial_output();
                         }
                     }
                     _ => {}

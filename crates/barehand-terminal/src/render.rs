@@ -206,6 +206,11 @@ impl Grid {
         if !rect.contains(pos) || pos.x >= rect.max.x || pos.y >= rect.max.y {
             return None;
         }
+        self.nearest_cell(pos)
+    }
+
+    /// Once a drag owns the pointer, its endpoints stick to the grid edges.
+    pub(crate) fn nearest_cell(&self, pos: Pos2) -> Option<FlatCell> {
         let dx = pos.x - self.origin.x;
         let dy = pos.y - self.origin.y;
         let col = (dx / self.cell.x.max(f32::EPSILON)).floor();
@@ -278,7 +283,7 @@ pub struct Rendered {
     /// `LayoutJob`s built — one per painted row, which is the number the whole design is about. Asserted in
     /// the tests.
     pub jobs: u16,
-    /// The screen generation this frame drew. The shell caches it to skip the next paint entirely.
+    /// The generation before any post-paint input was applied.
     pub generation: u64,
     /// The response for the pane: click, drag, hover. Reported so the shell does not have to allocate its
     /// own interaction rect and fight this one for the pointer.
@@ -336,7 +341,7 @@ pub fn render(ui: &mut Ui, screen: &Screen, style: &Style) -> Rendered {
 #[must_use = "a screen that is never painted is a buffer with no pixels"]
 pub fn render_in(ui: &mut Ui, screen: &Screen, style: &Style, area: Rect) -> Rendered {
     let cell = measure(ui, style);
-    render_measured(ui, screen, style, area, cell, true)
+    render_measured(ui, screen, style, area, cell, true, true)
 }
 
 pub(crate) fn render_measured(
@@ -346,6 +351,7 @@ pub(crate) fn render_measured(
     area: Rect,
     cell: Vec2,
     blink_on: bool,
+    collect_targets: bool,
 ) -> Rendered {
     let cols = screen.cols();
     let rows = screen.rows();
@@ -397,7 +403,9 @@ pub(crate) fn render_measured(
             }
         }
 
-        collect_links(screen, &grid, i, &text, &runs, &mut links);
+        if collect_targets {
+            collect_links(screen, &grid, i, &text, &runs, &mut links);
+        }
         let Some(job) = row_job(style, text, &runs) else {
             continue;
         };
@@ -410,7 +418,16 @@ pub(crate) fn render_measured(
     // The caret: a block, drawn last so it is never under a glyph. Its own glyph is re-drawn in the ground
     // colour, which is what a real terminal does and what keeps the character under it readable.
     let cursor_rect = if caret_visible(screen) && (blink_on || !response.has_focus()) {
-        let r = grid.rect_of(cursor_row, cursor.col, 1);
+        // A pending wrap parks the cursor on the spacer of a rightmost wide glyph.
+        let mut col = cursor.col;
+        let mut span = 1;
+        if let Some(line) = screen.visible_line(cursor_row) {
+            if line.cell(usize::from(col)).is_spacer() {
+                col = col.saturating_sub(1);
+            }
+            span = line.cell(usize::from(col)).columns();
+        }
+        let r = grid.rect_of(cursor_row, col, span);
         match cursor.shape {
             CursorShape::Bar | CursorShape::BlinkBar => {
                 let w = (grid.cell.x * 0.14).max(1.0);
@@ -428,7 +445,7 @@ pub(crate) fn render_measured(
             }
             CursorShape::Block | CursorShape::BlinkBlock => {
                 painter.rect_filled(r, 0.0, style.cursor);
-                if let Some(txt) = caret_text(screen, cursor_row, cursor.col) {
+                if let Some(txt) = caret_text(screen, cursor_row, col) {
                     // The glyph under the block is drawn again in the ground colour, so the caret reads as
                     // an inverse cell rather than a cover. Redrawing the base with its retained marks
                     // keeps an accented character from losing its accent under a block caret.
@@ -561,13 +578,10 @@ pub fn paint_selection(ui: &Ui, screen: &Screen, style: &Style, grid: &Grid, sel
 }
 
 /// The glyph sitting under the caret (base plus retained marks), if any.
-///
-/// A space needs no redraw (the block *is* the glyph), and neither does a wide glyph's tail: half a CJK
-/// character inside a one-column box is worse than the block alone.
 fn caret_text(screen: &Screen, row: usize, col: u16) -> Option<String> {
     // Only the live pane's cursor is drawn, so the row index is screen-relative.
     let line = screen.visible_line(row)?;
-    let cell = line.cells.get(usize::from(col))?;
+    let cell = line.cells().get(usize::from(col))?;
     if cell.is_blank() || cell.attrs.has(flag::INVISIBLE) {
         return None;
     }
@@ -696,11 +710,6 @@ pub fn url_ranges(text: &str) -> Vec<(usize, usize, String)> {
             i += 1;
             continue;
         }
-        // Already inside a previous URL's tail? Skip, so `http://a/http://b` counts as one link.
-        if out.last().is_some_and(|(_, e, _)| *e > i) {
-            i += 1;
-            continue;
-        }
         let host_start = i + if rest.starts_with(b"https://") { 8 } else { 7 };
         let end = bytes[i..]
             .iter()
@@ -720,7 +729,7 @@ pub fn url_ranges(text: &str) -> Vec<(usize, usize, String)> {
         {
             out.push((i, cut, s.to_owned()));
         }
-        i = end.max(i + 1);
+        i = end;
     }
     out
 }
@@ -889,6 +898,21 @@ mod tests {
         t.feed(b"\x1b[?25l");
         let r2 = one_frame(&t, &styled());
         assert_eq!(r2.cursor_rect, None, "DECTCEM must reach the renderer");
+    }
+
+    #[test]
+    fn block_caret_covers_the_whole_glyph_until_either_half_is_overwritten() {
+        let mut t = Terminal::new(4, 2);
+        t.feed("ab漢".as_bytes());
+        let frame = one_frame(&t, &styled());
+        assert_eq!(frame.cursor_rect, Some(frame.grid.rect_of(0, 2, 2)));
+        t.feed(b"\r\x1b[3G\x1b[44mN");
+        let frame = one_frame(&t, &styled());
+        assert_eq!(frame.cursor_rect, Some(frame.grid.rect_of(0, 3, 1)));
+        assert_eq!(
+            t.screen().visible_line(0).unwrap().cell(3).attrs.bg,
+            ColorWord::indexed(4)
+        );
     }
 
     #[test]

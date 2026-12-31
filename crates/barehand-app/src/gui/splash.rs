@@ -1,4 +1,4 @@
-//! The opening film uses one egui timestamp per pass, from the first stroke to the sidebar handoff.
+//! The opening film uses one egui timestamp per pass, from the first stroke to the menu handoff.
 
 use barehand_ui::brand::LOCKUP_ASPECT;
 use barehand_ui::brand_motion::{self, SplashFrame};
@@ -77,7 +77,7 @@ pub(super) fn begin_frame(app: &mut App, ctx: &Context, ui: &mut Ui) -> Gate {
     });
     let blocks_input = state.advance(now, pressed);
     if state.frame.done {
-        // Clear ownership before the sidebar draws: it paints the very first settled frame.
+        // Clear ownership before the menu draws: it paints the very first settled frame.
         app.splash = None;
     } else {
         ctx.request_repaint();
@@ -88,9 +88,9 @@ pub(super) fn begin_frame(app: &mut App, ctx: &Context, ui: &mut Ui) -> Gate {
     Gate { blocks_input }
 }
 
-/// For a hidden sidebar there is no logo to take over, so shrink and fade in place.
-fn flight(art: Rect, sidebar: Option<Rect>, k: f32) -> (Rect, f32) {
-    if let Some(target) = sidebar {
+/// For a hidden menubar there is no logo to take over, so shrink and fade in place.
+fn flight(art: Rect, menubar: Option<Rect>, k: f32) -> (Rect, f32) {
+    if let Some(target) = menubar {
         (art.lerp_towards(&target, k), 1.0)
     } else {
         (Rect::from_min_size(art.min, art.size() * (1.0 - 0.06 * k)), 1.0 - k)
@@ -102,10 +102,10 @@ pub(super) fn draw(app: &mut App, ctx: &Context, window: Rect) {
     let frame = state.frame;
     let width = (window.width() * 0.56).min(600.0);
     let art = Rect::from_center_size(window.center(), vec2(width, width / LOCKUP_ASPECT));
-    let sidebar = app
-        .sidebar_brand_rect
+    let menubar = app
+        .menubar_brand_rect
         .filter(|rect| rect.is_positive() && window.intersects(*rect));
-    let (current, opacity) = flight(art, sidebar, frame.flight);
+    let (current, opacity) = flight(art, menubar, frame.flight);
 
     // No Area sizing pass or implicit fade: the veil owns every pixel from the very first pass.
     let mut painter = ctx.layer_painter(LayerId::new(Order::Tooltip, Id::unique("barehand-splash")));
@@ -118,8 +118,8 @@ pub(super) fn draw(app: &mut App, ctx: &Context, window: Rect) {
     );
     painter.multiply_opacity(opacity);
     // Rasterize once at the largest pen size instead of magnifying the edge texels.
-    // Use the sidebar's exact raster for the final subpixel handoff.
-    let raster_width = sidebar
+    // Use the menu's exact raster for the final subpixel handoff.
+    let raster_width = menubar
         .filter(|target| (current.min - target.min).length() * ctx.pixels_per_point() < 1.0)
         .map_or(width * brand_motion::GROW, |target| target.width());
     app.brand.paint_splash(&painter, app.dark, current, raster_width, frame);
@@ -147,7 +147,7 @@ mod tests {
     }
 
     #[test]
-    fn flight_keeps_the_whole_logo_visible_until_the_sidebar_takes_over() {
+    fn flight_keeps_the_whole_logo_visible_until_the_menubar_takes_over() {
         let art = Rect::from_center_size(pos2(600.0, 320.0), vec2(600.0, 600.0 / LOCKUP_ASPECT));
         let target = Rect::from_min_size(pos2(20.0, 10.0), vec2(27.0 * LOCKUP_ASPECT, 27.0));
         assert_eq!(flight(art, Some(target), 0.0), (art, 1.0));

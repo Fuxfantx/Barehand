@@ -2,7 +2,7 @@
 //!
 //! A session is a directory under `sessions/`:
 //! `session.json`, `transcript.json`, `log/journal.jsonl`, `log/outputs/`, `.state/` and `images/`.
-//! `session.json` is the index a sidebar scan reads; the transcript is the model's editable
+//! `session.json` is the index a menubar scan reads; the transcript is the model's editable
 //! context; the journal is the append-only record the human interface shows.
 
 use std::collections::BTreeMap;
@@ -181,7 +181,7 @@ impl SessionMeta {
         self.updated = now;
     }
 
-    /// The on-disk listing and incremental sidebar updates must agree even on tied timestamps.
+    /// The on-disk listing and incremental menubar updates must agree even on tied timestamps.
     pub fn list_order(&self, other: &Self) -> std::cmp::Ordering {
         other
             .pinned
@@ -315,6 +315,9 @@ pub enum JournalEvent {
         cached_tokens: Option<u64>,
         /// Output tokens reported.
         output_tokens: Option<u64>,
+        /// Elapsed decode time for this call. Zero when no interval was observed.
+        #[serde(default)]
+        decode_s: f64,
     },
     /// A turn ended.
     TurnEnd {
@@ -636,7 +639,7 @@ impl SessionStore {
     }
 
     /// Prepare files in a private sibling directory. A successful rename is
-    /// the only point at which the session can appear in the sidebar. No
+    /// the only point at which the session can appear in the menu. No
     /// empty transcript rewrite or recoverable-trash entry for failed copies.
     pub fn create_with(
         &self,
@@ -777,7 +780,7 @@ fn read_metadata(dir: &Path, id: &str) -> Result<SessionMeta> {
         meta.title = "New conversation".into();
     }
     // Older metadata without `updated` or `created` must not borrow wall-clock `now` on every
-    // scan (which would float it to the top of the sidebar and drift between loads).
+    // scan (which would float it to the top of the menu and drift between loads).
     if (meta.updated <= 0.0 || meta.created.trim().is_empty())
         && let Ok(modified) = std::fs::metadata(&path).and_then(|m| m.modified())
         && let Ok(age) = modified.duration_since(std::time::UNIX_EPOCH)
@@ -845,11 +848,6 @@ pub fn append_journal(files: &SessionFiles, event: &JournalEvent) -> Result<()> 
 /// Store an image in the session and return its file name.
 pub fn store_image(files: &SessionFiles, bytes: &[u8], extension: &str) -> Result<String> {
     MediaFolder::images(files).store(bytes, extension)
-}
-
-/// Store an audio clip in the session and return its file name.
-pub fn store_audio(files: &SessionFiles, bytes: &[u8], extension: &str) -> Result<String> {
-    MediaFolder::audio(files).store(bytes, extension)
 }
 
 /// Per-batch media names. A directory scan is shared by all files of one format; exclusive
@@ -958,7 +956,7 @@ pub fn load_image(files: &SessionFiles, name: &str) -> Result<Vec<u8>> {
     std::fs::read(&path).map_err(|e| Error::io(&path, e))
 }
 
-/// Turn the first user message into a sidebar title.
+/// Turn the first user message into a menubar title.
 pub fn title_from_message(text: &str) -> String {
     let mut title = String::new();
     let mut space = false;
@@ -1464,6 +1462,7 @@ mod tests {
                     input_tokens: Some(input),
                     cached_tokens: Some(cached),
                     output_tokens: Some(output),
+                    decode_s: 0.0,
                 },
             )
             .unwrap();
@@ -1517,7 +1516,7 @@ mod tests {
         assert_eq!(batch.store(b"c", "JPG").unwrap(), "0100.jpg");
         assert_eq!(load_image(&files, "0011.png").unwrap(), b"other");
         assert_eq!(load_image(&files, "0007.png").unwrap(), b"old");
-        assert_eq!(store_audio(&files, b"a", "WAV").unwrap(), "0001.wav");
+        assert_eq!(MediaFolder::audio(&files).store(b"a", "WAV").unwrap(), "0001.wav");
         std::fs::remove_dir_all(&root).unwrap();
     }
 
@@ -1671,7 +1670,7 @@ mod tests {
         store.trash(&meta.id).unwrap();
         assert!(store.save_meta(&meta).is_err());
         assert!(store_image(&files, b"late", "png").is_err());
-        assert!(store_audio(&files, b"late", "wav").is_err());
+        assert!(MediaFolder::audio(&files).store(b"late", "wav").is_err());
         assert!(!store.paths().sessions_dir().join(&meta.id).exists());
         assert!(store.list().unwrap().is_empty());
         assert!(store.paths().trash_dir().join(&meta.id).is_dir());

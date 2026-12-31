@@ -1,4 +1,4 @@
-//! The context-menu surface shared by the header, transcript and composer.
+//! The shared context-menu surface.
 //!
 //! FreeHand's `popMenu` is the reference: one raised panel, 30 px rows, 7 px
 //! hover washes and a short shortcut column. Icons follow Apple's menu guidance:
@@ -7,6 +7,7 @@
 //! the app's own actions have one; "Select all" does not), and an unavailable
 //! command stays in the menu, dimmed.
 
+use barehand_core::config::Language;
 use barehand_ui::fonts;
 use barehand_ui::icons::IconCache;
 use barehand_ui::theme::{self, Palette};
@@ -14,7 +15,12 @@ use barehand_ui::widgets::{self, line, paint_label, truncated_line, wash};
 use egui::{Context, CursorIcon, FontId, Id, Key, Modifiers, Order, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2};
 
 use super::conversation::{BranchRequest, WorkKey};
+use super::i18n::t;
 use super::markdown::LinkTarget;
+
+pub(super) fn area_id() -> Id {
+    Id::unique("context-menu-area")
+}
 
 const ROW_HEIGHT: f32 = 32.0;
 const PANEL_RADIUS: f32 = theme::MENU_RADIUS as f32;
@@ -33,12 +39,13 @@ pub enum EditAction {
 
 /// An action chosen from a context menu. The shell interprets these because most need
 /// conversation state that would otherwise be cloned into every menu.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub enum ContextAction {
     CopySelectedOr(String),
     Copy(String),
     RenameCurrent,
     Address(Id, EditAction),
+    Page(barehand_platform::webview::PageCommand),
     ComposerUndo,
     ComposerRedo,
     ComposerCut,
@@ -53,7 +60,8 @@ pub enum ContextAction {
     CloseWindow,
     CiteInComposer(String),
     ClearTextSelection,
-    OpenLinkPreview(LinkTarget),
+    OpenInWorkbench(String),
+    ShowInFiles(std::path::PathBuf),
     OpenLinkExternal(LinkTarget),
     RevealFileLocation { path: std::path::PathBuf, explicit: bool },
     Branch(BranchRequest),
@@ -62,25 +70,24 @@ pub enum ContextAction {
 }
 
 /// One actionable row.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct ContextItem {
     pub label: String,
     pub icon: Option<&'static str>,
     pub shortcut: Option<String>,
     pub action: Option<ContextAction>,
     pub danger: bool,
-    pub disabled: bool,
 }
 
 /// Rows are either commands or thin separators.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub enum ContextRow {
     Separator,
     Item(ContextItem),
 }
 
 /// The menu that is currently open.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct ContextMenu {
     pub anchor: Pos2,
     pub heading: Option<String>,
@@ -89,6 +96,7 @@ pub struct ContextMenu {
     keyboard_selection: bool,
     pub panel: Rect,
     pub editor: Option<Id>,
+    pub page_input: Option<barehand_platform::webview::PageMenuInput>,
     /// The menu describes a text selection rather than the item under the pointer.
     pub selection: bool,
 }
@@ -103,17 +111,15 @@ impl ContextMenu {
             keyboard_selection: false,
             panel: Rect::NOTHING,
             editor: None,
+            page_input: None,
             selection: false,
         }
     }
 
-    /// Build the menu for an active text selection. Like item menus ("Message", "Reply", "Link"),
-    /// a selection menu names its subject in `heading` — set here by the component rather than at
-    /// each call site so every selection menu shares the exact same title style and behavior.
-    pub fn selection(language: barehand_core::config::Language, anchor: Pos2) -> Self {
+    pub fn selection(language: Language, anchor: Pos2) -> Self {
         let mut menu = Self::new(anchor);
         menu.selection = true;
-        menu.heading = Some(crate::gui::i18n::t(language, "Selection", "选区").to_owned());
+        menu.heading = Some(t(language, "Selection", "选区").to_owned());
         menu
     }
 
@@ -124,15 +130,7 @@ impl ContextMenu {
         shortcut: impl Into<Option<String>>,
         action: ContextAction,
     ) -> &mut Self {
-        self.rows.push(ContextRow::Item(ContextItem {
-            label: label.into(),
-            icon,
-            shortcut: shortcut.into(),
-            action: Some(action),
-            danger: false,
-            disabled: false,
-        }));
-        self
+        self.command(label, icon, shortcut, Some(action))
     }
 
     pub fn disabled(
@@ -141,15 +139,68 @@ impl ContextMenu {
         icon: Option<&'static str>,
         shortcut: impl Into<Option<String>>,
     ) -> &mut Self {
+        self.command(label, icon, shortcut, None)
+    }
+
+    pub fn command(
+        &mut self,
+        label: impl Into<String>,
+        icon: Option<&'static str>,
+        shortcut: impl Into<Option<String>>,
+        action: Option<ContextAction>,
+    ) -> &mut Self {
         self.rows.push(ContextRow::Item(ContextItem {
             label: label.into(),
             icon,
             shortcut: shortcut.into(),
-            action: None,
+            action,
             danger: false,
-            disabled: true,
         }));
         self
+    }
+
+    pub fn edit(&mut self, language: Language, edit: EditAction, action: Option<ContextAction>) {
+        use EditAction::*;
+        let (label, icon, key) = match edit {
+            Undo => (t(language, "Undo", "撤销"), Some("undo"), Some("Ctrl+Z")),
+            Redo => (t(language, "Redo", "重做"), Some("redo"), Some("Ctrl+Y")),
+            Cut => (t(language, "Cut", "剪切"), Some("cut"), Some("Ctrl+X")),
+            Copy => (t(language, "Copy", "复制"), Some("copy"), Some("Ctrl+C")),
+            Paste => (t(language, "Paste", "粘贴"), Some("paste"), Some("Ctrl+V")),
+            PasteGo => (t(language, "Paste and go", "粘贴并转到"), None, None),
+            SelectAll => (t(language, "Select all", "全选"), None, Some("Ctrl+A")),
+        };
+        if matches!(edit, Cut | SelectAll) && !self.rows.is_empty() {
+            self.separator();
+        }
+        self.command(label, icon, key.map(str::to_owned), action);
+    }
+
+    pub fn cite(&mut self, language: Language, text: String) {
+        self.item(
+            t(language, "Cite in Composer", "引用到输入框"),
+            Some("quote"),
+            None,
+            ContextAction::CiteInComposer(text),
+        );
+    }
+
+    pub fn open_in_workbench(&mut self, language: Language, url: String) {
+        self.item(
+            super::preview::open_label(language),
+            Some("globe"),
+            None,
+            ContextAction::OpenInWorkbench(url),
+        );
+    }
+
+    pub fn open_in_browser(&mut self, language: Language, url: String) {
+        self.item(
+            t(language, "Open in browser", "在浏览器中打开"),
+            Some("external"),
+            None,
+            ContextAction::OpenLinkExternal(LinkTarget::Web(url)),
+        );
     }
 
     pub fn danger(
@@ -165,7 +216,6 @@ impl ContextMenu {
             shortcut: shortcut.into(),
             action: Some(action),
             danger: true,
-            disabled: false,
         }));
         self
     }
@@ -178,7 +228,7 @@ impl ContextMenu {
     fn first_enabled(&self) -> Option<usize> {
         self.rows
             .iter()
-            .position(|row| matches!(row, ContextRow::Item(item) if !item.disabled && item.action.is_some()))
+            .position(|row| matches!(row, ContextRow::Item(item) if item.action.is_some()))
     }
 
     fn next_enabled(&self, from: Option<usize>, direction: i32) -> Option<usize> {
@@ -194,7 +244,6 @@ impl ContextMenu {
                 (start + len - step % len) % len
             };
             if let Some(ContextRow::Item(item)) = self.rows.get(index)
-                && !item.disabled
                 && item.action.is_some()
             {
                 return Some(index);
@@ -211,7 +260,7 @@ pub struct Outcome {
 }
 
 /// A menu owns a viewport, not a document-sized foreground hit region. Use the same inner
-/// geometry for the context and sidebar menus, including the OS scrollbar preference.
+/// geometry for the context and project menus, including the OS scrollbar preference.
 pub(super) fn menu_rows(ui: &mut Ui, panel: Rect, id: Id, draw: impl FnOnce(&mut Ui)) {
     let body = panel.shrink(ITEM_INSET);
     if !body.is_positive() {
@@ -376,7 +425,13 @@ pub fn draw(
     let opening = menu.panel == Rect::NOTHING;
     menu.panel = panel;
 
-    if ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape))
+    use barehand_platform::webview::PageMenuKey;
+    let page_key = menu.page_input.as_ref().and_then(|input| input.poll());
+    if page_key.is_some() {
+        ctx.request_repaint();
+    }
+    if page_key == Some(PageMenuKey::Dismiss)
+        || ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape))
         || ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Tab))
     {
         return Outcome {
@@ -385,10 +440,13 @@ pub fn draw(
         };
     }
 
-    let down = ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::ArrowDown));
-    let up = ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::ArrowUp));
-    let home = ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Home));
-    let end = ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::End));
+    let down = page_key == Some(PageMenuKey::Down)
+        || ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::ArrowDown));
+    let up =
+        page_key == Some(PageMenuKey::Up) || ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::ArrowUp));
+    let home =
+        page_key == Some(PageMenuKey::Home) || ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Home));
+    let end = page_key == Some(PageMenuKey::End) || ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::End));
     let keyboard_nav = down || up || home || end;
     // Only keyboard navigation owns a persistent selection. In pointer mode a separator,
     // disabled row or the backdrop must leave no item highlighted or actionable by Enter.
@@ -410,13 +468,14 @@ pub fn draw(
     if end {
         menu.selected = menu.next_enabled(None, -1);
     }
-    let enter = ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Enter));
+    let enter =
+        page_key == Some(PageMenuKey::Enter) || ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Enter));
 
     let mut outcome = Outcome {
         action: None,
         close: false,
     };
-    egui::Area::new(Id::unique("context-menu-area"))
+    egui::Area::new(area_id())
         .fade_in(false)
         .order(Order::Foreground)
         .fixed_pos(screen.min)
@@ -452,14 +511,14 @@ pub fn draw(
                         0.0,
                     );
                 }
-                for (index, row) in menu.rows.iter().enumerate() {
+                for (index, row) in menu.rows.iter_mut().enumerate() {
                     let ContextRow::Item(item) = row else {
-                        super::git_panel::menu_separator(ui, palette);
+                        super::dropdown::menu_separator(ui, palette);
                         continue;
                     };
                     let (_, rect) = ui.allocate_space(Vec2::new(ui.available_width(), ROW_HEIGHT));
                     let response = ui.interact(rect, Id::unique(("context-menu-item", index)), Sense::click());
-                    if hover_items && !item.disabled && response.hovered() {
+                    if hover_items && item.action.is_some() && response.hovered() {
                         menu.selected = Some(index);
                     }
                     let selected = menu.selected == Some(index);
@@ -470,15 +529,13 @@ pub fn draw(
                         text: &item.label,
                         icon: item.icon,
                         shortcut: item.shortcut.as_deref(),
-                        disabled: item.disabled,
+                        disabled: item.action.is_none(),
                         danger: item.danger,
                     }
                     .paint(ui, &response, selected, icons, palette);
-                    if !item.disabled {
-                        if (response.clicked_by(egui::PointerButton::Primary) || (enter && selected))
-                            && let Some(action) = item.action.clone()
-                        {
-                            outcome.action = Some(action);
+                    if item.action.is_some() {
+                        if response.clicked_by(egui::PointerButton::Primary) || (enter && selected) {
+                            outcome.action = item.action.take();
                             outcome.close = true;
                         }
                         response.on_hover_cursor(CursorIcon::PointingHand);

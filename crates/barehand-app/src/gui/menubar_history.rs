@@ -1,4 +1,4 @@
-//! Sidebar navigation, debounced search and viewport geometry for local history.
+//! Menubar navigation, debounced search and viewport geometry for local history.
 
 use std::time::Duration;
 
@@ -419,7 +419,7 @@ impl State {
         self.focus.take()
     }
 
-    /// Drop the history stack, for example when the global session search replaces the sidebar.
+    /// Drop the history stack, for example when the global session search replaces the menu.
     pub(crate) fn clear(&mut self) {
         self.pages.clear();
         self.pending = None;
@@ -465,7 +465,7 @@ pub(crate) fn recent_indices(
 }
 
 /// Search is over the full in-memory group, before the 60-row render slice. Titles are matched
-/// case-insensitively; archived rows never enter the group because SidebarRows already excludes them.
+/// case-insensitively; archived rows never enter the group because MenubarRows already excludes them.
 pub(crate) fn filter_indices<'a>(items: impl ExactSizeIterator<Item = &'a str>, query: &str) -> Vec<usize> {
     let needle = query.trim().to_lowercase();
     if needle.is_empty() {
@@ -483,31 +483,31 @@ fn filter_history_ids(items: &[(String, String)], query: &str) -> Vec<usize> {
 }
 
 pub(crate) fn history_back_id(serial: u64) -> Id {
-    Id::unique(("sidebar-history-back", serial))
+    Id::unique(("menubar-history-back", serial))
 }
 
 pub(crate) fn history_search_id(serial: u64) -> Id {
-    Id::unique(("sidebar-history-search", serial))
+    Id::unique(("menubar-history-search", serial))
 }
 
 pub(crate) fn history_header_entrance_id(serial: u64) -> Id {
-    Id::unique(("sidebar-history-header-enter", serial))
+    Id::unique(("menubar-history-header-enter", serial))
 }
 
 pub(crate) fn history_header_slide_id(serial: u64) -> Id {
-    Id::unique(("sidebar-history-header-slide", serial))
+    Id::unique(("menubar-history-header-slide", serial))
 }
 
 pub(crate) fn history_list_entrance_id(serial: u64, revision: u64) -> Id {
-    Id::unique(("sidebar-history-list-enter", serial, revision))
+    Id::unique(("menubar-history-list-enter", serial, revision))
 }
 
 pub(crate) fn history_list_slide_id(serial: u64, revision: u64) -> Id {
-    Id::unique(("sidebar-history-list-slide", serial, revision))
+    Id::unique(("menubar-history-list-slide", serial, revision))
 }
 
 pub(crate) fn history_more_entrance_id(serial: u64, revision: u64, previous: usize) -> Id {
-    Id::unique(("sidebar-history-more-enter", serial, revision, previous))
+    Id::unique(("menubar-history-more-enter", serial, revision, previous))
 }
 
 #[cfg(test)]
@@ -527,7 +527,7 @@ mod tests {
 
     #[test]
     fn compact_previews_replace_the_last_slot_and_never_grow() {
-        let defaults = barehand_core::config::SidebarLimits::default();
+        let defaults = barehand_core::config::MenubarLimits::default();
         assert_eq!(
             (defaults.conversations, defaults.sessions, defaults.projects),
             (3, 6, 4)

@@ -12,6 +12,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::iter::Take;
 use std::path::{Component, Path};
 use std::str::Lines;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use barehand_core::paths::is_safe_component;
 use barehand_core::session::{JournalEvent, RunState, SessionFiles, SessionMeta, load_run_state};
@@ -355,10 +356,31 @@ fn external_link(url: &str) -> bool {
 /// itself), external links keep a clickable anchor with `rel="noreferrer"`, local links keep only
 /// their text, math becomes light/dark images and fenced code is highlighted by the GUI lexer.
 fn markdown_html(text: &str) -> String {
-    let source = prepare_markdown(text);
     let mut html = HtmlOut::default();
-    html.run(Parser::new_ext(&source, markdown_options()));
+    html.render(text, |_| false);
     html.out
+}
+
+/// Render a local document on the WebView reader. Bound both the input and the
+/// expanded page: a few lines of math can produce many embedded PNGs.
+pub(crate) fn markdown_preview(path: &Path, cancel: &AtomicBool) -> Result<String, String> {
+    const MAX_PAGE: usize = 8 * 1024 * 1024;
+    let bytes = crate::read_bounded(path, barehand_platform::webview::MAX_MARKDOWN_SOURCE)?;
+    let text = std::str::from_utf8(&bytes).map_err(|_| "Markdown preview requires UTF-8 text.")?;
+    let title = path.file_name().unwrap_or_default().to_string_lossy();
+    let mut html = HtmlOut {
+        out: html_head(&esc(&title)),
+        ..Default::default()
+    };
+    html.raw("<article class=\"reply\">\n");
+    html.render(text.trim_start_matches('\u{feff}'), |size| {
+        size > MAX_PAGE || cancel.load(Ordering::Relaxed)
+    });
+    html.raw("</article></main></body></html>");
+    if html.out.len() > MAX_PAGE {
+        return Err("This Markdown document is too large for an in-browser preview.".into());
+    }
+    Ok(html.out)
 }
 
 /// The Markdown renderer: a small event writer instead of `pulldown_cmark::html::push_html`, so
@@ -375,9 +397,14 @@ struct HtmlOut {
 }
 
 impl HtmlOut {
-    fn run<'a>(&mut self, mut events: impl Iterator<Item = Event<'a>>) {
+    fn render(&mut self, text: &str, stop: impl Fn(usize) -> bool) {
+        let source = prepare_markdown(text);
+        let mut events = Parser::new_ext(&source, markdown_options());
         let mut images = 0usize;
         while let Some(event) = events.next() {
+            if stop(self.out.len()) {
+                return;
+            }
             // An image description can itself contain images, links or formatting.
             match event {
                 Event::Start(Tag::Image { .. }) => {
@@ -404,7 +431,7 @@ impl HtmlOut {
                         _ => {}
                     }
                 }
-                self.code_block(lang, &code);
+                self.code_block(lang, &code, &stop);
                 continue;
             }
             match event {
@@ -443,7 +470,7 @@ impl HtmlOut {
     }
 
     /// A fenced or indented code block, highlighted by the GUI lexer when it knows the language.
-    fn code_block(&mut self, lang: &str, code: &str) {
+    fn code_block(&mut self, lang: &str, code: &str, stop: &impl Fn(usize) -> bool) {
         if !self.newline {
             self.out.push('\n');
         }
@@ -458,6 +485,9 @@ impl HtmlOut {
         if let Some(lexer) = syntax::Highlighter::new(lang, code) {
             let mut state = syntax::LexState::default();
             for (index, line) in code.split('\n').enumerate() {
+                if stop(self.out.len()) {
+                    return;
+                }
                 if index != 0 {
                     self.out.push('\n');
                 }
@@ -1295,10 +1325,8 @@ impl<'a> Writer<'a> {
     fn html_finish(mut self) -> String {
         let title = esc(&export_title(self.meta));
         let now = now_unix();
-        let mut head = format!(
-            "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>{title} · Barehand</title><style>{}</style></head><body><main><header><h1>{title}</h1><div class=\"meta\">",
-            stylesheet(),
-        );
+        let mut head = html_head(&title);
+        let _ = write!(head, "<header><h1>{title}</h1><div class=\"meta\">");
         esc_into(&mut head, &model_line(self.meta));
         head.push_str("<span>·</span>");
         esc_into(&mut head, &self.meta.cwd);
@@ -1333,6 +1361,13 @@ impl<'a> Writer<'a> {
         self.out.push_str("</footer></main></body></html>\n");
         self.out
     }
+}
+
+fn html_head(title: &str) -> String {
+    format!(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>{title} · Barehand</title><style>{}</style></head><body><main>",
+        stylesheet(),
+    )
 }
 
 fn model_line(meta: &SessionMeta) -> String {
@@ -1517,6 +1552,23 @@ mod tests {
     use barehand_core::session::save_run_state;
 
     #[test]
+    fn markdown_file_uses_the_reply_renderer_without_loading_user_html_or_remote_images() {
+        let session = TempSession::new();
+        let path = session.files.dir.join("A & B # 中文.md");
+        let source = "# 标题\n\n**strong**\n\n```rust\nfn main() {}\n```\n\n|A|B|\n|---|---|\n|1|2|\n\n<script>bad()</script>\n\n![x](https://example.org/pixel)";
+        std::fs::write(&path, format!("\u{feff}{source}")).unwrap();
+        let html = markdown_preview(&path, &AtomicBool::new(false)).unwrap();
+        assert!(html.contains("<title>A &amp; B # 中文.md · Barehand</title>"));
+        assert!(html.contains("<article class=\"reply\">"));
+        assert!(html.contains(&markdown_html(source)));
+        assert!(html.contains("<h1>标题</h1>") && html.contains("<table>"));
+        assert!(html.contains("class=\"t-k\"") && html.contains("prefers-color-scheme: dark"));
+        assert!(!html.contains("<script>") && !html.contains("example.org"));
+        std::fs::write(&path, [0xff]).unwrap();
+        assert!(markdown_preview(&path, &AtomicBool::new(false)).is_err());
+    }
+
+    #[test]
     fn markdown_export_includes_messages_commands_outputs_and_stats() {
         let session = TempSession::new();
         let files = &session.files;
@@ -1601,12 +1653,14 @@ mod tests {
                 input_tokens: Some(12),
                 cached_tokens: Some(5),
                 output_tokens: Some(3),
+                decode_s: 0.0,
             },
             JournalEvent::Step {
                 model: None,
                 input_tokens: Some(8),
                 cached_tokens: None,
                 output_tokens: Some(4),
+                decode_s: 0.0,
             },
             JournalEvent::ToolCall {
                 id: "1".into(),
@@ -1669,6 +1723,7 @@ mod tests {
                     input_tokens: Some(20),
                     cached_tokens: Some(5),
                     output_tokens: Some(1),
+                    decode_s: 0.0,
                 },
             )
             .unwrap();
@@ -1848,6 +1903,7 @@ mod tests {
                 input_tokens: None,
                 cached_tokens: None,
                 output_tokens: None,
+                decode_s: 0.0,
             },
             JournalEvent::ToolResult {
                 sleep_end: None,

@@ -264,32 +264,8 @@ impl Locked {
         if held {
             return Ok(Self { path, lease: None });
         }
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent)
-                .map_err(|error| OAuthError::new(format!("could not create the OAuth lock ({error})")))?;
-        }
-        // A blocking LockFileEx waits without closing. A second handle in this process (another
-        // thread) contends for the byte range, so one waiter is woken at a time. Hundreds of
-        // waiters can exhaust the kernel's default 8-thread thread-pool limit, so the wait runs on
-        // a fresh thread, which gets its own reserved slot and never starves the pool. A quick
-        // nonblocking try first avoids the extra thread when the lock is free.
-        let lock = match barehand_platform::file_lock::FileLock::try_exclusive(&path)
-            .map_err(|error| OAuthError::new(format!("could not lock the OAuth file ({error})")))?
-        {
-            Some(found) => found,
-            None => std::thread::scope(|scope| {
-                scope
-                    .spawn(|| barehand_platform::file_lock::FileLock::exclusive(&path))
-                    .join()
-            })
-            .map_err(|_| OAuthError::new("could not lock the OAuth file"))?
-            .map_err(|error| OAuthError::new(format!("could not lock the OAuth file ({error})")))?,
-        };
-        // The lease is released when this value drops, on the calling thread: the helper thread
-        // that took it cannot be woken again once the pool's waiters are exhausted, but the
-        // calling thread can always observe a lease that is free by then.
+        let lock = barehand_platform::file_lock::FileLock::exclusive(&path)
+            .map_err(|error| OAuthError::new(format!("could not lock the OAuth file ({error})")))?;
         HELD.with(|held| held.borrow_mut().push(path.clone()));
         Ok(Self {
             path,
@@ -800,14 +776,14 @@ fn discover(url: &str, header: &str) -> Result<Discovered, OAuthError> {
     let path = parts.path.trim_end_matches('/');
     let mut resources: Vec<String> = Vec::new();
     if let Some(metadata) = challenge_param(header, "resource_metadata").filter(|value| !value.is_empty()) {
-        resources.push(metadata.to_owned());
+        resources.push(metadata);
     }
     if !path.is_empty() {
         resources.push(format!("{root}/.well-known/oauth-protected-resource{path}"));
     }
     resources.push(format!("{root}/.well-known/oauth-protected-resource"));
     // A server without resource metadata is its own issuer.
-    let mut issuer = root.clone();
+    let mut issuer = root;
     let mut scopes: Vec<String> = Vec::new();
     for candidate in &resources {
         let response = fetch(candidate, None, None, None)?;
@@ -1230,6 +1206,7 @@ fn login_in(
     let refreshable = saved.refresh_token.is_some();
     let expires_at = saved.expires_at;
     let _lock = Locked::acquire(&context.lock_path())?;
+    check_cancelled(&options)?;
     let mut data = load(&context.store);
     data.insert(name.to_owned(), saved);
     save(&context.store, &data).map_err(|error| OAuthError::new(format!("could not save the sign-in ({error})")))?;
@@ -1388,15 +1365,48 @@ pub fn is_signed_in(name: &str, url: &str) -> bool {
     entry_in(&load(&default_store_path()), name, url.trim()).is_some()
 }
 
-/// Forget a server's sign-in. Returns whether there was one.
-pub fn forget(name: &str) -> Result<bool, OAuthError> {
-    forget_in(&Context::default(), name)
+/// Publish one token-free snapshot per store revision. Run on a worker; return false to stop.
+pub fn watch_sign_ins(cancel: &CancelToken, publish: impl FnMut(BTreeMap<String, String>) -> bool) {
+    watch_sign_ins_at(&default_store_path(), cancel, publish);
 }
 
-fn forget_in(context: &Context, name: &str) -> Result<bool, OAuthError> {
+fn watch_sign_ins_at(path: &Path, cancel: &CancelToken, mut publish: impl FnMut(BTreeMap<String, String>) -> bool) {
+    let dir = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut seen = None;
+    barehand_platform::system::watch_directory(dir, cancel, || {
+        let stamp = std::fs::metadata(path)
+            .ok()
+            .map(|file| (file.modified().ok(), file.len()));
+        if seen == Some(stamp) {
+            return true;
+        }
+        seen = Some(stamp);
+        let endpoints = load(path)
+            .into_iter()
+            .filter(|(_, saved)| !saved.access_token.is_empty())
+            .map(|(name, saved)| (name, saved.url))
+            .collect();
+        publish(endpoints)
+    });
+}
+
+/// Forget a server's sign-in. Returns whether there was one.
+pub fn forget(name: &str) -> Result<bool, OAuthError> {
+    forget_in(&Context::default(), name, None)
+}
+
+/// A delayed UI action must not sign out a different endpoint using the same name.
+pub fn forget_for(name: &str, url: &str) -> Result<bool, OAuthError> {
+    forget_in(&Context::default(), name, Some(url.trim()))
+}
+
+fn forget_in(context: &Context, name: &str, url: Option<&str>) -> Result<bool, OAuthError> {
     let _lock = Locked::acquire(&context.lock_path())?;
     let mut data = load(&context.store);
-    if data.remove(name).is_none() {
+    if url.is_some_and(|url| entry_in(&data, name, url).is_none()) || data.remove(name).is_none() {
         return Ok(false);
     }
     save(&context.store, &data).map_err(|error| OAuthError::new(format!("could not save the OAuth file ({error})")))?;

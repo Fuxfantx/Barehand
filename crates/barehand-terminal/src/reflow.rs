@@ -118,7 +118,7 @@ impl Window {
             self.lines.push_back(line);
             evicted.unwrap_or_default()
         };
-        scratch.cells.clear();
+        scratch.storage.clear();
         scratch.wrapped = false;
         scratch
     }
@@ -168,7 +168,7 @@ fn rewrap(
     let mut start = cursor;
     let mut offset = cursor_col;
     while let Some(prev) = start.checked_sub(1).and_then(|i| all.get(i)).filter(|l| l.wrapped) {
-        offset = offset.saturating_add(row_columns(&prev.cells));
+        offset = offset.saturating_add(row_columns(&prev.storage));
         start -= 1;
     }
     let width = usize::from(cols);
@@ -183,15 +183,16 @@ fn rewrap(
     let mut lines = all.into_iter().enumerate();
     while let Some((index, mut line)) = lines.next() {
         let mut caret = (index == start).then_some(offset);
+        line.clipped_at = None;
         // The common resize case: move short unwrapped lines (including blank lines) unchanged.
-        if !line.wrapped && line.len() <= width && !line.cells.last().is_some_and(|c| c.columns() == 2 && width > 1) {
+        if !line.wrapped && line.len() <= width && !line.storage.last().is_some_and(|c| c.columns() == 2 && width > 1) {
             out.emit(line, caret);
             continue;
         }
         let mut row = Line::new();
         let mut used = 0u32;
         loop {
-            for cell in line.cells {
+            for cell in line.storage {
                 if cell.is_spacer() {
                     continue;
                 }
@@ -203,9 +204,9 @@ fn rewrap(
                     used = 0;
                 }
                 // A one-column pane stores the wide head only. Recreate the tail when widened.
-                row.cells.push(cell);
+                row.storage.push(cell);
                 if w == 2 && width > 1 {
-                    row.cells.push(Cell::new(SPACER, cell.attrs));
+                    row.storage.push(Cell::new(SPACER, cell.attrs));
                 }
                 used += w;
             }
@@ -220,8 +221,6 @@ fn rewrap(
     out.finish(screen_row, cols)
 }
 
-/// With `DECAWM` off the application chose physical columns: clip, don't join. The pane is
-/// bottom-anchored, so moving its top edge also changes the cursor's pane-relative row.
 fn resize_buffer(
     mut all: Vec<Line>,
     cursor: Cursor,
@@ -247,21 +246,16 @@ fn resize_buffer(
     for line in &mut all {
         line.clip_to(cols);
     }
-    let skip = all.len().saturating_sub(rows);
-    let mut visible = all.split_off(skip);
-    visible.resize_with(rows, Line::new);
-    let excess = skip.saturating_sub(cap);
-    all.drain(..excess);
-    let result = Reflowed {
-        history: all,
-        visible,
-        cursor: NewCursor {
-            row: flat.saturating_sub(skip).min(rows - 1),
-            col: cursor.col.min(cols - 1),
-        },
-        dropped_tail: 0,
-    };
-    (result, false, excess)
+    // Fixed-column programs still need the same cursor-anchored window as reflowing shells.
+    Window {
+        total: all.len(),
+        lines: all.into(),
+        rows,
+        cap,
+        cursor: Some((flat, u32::from(cursor.col.min(cols - 1)))),
+        evicted: 0,
+    }
+    .finish(screen_row, cols)
 }
 
 /// Reflow both buffers of a screen. Called from [`Screen::resize`].
@@ -289,12 +283,10 @@ pub(crate) fn reflow(screen: &mut Screen, cols: u16, rows: u16) {
     );
     screen.set_alternate_cursor(alt.cursor.row as u16, alt.cursor.col, alt_pending);
     screen.set_primary_cursor(primary.cursor.row as u16, primary.cursor.col, pending);
-    screen.set_geometry(cols, rows);
     screen.set_history(primary.history);
     screen.set_primary_lines(primary.visible);
     screen.set_alternate_lines(alt.visible);
     screen.note_dropped(primary.dropped_tail.saturating_add(evicted as u64));
-    screen.finish_reflow();
 }
 
 #[cfg(test)]
@@ -318,6 +310,41 @@ mod tests {
 
     fn texts(v: &[Line]) -> Vec<String> {
         v.iter().map(Line::text).collect()
+    }
+
+    #[test]
+    fn height_changes_keep_the_view_anchor_and_pending_wrap_in_both_buffers() {
+        let mut t = Terminal::new(4, 3);
+        t.feed(b"0\r\n1\r\n2\r\n3\r\n4\r\nlast");
+        t.screen_mut().set_scroll_top(2);
+        let top = t.screen().view_line(0).unwrap().text();
+        for h in [2, 1, 4, 3] {
+            t.resize(4, h);
+            assert_eq!(t.screen().view_line(0).unwrap().text(), top);
+            assert!(t.screen().cursor().wrap_pending);
+        }
+        t.feed(b"\x1b[?1049h\x1b[3;1Hfull");
+        t.resize(4, 1);
+        assert_eq!(t.screen().visible_line(0).unwrap().text(), "full");
+        assert!(t.screen().cursor().wrap_pending);
+        t.feed(b"\x1b[?1049l");
+        assert_eq!(t.screen().visible_line(0).unwrap().text(), "last");
+        assert!(t.screen().cursor().wrap_pending);
+    }
+
+    #[test]
+    fn resize_respects_cleared_tab_stops_and_history_cap() {
+        let mut t = Terminal::new(16, 4);
+        t.screen_mut().set_scrollback_cap(1);
+        t.feed(b"a\r\nb\r\nc\r\nd\x1b[3g");
+        t.resize(16, 1);
+        assert_eq!(t.screen().dropped_lines(), 2);
+        assert_eq!(t.screen().flat_line(0).unwrap().text(), "c");
+        t.feed(b"\t");
+        assert_eq!(t.screen().cursor().col, 15);
+        t.resize(20, 2);
+        t.feed(b"\r\t");
+        assert_eq!(t.screen().cursor().col, 19);
     }
 
     #[test]
@@ -376,7 +403,7 @@ mod tests {
         // counted *characters* would place four glyphs in four columns and let them overlap.
         let out = reflow_lines(rows(&[("你好世界", false)]), 0, 0, 0, 4, 2, false);
         assert_eq!(texts(&out.visible), vec!["你好", "世界"]);
-        assert_eq!(out.visible[0].cells.len(), 4, "two heads plus two tails");
+        assert_eq!(out.visible[0].len(), 4, "two heads plus two tails");
         assert!(out.visible[0].wrapped);
     }
 
@@ -393,14 +420,14 @@ mod tests {
         // `push_char` builds the line the way a screen does: marks stay inside their base cell, so
         // `cells` holds no extra entries for them.
         let r = row("e\u{301}!", false);
-        assert_eq!(r.cells.len(), 2);
+        assert_eq!(r.len(), 2);
         assert_eq!(r.text(), "e\u{301}!");
 
         // At one column per row a naive per-codepoint chunker would put U+0301 on its own row.
         let out = reflow_lines(rows(&[("ae\u{301}b", false)]), 0, 0, 0, 1, 4, false);
         assert_eq!(texts(&out.visible), vec!["a", "e\u{301}", "b", ""]);
         assert!(
-            out.visible[..3].iter().all(|l| l.cells.len() == 1),
+            out.visible[..3].iter().all(|l| l.len() == 1),
             "each row holds one base cell, with the mark inside it: {out:?}"
         );
 
@@ -414,7 +441,7 @@ mod tests {
             .map(Line::text)
             .collect();
         assert_eq!(&row_texts[..3], ["a", "漢\u{301}", "b"]);
-        assert_eq!(t.screen().visible_line(1).unwrap().cells.len(), 2, "head plus spacer");
+        assert_eq!(t.screen().visible_line(1).unwrap().len(), 2, "head plus spacer");
 
         // Narrow then widen round-trips the exact decomposed text without losing or duplicating marks.
         t.resize(6, 3);

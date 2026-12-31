@@ -57,20 +57,6 @@ pub enum AutoTitles {
     PerMessage,
 }
 
-// Both settings were switches. Their old enabled behavior is the default mode.
-fn de_conversation_mode<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
-where
-    D: serde::Deserializer<'de>,
-    T: serde::de::DeserializeOwned + Default,
-{
-    let value = match Value::deserialize(deserializer)? {
-        Value::Bool(true) => return Ok(T::default()),
-        Value::Bool(false) => Value::String("off".into()),
-        value => value,
-    };
-    Ok(T::deserialize(value).unwrap_or_default())
-}
-
 /// Power behavior while tasks are running and the user is away.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "kebab-case")]
@@ -483,12 +469,12 @@ fn character_class(pattern: &[char], open: usize) -> Option<(CharacterClass, usi
     Some((CharacterClass { negated, ranges }, close))
 }
 
-/// A project: a folder the sidebar groups sessions under.
+/// A project: a folder the menu groups sessions under.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Project {
     /// Absolute folder path.
     pub path: String,
-    /// Sidebar label.
+    /// Menubar label.
     pub name: String,
 }
 
@@ -509,6 +495,30 @@ impl Project {
     }
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum SideChatContext {
+    Fresh,
+    #[default]
+    Inherit,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum SideChatModel {
+    #[default]
+    Session,
+    Default,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum SideChatEffort {
+    Medium,
+    #[default]
+    Current,
+}
+
 /// Saved window geometry and pane sizes.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
@@ -523,12 +533,12 @@ pub struct WindowState {
     pub y: Option<i32>,
     /// Whether the window was maximised.
     pub maximized: bool,
-    /// Sidebar width in logical pixels; FreeHand clamps 210..=420.
-    pub sidebar_width: f32,
-    /// Whether the sidebar is shown.
-    pub sidebar_visible: bool,
-    /// Drawer width in logical pixels; FreeHand clamps 340..=900.
-    pub drawer_width: f32,
+    /// Menubar width in logical pixels.
+    pub menubar_width: f32,
+    /// Whether the menu is shown.
+    pub menubar_visible: bool,
+    /// Workbench width in logical pixels.
+    pub workbench_width: f32,
 }
 
 impl Default for WindowState {
@@ -539,20 +549,26 @@ impl Default for WindowState {
             x: None,
             y: None,
             maximized: false,
-            sidebar_width: 264.0,
-            sidebar_visible: true,
-            drawer_width: 500.0,
+            menubar_width: 264.0,
+            menubar_visible: true,
+            workbench_width: Self::DEFAULT_WORKBENCH_WIDTH,
         }
     }
 }
 
 impl WindowState {
+    pub const MIN_WORKBENCH_WIDTH: f32 = 340.0;
+    pub const DEFAULT_WORKBENCH_WIDTH: f32 = 500.0;
+    pub const MAX_WORKBENCH_WIDTH: f32 = 900.0;
+
     /// Keep persisted sizes inside FreeHand's ranges.
     pub fn clamp(&mut self) {
         self.width = self.width.clamp(420, 16_384);
         self.height = self.height.clamp(480, 16_384);
-        self.sidebar_width = self.sidebar_width.clamp(210.0, 420.0);
-        self.drawer_width = self.drawer_width.clamp(340.0, 900.0);
+        self.menubar_width = self.menubar_width.clamp(210.0, 420.0);
+        self.workbench_width = self
+            .workbench_width
+            .clamp(Self::MIN_WORKBENCH_WIDTH, Self::MAX_WORKBENCH_WIDTH);
     }
 }
 
@@ -639,8 +655,8 @@ pub struct Config {
     /// Spacing density.
     #[serde(deserialize_with = "de_preference")]
     pub density: Density,
-    /// Show the current provider shortcut next to Settings in the sidebar.
-    pub show_sidebar_provider: bool,
+    /// Show the current provider shortcut next to Settings in the menu.
+    pub show_menubar_provider: bool,
     /// Maximum simultaneously running `barehand -d` instances. Non-headless instances do not count.
     pub headless_max_instances: u32,
     /// Power behavior while GUI or headless tasks are running.
@@ -673,26 +689,30 @@ pub struct Config {
     pub default_model: Option<String>,
     /// Reasoning effort for new conversations, when the model takes one.
     pub default_effort: Option<String>,
-    /// Projects pinned to the sidebar.
+    /// Projects pinned to the menu.
     #[serde(default, deserialize_with = "de_null_default")]
     pub projects: Vec<Project>,
     /// Project-scoped file suggestions only. Not workspace or snapshot roots.
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub completion_folders: BTreeMap<String, Vec<String>>,
-    /// How many recent rows each sidebar list previews before "View all" (`1..=60`).
-    #[serde(default, skip_serializing_if = "SidebarLimits::is_default")]
-    pub sidebar_limits: SidebarLimits,
+    /// How many recent rows each menubar list previews before "View all" (`1..=60`).
+    pub menubar_limits: MenubarLimits,
     /// Window geometry and pane sizes.
     #[serde(default, deserialize_with = "de_null_default")]
     pub window: WindowState,
     /// Last opened session id.
     pub last_session: Option<String>,
+    #[serde(deserialize_with = "de_preference")]
+    pub side_chat_context: SideChatContext,
+    #[serde(deserialize_with = "de_preference")]
+    pub side_chat_model: SideChatModel,
+    #[serde(deserialize_with = "de_preference")]
+    pub side_chat_effort: SideChatEffort,
     /// Prompt sent by Ctrl+Enter when the composer is empty and the Side Chat lane is idle.
     /// `None` uses the built-in memory-consolidation ("dreaming") pass; an empty string disables it.
     pub side_chat_default_prompt: Option<String>,
-    #[serde(deserialize_with = "de_conversation_mode")]
+    #[serde(deserialize_with = "de_preference")]
     pub auto_titles: AutoTitles,
-    #[serde(deserialize_with = "de_conversation_mode")]
+    #[serde(deserialize_with = "de_preference")]
     pub progress_updates: ProgressUpdates,
     /// Send a background notification when a turn finishes while the window is unfocused.
     pub notify_on_finish: bool,
@@ -715,7 +735,7 @@ impl Default for Config {
             font: FontChoice::System,
             font_size: 14.0,
             density: Density::Comfortable,
-            show_sidebar_provider: true,
+            show_menubar_provider: true,
             headless_max_instances: 8,
             leave_mode: LeaveMode::Off,
             request_max_retries: 4,
@@ -732,9 +752,12 @@ impl Default for Config {
             default_effort: None,
             projects: Vec::new(),
             completion_folders: BTreeMap::new(),
-            sidebar_limits: SidebarLimits::default(),
+            menubar_limits: MenubarLimits::default(),
             window: WindowState::default(),
             last_session: None,
+            side_chat_context: SideChatContext::default(),
+            side_chat_model: SideChatModel::default(),
+            side_chat_effort: SideChatEffort::default(),
             side_chat_default_prompt: None,
             auto_titles: AutoTitles::default(),
             progress_updates: ProgressUpdates::default(),
@@ -747,17 +770,13 @@ impl Default for Config {
     }
 }
 
-/// Smallest and largest row counts a sidebar recent list accepts (upstream `web_sidebar_limits`).
-pub const SIDEBAR_LIMIT_MIN: u32 = 1;
-pub const SIDEBAR_LIMIT_MAX: u32 = 60;
+pub const MENUBAR_LIMIT_MIN: u32 = 1;
+pub const MENUBAR_LIMIT_MAX: u32 = 60;
 
-/// How many recent rows each sidebar list previews before "View all". Pinned rows, View all
+/// How many recent rows each menubar list previews before "View all". Pinned rows, View all
 /// pages and search are not limited by these.
-///
-/// Deserialized like `HooksConfig` from a JSON value so a missing or wrong-typed key falls back
-/// to Barehand's default for that list alone instead of failing the whole settings file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-pub struct SidebarLimits {
+pub struct MenubarLimits {
     /// Loose conversations without a project.
     pub conversations: u32,
     /// Sessions in each expanded project.
@@ -766,7 +785,7 @@ pub struct SidebarLimits {
     pub projects: u32,
 }
 
-impl Default for SidebarLimits {
+impl Default for MenubarLimits {
     fn default() -> Self {
         Self {
             conversations: 3,
@@ -776,41 +795,39 @@ impl Default for SidebarLimits {
     }
 }
 
-impl<'de> Deserialize<'de> for SidebarLimits {
+impl<'de> Deserialize<'de> for MenubarLimits {
     fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
     where
         D: serde::Deserializer<'de>,
     {
         let value = Value::deserialize(deserializer)?;
-        let mut limits = Self::default();
-        let apply = |key: &str, slot: &mut u32| {
-            // `as_u64` accepts JSON integers only, never floats, strings or booleans.
-            if let Some(n) = value.get(key).and_then(Value::as_u64)
-                && let Ok(n) = u32::try_from(n)
-                && (SIDEBAR_LIMIT_MIN..=SIDEBAR_LIMIT_MAX).contains(&n)
-            {
-                *slot = n;
-            }
+        let defaults = Self::default();
+        let limit = |key: &str, default| {
+            value
+                .get(key)
+                .and_then(Value::as_u64)
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|n| (MENUBAR_LIMIT_MIN..=MENUBAR_LIMIT_MAX).contains(n))
+                .unwrap_or(default)
         };
-        if let Value::Object(_) = &value {
-            apply("conversations", &mut limits.conversations);
-            apply("sessions", &mut limits.sessions);
-            apply("projects", &mut limits.projects);
-        }
-        Ok(limits)
+        Ok(Self {
+            conversations: limit("conversations", defaults.conversations),
+            sessions: limit("sessions", defaults.sessions),
+            projects: limit("projects", defaults.projects),
+        })
     }
 }
 
-impl SidebarLimits {
+impl MenubarLimits {
     pub fn is_default(&self) -> bool {
         *self == Self::default()
     }
 
     /// Re-apply the range limits to values set in code.
     pub fn clamp(&mut self) {
-        self.conversations = self.conversations.clamp(SIDEBAR_LIMIT_MIN, SIDEBAR_LIMIT_MAX);
-        self.sessions = self.sessions.clamp(SIDEBAR_LIMIT_MIN, SIDEBAR_LIMIT_MAX);
-        self.projects = self.projects.clamp(SIDEBAR_LIMIT_MIN, SIDEBAR_LIMIT_MAX);
+        self.conversations = self.conversations.clamp(MENUBAR_LIMIT_MIN, MENUBAR_LIMIT_MAX);
+        self.sessions = self.sessions.clamp(MENUBAR_LIMIT_MIN, MENUBAR_LIMIT_MAX);
+        self.projects = self.projects.clamp(MENUBAR_LIMIT_MIN, MENUBAR_LIMIT_MAX);
     }
 }
 
@@ -842,9 +859,15 @@ impl Config {
     /// Return the bytes actually written, not a second read of a possibly changed file.
     pub fn save_snapshot(&self, paths: &Paths) -> Result<Vec<u8>> {
         let path = paths.config_file();
-        let mut bytes = serde_json::to_vec_pretty(self).map_err(|e| Error::json(&path, e))?;
-        bytes.push(b'\n');
+        let bytes = self.snapshot(paths)?;
         atomic_write(&path, &bytes).map_err(|e| Error::io(&path, e))?;
+        Ok(bytes)
+    }
+
+    /// The canonical settings file, including defaults.
+    pub fn snapshot(&self, paths: &Paths) -> Result<Vec<u8>> {
+        let mut bytes = serde_json::to_vec_pretty(self).map_err(|e| Error::json(paths.config_file(), e))?;
+        bytes.push(b'\n');
         Ok(bytes)
     }
 
@@ -855,7 +878,7 @@ impl Config {
         self.stream_max_retries = self.stream_max_retries.min(100);
         self.cache_keepalive_s = self.cache_keepalive_s.min(86_400);
         self.window.clamp();
-        self.sidebar_limits.clamp();
+        self.menubar_limits.clamp();
     }
 
     /// The connection override for a service id.
@@ -879,7 +902,7 @@ impl Config {
         true
     }
 
-    /// Remove a project from the sidebar. It does not delete sessions or files.
+    /// Remove a project from the menu. It does not delete sessions or files.
     pub fn remove_project(&mut self, path: &str) {
         self.projects.retain(|p| !p.path.eq_ignore_ascii_case(path));
     }
@@ -894,7 +917,7 @@ mod tests {
         let c = Config::default();
         assert_eq!(c.headless_max_instances, 8);
         assert!(c.shortcuts.is_empty());
-        assert_eq!(c.window.sidebar_width, 264.0);
+        assert_eq!(c.window.menubar_width, 264.0);
         assert_eq!(c.auto_titles, AutoTitles::FirstMessage);
         assert_eq!(c.progress_updates, ProgressUpdates::On);
         assert!(c.notifications.toast && c.notifications.taskbar_flash);
@@ -908,29 +931,43 @@ mod tests {
     }
 
     #[test]
-    fn older_configs_enable_automatic_titles() {
-        let c: Config = serde_json::from_str("{}").unwrap();
-        assert!(c.shortcuts.is_empty());
-        assert_eq!(c.auto_titles, AutoTitles::FirstMessage);
-        assert_eq!(c.progress_updates, ProgressUpdates::On);
-        assert_eq!(c.request_max_retries, 4);
-        assert_eq!(c.stream_max_retries, 5);
-        assert_eq!(c.stream_idle_timeout_ms, 300_000);
-        assert_eq!(c.retry_budget_s, None);
-        assert!(c.unbounded_connection_retries);
+    fn only_current_settings_are_read_and_missing_fields_take_defaults() {
+        let cfg: Config = serde_json::from_str(
+            r#"{
+            "show_sidebar_provider": false, "sidebar_limits": {"sessions": 52},
+            "window": {"drawer_width": 500, "sidebar_width": 300, "sidebar_visible": false},
+            "auto_titles": false, "progress_updates": false, "side_chat_context": "unknown",
+            "other": 4
+        }"#,
+        )
+        .unwrap();
+        assert_eq!(cfg, Config::default());
+        let cfg: Config = serde_json::from_str(
+            r#"{
+            "show_menubar_provider": false, "menubar_limits": {"sessions": 52},
+            "window": {"workbench_width": 500, "menubar_width": 300, "menubar_visible": false},
+            "connections": {
+                "demo": {"support_websocket":true, "extra_request":{"custom":42}},
+                "other": {"supports_websockets":true, "support_websocket":false}
+            }
+        }"#,
+        )
+        .unwrap();
+        assert!(!cfg.show_menubar_provider && !cfg.window.menubar_visible);
+        assert_eq!(cfg.menubar_limits.sessions, 52);
+        assert_eq!(cfg.window.workbench_width, 500.0);
+        assert_eq!(cfg.window.menubar_width, 300.0);
+        let saved = serde_json::to_value(&cfg).unwrap();
+        let demo = &saved["connections"]["demo"];
+        assert!(demo.get("support_websocket").is_none());
+        assert_eq!(demo["supports_websockets"], false);
+        assert_eq!(demo["extra_request"]["custom"], 42);
+        assert_eq!(saved["connections"]["other"]["supports_websockets"], true);
+        assert_eq!(serde_json::from_value::<Config>(saved).unwrap(), cfg);
     }
 
     #[test]
-    fn conversation_modes_read_old_switches_and_round_trip_independently() {
-        use serde_json::json;
-        for (old, titles, updates) in [
-            (json!(false), AutoTitles::Off, ProgressUpdates::Off),
-            (json!(true), AutoTitles::FirstMessage, ProgressUpdates::On),
-            (json!("unknown"), AutoTitles::FirstMessage, ProgressUpdates::On),
-        ] {
-            let cfg: Config = serde_json::from_value(json!({"auto_titles": old, "progress_updates": old})).unwrap();
-            assert_eq!((cfg.auto_titles, cfg.progress_updates), (titles, updates));
-        }
+    fn conversation_modes_round_trip_independently() {
         for titles in [AutoTitles::Off, AutoTitles::FirstMessage, AutoTitles::PerMessage] {
             for updates in [ProgressUpdates::Off, ProgressUpdates::InjectOnly, ProgressUpdates::On] {
                 let cfg = Config {
@@ -945,19 +982,13 @@ mod tests {
     }
 
     #[test]
-    fn sidebar_limits_fall_back_per_key_and_ignore_non_integers() {
-        // Missing section keeps Barehand's defaults and is not written back.
-        let defaults: Config = serde_json::from_str("{}").unwrap();
-        assert_eq!(defaults.sidebar_limits, SidebarLimits::default());
-        assert!(!serde_json::to_string(&defaults).unwrap().contains("sidebar_limits"));
-
-        // One valid override changes only its own list; bad values keep that list's default.
+    fn menubar_limits_fall_back_per_key_and_ignore_non_integers() {
         let partial: Config =
-            serde_json::from_str(r#"{"sidebar_limits":{"sessions":12,"conversations":0,"projects":"9","other":40}}"#)
+            serde_json::from_str(r#"{"menubar_limits":{"sessions":12,"conversations":0,"projects":"9","other":40}}"#)
                 .unwrap();
         assert_eq!(
-            partial.sidebar_limits,
-            SidebarLimits {
+            partial.menubar_limits,
+            MenubarLimits {
                 conversations: 3,
                 sessions: 12,
                 projects: 4,
@@ -965,17 +996,17 @@ mod tests {
         );
         // Floats, booleans, negative numbers and out-of-range integers are all rejected.
         for bad in ["1.5", "true", "-2", "0", "61", "4294967297"] {
-            let json = format!(r#"{{"sidebar_limits":{{"conversations":{bad},"sessions":{bad},"projects":{bad}}}}}"#);
+            let json = format!(r#"{{"menubar_limits":{{"conversations":{bad},"sessions":{bad},"projects":{bad}}}}}"#);
             let c: Config = serde_json::from_str(&json).unwrap();
-            assert_eq!(c.sidebar_limits, SidebarLimits::default(), "{bad} is refused");
+            assert_eq!(c.menubar_limits, MenubarLimits::default(), "{bad} is refused");
         }
         // Non-object sections are ignored too.
-        let c: Config = serde_json::from_str(r#"{"sidebar_limits":4}"#).unwrap();
-        assert_eq!(c.sidebar_limits, SidebarLimits::default());
+        let c: Config = serde_json::from_str(r#"{"menubar_limits":4}"#).unwrap();
+        assert_eq!(c.menubar_limits, MenubarLimits::default());
 
         // Programmatic values are clamped to 1..=60.
         let mut c = Config {
-            sidebar_limits: SidebarLimits {
+            menubar_limits: MenubarLimits {
                 conversations: 0,
                 sessions: 500,
                 projects: 60,
@@ -984,28 +1015,12 @@ mod tests {
         };
         c.clamp();
         assert_eq!(
-            c.sidebar_limits,
-            SidebarLimits {
+            c.menubar_limits,
+            MenubarLimits {
                 conversations: 1,
                 sessions: 60,
                 projects: 60,
             }
-        );
-    }
-
-    #[test]
-    fn removed_shell_choices_are_ignored() {
-        let c: Config = serde_json::from_str(
-            r#"{"script":{"category":"git-bash"},"default_timeout_s":5,"show_shell_console":true}"#,
-        )
-        .unwrap();
-        assert_eq!(c.headless_max_instances, 8);
-        // Retired Next-question flag in an existing config is ignored on load and never written back.
-        let with_old: Config = serde_json::from_str(r#"{"suggestions":true}"#).unwrap();
-        let saved = serde_json::to_string(&with_old).unwrap();
-        assert!(
-            !saved.contains("suggestions"),
-            "retired flag must not be serialized: {saved}"
         );
     }
 

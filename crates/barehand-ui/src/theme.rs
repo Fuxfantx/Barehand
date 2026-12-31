@@ -18,7 +18,7 @@ pub const MENU_ITEM_RADIUS: f32 = 6.0;
 /// Text fields and pickers share a `10px` radius, distinct from
 /// the `8px` action-button radius so form fields read consistently wherever they appear.
 pub const INPUT_RADIUS: u8 = 10;
-/// Sidebar and list rows (`#sessions .row` is `8px` in FreeHand).
+/// Menubar and list rows (`#sessions .row` is `8px` in FreeHand).
 pub const ROW_RADIUS: f32 = 8.0;
 /// Square icon buttons (`.icon` is `28px` with `7px` radius).
 pub const ICON_BUTTON_RADIUS: f32 = 7.0;
@@ -58,7 +58,7 @@ pub struct Palette {
     pub dark: bool,
     /// Page background.
     pub bg: Color32,
-    /// Sidebar and quiet surface.
+    /// Menubar and quiet surface.
     pub side: Color32,
     /// Raised cards, dialogs and composer.
     pub raised: Color32,
@@ -68,7 +68,7 @@ pub struct Palette {
     pub soft: Color32,
     /// Muted text.
     pub muted: Color32,
-    /// Quiet text at least 4.5:1 against page, sidebar and raised backgrounds.
+    /// Quiet text at least 4.5:1 against page, menubar and raised backgrounds.
     pub faint: Color32,
     /// Lines, dots and focus strokes — never used for words.
     pub edge: Color32,

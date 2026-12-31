@@ -1077,7 +1077,7 @@ mod tests {
         let (short, start, _) = frame(0.3, vec![]);
         frame(0.31, vec![egui::Event::PointerMoved(start)]);
         assert!(matches!(
-            frame(0.32, super::super::tests::click_at(start)).2,
+            frame(0.32, crate::test_support::click_at(start)).2,
             Some(PickerChoice::ToggleFavorite(1))
         ));
         let (same, origin, _) = frame(0.32, vec![]);
@@ -1089,7 +1089,7 @@ mod tests {
         assert!(mid - short > (tall - short) * 0.20, "expected a non-linear ease");
         frame(0.71, vec![egui::Event::PointerMoved(end)]);
         assert!(matches!(
-            frame(0.72, super::super::tests::click_at(end)).2,
+            frame(0.72, crate::test_support::click_at(end)).2,
             Some(PickerChoice::ToggleFavorite(1))
         ));
         let (shrinking, _, _) = frame(0.76, vec![]);

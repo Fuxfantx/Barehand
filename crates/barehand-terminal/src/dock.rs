@@ -5,18 +5,14 @@ use egui::{Color32, Pos2, Rect, Response, Sense, Stroke, Ui, Vec2, WidgetInfo};
 
 use crate::i18n::translate;
 use crate::motion::{Dur, Reduced};
-use bh_shterm::render::{self, Rendered, Style};
-use bh_shterm::{CursorShape, FlatCell, Line, Screen, Selection, TermEvent, Terminal};
+use crate::render::{self, Rendered, Style};
+use crate::{CursorShape, FlatCell, Screen, Selection, TermEvent, Terminal};
 
 use crate::geom;
 use crate::keys;
 use crate::pipe::{self, Drain, Pty};
 
-/// The bar's marks, named. Each string also appears as a **literal inside a `paint_ink(` call** in
-/// `paint_mark`, which is the shape `crates/barehand-terminal/src/dock.rs` extracts, because the
-/// allow-list gate is blind to an id passed as a variable: these five consts make the call sites readable
-/// and `paint_mark` makes them bound. `barehand-ui/src/icons.rs` asserts both, and a fabricated id fails
-/// `cargo test -p barehand-ui` as well as it.
+/// Identifiers shared with the terminal controls.
 pub mod marks {
     /// `icons/design/svg/ui/copy.svg`.
     pub const COPY: &str = "copy";
@@ -122,7 +118,7 @@ pub struct Outcome {
     pub rows: u16,
     /// This frame re-flowed the model and told the child.
     pub resized: bool,
-    /// An animation or queued keystrokes need another frame.
+    /// Animation, queued input or a post-paint viewport change needs another frame.
     pub repaint: bool,
     /// The title the child last set with `OSC 0`/`2`, for the host's window caption.
     pub title: Option<String>,
@@ -217,11 +213,8 @@ pub struct Dock {
     show_new: bool,
     /// The selection, in the model's flat row space. Data, not a widget.
     selection: Option<Selection>,
-    /// Where the current drag is anchored, so a head can move without losing the tail.
-    anchor: Option<FlatCell>,
-    /// Whether the person is at the live prompt. Sticky: a user who scrolls up stays put while the child
-    /// prints; a user at the bottom is followed.
-    follow: bool,
+    /// A point while dragging is not a word picked by double click.
+    dragging: bool,
     /// Remainder of trackpad gestures smaller than a terminal row.
     wheel_rest: f32,
     /// Bytes the person produced that the child has not been sent yet.
@@ -233,9 +226,6 @@ pub struct Dock {
     cell: Vec2,
     /// The pane's rect from the last painted frame, for a host holding a pointer position.
     pane: Option<Rect>,
-    /// The screen generation last painted.
-    painted: u64,
-    /// Whether the last frame painted the pane, so the entry can restart when it becomes visible again.
     visible: bool,
     /// FreeHand's `rise-in` on `.termdock` (§5.3): the dock fades in once when it appears.
     enter: Countdown,
@@ -309,14 +299,12 @@ impl Dock {
         Dock {
             show_new: true,
             selection: None,
-            anchor: None,
-            follow: true,
+            dragging: false,
             wheel_rest: 0.0,
             typed: Vec::new(),
             refused: 0,
             cell: Vec2::new(render::DEFAULT_CELL.0, render::DEFAULT_CELL.1),
             pane: None,
-            painted: 0,
             visible: false,
             enter: Countdown::default(),
             blink: 0.0,
@@ -337,24 +325,18 @@ impl Dock {
     /// The selection as data.
     #[must_use]
     pub fn selection(&self) -> Option<Selection> {
-        self.selection
+        self.selection.filter(|sel| !self.dragging || geom::is_non_empty(sel))
     }
 
-    /// The text the selection covers, trimmed the way the model trims it, or `None` when it holds nothing.
     #[must_use]
     pub fn selected_text(&self, term: &Terminal) -> Option<String> {
-        let sel = self.selection?;
-        if !geom::is_non_empty(&sel) {
-            return None;
-        }
-        let text = term.screen().selected_text(&sel);
-        if text.is_empty() { None } else { Some(text) }
+        let text = term.screen().selected_text(&self.selection()?);
+        (!text.is_empty()).then_some(text)
     }
 
-    /// Drop the selection — after a copy, and when the person presses Escape.
     pub fn clear_selection(&mut self) {
         self.selection = None;
-        self.anchor = None;
+        self.dragging = false;
     }
 
     /// Queue bytes for the child: a paste, a command the host wants run, the interrupt button. They leave
@@ -408,7 +390,7 @@ impl Dock {
     pub fn scroll_to(&mut self, term: &mut Terminal, rows: usize) {
         self.wheel_rest = 0.0;
         term.screen_mut().set_scroll_top(rows);
-        self.follow = term.screen().scroll_top() == 0;
+        self.drop_selection_outside_view(term);
     }
 
     /// The dock's geometry, as resolved for the theme the last frame used.
@@ -438,36 +420,29 @@ impl Dock {
 
     /// Read the pipe, answer the child, send what the person typed. No `egui`, no painting.
     ///
-    /// **A tab that is not visible still needs this every frame.** The hang `barehand-terminal` measured is a
-    /// *blocking question* (`barehand-terminal/src/pty.rs`), and a dock that only drains while it is on screen
-    /// hands the shell back that bug one tab bar away: switch away from a shell that queried, and the shell
-    /// inside it stops producing output.
+    /// Hidden tabs must still answer device queries or the child can block.
     pub fn pump(&mut self, term: &mut Terminal, pty: &mut dyn Pty, budget: usize) -> Drain {
         let dropped = term.screen().dropped_lines();
         let alt = term.screen().alt_screen();
         let d = pipe::drain(term, pty, &self.typed, budget);
         self.typed.clear();
-        if alt != term.screen().alt_screen() {
+        if std::mem::take(&mut term.screen_mut().history_cleared)
+            || alt != term.screen().alt_screen()
+            || d.events.iter().any(|event| matches!(event, TermEvent::AltScreen(_)))
+        {
             self.clear_selection();
             self.wheel_rest = 0.0;
-        } else if let Some(mut sel) = self.selection {
-            // Selections are in flat coordinates. History eviction shifts every surviving row.
+        } else if let Some(sel) = &mut self.selection {
+            // History eviction shifts both endpoints, including the active drag origin.
             let shift = usize::try_from(term.screen().dropped_lines() - dropped).unwrap_or(usize::MAX);
             if sel.anchor.row.min(sel.head.row) < shift {
                 self.clear_selection();
             } else {
                 sel.anchor.row -= shift;
                 sel.head.row -= shift;
-                self.selection = Some(sel);
-                if let Some(anchor) = &mut self.anchor {
-                    anchor.row = anchor.row.saturating_sub(shift);
-                }
+                self.drop_selection_outside_view(term);
             }
         }
-        if d.fed > 0 && self.follow {
-            term.screen_mut().set_scroll_top(0);
-        }
-        self.painted = term.generation();
         d
     }
 
@@ -501,10 +476,7 @@ impl Dock {
             Pos2::new(pane.left(), pane.bottom() - bar_inset - look.bar_h(cell)),
             Vec2::new(pane.width(), look.bar_h(cell)),
         );
-        // The dock owns its whole pane, and the screen's text sits inside the reference's
-        // `padding:6px 10px` rather than against the pane's edges. The bar is a floating capsule,
-        // so it no longer reserves a band below the screen: the console continues to the bottom
-        // and the capsule sits over it.
+        // Fit only to the padded pane, independent of scrollback and floating controls.
         ui.painter().rect_filled(pane, 0.0, self.style.bg);
         let screen_rect = Rect::from_min_max(
             Pos2::new(pane.left() + look.screen_pad_x, pane.top() + look.screen_pad_y),
@@ -515,6 +487,7 @@ impl Dock {
         out.rows = rows;
         out.resized = pipe::apply_size(term, io.pty, cols, rows);
         if out.resized {
+            self.wheel_rest = 0.0;
             self.clear_selection();
         }
 
@@ -532,9 +505,16 @@ impl Dock {
             io.reduced,
             self.blink,
         );
-        let rendered = render::render_measured(ui, term.screen(), &self.style, screen_rect, cell, blink_on);
+        let rendered = render::render_measured(
+            ui,
+            term.screen(),
+            &self.style,
+            screen_rect,
+            cell,
+            blink_on,
+            io.open_links,
+        );
         self.pane = Some(rendered.rect);
-        self.painted = rendered.generation;
         out.bands.screen = rendered.rect;
 
         let focused = self.pointer(ui, term, &rendered, &mut actions, io);
@@ -556,8 +536,10 @@ impl Dock {
             &mut out.bands,
         );
 
-        // Input is collected after pump; a one-shot event needs a frame to flush it.
-        out.repaint = self.enter.running() || blinking || !self.typed.is_empty();
+        // Input follows paint. A single wheel packet or button click may change the
+        // viewport even if the child is silent and no animation is running.
+        out.repaint =
+            self.enter.running() || blinking || !self.typed.is_empty() || rendered.generation != term.generation();
         if out.repaint {
             ui.ctx().request_repaint();
         }
@@ -678,63 +660,58 @@ impl Dock {
         paint_mark(ui.painter(), rect.shrink(shrink), icon, fade(ink, alpha));
         response.widget_info(|| WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label));
         let clicked = response.clicked();
-        // Last, because the kit's tooltip combinator takes the response by value.
         let _ = response.on_hover_text(label);
         clicked
     }
 
-    /// Clear: drop the history and home the cursor. The transcript keeps its own rows — this is the dock's
-    /// view, which is what FreeHand's `Clear` says it is.
     fn clear(&mut self, screen: &mut Screen) {
         screen.clear_scrollback();
-        screen.set_scroll_top(0);
-        self.follow = true;
+        self.wheel_rest = 0.0;
         self.clear_selection();
     }
 
-    /// The drag, the double-click word, the triple-click line, the link click. Returns focus.
     fn pointer(&mut self, ui: &mut Ui, term: &mut Terminal, r: &Rendered, out: &mut Vec<Action>, io: &Io<'_>) -> bool {
         let resp = &r.response;
-        let at = ui.input(|i| i.pointer.interact_pos());
-        let mods = ui.input(|i| i.modifiers);
-        if resp.clicked() || resp.drag_started() {
+        let started = resp.drag_started_by(egui::PointerButton::Primary);
+        if resp.clicked() || started {
             resp.request_focus();
         }
-        if resp.clicked()
-            && io.open_links
-            && (!io.open_needs_mod || mods.ctrl || mods.command)
-            && let Some(pos) = at
-            && let Some(link) = r.link_at(pos)
-        {
-            let url = link.url.clone();
-            out.push(Action::Open { url });
+        if resp.clicked_by(egui::PointerButton::Primary) {
+            self.clear_selection();
+            if let Some(pos) = resp.interact_pointer_pos() {
+                if io.open_links
+                    && (!io.open_needs_mod || ui.input(|i| i.modifiers.ctrl || i.modifiers.command))
+                    && let Some(link) = r.link_at(pos)
+                {
+                    out.push(Action::Open { url: link.url.clone() });
+                } else if let Some(cell) = r.cell_at(pos) {
+                    if resp.triple_clicked() {
+                        self.pick_line(term, cell);
+                    } else if resp.double_clicked() {
+                        self.pick_word(term, cell);
+                    }
+                }
+            }
         }
-        if let Some(cell) = at.and_then(|p| r.cell_at(p)) {
-            if resp.drag_started() {
-                self.anchor = Some(cell);
-                self.selection = Some(Selection::point(cell.row, cell.col));
-                self.follow = false;
-            } else if resp.dragged()
-                && let Some(anchor) = self.anchor
+        if started {
+            // click_and_drag starts only after crossing the threshold, often several columns in.
+            self.selection = ui
+                .input(|i| i.pointer.press_origin())
+                .and_then(|p| r.cell_at(p))
+                .map(|anchor| Selection { anchor, head: anchor });
+            self.dragging = self.selection.is_some();
+        }
+        if self.dragging {
+            if let Some(sel) = &mut self.selection
+                && let Some(pos) = ui.input(|i| i.pointer.interact_pos())
+                && let Some(head) = r.grid.nearest_cell(pos)
             {
-                self.selection = Some(Selection { anchor, head: cell });
+                sel.head = head;
             }
-            if resp.double_clicked() {
-                self.pick_word(term, cell);
-            } else if resp.triple_clicked() {
-                self.pick_line(term, cell);
+            if resp.drag_stopped() || resp.lost_focus() || !resp.dragged() {
+                self.selection = self.selection();
+                self.dragging = false;
             }
-        }
-        if resp.drag_stopped() {
-            self.anchor = None;
-            // A drag that ends on one cell selected nothing. Leaving a stale range behind would let a
-            // later Ctrl+Shift+C copy text the person stopped pointing at.
-            if self.selection.is_some_and(|s| !geom::is_non_empty(&s)) {
-                self.clear_selection();
-            }
-        }
-        if resp.lost_focus() {
-            self.anchor = None;
         }
         let focused = resp.has_focus();
         if focused {
@@ -755,32 +732,35 @@ impl Dock {
         focused
     }
 
-    /// Double-click: the word under the caret, not the row.
     fn pick_word(&mut self, term: &Terminal, cell: FlatCell) {
-        let Some(text) = row_text(term.screen(), cell.row) else {
-            return;
-        };
-        self.anchor = Some(cell);
-        self.selection = Some(geom::select_word(&text, cell));
-        self.follow = false;
-    }
-
-    /// Triple-click: the whole logical line, which is a *command* — a row that wrapped across three
-    /// physical rows is still one thing to copy (`Screen::logical_rows` joins them on the `wrapped` flag).
-    fn pick_line(&mut self, term: &Terminal, cell: FlatCell) {
-        let start = logical_start(term.screen(), cell.row);
-        let rows = term.screen().logical_rows(start);
-        let last = rows.last().copied().unwrap_or(cell.row);
-        let end = row_text(term.screen(), last).map_or(0, |t| geom::line_range(&t).1);
-        self.anchor = Some(FlatCell { row: start, col: 0 });
-        self.selection = Some(Selection {
-            anchor: FlatCell { row: start, col: 0 },
-            head: FlatCell { row: last, col: end },
+        let row = cell.row;
+        self.selection = term.screen().flat_line(row).and_then(|line| {
+            let glyphs = line.cells().iter().map(|c| (c.ch, c.columns()));
+            let (first, last) = geom::word_span(glyphs, cell.col)?;
+            Some(Selection {
+                anchor: FlatCell { row, col: first },
+                head: FlatCell { row, col: last },
+            })
         });
-        self.follow = false;
     }
 
-    /// The wheel and the trackpad. Scrolling up releases the follow rule; reaching the bottom restores it.
+    fn pick_line(&mut self, term: &Terminal, cell: FlatCell) {
+        let screen = term.screen();
+        let start = logical_start(screen, cell.row);
+        let last = screen.logical_end(cell.row);
+        let end = screen.flat_line(last).and_then(|line| {
+            let i = line.cells().iter().rposition(|c| !c.is_blank())?;
+            Some((i as u16 + line.cell(i).columns() - 1).min(screen.cols() - 1))
+        });
+        self.selection = (start != last || end.is_some()).then_some(Selection {
+            anchor: FlatCell { row: start, col: 0 },
+            head: FlatCell {
+                row: last,
+                col: end.unwrap_or(0),
+            },
+        });
+    }
+
     fn wheel(&mut self, ui: &mut Ui, term: &mut Terminal, resp: &Response) {
         if !resp.hovered() {
             return;
@@ -808,7 +788,6 @@ impl Dock {
         if moved {
             self.wheel_rest = scroll.rest;
             term.screen_mut().set_scroll_top(scroll.top);
-            self.follow = scroll.top == 0;
             self.drop_selection_outside_view(term);
         }
     }
@@ -906,19 +885,13 @@ impl Dock {
         self.refused = self.refused.saturating_add(refused);
         self.typed = typed;
         if !self.typed.is_empty() {
-            // Any keystroke returns the pane to the prompt: the caret would otherwise be drawn in history
-            // while the character lands at the live row.
-            self.follow = true;
-            self.wheel_rest = 0.0;
-            term.screen_mut().set_scroll_top(0);
+            self.clear_selection();
+            self.scroll_to(term, 0);
         }
     }
 
-    /// Paint the selection in the model's own wash colour, under nothing and over the rows.
     fn paint_selection(&self, ui: &Ui, screen: &Screen, style: &Style, r: &Rendered) {
-        if let Some(sel) = self.selection
-            && geom::is_non_empty(&sel)
-        {
+        if let Some(sel) = self.selection() {
             render::paint_selection(ui, screen, style, &r.grid, &sel);
         }
     }
@@ -991,14 +964,6 @@ pub fn caret_blink_on(shape: CursorShape, focused: bool, period: Option<Dur>, re
     }
 }
 
-/// The text of a flat row, for the word and line rules.
-#[must_use]
-fn row_text(screen: &Screen, row: usize) -> Option<String> {
-    screen.flat_line(row).map(Line::text)
-}
-
-/// The first flat row of the logical line containing `row`: walk back over rows whose predecessor is
-/// flagged `wrapped`. `Screen::logical_rows` walks *forward*, so the anchor needs this half.
 #[must_use]
 fn logical_start(screen: &Screen, row: usize) -> usize {
     let mut start = row;
@@ -1256,6 +1221,138 @@ mod tests {
         assert!(dock.pending_input().ends_with(b"\x1b[200~x\x1b[201~"));
     }
 
+    fn test_io(pty: &mut dyn Pty) -> Io<'_> {
+        Io {
+            pty,
+            dark: true,
+            reduced: Reduced::Yes,
+            read_limit: 1024,
+            on_copy: None,
+            caret_blink: None,
+            open_links: false,
+            open_needs_mod: true,
+        }
+    }
+
+    fn frame(
+        ctx: &egui::Context,
+        dock: &mut Dock,
+        term: &mut Terminal,
+        size: Vec2,
+        events: Vec<egui::Event>,
+    ) -> Outcome {
+        let mut outcome = Outcome::default();
+        let mut pty = pipe::Hooks::new(|_| Vec::new(), |_| {}, |_, _| {});
+        let input = egui::RawInput {
+            events,
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+            ..Default::default()
+        };
+        ctx.run_ui(input, |ui| {
+            outcome = dock.draw(ui, term, &mut test_io(&mut pty));
+        })
+        .drop_without_applying_deltas();
+        outcome
+    }
+
+    #[test]
+    fn first_scrollback_and_one_shot_wheel_never_change_the_fitted_grid() {
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            let ctx = egui::Context::default();
+            ctx.options_mut(|options| options.zoom_factor = scale);
+            let mut term = Terminal::default();
+            let mut dock = Dock::new();
+            let size = Vec2::new(498.0, 260.0);
+            let first = frame(&ctx, &mut dock, &mut term, size, vec![]);
+            for _ in 0..first.rows {
+                term.feed(b"wide row\r\n");
+            }
+            assert_eq!(term.screen().max_scroll(), 1);
+            let pane = first.bands.screen;
+            let next = frame(
+                &ctx,
+                &mut dock,
+                &mut term,
+                size,
+                vec![egui::Event::PointerMoved(pane.center())],
+            );
+            assert!(!next.resized, "scale {scale}");
+            assert_eq!(pane, next.bands.screen);
+            let wheel = egui::Event::MouseWheel {
+                time: None,
+                unit: egui::MouseWheelUnit::Point,
+                delta: Vec2::new(0.0, dock.cell.y * 2.0),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Trackpad,
+                modifiers: egui::Modifiers::NONE,
+            };
+            let scrolled = frame(&ctx, &mut dock, &mut term, size, vec![wheel]);
+            assert_eq!(dock.scroll(&term), 1);
+            assert!(scrolled.repaint && !scrolled.resized);
+            let smaller = size - Vec2::new(80.0, 0.0);
+            let fit = frame(&ctx, &mut dock, &mut term, smaller, vec![]);
+            assert!(fit.resized && fit.cols < first.cols);
+            assert_eq!(fit.rows, first.rows);
+            let stable = frame(&ctx, &mut dock, &mut term, smaller, vec![]);
+            assert!(!stable.resized && !stable.repaint);
+        }
+    }
+
+    #[test]
+    fn drag_uses_press_and_release_cells_and_click_drops_the_previous_selection() {
+        use egui::{Event, Modifiers, PointerButton};
+        let ctx = egui::Context::default();
+        let mut term = Terminal::default();
+        let mut dock = Dock::new();
+        let size = Vec2::new(420.0, 300.0);
+        let pane = frame(&ctx, &mut dock, &mut term, size, vec![]).bands.screen;
+        term.feed(b"abcdefghijk");
+        let cell = dock.cell;
+        let at = |col: f32| pane.min + Vec2::new((col + 0.5) * cell.x, 0.5 * cell.y);
+        let button = |pos, pressed| Event::PointerButton {
+            pos,
+            pressed,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::NONE,
+        };
+        for (start, end, expected) in [(1.0, 8.0, "bcdefghi"), (8.0, -1.0, "abcdefghi")] {
+            frame(
+                &ctx,
+                &mut dock,
+                &mut term,
+                size,
+                vec![Event::PointerMoved(at(start)), button(at(start), true)],
+            );
+            frame(&ctx, &mut dock, &mut term, size, vec![Event::PointerMoved(at(4.0))]);
+            frame(&ctx, &mut dock, &mut term, size, vec![button(at(end), false)]);
+            assert_eq!(dock.selected_text(&term).as_deref(), Some(expected));
+        }
+        frame(
+            &ctx,
+            &mut dock,
+            &mut term,
+            size,
+            vec![button(at(2.0), true), button(at(2.0), false)],
+        );
+        assert_eq!(dock.selection(), None);
+    }
+
+    #[test]
+    fn explicit_single_column_words_copy_but_separators_and_cleared_rows_do_not() {
+        let mut term = Terminal::new(4, 4);
+        let mut dock = Dock::new();
+        term.feed("a\u{301} b\r\n12中文".as_bytes());
+        dock.pick_word(&term, FlatCell { row: 0, col: 0 });
+        assert_eq!(dock.selected_text(&term).as_deref(), Some("a\u{301}"));
+        dock.pick_word(&term, FlatCell { row: 0, col: 1 });
+        assert_eq!(dock.selection(), None);
+        dock.pick_line(&term, FlatCell { row: 2, col: 1 });
+        assert_eq!(dock.selected_text(&term).as_deref(), Some("12中文"));
+        let mut pty = pipe::Hooks::new(|_| b"\x1b[3J\x1b[Hother".to_vec(), |_| {}, |_, _| {});
+        let _ = dock.pump(&mut term, &mut pty, 1024);
+        assert_eq!(dock.selection(), None);
+    }
+
     #[test]
     fn one_shot_text_schedules_its_flush_but_settled_partial_escape_does_not_spin() {
         let ctx = egui::Context::default();
@@ -1278,45 +1375,25 @@ mod tests {
                 },
                 |ui| {
                     ui.memory_mut(|memory| memory.request_focus(ui.next_auto_id()));
-                    let mut io = Io {
-                        pty: &mut hooks,
-                        dark: true,
-                        reduced: Reduced::Yes,
-                        read_limit: 1024,
-                        on_copy: None,
-                        caret_blink: None,
-                        open_links: false,
-                        open_needs_mod: true,
-                    };
-                    outcome = dock.draw(ui, &mut term, &mut io);
+                    outcome = dock.draw(ui, &mut term, &mut test_io(&mut hooks));
                 },
             );
             full.drop_without_applying_deltas();
             outcome
         };
         assert!(!frame(Vec::new()).repaint);
-        let typed = frame(vec![egui::Event::Text(String::from(char::from(120)))]);
+        let typed = frame(vec![egui::Event::Text("x".into())]);
         assert!(typed.focused);
         assert!(typed.repaint);
         assert!(writes.borrow().is_empty());
         let flushed = frame(Vec::new());
-        assert_eq!(*writes.borrow(), [120]);
+        assert_eq!(*writes.borrow(), b"x");
         assert_eq!(flushed.drain.sent, 1);
         assert!(!flushed.repaint);
         drop(frame);
         term.feed(&[27, 91]);
         let full = ctx.run_ui(egui::RawInput::default(), |ui| {
-            let mut io = Io {
-                pty: &mut hooks,
-                dark: true,
-                reduced: Reduced::Yes,
-                read_limit: 1024,
-                on_copy: None,
-                caret_blink: None,
-                open_links: false,
-                open_needs_mod: true,
-            };
-            let outcome = dock.draw(ui, &mut term, &mut io);
+            let outcome = dock.draw(ui, &mut term, &mut test_io(&mut hooks));
             assert!(outcome.drain.mid_sequence);
             assert!(!outcome.repaint);
         });
