@@ -20,12 +20,21 @@ impl App {
         self.paths.root().join("drafts.json")
     }
 
+    // A history entry is only a preview. A command (e.g. insert path) can edit it
+    // before the editor gets another frame to end history navigation.
+    fn draft_text(&self) -> &str {
+        self.history_nav
+            .as_ref()
+            .filter(|nav| nav.shown == self.composer)
+            .map_or(&self.composer, |nav| &nav.draft)
+    }
+
     pub(super) fn has_draft(&self, id: &str) -> bool {
         if self.draft_files.pending.contains_key(id) {
             return true;
         }
         if self.view_session.as_deref() == Some(id)
-            && (!self.composer.trim().is_empty() || !self.composer_attachments.is_empty())
+            && (!self.draft_text().trim().is_empty() || !self.composer_attachments.is_empty())
         {
             return true;
         }
@@ -37,14 +46,12 @@ impl App {
     /// Move the active composer into the draft store, leaving it empty.
     pub(super) fn stash_draft(&mut self) {
         let key = self.draft_key();
-        let text = std::mem::take(&mut self.composer);
-        let attachments = std::mem::take(&mut self.composer_attachments);
+        let ComposerDraft { text, attachments } = self.take_draft();
         if text.is_empty() && attachments.is_empty() {
             self.drafts.remove(&key);
         } else {
             self.drafts.insert(key, ComposerDraft { text, attachments });
         }
-        self.history_nav = None;
     }
 
     /// Put the target conversation's draft back in the composer.
@@ -244,7 +251,7 @@ impl App {
 
     pub(super) fn persist_drafts(&mut self) {
         self.profile_writes.drafts |= self.profile_writes.drafts_on_disk
-            || !self.composer.is_empty()
+            || !self.draft_text().is_empty()
             || !self.composer_attachments.is_empty()
             || !self.drafts.is_empty()
             || !self.draft_files.pending.is_empty()
@@ -266,7 +273,7 @@ impl App {
                 stored.insert(key.clone(), snapshot);
             }
         }
-        if let Some(snapshot) = store_draft(&self.composer, &self.composer_attachments) {
+        if let Some(snapshot) = store_draft(self.draft_text(), &self.composer_attachments) {
             stored.insert(active.to_owned(), snapshot);
         }
         for (key, files) in &self.draft_files.pending {
@@ -297,7 +304,9 @@ impl App {
     }
 
     pub(super) fn load_ui_state(&mut self) {
-        self.ui_state = crate::ui_state::load(&self.ui_state_path());
+        let (state, dirty) = crate::ui_state::load(&self.ui_state_path());
+        self.ui_state = state;
+        self.profile_writes.ui |= dirty;
         self.folded_conversations = self.ui_state.folded_conversations;
         self.manual_unread = self.ui_state.manual_unread.iter().cloned().collect();
         self.unread = self.ui_state.unread.iter().cloned().collect();
@@ -463,18 +472,38 @@ impl App {
         self.save_ui_state();
     }
 
-    /// Explicit "Mark as unread": the row stays unread until the conversation is opened again or
-    /// the person sends into it, unlike an automatic completion reminder that focus can clear.
-    pub(super) fn mark_session_unread(&mut self, id: &str) {
-        self.unread.insert(id.to_owned());
-        self.manual_unread.insert(id.to_owned());
-        self.persist_unread();
+    /// Manual reminders survive a focus change; persist the whole set just once per action.
+    pub(super) fn mark_sessions_unread(&mut self, ids: Vec<String>) {
+        if ids.iter().any(|id| self.workers.contains_key(id)) {
+            self.notice_l("Wait for replies to finish first.", "请先等待回复完成。");
+            return;
+        }
+        let mut changed = false;
+        let mut selected: std::collections::HashSet<_> = ids.into_iter().collect();
+        for meta in &self.sessions {
+            if let Some(id) = selected.take(&meta.id) {
+                if !self.unread.contains(&id) {
+                    self.unread.insert(id.clone());
+                    changed = true;
+                }
+                changed |= self.manual_unread.insert(id);
+                if selected.is_empty() {
+                    break;
+                }
+            }
+        }
+        if changed {
+            self.persist_unread();
+        }
     }
 
-    /// Opening, sending, archiving or deleting a conversation reviews its reminder.
-    pub(super) fn clear_session_unread(&mut self, id: &str) {
+    pub(super) fn remove_reminder(&mut self, id: &str) -> bool {
         self.activity_details.remove(id);
-        if self.unread.remove(id) | self.manual_unread.remove(id) {
+        self.unread.remove(id) | self.manual_unread.remove(id)
+    }
+
+    pub(super) fn clear_session_unread(&mut self, id: &str) {
+        if self.remove_reminder(id) {
             self.persist_unread();
         }
     }
@@ -515,6 +544,13 @@ impl App {
         self.remember_view();
     }
 
+    fn take_draft(&mut self) -> ComposerDraft {
+        if let Some(nav) = self.history_nav.take().filter(|nav| nav.shown == self.composer) {
+            self.composer = nav.draft;
+        }
+        self.replace_composer(ComposerDraft::default())
+    }
+
     pub(super) fn replace_composer(&mut self, draft: ComposerDraft) -> ComposerDraft {
         self.history_nav = None;
         ComposerDraft {
@@ -525,7 +561,7 @@ impl App {
 
     pub(super) fn restore_submitted_draft(&mut self, session: &str, mut original: ComposerDraft) {
         if self.draft_id() == session {
-            original.append_draft(self.replace_composer(ComposerDraft::default()));
+            original.append_draft(self.take_draft());
             self.composer = original.text;
             self.composer_attachments = original.attachments;
         } else {

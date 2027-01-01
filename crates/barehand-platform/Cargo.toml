@@ -12,7 +12,7 @@ workspace = true
 
 [dependencies]
 barehand-core.workspace = true
-windows.workspace = true
+windows = { workspace = true, features = ["Win32_Media_MediaFoundation"] }
 windows-core.workspace = true
 webview2-com.workspace = true
 image.workspace = true

@@ -23,9 +23,7 @@ use barehand_http::{HttpTimeouts, RetryPolicy, Transport};
 use barehand_provider::{ToolSpec, Usage};
 use serde_json::Value;
 
-pub use runtime::{
-    FileStamp, RewindRecovery, clock_tool_name, current_stamp, file_identity, shell_tool, sleep_duration,
-};
+pub use runtime::{FileStamp, RewindRecovery, clock_tool_name, current_stamp, file_identity, sleep_duration};
 
 /// A picture attached to a user message.
 #[derive(Debug, Clone)]
@@ -487,7 +485,7 @@ pub struct TurnConfig {
 }
 
 impl TurnConfig {
-    /// A configuration with the ordinary HTTP timeouts and retry policy.
+    /// Start with ordinary HTTP timeouts and retry policy. The host opts in to each tool.
     pub fn base(
         transcript_path: PathBuf,
         cwd: PathBuf,
@@ -521,7 +519,7 @@ impl TurnConfig {
             prompt_cache_key: None,
             trim_requests: None,
             model_updates: None,
-            tools: vec![ToolSpec::shell("Run a command in the shell.".into())],
+            tools: Vec::new(),
             url: None,
             custom_tool: None,
             engine: None,

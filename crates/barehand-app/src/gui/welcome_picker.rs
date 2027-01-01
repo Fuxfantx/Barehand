@@ -10,9 +10,7 @@ use barehand_ui::icons::IconCache;
 use barehand_ui::theme::Palette;
 use barehand_ui::widgets::{self, paint_galley_text_band_centered, truncated_line};
 use barehand_ui::{motion, theme};
-use egui::{
-    Context, CursorIcon, FontId, Frame, Id, Key, Margin, Modifiers, Order, Pos2, Rect, ScrollArea, Sense, Stroke, Vec2,
-};
+use egui::{Context, CursorIcon, FontId, Frame, Id, Key, Margin, Order, Pos2, Rect, ScrollArea, Sense, Stroke, Vec2};
 
 const PANEL_WIDTH: f32 = 300.0;
 const PANEL_PAD: f32 = 8.0;
@@ -50,41 +48,65 @@ impl State {
     ) {
         self.language = language;
         let available = |project: &Project| missing.is_none_or(|paths| !paths.contains(&project.path));
-        if self.source.len() == projects.len()
+        let same_projects = self.source.len() == projects.len()
             && self
                 .source
                 .iter()
                 .zip(projects)
-                .all(|(row, p)| row.path == p.path && row.name == labels.project_label(p))
-            && self.available.iter().copied().eq(projects.iter().map(available))
-        {
+                .all(|(row, p)| row.path == p.path && row.name == labels.project_label(p));
+        if same_projects && self.available.iter().copied().eq(projects.iter().map(available)) {
             return;
         }
-        self.source = projects
-            .iter()
-            .map(|p| Project {
-                path: p.path.clone(),
-                name: labels.project_label(p).to_owned(),
-            })
-            .collect();
+        // An availability result can arrive between ArrowDown and Enter. Keep
+        // selection attached to the project path, not to the old row number.
+        let selected = self.visible.get(self.selected).copied();
+        let add = !self.visible.is_empty() && selected.is_none();
+        let project = match selected {
+            Some(Item::Project(i)) => Some(self.source[i].path.as_str()),
+            _ => None,
+        };
         self.available.clear();
         self.available.extend(projects.iter().map(available));
+        let replacement = (!same_projects).then(|| {
+            projects
+                .iter()
+                .map(|p| Project {
+                    path: p.path.clone(),
+                    name: labels.project_label(p).to_owned(),
+                })
+                .collect::<Vec<_>>()
+        });
+        let source = replacement.as_ref().unwrap_or(&self.source);
+        self.visible = visible_items(source, &self.available, &self.last_query);
+        self.selected = if add {
+            self.visible.len()
+        } else {
+            self.visible
+                .iter()
+                .position(|&item| item_is_current(item, project, source))
+                .unwrap_or(0)
+        };
+        if let Some(replacement) = replacement {
+            self.source = replacement;
+        }
         self.catalogue_changed = true;
     }
 
     fn refresh_filter(&mut self, current: Option<&str>, opening: bool) -> bool {
         let projects = &self.source;
-        let changed = std::mem::take(&mut self.catalogue_changed) || opening;
-        if !changed && self.last_search == self.search {
-            return false;
+        let changed = std::mem::take(&mut self.catalogue_changed);
+        if !opening && self.last_search == self.search {
+            return changed;
         }
         self.last_search.clone_from(&self.search);
         let query = self.search.trim().to_lowercase();
-        if !changed && self.last_query == query {
-            return false;
+        if !opening && self.last_query == query {
+            return changed;
         }
-        self.visible = visible_items(projects, &self.available, &query);
-        self.last_query = query;
+        if !changed || self.last_query != query {
+            self.visible = visible_items(projects, &self.available, &query);
+            self.last_query = query;
+        }
         self.selected = if opening {
             self.visible
                 .iter()
@@ -129,20 +151,11 @@ pub fn show(
     state.just_opened = false;
     let language = state.language;
     let refiltered = state.refresh_filter(current, first_frame);
-    let count = state.visible.len() + 1; // Add a project participates in the same keyboard navigation.
-    state.selected = state.selected.min(count - 1);
-    if ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
+    let (step, action) = ctx.input_mut(|input| super::list_keys(input, false));
+    if action == Some(Key::Escape) {
         return Outcome::Close;
     }
-    let up = ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::ArrowUp));
-    let down = ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::ArrowDown));
-    let enter = ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Enter));
-    if down {
-        state.selected = (state.selected + 1) % count;
-    }
-    if up {
-        state.selected = (state.selected + count - 1) % count;
-    }
+    let enter = action == Some(Key::Enter);
     let pointer_moved = ctx.input(|input| input.pointer.delta() != Vec2::ZERO);
     let (panel, list_height) = picker_geometry(ctx.content_rect(), anchor, state.visible.len());
     let mut picked = None;
@@ -183,7 +196,9 @@ pub fn show(
                     // filtered result, never a project from the preceding keystroke.
                     let changed = search.changed() && state.refresh_filter(current, false);
                     let projects = &state.source;
-                    let keyboard = up || down || refiltered || changed || enter;
+                    let keyboard = step != 0 || refiltered || changed || enter;
+                    // Add a project participates in the same keyboard navigation.
+                    state.selected = super::stepped_selection(state.selected, state.visible.len() + 1, step);
                     let visible = &state.visible;
                     ui.add_space(4.0);
                     ScrollArea::vertical()
@@ -381,33 +396,47 @@ fn choice_for(item: Item, projects: &[Project]) -> Choice {
 }
 
 fn picker_geometry(screen: Rect, anchor: Rect, rows: usize) -> (Rect, f32) {
-    let bounds = screen.shrink(8.0);
-    let width = PANEL_WIDTH.min(bounds.width().max(1.0));
-    let fixed = (PANEL_PAD + PANEL_STROKE) * 2.0 + 36.0 + 4.0 + 9.0 + 32.0;
+    let fixed = (PANEL_PAD + PANEL_STROKE) * 2.0 + widgets::SEARCH_HEIGHT + 4.0 + 9.0 + 32.0;
     let wanted_list = (rows.max(1) as f32 * ROW_HEIGHT).min(LIST_MAX);
-    let below = (bounds.bottom() - anchor.bottom() - 6.0).max(0.0);
-    let above = (anchor.top() - bounds.top() - 6.0).max(0.0);
-    let use_below = below >= fixed + wanted_list || below >= above;
-    let room = if use_below { below } else { above };
-    let height = (fixed + wanted_list)
-        .min(room.max(fixed + ROW_HEIGHT))
-        .min(bounds.height());
-    let top = if use_below {
-        anchor.bottom() + 6.0
-    } else {
-        anchor.top() - 6.0 - height
-    }
-    .clamp(bounds.top(), (bounds.bottom() - height).max(bounds.top()));
-    let left = (anchor.center().x - width * 0.5).clamp(bounds.left(), (bounds.right() - width).max(bounds.left()));
-    (
-        Rect::from_min_size(Pos2::new(left, top), Vec2::new(width, height)),
-        (height - fixed).max(1.0),
-    )
+    let panel = crate::gui::dropdown::list_panel(
+        screen,
+        anchor,
+        egui::RectAlign::BOTTOM,
+        Vec2::new(PANEL_WIDTH, fixed + wanted_list),
+        fixed + ROW_HEIGHT,
+    );
+    (panel, (panel.height() - fixed).max(1.0))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use egui::Modifiers;
+
+    #[test]
+    fn late_availability_and_reordering_keep_the_selected_project_or_add_action() {
+        let mut state = State::default();
+        let mut projects = ["a", "b", "c"].map(|name| Project {
+            name: name.into(),
+            path: format!("C:/{name}"),
+        });
+        let labels = Default::default();
+        state.update_catalogue(&projects, None, Language::English, &labels);
+        state.refresh_filter(Some("C:/c"), true);
+        assert_eq!(state.selected, 3);
+        let missing = HashSet::from([projects[0].path.clone()]);
+        state.update_catalogue(&projects, Some(&missing), Language::English, &labels);
+        assert!(state.refresh_filter(None, false));
+        assert_eq!(state.selected, 2);
+        projects.reverse();
+        state.update_catalogue(&projects, None, Language::English, &labels);
+        state.refresh_filter(None, false);
+        assert_eq!(state.selected, 1);
+        state.selected = state.visible.len();
+        state.update_catalogue(&projects, Some(&missing), Language::English, &labels);
+        state.refresh_filter(None, false);
+        assert_eq!(state.selected, state.visible.len());
+    }
 
     #[test]
     fn keyboard_can_reach_add_and_stationary_pointer_does_not_steal_selection() {

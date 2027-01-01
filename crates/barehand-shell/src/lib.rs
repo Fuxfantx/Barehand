@@ -11,7 +11,7 @@ mod run;
 use std::path::PathBuf;
 
 pub use discover::discover_all;
-pub use run::{RunRequest, TerminalSetup, terminal_args, terminal_setup, terminal_setup_file, tool_description};
+pub use run::{RunRequest, TerminalSetup, terminal_args, terminal_setup, terminal_setup_file};
 
 /// PowerShell instances discovered at startup, ready for the shell tool and the terminal.
 pub fn registry() -> barehand_core::script::ShellRegistry {

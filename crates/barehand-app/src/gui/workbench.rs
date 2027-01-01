@@ -41,9 +41,7 @@ const MAX_FILTER_VISITS: usize = 10_000;
 const MAX_PROJECT_SCRIPTS: usize = 10;
 const HEADER: f32 = super::HEADER_HEIGHT;
 
-/// Files rows, section headings and the kebab hit target all use this height.
 const TREE_ROW_HEIGHT: f32 = 30.0;
-/// Gap between tree rows and section headings.
 const TREE_ROW_GAP: f32 = 3.0;
 const TREE_PITCH: f32 = TREE_ROW_HEIGHT + TREE_ROW_GAP;
 const TREE_ARROW_X: f32 = 7.0;
@@ -51,10 +49,8 @@ const TREE_ICON_X: f32 = TREE_ARROW_X + 17.0;
 const TREE_LEADING: f32 = TREE_ICON_X + 13.0;
 const TREE_MIN_NAME: f32 = 48.0;
 const TREE_META_GAP: f32 = 8.0;
-const TREE_META_MAX: f32 = 64.0;
-const KEBAB_WIDTH: f32 = 22.0;
-const KEBAB_INSET: f32 = 4.0;
-const KEBAB_SLOT: f32 = KEBAB_WIDTH + KEBAB_INSET + TREE_META_GAP;
+const TREE_INSET: f32 = 4.0;
+const TREE_INDENT: f32 = 14.0;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Hash, Debug)]
 pub(super) enum Tab {
@@ -144,7 +140,6 @@ impl Workbench {
         ctx: &egui::Context,
         session: Option<&Path>,
         cwd: Option<&Path>,
-        language: Language,
         method: TokenEstimation,
     ) {
         self.git.ensure_context(cwd);
@@ -155,9 +150,10 @@ impl Workbench {
         self.git.collect();
         self.context.collect();
         let visible = self.open && self.tab == Tab::Context;
-        self.context.update(ctx, visible, language);
+        self.context.update(ctx, visible);
         let visible = self.open && self.tab == Tab::Changes;
         self.changes.update(ctx, self.queue.as_mut().filter(|_| visible));
+        self.preview.collect_favicons(ctx);
         self.files.collect();
         if !self.open || self.tab != Tab::Git {
             self.git.suspend_reads();
@@ -182,7 +178,9 @@ impl Workbench {
             if self.files.workspace_menu {
                 self.files.request_scripts(queue);
             }
-            if self.files.requested {
+            // A second expansion can reuse the first read. Refresh, filter and
+            // context changes already cancel the old slot at the point of invalidation.
+            if self.files.requested && !self.files.slot.pending() {
                 self.files.request(queue);
             }
         }
@@ -190,11 +188,10 @@ impl Workbench {
 
     pub(super) fn update_preview_state(
         &mut self,
-        ctx: &egui::Context,
         state: barehand_platform::webview::PreviewSnapshot,
         language: Language,
     ) {
-        self.preview.update(ctx, state, language);
+        self.preview.update(self.queue.as_ref(), state, language);
     }
 
     pub(super) fn preview_context(&mut self, session: Option<&str>) {
@@ -861,6 +858,10 @@ struct Row {
     expanded: bool,
 }
 
+fn file_row_id(context: Option<Id>, root: usize, path: &Path) -> Id {
+    Id::unique(("workbench-file", context, root, path))
+}
+
 struct TreeFold {
     path: PathBuf,
     open: bool,
@@ -928,25 +929,23 @@ impl<'a> TreeSpan<'a> {
 #[derive(Default)]
 struct FileMenu {
     open: Option<Id>,
-    pending: background::Slot<(Id, Option<String>)>,
+    pending: background::Slot<Option<String>>,
     // Keep the menu's contents stable during its exit animation.
     preview: Option<(Id, String)>,
 }
 
 impl FileMenu {
     fn request(&mut self, id: Id, row: &Entry, queue: Option<&background::Queue>) {
-        self.open = None;
+        self.open = Some(id);
+        self.preview = None;
         if !row.is_dir
             && let Some(queue) = queue
         {
             let path = row.path.clone();
-            self.pending.request(queue, move |_| {
-                (id, barehand_platform::webview::preview_file_url(&path))
-            });
+            self.pending
+                .request(queue, move |_| barehand_platform::webview::preview_file_url(&path));
         } else {
             self.pending = Default::default();
-            self.open = Some(id);
-            self.preview = None;
         }
     }
 
@@ -955,10 +954,9 @@ impl FileMenu {
             return;
         }
         if preview::menu_interrupted(ctx) {
-            self.pending = Default::default();
-        } else if let Some((id, url)) = self.pending.take() {
-            self.preview = url.map(|url| (id, url));
-            self.open = Some(id);
+            *self = Self::default();
+        } else if let Some(url) = self.pending.take() {
+            self.preview = self.open.zip(url);
         }
     }
 }
@@ -990,6 +988,7 @@ struct FilesState {
 
 #[derive(Debug)]
 enum FileAction {
+    CopyPath(String),
     OpenEditor(PathBuf),
     Reveal(PathBuf),
     OpenBrowser(String),
@@ -1068,7 +1067,6 @@ impl FilesState {
     }
 
     fn request(&mut self, queue: &background::Queue) {
-        self.cancel_listing();
         self.requested = false;
         if self.roots.is_empty() {
             return;
@@ -1155,34 +1153,51 @@ impl FilesState {
         for fold in &mut self.folds {
             fold.lines = 0..0;
         }
-        let mut rows = std::mem::take(&mut self.rows);
-        let listing = self.listing();
-        rows.clear();
+        let listing = if self.filter.trim().is_empty() {
+            &self.tree
+        } else {
+            &self.matches
+        };
+        self.rows.clear();
+        // Iterative DFS: a reveal may expand an entire long Windows path at once.
+        // Only descended branches need stack space; the flat case allocates none.
+        let mut parents = Vec::new();
         for (root, folder) in self.roots.iter().enumerate() {
-            self.push_children(listing, &folder.path, 0, root, &mut rows);
-        }
-        self.rows = rows;
-    }
-
-    fn push_children(&self, listing: &ListingCache, path: &Path, depth: usize, root: usize, rows: &mut Vec<Row>) {
-        let Some(range) = listing.folders.get(path) else { return };
-        for i in range.clone() {
-            let index = if self.recent {
-                range.start + usize::from(listing.recent[i])
-            } else {
-                i
+            let Some(mut range) = listing.folders.get(&folder.path).cloned() else {
+                continue;
             };
-            let entry = &listing.entries[index];
-            let expanded = entry.is_dir
-                && (self.expanded.contains(&entry.path) || self.folds.iter().any(|f| f.path == entry.path));
-            rows.push(Row {
-                entry: index,
-                depth,
-                root,
-                expanded,
-            });
-            if expanded {
-                self.push_children(listing, &entry.path, depth + 1, root, rows);
+            let mut start = range.start;
+            loop {
+                let Some(i) = range.next() else {
+                    let Some(parent) = parents.pop() else { break };
+                    (start, range) = parent;
+                    continue;
+                };
+                let index = if self.recent {
+                    start + usize::from(listing.recent[i])
+                } else {
+                    i
+                };
+                let entry = &listing.entries[index];
+                if entry.is_dir && self.roots.iter().any(|r| r.path == entry.path) {
+                    continue;
+                }
+                let expanded = entry.is_dir
+                    && (self.expanded.contains(&entry.path) || self.folds.iter().any(|f| f.path == entry.path));
+                self.rows.push(Row {
+                    entry: index,
+                    depth: parents.len(),
+                    root,
+                    expanded,
+                });
+                if expanded
+                    && let Some(children) = listing.folders.get(&entry.path)
+                    && !children.is_empty()
+                {
+                    parents.push((start, range));
+                    start = children.start;
+                    range = children.clone();
+                }
             }
         }
     }
@@ -1198,7 +1213,7 @@ impl FilesState {
         self.script_slot = background::Slot::empty();
     }
 
-    fn request_scripts(&mut self, queue: &mut background::Queue) {
+    fn request_scripts(&mut self, queue: &background::Queue) {
         if self.workspace_scripts.is_some() || self.script_slot.pending() {
             return;
         }
@@ -1303,7 +1318,7 @@ impl FilesState {
                 })
             })
             .max_by_key(|root| root.path.as_os_str().len())
-            .map(|root| root.path.clone());
+            .map(|root| root.path.as_path());
         let Some(root) = root else {
             // A path outside every Files root cannot be shown in this tree: drop the
             // selection rather than leaving a highlight (or a scroll flag) behind for it.
@@ -1313,15 +1328,15 @@ impl FilesState {
         };
         self.selected = Some(path.to_path_buf());
         self.folds.clear();
-        self.refresh_tree();
         let mut parent = path.parent();
         while let Some(dir) = parent {
-            if dir == root || !dir.starts_with(&root) {
+            if dir == root {
                 break;
             }
             self.expanded.insert(dir.to_path_buf());
             parent = dir.parent();
         }
+        self.refresh_tree();
         if !self.filter.trim().is_empty() {
             self.filter.clear();
             self.refresh_filter();
@@ -1376,6 +1391,20 @@ fn row_action(is_dir: bool, filter_active: bool, clicked: bool, double_clicked: 
 }
 
 fn sort_entries(entries: &mut [Entry]) {
+    if entries.iter().all(|e| e.name.is_ascii()) {
+        entries.sort_unstable_by(|a, b| {
+            b.is_dir
+                .cmp(&a.is_dir)
+                .then_with(|| {
+                    a.name
+                        .bytes()
+                        .map(|c| c.to_ascii_lowercase())
+                        .cmp(b.name.bytes().map(|c| c.to_ascii_lowercase()))
+                })
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        return;
+    }
     // Stable sorting after the exact-name pass preserves the original case-sensitive tie.
     entries.sort_unstable_by(|a, b| a.name.cmp(&b.name));
     entries.sort_by_cached_key(|entry| (!entry.is_dir, entry.name.to_lowercase()));
@@ -1458,7 +1487,10 @@ fn walk(roots: &[PathBuf], query: &str, cancelled: &AtomicBool) -> ListingCache 
                 };
                 let path = entry.path();
                 if kind.is_dir() {
-                    if !path.file_name().is_some_and(|name| name.eq_ignore_ascii_case(".git")) {
+                    // A session folder can contain the working root (or vice versa).
+                    // Each gets its own relative paths and consumes the visit budget once.
+                    if !path.file_name().is_some_and(|name| name.eq_ignore_ascii_case(".git")) && !roots.contains(&path)
+                    {
                         pending.push(path);
                     }
                 } else if kind.is_file() {
@@ -1748,7 +1780,7 @@ pub(super) fn draw(app: &mut App, ui: &mut Ui, rect: Rect, tabs_right: f32, laye
     let palette = *palette;
     let dark = *dark;
     let engine = engine.as_ref();
-    workbench.begin_frame(ui.ctx(), session, cwd, language, app.cfg.token_estimation);
+    workbench.begin_frame(ui.ctx(), session, cwd, app.cfg.token_estimation);
     // Every background shell must keep draining or a child blocked on a terminal query freezes.
     if workbench.tab == Tab::Shell {
         workbench.terminal.pump_hidden(context);
@@ -1908,6 +1940,7 @@ pub(super) fn draw(app: &mut App, ui: &mut Ui, rect: Rect, tabs_right: f32, laye
 
     for action in pending.into_iter().chain(page_action) {
         match action {
+            FileAction::CopyPath(path) => ctx.copy_text(path),
             FileAction::OpenEditor(path) => app.open_in_editor(&ctx, path),
             FileAction::Reveal(path) => app.open_external(&ctx, path, barehand_platform::system::reveal_path),
             FileAction::OpenBrowser(url) => {
@@ -2806,6 +2839,51 @@ impl ProjectScripts {
     }
 }
 
+fn file_menu_items(
+    ui: &mut Ui,
+    icons: &mut barehand_ui::icons::IconCache,
+    row: &Entry,
+    preview_url: Option<&str>,
+    palette: Palette,
+    language: Language,
+) -> Option<FileAction> {
+    let mut action = None;
+    if menu_item(ui, icons, "external", t(language, "Open", "打开"), palette) {
+        action = Some(FileAction::OpenDefault(row.path.clone()));
+    }
+    if let Some(url) = preview_url
+        && menu_item(ui, icons, "globe", preview::open_label(language), palette)
+    {
+        action = Some(FileAction::OpenInWorkbench(url.to_owned()));
+    }
+    if menu_item(
+        ui,
+        icons,
+        "code",
+        t(language, "Open in editor", "在编辑器中打开"),
+        palette,
+    ) {
+        action = Some(FileAction::OpenEditor(row.path.clone()));
+    }
+    if !row.is_dir && menu_item(ui, icons, "down", t(language, "Save a copy", "保存副本"), palette) {
+        action = Some(FileAction::SaveCopy(row.path.clone()));
+    }
+    menu_separator(ui, palette);
+    if menu_item(
+        ui,
+        icons,
+        "folder",
+        t(language, "Show in Explorer", "在资源管理器中显示"),
+        palette,
+    ) {
+        action = Some(FileAction::Reveal(row.path.clone()));
+    }
+    if menu_item(ui, icons, "copy", t(language, "Copy path", "复制路径"), palette) {
+        action = Some(FileAction::CopyPath(row.path.display().to_string()));
+    }
+    action
+}
+
 fn draw_tree(
     ui: &mut Ui,
     files: &mut FilesState,
@@ -2821,12 +2899,8 @@ fn draw_tree(
     }
     let inset = egui::Margin::symmetric(workbench_header::LEFT_INSET as i8, 0);
     ui.add_space(6.0);
-    // The filter only makes sense when there is a working folder to filter. Sessions with no
-    // folder (or only their own data folder) show the empty state without an orphaned input.
     let has_working_folder = files.roots.iter().any(|root| root.kind == RootKind::Working);
     if has_working_folder {
-        // The field is placed with an exact rect, like the Preview address field: a wrapping
-        // horizontal layout lets a TextEdit row grow taller than its field paint.
         let (row, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), WORKBENCH_FIELD_HEIGHT), Sense::hover());
         let field = row - inset;
         let painter = ui.painter().clone();
@@ -2882,10 +2956,7 @@ fn draw_tree(
         );
         return None;
     }
-    // A primary click on the page's empty area clears the single-click selection. This background
-    // is registered before the tree so every file/folder row and the ScrollArea's own scrollbar
-    // (both added afterwards) win the hit test; the filter and workspace menu sit above this rect,
-    // and the row/workspace popups live on their own layer, so none of them reach this response.
+    // Register first: rows and the scrollbar must win over blank-area deselection.
     let tree_page = ui.available_rect_before_wrap();
     let blank = ui.interact(
         tree_page,
@@ -2938,8 +3009,9 @@ fn draw_tree(
     };
     let height = tree.clone().height();
     let reveal_line = reveal.map(|index| index + 1 + usize::from(index >= split));
-    let mut toggle: Option<PathBuf> = None;
-    let mut early_action: Option<FileAction> = None;
+    let mut toggle = None;
+    let mut early_action = None;
+    let mut menu_visible = false;
     let status = files.status(filter_active, language).map(|text| {
         layout_text(
             &ctx,
@@ -3007,20 +3079,36 @@ fn draw_tree(
                     }
                     let item = rows[line - 1 - usize::from(second_header.is_some_and(|at| line > at))];
                     let row = &entries[item.entry];
-                    let remaining = width - TREE_LEADING - KEBAB_SLOT - TREE_MIN_NAME;
-                    let indent =
-                        (4.0 + item.depth as f32 * 14.0).min((remaining - TREE_META_GAP - TREE_META_MAX).max(4.0));
-                    let (rect, _) =
-                        ui.allocate_exact_size(Vec2::new(ui.available_width(), TREE_ROW_HEIGHT), Sense::hover());
-                    let response = ui.interact(
-                        rect,
-                        ui.make_persistent_id(("file-row", item.root, &row.path)),
-                        Sense::click(),
-                    );
-                    let painter = ui.painter().clone();
-                    let selected = files.selected.as_deref() == Some(row.path.as_path());
-                    widgets::paint_row(ui, rect, &response, selected, palette);
-                    let y_center = rect.center().y;
+                    let (_, rect) = ui.allocate_space(Vec2::new(width, TREE_ROW_HEIGHT));
+                    let id = file_row_id(files.context, item.root, &row.path);
+                    let response = ui.interact(rect, id, Sense::click());
+                    let mut slot = widgets::TrailingMenu::new(ui, &response);
+                    let menu_id = slot.button.id;
+                    // Siblings share one indent. A long size must not move the file icon.
+                    let name_start = rect.left() + TREE_INSET + TREE_LEADING;
+                    let available = slot.left() - TREE_META_GAP - name_start - TREE_MIN_NAME;
+                    let indent = TREE_INSET + (item.depth as f32 * TREE_INDENT).min(available.max(0.0));
+                    let name_x = rect.left() + indent + TREE_LEADING;
+                    let min_meta = name_x + TREE_MIN_NAME + TREE_META_GAP;
+                    if !row.is_dir && slot.left() >= min_meta {
+                        let font = FontId::new(11.0, fonts::regular());
+                        if let Some(now) = now {
+                            if let Some(time) = row.modified {
+                                let age = super::relative_when(now.saturating_sub(time) as f64, language);
+                                slot.set_label(widgets::value_line(&ctx, age, font, palette.faint), min_meta);
+                            }
+                        } else {
+                            slot.set_label(
+                                widgets::value_line(&ctx, crate::binary_size(row.size), font, palette.faint),
+                                min_meta,
+                            );
+                        }
+                    }
+                    let right = slot.left() - TREE_META_GAP;
+                    let y_center = slot.button.rect.center().y;
+                    let painter = ui.painter();
+                    let selected = files.selected.as_ref() == Some(&row.path);
+                    widgets::paint_row(ui, rect, &response.union(slot.button.clone()), selected, palette);
                     if row.is_dir && !filter_active {
                         let progress = files
                             .folds
@@ -3029,7 +3117,7 @@ fn draw_tree(
                             .map_or(f32::from(item.expanded), |fold| fold.progress);
                         widgets::fold_arrow(
                             icons,
-                            &painter,
+                            painter,
                             Pos2::new(rect.left() + indent + TREE_ARROW_X, y_center),
                             palette.faint,
                             progress,
@@ -3038,7 +3126,7 @@ fn draw_tree(
                     let icon = if row.is_dir { "folder" } else { "file" };
                     icons.paint_optical(
                         &ctx,
-                        &painter,
+                        painter,
                         icon,
                         Rect::from_center_size(
                             Pos2::new(rect.left() + indent + TREE_ICON_X, y_center),
@@ -3046,30 +3134,6 @@ fn draw_tree(
                         ),
                         if row.is_dir { palette.violet } else { palette.muted },
                     );
-                    let name_x = rect.left() + indent + TREE_LEADING;
-                    let mut right = rect.right() - KEBAB_SLOT;
-                    // A size without its unit is misleading. Drop the column before squeezing the name.
-                    if !row.is_dir && right - name_x > TREE_MIN_NAME + TREE_META_GAP {
-                        let meta = if let Some(now) = now {
-                            row.modified
-                                .map(|time| super::relative_when(now.saturating_sub(time) as f64, language))
-                                .unwrap_or_default()
-                        } else {
-                            crate::binary_size_text(row.size).into()
-                        };
-                        let galley = truncated_line(
-                            &ctx,
-                            &meta,
-                            FontId::new(11.0, fonts::regular()),
-                            palette.faint,
-                            TREE_META_MAX,
-                        );
-                        let x = right - galley.size().x;
-                        if !meta.is_empty() && !galley.elided && x - TREE_META_GAP - name_x >= TREE_MIN_NAME {
-                            widgets::paint_galley_ink_centered(&painter, x, y_center, galley);
-                            right = x - TREE_META_GAP;
-                        }
-                    }
                     if right > name_x {
                         let galley = truncated_line(
                             &ctx,
@@ -3081,116 +3145,55 @@ fn draw_tree(
                         let clip = Rect::from_x_y_ranges(name_x..=right, rect.y_range());
                         widgets::paint_galley_ink_centered(&painter.with_clip_rect(clip), name_x, y_center, galley);
                     }
-                    let kebab_rect = Rect::from_min_size(
-                        Pos2::new(rect.right() - KEBAB_INSET - KEBAB_WIDTH, rect.top()),
-                        Vec2::new(KEBAB_WIDTH, TREE_ROW_HEIGHT),
-                    );
-                    let kebab_id = Id::unique(("workbench-row-menu", &row.path));
-                    let kebab_focused = ctx.memory(|memory| memory.has_focus(kebab_id));
-                    let was_open = files.row_menu.open == Some(kebab_id);
-                    // The active button takes the row's hover. Count both to keep the reveal stable.
-                    let pointer_on_kebab = ui.rect_contains_pointer(kebab_rect);
-                    let reveal = motion::hover(
-                        &ctx,
-                        Id::unique(("workbench-row-reveal", &row.path)),
-                        response.hovered() || pointer_on_kebab || kebab_focused || was_open || selected,
-                    );
-                    let kebab_active = reveal > 0.25;
-                    let mut kebab_response = ui.interact(
-                        kebab_rect,
-                        kebab_id,
-                        if kebab_active { Sense::click() } else { Sense::hover() },
-                    );
-                    if kebab_active {
-                        kebab_response = kebab_response.on_hover_cursor(CursorIcon::PointingHand);
-                    }
-                    let kebab_clicked = kebab_active && kebab_response.clicked();
-                    if kebab_clicked && was_open {
+                    let was_open = files.row_menu.open == Some(menu_id);
+                    let more = slot.paint(ui, painter, icons, &response, was_open, palette);
+                    let anchor = more.rect;
+                    if more.clicked() && was_open {
                         files.row_menu.open = None;
-                    } else if kebab_clicked || response.secondary_clicked() {
-                        files.row_menu.request(kebab_id, row, queue);
+                        files.row_menu.pending = background::Slot::empty();
+                    } else if more.clicked() || more.secondary_clicked() || response.secondary_clicked() {
+                        files.row_menu.request(menu_id, row, queue);
+                        ctx.request_repaint();
                     }
-                    let menu_open = files.row_menu.open == Some(kebab_id);
-                    if reveal > 0.01 {
-                        let color = widgets::paint_button(ui, kebab_rect, &kebab_response, ButtonKind::Quiet, palette);
-                        let tint = if menu_open { palette.ink } else { color };
-                        icons.paint_optical(
-                            &ctx,
-                            &painter,
-                            "moreVertical",
-                            Rect::from_center_size(kebab_rect.center(), Vec2::splat(14.0)),
-                            tint.gamma_multiply(reveal),
-                        );
+                    let active = files.row_menu.open == Some(menu_id);
+                    menu_visible |= active;
+                    let menu_open = active && !files.row_menu.pending.pending();
+                    if !active {
+                        more.on_hover_text(if row.is_dir {
+                            t(language, "Folder menu", "文件夹菜单")
+                        } else {
+                            t(language, "File menu", "文件菜单")
+                        });
                     }
-                    let mut menu_action: Option<FileAction> = None;
-                    let mut close_menu = false;
+                    let mut menu_action = None;
                     let out = dropdown::menu(
                         ui,
-                        dropdown::MenuSpec::new(
-                            Id::unique(("workbench-row-dropdown", &row.path)),
-                            kebab_rect,
-                            212.0,
-                            egui::RectAlign::BOTTOM_END,
-                        )
-                        .max_height(280.0)
-                        .gap(4.0)
-                        .inset(theme::MENU_INSET),
+                        dropdown::MenuSpec::new(menu_id.with("dropdown"), anchor, 212.0, egui::RectAlign::BOTTOM_END)
+                            .max_height(280.0)
+                            .gap(4.0)
+                            .inset(theme::MENU_INSET),
                         menu_open,
                         palette,
                         |ui| {
-                            if menu_item(ui, icons, "external", t(language, "Open", "打开"), palette) {
-                                menu_action = Some(FileAction::OpenDefault(row.path.clone()));
-                                close_menu = true;
-                            }
-                            if let Some((id, url)) = &files.row_menu.preview
-                                && *id == kebab_id
-                                && menu_item(ui, icons, "globe", preview::open_label(language), palette)
-                            {
-                                menu_action = Some(FileAction::OpenInWorkbench(url.clone()));
-                                close_menu = true;
-                            }
-                            if menu_item(
-                                ui,
-                                icons,
-                                "code",
-                                t(language, "Open in editor", "在编辑器中打开"),
-                                palette,
-                            ) {
-                                menu_action = Some(FileAction::OpenEditor(row.path.clone()));
-                                close_menu = true;
-                            }
-                            if !row.is_dir
-                                && menu_item(ui, icons, "down", t(language, "Save a copy", "保存副本"), palette)
-                            {
-                                menu_action = Some(FileAction::SaveCopy(row.path.clone()));
-                                close_menu = true;
-                            }
-                            menu_separator(ui, palette);
-                            if menu_item(
-                                ui,
-                                icons,
-                                "folder",
-                                t(language, "Show in Explorer", "在资源管理器中显示"),
-                                palette,
-                            ) {
-                                menu_action = Some(FileAction::Reveal(row.path.clone()));
-                                close_menu = true;
-                            }
-                            if menu_item(ui, icons, "copy", t(language, "Copy path", "复制路径"), palette) {
-                                ui.ctx().copy_text(row.path.display().to_string());
-                                close_menu = true;
-                            }
+                            let url = files
+                                .row_menu
+                                .preview
+                                .as_ref()
+                                .filter(|(id, _)| *id == menu_id)
+                                .map(|(_, url)| url.as_str());
+                            menu_action = file_menu_items(ui, icons, row, url, palette, language);
                         },
                     );
-                    if menu_open && (close_menu || out.close) {
+                    if menu_open && (menu_action.is_some() || out.close) {
                         files.row_menu.open = None;
+                        ctx.request_repaint();
                     }
                     if let Some(action) = menu_action {
                         early_action = Some(action);
                         continue;
                     }
-                    let clicked = response.clicked() && !kebab_clicked;
-                    let double_clicked = response.double_clicked() && !kebab_clicked;
+                    let clicked = response.clicked();
+                    let double_clicked = response.double_clicked();
                     response
                         .on_hover_cursor(CursorIcon::PointingHand)
                         .on_hover_text(&row.name);
@@ -3213,6 +3216,10 @@ fn draw_tree(
             paint_galley(ui.painter(), rect.min + Vec2::new(10.0, 4.0), note);
         }
     });
+    // A virtualized or deleted anchor must not reopen when its path returns.
+    if !menu_visible && files.row_menu.open.is_some() {
+        files.row_menu = FileMenu::default();
+    }
     if let Some(action) = early_action {
         return Some(action);
     }
@@ -3291,9 +3298,9 @@ mod tests {
     #[test]
     fn workspace_script_snapshot_survives_repaint_and_expires_on_close() {
         let mut files = FilesState::default();
-        let mut queue = background::Queue::start(Arc::new(|| {})).unwrap();
+        let queue = background::Queue::start(Arc::new(|| {})).unwrap();
         files.set_context(None, Some(Path::new("session-only")));
-        files.request_scripts(&mut queue);
+        files.request_scripts(&queue);
         assert!(!files.script_slot.pending(), "session data is not a project");
         files.set_context(Some(Path::new("project")), None);
         let snapshot = || ProjectScripts {
@@ -3301,11 +3308,11 @@ mod tests {
             manager: "npm",
         };
         let land = files.script_slot.fill();
-        files.request_scripts(&mut queue);
+        files.request_scripts(&queue);
         land(snapshot());
         files.collect();
         assert_eq!(files.workspace_scripts.as_ref().unwrap().names, ["fixture"]);
-        files.request_scripts(&mut queue);
+        files.request_scripts(&queue);
         assert!(!files.script_slot.pending(), "a repaint must not queue another read");
         files.close_menus();
         assert!(files.workspace_scripts.is_none());
@@ -3490,8 +3497,7 @@ mod tests {
     fn a_hidden_workbench_starts_no_git_read_and_keeps_the_request_for_when_it_opens() {
         let mut workbench = Workbench::with_waker(Arc::new(|| {}));
         let ctx = egui::Context::default();
-        let frame =
-            |view: &mut Workbench| view.begin_frame(&ctx, None, None, Language::English, TokenEstimation::default());
+        let frame = |view: &mut Workbench| view.begin_frame(&ctx, None, None, TokenEstimation::default());
         workbench.git.request_refresh();
         frame(&mut workbench);
         assert!(workbench.git.needs_refresh, "a hidden workbench reads nothing");
@@ -3559,19 +3565,19 @@ mod tests {
         let mut files = FilesState::default();
         files.set_context(Some(&root), None);
         let (tx, rx) = std::sync::mpsc::channel();
-        let mut queue = background::Queue::start(Arc::new(move || {
+        let queue = background::Queue::start(Arc::new(move || {
             let _ = tx.send(());
         }))
         .unwrap();
-        files.request_scripts(&mut queue);
+        files.request_scripts(&queue);
         rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
         files.collect();
         assert_eq!(files.workspace_scripts.as_ref().unwrap().names, scripts);
         std::fs::remove_file(root.join("package.json")).unwrap();
-        files.request_scripts(&mut queue);
+        files.request_scripts(&queue);
         assert_eq!(files.workspace_scripts.as_ref().unwrap().names, scripts);
         files.close_menus();
-        files.request_scripts(&mut queue);
+        files.request_scripts(&queue);
         rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
         files.collect();
         assert!(files.workspace_scripts.as_ref().unwrap().names.is_empty());
@@ -3902,7 +3908,7 @@ mod tests {
         files.prepare_rows();
         let open = |files: &mut FilesState, name: &str| {
             let row = files.tree.entries.iter().find(|row| row.name == name).unwrap();
-            let id = Id::unique(("workbench-row-menu", &row.path));
+            let id = file_row_id(files.context, 0, &row.path).with("more");
             files.row_menu.request(id, row, Some(&queue));
             if !row.is_dir {
                 rx.recv_timeout(std::time::Duration::from_secs(3)).unwrap();
@@ -4032,7 +4038,7 @@ mod tests {
                     "{scale}: {name}, {axis}, {axes:?}"
                 );
                 if width > 150.0 {
-                    let size = text_center_y(shapes, &crate::binary_size_text(i as u64 + 1));
+                    let size = text_center_y(shapes, &crate::binary_size(i as u64 + 1).to_string());
                     assert!((size - axis).abs() < 0.05, "{scale}: {name}, {size}, {axis}");
                 }
             }
@@ -4675,8 +4681,148 @@ mod tests {
     }
 
     #[test]
-    fn a_row_kebab_stays_the_click_target_while_the_pointer_rests_on_it() {
-        let root = PathBuf::from(r"C:\fixture-kebab-hover");
+    fn size_and_age_share_one_fixed_menu_slot_even_for_a_selected_file() {
+        let ctx = egui::Context::default();
+        barehand_ui::install(&ctx, true);
+        motion::set_enabled(&ctx, false);
+        let root = PathBuf::from(r"C:\files");
+        let mut files = FilesState::default();
+        files.set_context(Some(&root), None);
+        let name = "部署_py.gyp".repeat(12);
+        let path = root.join(&name);
+        files.selected = Some(path.clone());
+        let id = file_row_id(files.context, 0, &path).with("more");
+        files.tree.insert(
+            root,
+            vec![Entry {
+                name: name.clone(),
+                path,
+                is_dir: false,
+                size: 1536,
+                modified: Some(barehand_core::time::now_secs()),
+            }],
+        );
+        let mut icons = barehand_ui::icons::IconCache::new();
+        let bounds = |shapes: &[egui::epaint::ClippedShape], label: &str| {
+            shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == label => Some((t.pos, t.galley.size(), s.clip_rect)),
+                _ => None,
+            })
+        };
+        for (recent, meta) in [(false, "1.5 KB"), (true, "now")] {
+            files.recent = recent;
+            let (rest, _) = files_frame(
+                &ctx,
+                &mut files,
+                &mut icons,
+                vec![egui::Event::PointerMoved(Pos2::ZERO)],
+                None,
+            );
+            let button = ctx.read_response(id).unwrap().rect;
+            let (pos, size, _) = bounds(&rest, meta).expect("selection must not hide metadata");
+            assert!(button.intersects(Rect::from_min_size(pos, size)));
+            let title = bounds(&rest, &name).unwrap();
+            assert!(title.2.right() <= pos.x.min(button.left()) - TREE_META_GAP);
+            for pointer in [button.center(), pos2(90.0, button.center().y)] {
+                let (over, _) = files_frame(
+                    &ctx,
+                    &mut files,
+                    &mut icons,
+                    vec![egui::Event::PointerMoved(pointer)],
+                    None,
+                );
+                assert_eq!(ctx.read_response(id).unwrap().rect, button);
+                assert_eq!(bounds(&over, &name), Some(title));
+                assert!(bounds(&over, meta).is_none());
+                assert!(
+                    over.iter().any(
+                        |s| matches!(&s.shape, egui::Shape::Mesh(m) if m.calc_bounds().center() == button.center())
+                    )
+                );
+            }
+        }
+        ctx.memory_mut(|m| m.request_focus(id));
+        let (focused, _) = files_frame(
+            &ctx,
+            &mut files,
+            &mut icons,
+            vec![egui::Event::PointerMoved(Pos2::ZERO)],
+            None,
+        );
+        assert!(!has_text(&focused, "now"));
+    }
+
+    #[test]
+    fn a_cold_menu_click_cannot_select_the_row_or_outlive_its_anchor() {
+        let ctx = egui::Context::default();
+        barehand_ui::install(&ctx, true);
+        let root = PathBuf::from(r"C:\files");
+        let mut files = FilesState::default();
+        files.set_context(Some(&root), None);
+        let path = root.join("file");
+        let id = file_row_id(files.context, 0, &path).with("more");
+        files.tree.insert(
+            root,
+            vec![Entry {
+                path,
+                name: "file".into(),
+                is_dir: false,
+                size: 3,
+                modified: None,
+            }],
+        );
+        let mut icons = barehand_ui::icons::IconCache::new();
+        for button in [egui::PointerButton::Primary, egui::PointerButton::Secondary] {
+            files_frame(&ctx, &mut files, &mut icons, vec![egui::Event::PointerGone], None);
+            let pos = ctx.read_response(id).unwrap().rect.center();
+            let mut events = crate::test_support::click_at(pos);
+            for event in &mut events {
+                if let egui::Event::PointerButton { button: b, .. } = event {
+                    *b = button;
+                }
+            }
+            let (_, action) = files_frame(&ctx, &mut files, &mut icons, events, None);
+            assert!(action.is_none() && files.selected.is_none());
+            assert_eq!(files.row_menu.open, Some(id));
+            let tree = std::mem::take(&mut files.tree);
+            files.rows_recent = None;
+            files_frame(&ctx, &mut files, &mut icons, vec![], None);
+            assert!(files.row_menu.open.is_none());
+            files.tree = tree;
+            files.rows_recent = None;
+        }
+    }
+
+    #[test]
+    fn nested_roots_and_recent_subtrees_only_project_each_entry_once() {
+        let root = temp_dir("nested-roots");
+        let nested = root.join("workspace");
+        let folder = nested.join("dir");
+        std::fs::create_dir_all(&folder).unwrap();
+        for file in [root.join("state.rs"), nested.join("main.rs"), folder.join("lib.rs")] {
+            std::fs::write(file, b"x").unwrap();
+        }
+        for roots in [[root.clone(), nested.clone()], [nested.clone(), root.clone()]] {
+            let hits = walk(&roots, ".rs", &AtomicBool::new(false));
+            assert_eq!(hits.entries.len(), 3);
+            assert!(hits.entries.iter().any(|e| e.name == r"dir\lib.rs"));
+            let mut files = FilesState::default();
+            files.set_context(Some(&roots[0]), Some(&roots[1]));
+            files.recent = true;
+            for dir in [&root, &nested, &folder] {
+                files.tree.insert(dir.clone(), list_dir(dir));
+                files.expanded.insert(dir.clone());
+            }
+            let names: Vec<_> = files.row_entries().map(|e| e.name.as_str()).collect();
+            assert_eq!(names.len(), 4);
+            assert!(names.windows(3).any(|seq| seq == ["dir", "lib.rs", "main.rs"]));
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_menu_stays_the_click_target_throughout_the_slide() {
+        let root = PathBuf::from(r"C:\fixture-button-hover");
         let path = root.join("one.txt");
         let mut files = FilesState::default();
         files.set_context(Some(&root), None);
@@ -4694,11 +4840,11 @@ mod tests {
         barehand_ui::install(&ctx, true);
         motion::set_enabled(&ctx, true);
         let mut icons = barehand_ui::icons::IconCache::new();
-        let kebab_id = Id::unique(("workbench-row-menu", &path));
+        let menu_id = file_row_id(files.context, 0, &path).with("more");
         files_frame(&ctx, &mut files, &mut icons, Vec::new(), Some(0.0));
-        let kebab = ctx
-            .read_response(kebab_id)
-            .expect("the kebab is registered on every frame")
+        let button = ctx
+            .read_response(menu_id)
+            .expect("the button is registered on every frame")
             .rect;
         let mut time = 0.0;
         for step in 0..30 {
@@ -4707,20 +4853,18 @@ mod tests {
                 &ctx,
                 &mut files,
                 &mut icons,
-                vec![egui::Event::PointerMoved(kebab.center())],
+                vec![egui::Event::PointerMoved(button.center())],
                 Some(time),
             );
-            if step >= 10 {
-                assert_eq!(
-                    ctx.widget_hits_at(kebab.center()).click.map(|widget| widget.id),
-                    Some(kebab_id),
-                    "frame {step}: the kebab must stay the click target under the pointer"
-                );
-            }
+            assert_eq!(
+                ctx.widget_hits_at(button.center()).click.map(|widget| widget.id),
+                Some(menu_id),
+                "frame {step}: a moving glyph must not move its hit target"
+            );
         }
         // A click there opens the row menu and never selects the row underneath.
         let button = |pressed: bool| egui::Event::PointerButton {
-            pos: kebab.center(),
+            pos: button.center(),
             button: egui::PointerButton::Primary,
             pressed,
             modifiers: egui::Modifiers::NONE,
@@ -4739,7 +4883,7 @@ mod tests {
             vec![button(false)],
             Some(time + 2.0 / 60.0),
         );
-        assert_eq!(files.row_menu.open, Some(kebab_id), "the click opens the row menu");
+        assert_eq!(files.row_menu.open, Some(menu_id), "the click opens the row menu");
         assert_ne!(
             files.selected.as_deref(),
             Some(path.as_path()),

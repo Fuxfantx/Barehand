@@ -363,6 +363,7 @@ pub(super) struct SettingsState {
     effort_draft: String,
     extra_draft: String,
     status: Option<String>,
+    tool_output_draft: String,
     headless_draft: String,
     request_retries_draft: String,
     stream_retries_draft: String,
@@ -1130,6 +1131,7 @@ impl SettingsState {
             effort_draft: String::new(),
             extra_draft: String::new(),
             status: None,
+            tool_output_draft: app.cfg.tool_output_suggestion.to_string(),
             headless_draft: app.cfg.headless_max_instances.to_string(),
             request_retries_draft: app.cfg.request_max_retries.to_string(),
             stream_retries_draft: app.cfg.stream_max_retries.to_string(),
@@ -1518,7 +1520,7 @@ pub(super) fn open_about(app: &mut App, ctx: &Context) {
 }
 
 pub(super) fn open_shortcuts(app: &mut App, ctx: &Context) {
-    app.reload_user_commands();
+    app.user_commands.invalidate();
     let state = SettingsState::new(app, SettingsTab::Shortcuts);
     open_state(app, ctx, state);
 }
@@ -1586,7 +1588,7 @@ pub(super) fn draw(app: &mut App, ctx: &Context, screen: Rect) {
         || state.trash_confirm.is_some()
         || state.workspace_trim
         || state.workspace_cleanup.is_some()
-        || state.workspace_promote.is_some();
+        || (state.workspace_promote.is_some() && !app.storage.workspaces.pending());
     let mut close = false;
     let mut chosen_tab: Option<SettingsTab> = None;
     let entrance = motion::Entrance::swift(Id::unique("settings-enter"));
@@ -1695,6 +1697,8 @@ pub(super) fn draw(app: &mut App, ctx: &Context, screen: Rect) {
     if let Some(tab) = chosen_tab {
         if tab != SettingsTab::Shortcuts {
             app.shortcut_recording = None;
+        } else if state.tab != tab {
+            app.user_commands.invalidate();
         }
         if tab != SettingsTab::Tools {
             state.mcp_sign_ins = McpSignIns::default();
@@ -1707,8 +1711,6 @@ pub(super) fn draw(app: &mut App, ctx: &Context, screen: Rect) {
         state.tab = tab;
         state.status = None;
     }
-    // An inventory belongs to the page that reads it: leaving it cancels the reader and drops
-    // the rows, so nothing is re-read on the next visit and no hidden page keeps scanning.
     if state.tab != SettingsTab::Workspaces {
         state.workspace_trim = false;
         app.storage.workspaces.clear();
@@ -2412,7 +2414,12 @@ fn section_actions_width(widths: &[f32]) -> f32 {
     widths.iter().sum::<f32>() + 8.0 * widths.len().saturating_sub(1) as f32
 }
 
-fn section_action_rects(row: Rect, widths: &[f32], stacked: bool) -> Vec<Rect> {
+fn section_action_pair(row: Rect, widths: &[f32; 2]) -> [Rect; 2] {
+    let mut slots = section_action_rects(row, widths, false);
+    std::array::from_fn(|_| slots.next().unwrap())
+}
+
+fn section_action_rects(row: Rect, widths: &[f32], stacked: bool) -> impl Iterator<Item = Rect> + '_ {
     let width = section_actions_width(widths).min(row.width());
     let top = if stacked {
         row.bottom() - CONTROL_HEIGHT
@@ -2424,7 +2431,6 @@ fn section_action_rects(row: Rect, widths: &[f32], stacked: bool) -> Vec<Rect> {
         widths,
         8.0,
     )
-    .collect()
 }
 
 /// Section actions may include a glyph. Plain labels use the shared text-button renderer.
@@ -2559,7 +2565,7 @@ fn text_input_at(
     hint: &str,
     password: bool,
     palette: Palette,
-) -> bool {
+) -> egui::Response {
     ui.put(
         rect,
         egui::TextEdit::singleline(value)
@@ -2570,7 +2576,6 @@ fn text_input_at(
             .password(password)
             .desired_width(rect.width().max(20.0)),
     )
-    .changed()
 }
 
 /// A read-only field in the same surface as [`text_input_at`], used for an existing Provider ID
@@ -2669,7 +2674,7 @@ fn draw_general_page(app: &mut App, ui: &mut Ui, state: &mut SettingsState, widt
         "settings-token-estimation",
         [
             (TokenEstimation::Fast, text_segment(t(language, "Fast", "快速"))),
-            (TokenEstimation::Precise, text_segment(t(language, "Precise", "精确"))),
+            (TokenEstimation::Typical, text_segment(t(language, "Typical", "常规"))),
         ],
     );
     let updates = Preference::new(
@@ -2718,8 +2723,8 @@ fn draw_general_page(app: &mut App, ui: &mut Ui, state: &mut SettingsState, widt
             title: t(language, "Token estimation", "Token 估算方式"),
             desc: Some(t(
                 language,
-                "Fast estimates from character counts; Precise uses o200k. Neither changes usage reported by the provider.",
-                "快速按字符数估算，精确使用 o200k 计数。两者都不影响服务商上报的用量。",
+                "Fast estimates from character counts; Typical estimates with o200k. Neither changes usage reported by the provider.",
+                "“快速”按字符数估算，“常规”使用 o200k 估算。两者都不影响服务商上报的用量。",
             )),
             control: estimates.size(ui),
             extra_height: 0.0,
@@ -2728,7 +2733,7 @@ fn draw_general_page(app: &mut App, ui: &mut Ui, state: &mut SettingsState, widt
             title: t(language, "Progress updates", "进度提示"),
             desc: Some(t(
                 language,
-                "Remind the model to share progress when it goes quiet. On keeps only the counters after use. Inject only keeps the whole reminder.",
+                "Remind the model to share progress when it goes quiet. On keeps only the counters after use.",
                 "长时间没有回复时，提醒模型汇报进度。“开启”在提醒后只保留统计信息；“仅注入”保留完整提醒。",
             )),
             control: updates.size(ui),
@@ -2873,6 +2878,16 @@ fn draw_general_page(app: &mut App, ui: &mut Ui, state: &mut SettingsState, widt
             extra_height: 0.0,
         },
         RowSpec {
+            title: t(language, "Tool output suggestion", "工具输出建议"),
+            desc: Some(t(
+                language,
+                "Suggest how many tokens to return per shell call. Longer output is not truncated.",
+                "建议每次 Shell 调用返回的 token 数。超出建议值不会因此截断。",
+            )),
+            control: control_size(128.0),
+            extra_height: 0.0,
+        },
+        RowSpec {
             title: t(language, "Headless instance cap", "无界面实例上限"),
             desc: Some(t(
                 language,
@@ -2933,11 +2948,11 @@ fn draw_general_page(app: &mut App, ui: &mut Ui, state: &mut SettingsState, widt
             extra_height: 0.0,
         },
     ];
-    let controls = draw_rows(ui, width, &specs, palette);
+    let [leave, integers @ .., budget, network] = draw_rows(ui, width, &specs, palette);
     if let Some(index) = seg_at(
         app,
         ui,
-        controls[0],
+        leave,
         SegControl {
             options: &leave_options,
             selected: leave_selected,
@@ -2954,12 +2969,19 @@ fn draw_general_page(app: &mut App, ui: &mut Ui, state: &mut SettingsState, widt
     }
     let cfg = &mut app.cfg;
     let mut edited = false;
-    for (rect, (id, draft, hint, range, saved)) in controls[1..5].iter().zip([
+    let fields = [
+        (
+            "settings-tool-output",
+            &mut state.tool_output_draft,
+            "1800",
+            1..=u32::MAX,
+            &mut cfg.tool_output_suggestion,
+        ),
         (
             "settings-headless",
             &mut state.headless_draft,
-            "1",
-            1..=u32::MAX,
+            "8",
+            barehand_core::config::HEADLESS_INSTANCES,
             &mut cfg.headless_max_instances,
         ),
         (
@@ -2983,8 +3005,10 @@ fn draw_general_page(app: &mut App, ui: &mut Ui, state: &mut SettingsState, widt
             1..=86_400_000,
             &mut cfg.stream_idle_timeout_ms,
         ),
-    ]) {
-        if text_input_at(ui, *rect, Id::unique(id), draft, hint, false, palette)
+    ];
+    for (rect, (id, draft, hint, range, saved)) in integers.into_iter().zip(fields) {
+        let response = text_input_at(ui, rect, Id::unique(id), draft, hint, false, palette);
+        if response.changed()
             && let Ok(value) = draft.trim().parse::<u32>()
             && range.contains(&value)
             && value != *saved
@@ -2992,22 +3016,20 @@ fn draw_general_page(app: &mut App, ui: &mut Ui, state: &mut SettingsState, widt
             *saved = value;
             edited = true;
         }
+        if response.lost_focus() {
+            *draft = saved.to_string();
+        }
     }
-    if edited {
-        app.save_config();
-    }
-    let changed = text_input_at(
+    let response = text_input_at(
         ui,
-        controls[5],
+        budget,
         Id::unique("settings-retry-budget"),
         &mut state.retry_budget_draft,
         "None",
         false,
         palette,
     );
-    // A blank field means "no cap"; anything else applies once it parses in range, so a
-    // half-typed number never replaces the saved value.
-    if changed {
+    if response.changed() {
         let text = state.retry_budget_draft.trim();
         let next = if text.is_empty() {
             Some(None)
@@ -3018,20 +3040,26 @@ fn draw_general_page(app: &mut App, ui: &mut Ui, state: &mut SettingsState, widt
                 .map(Some)
         };
         if let Some(next) = next
-            && app.cfg.retry_budget_s != next
+            && cfg.retry_budget_s != next
         {
-            app.cfg.retry_budget_s = next;
-            app.save_config();
+            cfg.retry_budget_s = next;
+            edited = true;
         }
+    }
+    if response.lost_focus() {
+        state.retry_budget_draft = cfg.retry_budget_s.map(|v| v.to_string()).unwrap_or_default();
     }
     if toggle_at(
         ui,
-        controls[6],
-        app.cfg.unbounded_connection_retries,
+        network,
+        cfg.unbounded_connection_retries,
         Id::unique("settings-wait-network"),
         palette,
     ) {
-        app.cfg.unbounded_connection_retries = !app.cfg.unbounded_connection_retries;
+        cfg.unbounded_connection_retries = !cfg.unbounded_connection_retries;
+        edited = true;
+    }
+    if edited {
         app.save_config();
     }
 }
@@ -4843,7 +4871,9 @@ fn draw_connection_form(
             "e.g. my-provider",
             false,
             palette,
-        ) {
+        )
+        .changed()
+        {
             state.provider_id_touched = true;
             state.model_discovery.discard();
         }
@@ -4857,7 +4887,9 @@ fn draw_connection_form(
             "Paste your API key",
             true,
             palette,
-        ) {
+        )
+        .changed()
+        {
             state.model_discovery.discard();
         }
     } else if service.id == "copilot" {
@@ -5283,7 +5315,7 @@ fn draw_copilot_device_code(
                 palette,
             ) {
                 ui.ctx().copy_text(code.user_code.clone());
-                app.notify(t(language, "Code copied", "代码已复制"), 2.0, None);
+                app.notify_l("Code copied", "代码已复制", 2.0, None);
             }
             if action_button_at(
                 app,
@@ -6361,19 +6393,29 @@ fn remove_connection(app: &mut App, state: &mut SettingsState, connection_id: &s
     app.notify(t(app.cfg.language, "Connection removed", "连接已移除"), 3.0, None);
 }
 
-// ---- Shortcuts, Context, MCP -------------------------------------------------------------------
-
-/// Key pills in the Shortcuts page: 12 px each side of the chord, never narrower than the 96 px
-/// column, and a 26 px capsule centred in the row with a 4 px inset above and below. One set of
-/// values serves both the remappable table and the read-only "Other keys" table so their columns
-/// line up.
-const KEY_PILL_PAD_X: f32 = 12.0;
-const KEY_PILL_MIN: f32 = 96.0;
 const KEY_PILL_INSET_Y: f32 = 4.0;
 
-fn key_pill_width(ui: &Ui, label: &str, font: &FontId) -> f32 {
-    let text = layout_text(ui.ctx(), label, font.clone(), Color32::WHITE, f32::INFINITY, None);
-    (text.size().x + 2.0 * KEY_PILL_PAD_X).max(KEY_PILL_MIN)
+fn key_font() -> FontId {
+    FontId::new(12.5, fonts::named(fonts::SEMIBOLD))
+}
+
+fn key_text(ui: &Ui, label: &str) -> Arc<egui::Galley> {
+    widgets::line(ui.ctx(), label, key_font(), Color32::WHITE)
+}
+
+fn key_control(text: &egui::Galley) -> Vec2 {
+    control_size((text.size().x + 24.0).max(96.0))
+}
+
+fn paint_key(ui: &Ui, pill: Rect, text: Arc<egui::Galley>, color: Color32) {
+    let width = (pill.width() - 12.0).max(0.0);
+    let text = if text.size().x <= width {
+        text
+    } else {
+        widgets::truncated_line(ui.ctx(), text.text(), key_font(), Color32::WHITE, width)
+    };
+    let pos = widgets::text_band_centered_top(&text, pill.center().x - text.size().x * 0.5, pill.center().y);
+    ui.painter_at(pill).galley_with_override_text_color(pos, text, color);
 }
 
 fn draw_shortcuts_page(app: &mut App, ui: &mut Ui, width: f32, palette: Palette) {
@@ -6400,26 +6442,23 @@ fn draw_shortcuts_page(app: &mut App, ui: &mut Ui, width: f32, palette: Palette)
             None => {}
         }
     }
-    let key_font = FontId::new(12.5, fonts::named(fonts::SEMIBOLD));
     let recording_label = t(language, "Press keys…", "请按下按键…");
     // Every row reserves the wider of its chord and the recording label, so clicking a row to
     // record never resizes its pill or shifts the column.
-    let recording_w = key_pill_width(ui, recording_label, &key_font);
-    let labels = ShortcutAction::ALL.map(|action| bindings.chord(action).label());
-    let specs = std::array::from_fn::<_, { ShortcutAction::ALL.len() }, _>(|index| {
-        let action = ShortcutAction::ALL[index];
-        let chord_w = key_pill_width(ui, &labels[index], &key_font);
-        RowSpec {
-            title: action.label(language),
-            desc: None,
-            control: control_size(recording_w.max(chord_w)),
-            extra_height: 0.0,
-        }
+    let prompt = key_text(ui, recording_label);
+    let labels = ShortcutAction::ALL.map(|action| key_text(ui, &bindings.chord(action).label()));
+    let specs = std::array::from_fn::<_, { ShortcutAction::ALL.len() }, _>(|index| RowSpec {
+        title: ShortcutAction::ALL[index].label(language),
+        desc: None,
+        control: key_control(&prompt).max(key_control(&labels[index])),
+        extra_height: 0.0,
     });
-    for (index, control) in draw_rows(ui, width, &specs, palette).into_iter().enumerate() {
-        let action = ShortcutAction::ALL[index];
+    for ((action, control), label) in ShortcutAction::ALL
+        .into_iter()
+        .zip(draw_rows(ui, width, &specs, palette))
+        .zip(labels)
+    {
         let recording = app.shortcut_recording == Some(action);
-        let label = if recording { recording_label } else { &labels[index] };
         let pill = control.shrink2(Vec2::new(0.0, KEY_PILL_INSET_Y));
         let click = ui
             .interact(pill, Id::unique(("shortcut-row", action)), Sense::click())
@@ -6448,15 +6487,7 @@ fn draw_shortcuts_page(app: &mut App, ui: &mut Ui, width: f32, palette: Palette)
         } else {
             palette.soft
         };
-        let text = widgets::truncated_line(ui.ctx(), label, key_font.clone(), color, (pill.width() - 12.0).max(0.0));
-        ui.painter_at(pill).galley(
-            Pos2::new(
-                control.center().x - text.size().x * 0.5,
-                barehand_ui::widgets::text_band_centered_top(&text, 0.0, control.center().y).y,
-            ),
-            text,
-            Color32::PLACEHOLDER,
-        );
+        paint_key(ui, pill, if recording { prompt.clone() } else { label }, color);
         if click.clicked() {
             app.shortcut_recording = if recording { None } else { Some(action) };
         }
@@ -6465,7 +6496,7 @@ fn draw_shortcuts_page(app: &mut App, ui: &mut Ui, width: f32, palette: Palette)
     let restore_label = t(language, "Restore defaults", "恢复默认");
     let restore_w = button_width(ui, restore_label, None);
     let (restore_row, _) = ui.allocate_exact_size(Vec2::new(width, CONTROL_HEIGHT), Sense::hover());
-    let restore = Rect::from_min_size(restore_row.min, Vec2::new(restore_w, CONTROL_HEIGHT));
+    let restore = Rect::from_min_size(restore_row.min, Vec2::new(restore_w.min(width), CONTROL_HEIGHT));
     if button_at(
         ui,
         restore,
@@ -6501,31 +6532,17 @@ fn draw_shortcuts_page(app: &mut App, ui: &mut Ui, width: f32, palette: Palette)
         (t(language, "Stop a reply", "停止回复"), "Esc"),
         (t(language, "Mention a file", "提及文件"), "@"),
     ];
-    let specs = entries.map(|(title, key)| RowSpec {
+    let keys = entries.map(|(title, key)| (title, key_text(ui, key)));
+    let specs = keys.each_ref().map(|(title, text)| RowSpec {
         title,
         desc: None,
-        control: control_size(key_pill_width(ui, key, &key_font)),
+        control: key_control(text),
         extra_height: 0.0,
     });
-    for (control, (_, key)) in draw_rows(ui, width, &specs, palette).into_iter().zip(entries) {
-        ui.painter()
-            .rect_filled(control.shrink2(Vec2::new(0.0, KEY_PILL_INSET_Y)), 999.0, palette.fill);
-        let text = layout_text(
-            ui.ctx(),
-            key,
-            FontId::new(12.5, fonts::named(fonts::SEMIBOLD)),
-            palette.soft,
-            f32::INFINITY,
-            None,
-        );
-        ui.painter().galley(
-            Pos2::new(
-                control.center().x - text.size().x * 0.5,
-                barehand_ui::widgets::text_band_centered_top(&text, 0.0, control.center().y).y,
-            ),
-            text,
-            Color32::PLACEHOLDER,
-        );
+    for (control, (_, text)) in draw_rows(ui, width, &specs, palette).into_iter().zip(keys) {
+        let pill = control.shrink2(Vec2::new(0.0, KEY_PILL_INSET_Y));
+        ui.painter().rect_filled(pill, 999.0, palette.fill);
+        paint_key(ui, pill, text, palette.soft);
     }
     section_head(
         app,
@@ -6536,19 +6553,26 @@ fn draw_shortcuts_page(app: &mut App, ui: &mut Ui, width: f32, palette: Palette)
         SectionLead::BetweenSections,
         palette,
     );
-    let mut commands = Vec::new();
-    for command in app.user_commands.value.as_deref().into_iter().flatten() {
-        let detail = if command.description.trim().is_empty() {
-            "sent to the model".to_owned()
-        } else {
-            format!("{} (sent to the model)", command.description)
-        };
-        commands.push((format!("/{}", command.name), detail));
-    }
+    app.refresh_user_commands(ui.ctx());
+    let commands: Vec<_> = app
+        .user_commands
+        .value
+        .as_deref()
+        .into_iter()
+        .flatten()
+        .map(|command| {
+            let detail = if command.description.trim().is_empty() {
+                "sent to the model".to_owned()
+            } else {
+                format!("{} (sent to the model)", command.description)
+            };
+            (command.name.as_str(), detail)
+        })
+        .collect();
     let command_specs: Vec<RowSpec<'_>> = super::slash::COMMANDS
         .iter()
         .map(|info| (info.name, info.detail))
-        .chain(commands.iter().map(|(name, detail)| (name.as_str(), detail.as_str())))
+        .chain(commands.iter().map(|(name, detail)| (*name, detail.as_str())))
         .map(|(name, detail)| RowSpec {
             title: name,
             desc: Some(detail),
@@ -6628,7 +6652,7 @@ fn server_row(ui: &mut Ui, width: f32, copy: ServerCopy<'_>, buttons: &[f32], pa
             painter.galley(body.left_bottom() + Vec2::new(0.0, 6.0), error, Color32::PLACEHOLDER);
         }
     }
-    section_action_rects(body, buttons, stacked)
+    section_action_rects(body, buttons, stacked).collect()
 }
 
 fn draw_tools_page(app: &mut App, ui: &mut Ui, state: &mut SettingsState, width: f32, palette: Palette) {
@@ -7131,7 +7155,7 @@ mod tests {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
             loop {
                 self.frame(app, vec![]);
-                if self.ctx.read_response(id).is_some() {
+                if self.ctx.read_response(id).is_some_and(|response| response.enabled()) {
                     break;
                 }
                 assert!(std::time::Instant::now() < deadline, "missing control {id:?}");
@@ -7248,8 +7272,8 @@ mod tests {
             sheet.screen.max = egui::pos2(width, 900.0);
             sheet.frame(&mut app, Vec::new());
             sheet.frame(&mut app, Vec::new());
-            assert_eq!(app.cfg.token_estimation, TokenEstimation::Precise);
-            for (index, mode) in [TokenEstimation::Fast, TokenEstimation::Precise]
+            assert_eq!(app.cfg.token_estimation, TokenEstimation::Typical);
+            for (index, mode) in [TokenEstimation::Fast, TokenEstimation::Typical]
                 .into_iter()
                 .enumerate()
             {
@@ -7408,10 +7432,20 @@ mod tests {
         let meta = app.store.create("C:/work").unwrap();
         app.index_session(meta.clone());
         app.open_session(&meta.id);
-        assert!(app.delete_session(&Context::default(), &meta.id));
+        assert!(app.start_batch(
+            &Context::default(),
+            vec![meta.id.clone()],
+            super::super::SessionAction::Trash
+        ));
         crate::gui::app::tests::finish_transfer(&mut app);
         let sheet = Sheet::new(&mut app, SettingsTab::Trash);
-        sheet.click(&mut app, Id::unique(("settings-trash-restore", meta.id.as_str())));
+        let restore = Id::unique(("settings-trash-restore", meta.id.as_str()));
+        sheet.click(&mut app, restore);
+        let rect = sheet.ctx.read_response(restore).unwrap().rect;
+        sheet.frame(&mut app, crate::test_support::click_at(rect.center()));
+        let previous = sheet.ctx.read_response(restore).expect("keep the card during a write");
+        assert_eq!(previous.rect, rect);
+        assert!(!previous.enabled());
         sheet.finish_operation(&mut app);
         assert!(
             barehand_core::paths::entries(&app.paths.trash_dir())
@@ -7419,7 +7453,15 @@ mod tests {
                 .next()
                 .is_none()
         );
-        assert!(app.storage.trash.value.is_none(), "do not leave retired IDs clickable");
+        assert!(app.storage.trash.pending());
+        sheet.frame(&mut app, vec![]);
+        assert!(!sheet.ctx.read_response(restore).unwrap().enabled());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while app.storage.trash.pending() {
+            sheet.frame(&mut app, vec![]);
+            assert!(std::time::Instant::now() < deadline);
+        }
+        assert!(app.storage.trash.value.as_ref().unwrap().is_empty());
         assert!(app.sessions.iter().any(|s| s.id == meta.id));
         app.open_session(&meta.id);
         assert_eq!(app.view_session.as_ref(), Some(&meta.id));
@@ -7476,8 +7518,6 @@ mod tests {
     fn workspace_trim_requires_an_explicit_second_click_even_with_no_managed_folders() {
         let (mut app, root) = crate::gui::app::tests::test_app("trim-modal");
         let sheet = Sheet::new(&mut app, SettingsTab::Workspaces);
-        let listing = crate::gui::storage::collect_workspaces(&app.store, &barehand_core::CancelToken::new()).unwrap();
-        app.storage.workspaces.value = Some(listing.into());
         let open = Id::unique("settings-trim");
         let dialog = Id::unique("settings-trim-dialog");
         sheet.click(&mut app, open);
@@ -7489,7 +7529,7 @@ mod tests {
         assert!(app.storage.busy() && !app.settings.as_ref().unwrap().workspace_trim);
         app.settings = None;
         sheet.finish_operation(&mut app);
-        assert!(app.storage.workspaces.value.is_none());
+        assert!(app.storage.workspaces.value.is_some() && app.storage.workspaces.pending());
         drop(app);
         let _ = std::fs::remove_dir_all(root);
     }
@@ -7589,7 +7629,7 @@ mod tests {
                     Pos2::new(32.0, 24.0),
                     Vec2::new(width, if stacked { 92.0 } else { 40.0 }),
                 );
-                let columns = section_action_rects(row, &widths, stacked);
+                let columns: Vec<_> = section_action_rects(row, &widths, stacked).collect();
                 for column in &columns {
                     assert!(row.contains_rect(*column));
                 }
@@ -8417,7 +8457,6 @@ mod tests {
             max_output: Some(1_000),
             efforts: vec!["low".into()],
             input_modalities: vec!["text".into(), "image".into()],
-            reasoning: true,
             delegate_allowed: false,
         };
         let mut edit = ModelEditor::from_entry(0, &original);
@@ -8439,7 +8478,6 @@ mod tests {
         assert!(edited.efforts.is_empty());
         assert_eq!(edited.input_modalities, original.input_modalities);
         assert!(!edited.delegate_allowed);
-        assert!(edited.reasoning);
 
         let mut full = ModelEditor::new();
         full.id = "ears".into();

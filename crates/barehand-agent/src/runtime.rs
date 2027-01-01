@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use barehand_core::Error as CoreError;
 use barehand_core::cancel::CancelToken;
-use barehand_core::config::{ProgressUpdates, TokenEstimation};
+use barehand_core::config::ProgressUpdates;
 use barehand_core::models::ApiStyle;
 use barehand_core::paths::PendingReplace;
 use barehand_core::session::{
@@ -19,9 +19,9 @@ use barehand_core::transcript::{self, MeterKind, TranscriptDocument};
 use barehand_provider::MAX_SLEEP_DURATION_MS;
 use barehand_provider::{
     CompletionRequest, FinishReason, PreparedCompletion, PreparedKeepalive, ProviderError, ProviderErrorKind,
-    StreamSink, ToolCall, ToolSpec, Usage,
+    StreamSink, ToolCall, Usage,
 };
-use barehand_shell::{RunRequest, ShellError, tool_description};
+use barehand_shell::{RunRequest, ShellError};
 use serde_json::Value;
 
 use crate::snapshots::{BackgroundSnapshot, TurnSnapshot};
@@ -139,11 +139,6 @@ pub fn sleep_duration(args: &Value) -> Option<Duration> {
     (1..=MAX_SLEEP_DURATION_MS)
         .contains(&ms)
         .then(|| Duration::from_millis(ms))
-}
-
-/// The model's one shell tool; its description never depends on interpreter availability.
-pub fn shell_tool(cwd: &Path) -> ToolSpec {
-    ToolSpec::shell(tool_description(cwd))
 }
 
 fn is_local_base_url(base_url: &str) -> bool {
@@ -1053,19 +1048,21 @@ impl Runtime<'_> {
     fn open_snapshots(&mut self, label: &str) -> Result<(), String> {
         let open = || crate::snapshots::open_snapshot(&self.files.dir, &self.cfg.cwd, label);
         let method = self.cfg.token_estimation;
-        let snapshot = if method == TokenEstimation::Precise && self.saved_file.bytes.len() >= 32 * 1024 {
-            let items = &self.doc.items;
-            thread::scope(|scope| {
-                let count = thread::Builder::new().spawn_scoped(scope, || method.items(items));
-                let snapshot = open();
-                if let Ok(job) = count {
-                    self.estimated = Some((items.len(), job.join().unwrap()));
-                }
-                snapshot
-            })
-        } else {
-            open()
-        };
+        const PRECOUNT_BYTES: usize = 32 * 1024;
+        let items = &self.doc.items;
+        let snapshot =
+            if self.saved_file.bytes.len() >= PRECOUNT_BYTES && method.encoding_bytes(items) >= PRECOUNT_BYTES {
+                thread::scope(|scope| {
+                    let count = thread::Builder::new().spawn_scoped(scope, || method.items(items));
+                    let snapshot = open();
+                    if let Ok(job) = count {
+                        self.estimated = Some((items.len(), job.join().unwrap()));
+                    }
+                    snapshot
+                })
+            } else {
+                open()
+            };
         match snapshot {
             Ok(None) => {
                 self.first_turn_checkpoint = Some(BackgroundSnapshot::start(&self.files.dir, &self.cfg.cwd, label));
@@ -1558,14 +1555,14 @@ impl Runtime<'_> {
         request.service_id = self.cfg.service_id.clone();
         request.api_key = self.cfg.api_key.clone();
         request.url = self.cfg.url.clone();
-        request.extra_headers = self.cfg.extra_headers.clone();
-        request.tools = self.cfg.tools.clone();
+        request.extra_headers = std::mem::take(&mut self.cfg.extra_headers);
+        request.tools = std::mem::take(&mut self.cfg.tools);
         // The transcript is never filtered: everything stays in the editable history. The wire
         // adapter drops image/audio parts a model cannot take based on this input type, so
         // switching back to a multimodal model restores them in the same context.
         request.input_type = self.cfg.input_type;
         request.effort = self.cfg.effort.clone();
-        request.extra_body = self.cfg.extra_body.clone();
+        request.extra_body = std::mem::take(&mut self.cfg.extra_body);
         request.max_output_tokens = self.cfg.max_output_tokens;
         request.include_usage = true;
         request.parallel_tool_calls = true;
@@ -1577,6 +1574,13 @@ impl Runtime<'_> {
             && !request.extra_body.iter().any(|(key, _)| key.trim() == "instructions");
         request.timeouts = self.cfg.timeouts;
         request
+    }
+
+    fn restore_request(&mut self, request: CompletionRequest) {
+        self.doc.items = request.items;
+        self.cfg.tools = request.tools;
+        self.cfg.extra_headers = request.extra_headers;
+        self.cfg.extra_body = request.extra_body;
     }
 
     fn record_usage(&mut self, usage: &Usage) {
@@ -1733,12 +1737,12 @@ impl Runtime<'_> {
         }
     }
 
-    fn meter(&self, kind: MeterKind, context: transcript::TokenEstimate) -> Value {
+    fn meter(&self, kind: MeterKind, context: transcript::TokenEstimate, uncached: u64) -> Value {
         transcript::developer_note(&transcript::meter_note(
             kind,
             context.tokens(),
             self.context_window,
-            self.turn_uncached,
+            uncached,
             self.turn_output,
             self.started.elapsed().as_secs_f64(),
         ))
@@ -1746,14 +1750,18 @@ impl Runtime<'_> {
 
     fn append_meter(&mut self, usage: &Usage) {
         let context = self.meter_context(usage.context_after());
-        let note = self.meter(MeterKind::Turn(self.state.turn_number), context);
+        let note = self.meter(MeterKind::Turn(self.state.turn_number), context, self.turn_uncached);
         self.doc.items.push(note);
     }
 
     // Optional progress must never push an otherwise valid request over the context limit.
-    fn reminder(&mut self, context_after: u64) -> Option<Value> {
+    fn reminder(&mut self, context_after: u64, last_uncached: u64) -> Option<Value> {
         let context = self.meter_context(context_after);
-        let note = self.meter(MeterKind::Reminder, context);
+        let note = self.meter(
+            MeterKind::Reminder,
+            context,
+            self.turn_uncached.saturating_sub(last_uncached),
+        );
         ((context + self.cfg.token_estimation.item(&note)).tokens() <= u64::from(self.context_window)).then_some(note)
     }
 
@@ -1805,6 +1813,8 @@ impl Runtime<'_> {
         let start_turns = self.state.turns;
         let mut progress = ProgressWatch::default();
         let mut pending_reminder = None;
+        // Visible text resets the silence clock, not the usage interval.
+        let mut last_uncached = 0;
         self.turn_uncached = 0;
         self.turn_output = 0;
         let mut empty_replies: u32 = 0;
@@ -1887,7 +1897,9 @@ impl Runtime<'_> {
             }
             // The previous cache prefix is no longer useful once another model call starts.
             self.last_cache_request = None;
-            let mut reminder = pending_reminder.take().and_then(|context| self.reminder(context));
+            let mut reminder = pending_reminder
+                .take()
+                .and_then(|context| self.reminder(context, last_uncached));
             let mut request = self.request();
             let use_socket = self.cfg.supports_websockets && request.style == ApiStyle::Responses;
             // Retry with the full instruction, but commit only the meter with the reply.
@@ -1904,7 +1916,7 @@ impl Runtime<'_> {
             let mut prepared = match prepare(&mut request) {
                 Ok(prepared) => prepared,
                 Err(error) => {
-                    self.doc.items = std::mem::take(&mut request.items);
+                    self.restore_request(request);
                     return if self.cancel.is_cancelled() {
                         self.finish_interrupted(self.state.turns - start_turns)
                     } else {
@@ -1921,8 +1933,6 @@ impl Runtime<'_> {
             let mut retries = RetryState::default();
             let mut produced_output = false;
             let started_with_prefix = request.responses_developer_prefix;
-            // Temporarily lend the owned item vector to the provider. Restore it on *every*
-            // exit from the retry loop before merging edits or handling the result.
             let completion = loop {
                 if self.cancel.is_cancelled() {
                     break Err(None);
@@ -2024,8 +2034,7 @@ impl Runtime<'_> {
             } else {
                 None
             };
-            self.doc.items = std::mem::take(&mut request.items);
-            drop(request);
+            self.restore_request(request);
             let completion = match completion {
                 Ok(completion) => {
                     if let Err(error) = self.accept_pending() {
@@ -2055,6 +2064,10 @@ impl Runtime<'_> {
             }
             self.adopt_edits();
 
+            // Only advance on an accepted request, before charging its reply to the next interval.
+            if reminder.is_some() {
+                last_uncached = self.turn_uncached;
+            }
             self.record_usage(&completion.usage);
             if completion.finish == FinishReason::ContextFull {
                 return self.finish_context_full(self.state.turns - start_turns);
@@ -2244,7 +2257,7 @@ impl Runtime<'_> {
                 }
                 let run = self.run_tool(call, position + 1, model_call);
                 // A cancelled command may be incomplete, but Sleep has a final elapsed time
-                // and a precise wake reason. Keep that result in the transcript as well.
+                // and a specific wake reason. Keep that result in the transcript as well.
                 interrupted = run.cancelled;
                 if interrupted && run.sleep_end.is_none() {
                     break;
@@ -2273,7 +2286,8 @@ impl Runtime<'_> {
                 let context = completion.usage.context_after();
                 if self.cfg.progress_updates == ProgressUpdates::On {
                     pending_reminder = Some(context);
-                } else if let Some(note) = self.reminder(context) {
+                } else if let Some(note) = self.reminder(context, last_uncached) {
+                    last_uncached = self.turn_uncached;
                     self.append_turn_item(note);
                 }
             }
@@ -2384,6 +2398,13 @@ impl Runtime<'_> {
                 killed: true,
                 ..ToolRun::error("[stopped]".into())
             }
+        } else if !self.cfg.tools.iter().any(|tool| tool.name == call.name) {
+            let offered: Vec<&str> = self.cfg.tools.iter().map(|tool| tool.name.as_str()).collect();
+            ToolRun::error(format!(
+                "unknown tool {}: this session offers {}; nothing was run",
+                call.name,
+                offered.join(", ")
+            ))
         } else if call.name == "shell" {
             // The first shell command of a session is the latest harmless point to wait for the
             // background checkpoint; later turns already hold theirs synchronously.
@@ -2404,12 +2425,7 @@ impl Runtime<'_> {
             self.finish_cache_keepalive(keepalive);
             ToolRun::custom(result, started.elapsed().as_secs_f64())
         } else {
-            let offered: Vec<&str> = self.cfg.tools.iter().map(|tool| tool.name.as_str()).collect();
-            ToolRun::error(format!(
-                "unknown tool {}: this session offers {}; nothing was run",
-                call.name,
-                offered.join(", ")
-            ))
+            ToolRun::error(format!("no handler for tool {}; nothing was run", call.name))
         };
         let chars = run.result.chars().count();
         self.journal(JournalEvent::ToolResult {
@@ -2821,11 +2837,13 @@ fn omitted_range(text: &str, max_chars: usize) -> std::ops::Range<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use barehand_core::config::TokenEstimation;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc::channel;
 
     use barehand_http::{HttpError, HttpErrorKind, HttpRequest, ResponseSink, RetryPolicy};
+    use barehand_provider::ToolSpec;
     use serde_json::json;
 
     use crate::{Start, TurnConfig, TurnStatus};
@@ -2904,18 +2922,19 @@ mod tests {
             ..Usage::default()
         };
         runtime.accumulate_usage(&usage);
-        let note = runtime.reminder(usage.context_after()).unwrap();
+        let note = runtime.reminder(usage.context_after(), 0).unwrap();
         assert!(
             transcript::message_text(&note).starts_with("[Reminder] Context 45.6% · Uncached 50 · Out 56 · Elapsed ")
         );
-        assert!(runtime.reminder(999).is_none());
+        runtime.accumulate_usage(&usage);
+        assert!(runtime.reminder(999, 50).is_none());
         runtime.cfg.service_id = "copilot".into();
-        let note = runtime.reminder(usage.context_after()).unwrap();
+        let note = runtime.reminder(usage.context_after(), 50).unwrap();
         assert!(
-            transcript::message_text(&note).starts_with("[Reminder] Context 0.5% · Uncached 50 · Out 56 · Elapsed ")
+            transcript::message_text(&note).starts_with("[Reminder] Context 0.5% · Uncached 50 · Out 112 · Elapsed ")
         );
         runtime.context_window = 10;
-        assert!(runtime.reminder(usage.context_after()).is_none());
+        assert!(runtime.reminder(usage.context_after(), 0).is_none());
         assert_eq!(runtime.doc.items, doc.items);
         assert_eq!(runtime.context_estimate().tokens(), 5);
         std::fs::remove_dir_all(dir).unwrap();
@@ -2932,18 +2951,18 @@ mod tests {
         let mut runtime = runtime_on_saved_transcript(&cfg, &files, &doc, &cancel, &mut ignore);
         runtime.open_snapshots("precount").unwrap();
         runtime.close_snapshots(false, None);
-        assert_eq!(runtime.estimated, Some((1, TokenEstimation::Precise.items(&doc.items))));
+        assert_eq!(runtime.estimated, Some((1, TokenEstimation::Typical.items(&doc.items))));
         runtime.append_turn_item(transcript::assistant_message("added"));
         assert_eq!(
             runtime.context_estimate(),
-            TokenEstimation::Precise.items(&runtime.doc.items)
+            TokenEstimation::Typical.items(&runtime.doc.items)
         );
         doc.items[0] = transcript::user_message("edited", &[]);
         transcript::save(&cfg.transcript_path, &doc).unwrap();
         assert!(runtime.adopt_edits());
         assert_eq!(
             runtime.context_estimate(),
-            TokenEstimation::Precise.items(&runtime.doc.items)
+            TokenEstimation::Typical.items(&runtime.doc.items)
         );
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -3012,6 +3031,7 @@ mod tests {
         let (transport, _) = scripted(vec![batch, plain_reply()]);
         let mut cfg = config(&dir, transport);
         let path = cfg.transcript_path.clone();
+        offer_mock(&mut cfg, "work");
         cfg.custom_tool = Some(Arc::new(move |_, args: &Value| {
             let n = args["n"].as_u64().unwrap();
             let mut doc = transcript::load(&path).unwrap();
@@ -3151,17 +3171,20 @@ mod tests {
         let mut ignore = |_| {};
         let mut runtime = runtime_for_test(&cfg, files, doc, &cancel, &mut ignore);
         let ptr = runtime.doc.items.as_ptr();
-        let mut request = runtime.request();
+        let schemas = runtime.cfg.tools.as_ptr();
+        let request = runtime.request();
+        assert_eq!(request.tools.as_ptr(), schemas);
         assert!(runtime.doc.items.is_empty());
         assert_eq!(
             request.items.as_ptr(),
             ptr,
             "request must move, not clone, the full context"
         );
-        runtime.doc.items = std::mem::take(&mut request.items);
+        runtime.restore_request(request);
         let outcome = runtime.run_loop();
         assert_eq!(outcome.status, TurnStatus::Error);
         assert_eq!(runtime.doc.items.as_ptr(), ptr);
+        assert_eq!(runtime.cfg.tools.as_ptr(), schemas);
         assert_eq!(runtime.doc.items.len(), 20_001);
         assert_eq!(transcript::load(&cfg.transcript_path).unwrap().items, runtime.doc.items);
         std::fs::remove_dir_all(dir).unwrap();
@@ -3239,7 +3262,7 @@ mod tests {
         let mut request = runtime.request();
         request.style = ApiStyle::Anthropic;
         let prepared = PreparedKeepalive::new(&request, &cancel).unwrap();
-        runtime.doc.items = std::mem::take(&mut request.items);
+        runtime.restore_request(request);
         let request = Arc::new(prepared);
         runtime.last_cache_request = Some((Arc::clone(&request), Instant::now() - Duration::from_secs(2), 2_000));
         for _ in 0..8 {
@@ -3281,9 +3304,9 @@ mod tests {
         let cancel = CancelToken::new();
         let mut ignore = |_| {};
         let mut runtime = runtime_for_test(&cfg, files, doc, &cancel, &mut ignore);
-        let mut request = runtime.request();
+        let request = runtime.request();
         let prepared = PreparedKeepalive::new(&request, &cancel).unwrap();
-        runtime.doc.items = std::mem::take(&mut request.items);
+        runtime.restore_request(request);
         runtime.last_cache_request = Some((Arc::new(prepared), Instant::now() - Duration::from_secs(2), 2_000));
         let mut keepalive = runtime.begin_cache_keepalive().unwrap();
         entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
@@ -3576,6 +3599,7 @@ mod tests {
         cfg.cache_keepalive_s = 1;
         cfg.cache_keepalive_max = Some(1);
         let observer = Arc::clone(&transport);
+        offer_mock(&mut cfg, "echo");
         cfg.custom_tool = Some(Arc::new(move |_, _| {
             let started = Instant::now();
             while observer.refreshes.load(Ordering::SeqCst) == 0 && started.elapsed() < Duration::from_secs(5) {
@@ -3670,6 +3694,14 @@ mod tests {
         (dir, files)
     }
 
+    fn offer_mock(cfg: &mut TurnConfig, name: &str) {
+        cfg.tools.push(ToolSpec {
+            name: name.into(),
+            description: String::new(),
+            parameters: json!({"type":"object"}),
+        });
+    }
+
     fn config(dir: &Path, transport: Arc<dyn barehand_http::Transport>) -> TurnConfig {
         let mut cfg = TurnConfig::base(
             dir.join("transcript.json"),
@@ -3680,6 +3712,9 @@ mod tests {
             "test-model".into(),
             transport,
         );
+        cfg.tools.push(barehand_provider::ToolSpec::shell(
+            barehand_core::config::DEFAULT_TOOL_OUTPUT_SUGGESTION,
+        ));
         cfg.context_window = Some(1_050_000);
         cfg.retry = RetryPolicy {
             max_attempts: 3,
@@ -3737,6 +3772,7 @@ mod tests {
         let mut cfg = config(&dir, transport);
         let transcript = cfg.transcript_path.clone();
         let seen = files.clone();
+        offer_mock(&mut cfg, "rewrite");
         cfg.custom_tool = Some(Arc::new(move |_, args: &Value| {
             during_tool(&transcript, &seen);
             format!("edited: {args}")
@@ -3924,6 +3960,39 @@ mod tests {
             }
         )));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn turn_meter_counts_only_uncached_input_since_the_previous_turn() {
+        let (dir, files) = temporary_session();
+        let reply = |input, cached| {
+            sse_chunks(&[&json!({
+            "choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}],
+            "usage":{"prompt_tokens":input, "prompt_tokens_details":{"cached_tokens":cached}, "completion_tokens":2}
+        }).to_string(), "[DONE]"])
+        };
+        let cfg = config(
+            &dir,
+            Arc::new(FakeTransport {
+                responses: std::sync::Mutex::new(vec![reply(100, 10), reply(120, 117), reply(140, 140)]),
+                calls: AtomicUsize::new(0),
+            }),
+        );
+        for (turn, delta) in [(1, 90), (2, 3), (3, 0)] {
+            let start = Start::NewUser {
+                text: "next".into(),
+                images: Vec::new(),
+            };
+            let result = crate::run_turn(&cfg, start, &CancelToken::new(), &mut |_| {});
+            assert_eq!(result.status, TurnStatus::Replied, "{}", result.summary);
+            let doc = transcript::load(&cfg.transcript_path).unwrap();
+            let meter = transcript::message_text(doc.items.last().unwrap());
+            assert!(meter.starts_with(&format!("[Turn {turn}] Context ")), "{meter}");
+            assert!(meter.contains(&format!(" · Uncached {delta} · Out 2 · ")), "{meter}");
+        }
+        let state = session::load_run_state(&files).unwrap();
+        assert_eq!((state.input_tokens, state.cached_tokens), (360, 267));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -4646,8 +4715,8 @@ mod tests {
         assert!(text.contains("tool-ok"), "{text}");
         assert!(
             text.contains(&format!(
-                "\n[exit 3, {} tok, ",
-                cfg.token_estimation.text(text).tokens()
+                "\n[exit 3, {}tok, ",
+                cfg.token_estimation.item(output).tokens()
             )),
             "{text}"
         );
@@ -4952,6 +5021,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    const TRIMMED_FIRST_OUTPUT: &str = "[exit 0, 35013tok, 0.1s] see journal.jsonl";
+
     fn tool_history_for_context_test() -> Vec<serde_json::Value> {
         let mut items = vec![transcript::user_message("old work", &[])];
         for index in 0..4 {
@@ -4966,15 +5037,14 @@ mod tests {
                 "shell",
                 &json!({"command": command, "description": format!("Command {index}")}).to_string(),
             ));
-            let output = if index == 0 {
+            let mut output = if index == 0 {
                 "output ".repeat(20_000)
             } else {
                 "short output".to_owned()
             };
-            items.push(transcript::function_call_output(
-                &id,
-                &format!("{output}\n[exit {index}, 0.1s]"),
-            ));
+            output.push('\n');
+            TokenEstimation::Fast.append_exit(&mut output, Some(index), Duration::from_millis(100));
+            items.push(transcript::function_call_output(&id, &output));
         }
         items
     }
@@ -5053,8 +5123,8 @@ mod tests {
                 assert_eq!(results, [Ok(true)]);
                 assert!(saved.contains(&newest) && !saved.contains(&older));
                 assert_eq!(&batches[4..], &history[5..13]);
-                assert_eq!(batches[1]["output"], "Exit 0, see journal.jsonl");
-                assert_eq!(batches[3]["output"], "Exit 1, see journal.jsonl");
+                assert_eq!(batches[1]["output"], TRIMMED_FIRST_OUTPUT);
+                assert_eq!(batches[3]["output"], "[exit 1, 15tok, 0.1s] see journal.jsonl");
             }
             assert!(requests.close_unserved().is_none());
             assert!(!requests.request());
@@ -5122,11 +5192,11 @@ mod tests {
             &bodies[0],
             history[2]["output"].as_str().unwrap()
         ));
-        assert!(request_has_tool_output(&bodies[1], "Exit 0, see journal.jsonl"));
+        assert!(request_has_tool_output(&bodies[1], TRIMMED_FIRST_OUTPUT));
         assert!(request_has_tool_output(&bodies[1], "the complete tool output"));
         let mut saved = transcript::load(&cfg.transcript_path).unwrap().items;
         assert!(saved.iter().any(|item| item["output"] == "the complete tool output"));
-        assert!(saved.iter().any(|item| item["output"] == "Exit 0, see journal.jsonl"));
+        assert!(saved.iter().any(|item| item["output"] == TRIMMED_FIRST_OUTPUT));
         assert!(transcript::trim_context(&mut saved).is_none());
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -5243,12 +5313,7 @@ mod tests {
         assert_eq!(results, [Ok(true)]);
         assert!(!requests.request());
         let saved = transcript::load(&cfg.transcript_path).unwrap();
-        assert!(
-            saved
-                .items
-                .iter()
-                .any(|item| item["output"] == "Exit 0, see journal.jsonl")
-        );
+        assert!(saved.items.iter().any(|item| item["output"] == TRIMMED_FIRST_OUTPUT));
         assert!(saved.items.iter().any(|item| transcript::text_of(item) == "reply"));
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -5370,7 +5435,7 @@ mod tests {
             .iter()
             .filter(|item| item["type"] == "function_call_output")
             .collect();
-        assert_eq!(outputs[0]["output"], "Exit 0, see journal.jsonl");
+        assert_eq!(outputs[0]["output"], TRIMMED_FIRST_OUTPUT);
         for output in &outputs[1..] {
             assert!(output["output"].as_str().unwrap().contains("short output"));
         }
@@ -5427,11 +5492,16 @@ mod tests {
     fn a_full_context_prunes_old_meter_notes_to_the_latest_turn() {
         let (dir, _files) = temporary_session();
         let mut items = vec![transcript::user_message("old work", &[])];
-        items.push(transcript::developer_note(&format!(
-            "{} {}",
-            transcript::meter_note(MeterKind::Turn(1), 10_000, 100_000, 100, 5, 1.0),
-            "filler ".repeat(20_000)
-        )));
+        // Pressure from actual meter lines, not free-form text appended to a meter.
+        let old = transcript::developer_note(&transcript::meter_note(
+            MeterKind::Turn(1),
+            10_000,
+            100_000,
+            100,
+            5,
+            1.0,
+        ));
+        items.extend(std::iter::repeat_n(old, 600));
         items.push(transcript::developer_note(&transcript::meter_note(
             MeterKind::Turn(2),
             20_000,
@@ -5569,7 +5639,8 @@ mod tests {
             ]),
             calls: AtomicUsize::new(0),
         });
-        let cfg = config(&dir, transport);
+        let mut cfg = config(&dir, transport);
+        cfg.custom_tool = Some(Arc::new(|_, _| panic!("unadvertised tool reached host")));
         let cancel = CancelToken::new();
         let outcome = crate::run_turn(
             &cfg,
@@ -7692,6 +7763,56 @@ mod tests {
     }
 
     #[test]
+    fn reminder_intervals_survive_visible_progress_but_turn_usage_stays_cumulative() {
+        for mode in [ProgressUpdates::InjectOnly, ProgressUpdates::On] {
+            let (dir, files) = temporary_session();
+            let mut replies: Vec<_> = (0..21)
+                .map(|i| responses_tool_call(&format!("c{i}"), "echo", json!({})))
+                .collect();
+            replies[10] = sse_chunks(&[&json!({
+                "type": "response.completed",
+                "response": {"status": "completed", "output": [
+                    {"type":"message", "id":"m", "content":[{"type":"output_text", "text":"Working"}]},
+                    {"type":"function_call", "id":"fc10", "call_id":"c10", "name":"echo", "arguments":"{}"}
+                ], "usage":{"input_tokens":30,"input_tokens_details":{"cached_tokens":23},"output_tokens":2}}
+            })
+            .to_string()]);
+            replies.push(responses_completed("done"));
+            let (transport, _) = scripted(replies);
+            let mut cfg = config(&dir, transport.clone());
+            cfg.style = ApiStyle::Responses;
+            cfg.progress_updates = mode;
+            offer_mock(&mut cfg, "echo");
+            cfg.custom_tool = Some(Arc::new(|_, _| "ok".into()));
+            let result = crate::run_turn(
+                &cfg,
+                Start::NewUser {
+                    text: "hello".into(),
+                    images: vec![],
+                },
+                &CancelToken::new(),
+                &mut |_| {},
+            );
+            assert_eq!(result.status, TurnStatus::Replied, "{}", result.summary);
+            let bodies = transport.bodies();
+            for (i, expected) in [(10, " · Uncached 50 · Out 10 · "), (21, " · Uncached 57 · Out 22 · ")] {
+                let item = bodies[i]["input"].as_array().unwrap().last().unwrap();
+                assert!(
+                    is_reminder(item) && transcript::message_text(item).contains(expected),
+                    "{item}"
+                );
+            }
+            let doc = transcript::load(&files.transcript()).unwrap();
+            let end = transcript::message_text(doc.items.last().unwrap());
+            assert!(
+                end.starts_with("[Turn ") && end.contains(" · Uncached 112 · Out 23 · "),
+                "{end}"
+            );
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
     fn progress_modes_persist_the_exact_meter_with_or_without_the_instruction() {
         for mode in [ProgressUpdates::Off, ProgressUpdates::InjectOnly, ProgressUpdates::On] {
             let (dir, files) = temporary_session();
@@ -7703,6 +7824,7 @@ mod tests {
             let mut cfg = config(&dir, transport.clone());
             cfg.style = ApiStyle::Responses;
             cfg.progress_updates = mode;
+            offer_mock(&mut cfg, "echo");
             cfg.custom_tool = Some(Arc::new(|_, _| "ok".into()));
             let result = crate::run_turn(
                 &cfg,
@@ -7767,6 +7889,7 @@ mod tests {
         };
         let paths = checkpoints.clone();
         let count = AtomicUsize::new(0);
+        offer_mock(&mut cfg, "echo");
         cfg.custom_tool = Some(Arc::new(move |_, _| {
             let i = count.fetch_add(1, Ordering::Relaxed) + 1;
             check(&paths);
@@ -7846,6 +7969,7 @@ mod tests {
         cfg.style = ApiStyle::Responses;
         cfg.progress_updates = ProgressUpdates::On;
         let path = files.transcript();
+        offer_mock(&mut cfg, "echo");
         cfg.custom_tool = Some(Arc::new(move |_, _| {
             let live = std::fs::read_to_string(&path).unwrap();
             assert!(!live.contains(transcript::PROGRESS_REMINDER));
@@ -7887,6 +8011,7 @@ mod tests {
         ]);
         let mut cfg = config(&dir, transport.clone());
         cfg.style = ApiStyle::Responses;
+        offer_mock(&mut cfg, "echo");
         cfg.custom_tool = Some(Arc::new(|_, _| "result".into()));
         transcript::save(
             &files.transcript(),
@@ -8166,6 +8291,7 @@ mod tests {
         ]);
         let mut cfg = config(&dir, transport.clone());
         let path = cfg.transcript_path.clone();
+        offer_mock(&mut cfg, "work");
         cfg.custom_tool = Some(Arc::new(move |_, _| {
             let mut doc = transcript::load(&path).unwrap();
             doc.items.push(json!({"type":"message","role":"user","content":[
@@ -8210,6 +8336,7 @@ mod tests {
         ]);
         let mut cfg = config(&dir, transport.clone());
         cfg.cwd = dir.clone();
+        offer_mock(&mut cfg, "work");
         cfg.custom_tool = Some(Arc::new(|_: &str, _: &Value| "done".into()));
         let cancel = CancelToken::new();
         let first = crate::run_turn(
@@ -8717,6 +8844,7 @@ mod tests {
         let observed_in_tool = Arc::clone(&observed);
         let transcript_path = cfg.transcript_path.clone();
         let session_files = files.clone();
+        offer_mock(&mut cfg, "work");
         cfg.custom_tool = Some(Arc::new(move |_, _| {
             let tail_exists = edit_tail_path(&session_files).exists();
             let accepted = transcript::load(&session_files.accepted_transcript()).unwrap();

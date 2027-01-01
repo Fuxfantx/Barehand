@@ -2485,7 +2485,6 @@ pub(super) struct LogActions {
     pub branch: Option<BranchRequest>,
     pub retry: Option<f64>,
     pub open_file: Option<PathBuf>,
-    pub open_audio: Option<PathBuf>,
     pub open_reply_image: Option<super::reply_images::ReplyImage>,
     pub menu: Option<ContextMenu>,
 }
@@ -2865,7 +2864,21 @@ pub(super) fn render(
                             );
                         }
                         _ => {
-                            let open = history_node(ui, state, &view, item_index, body_width, icons, can_skip);
+                            let open = history_node(
+                                ui,
+                                state,
+                                LogMedia {
+                                    view: &view,
+                                    cache: images_cache,
+                                    actions: &mut actions,
+                                    number: number_in_body + 1,
+                                    user_stamp,
+                                },
+                                item_index,
+                                body_width,
+                                icons,
+                                can_skip,
+                            );
                             body_margin = if open { TOOL_CARD_BOTTOM_GAP } else { top };
                             continue;
                         }
@@ -2915,7 +2928,9 @@ pub(super) fn render(
                 Id::unique((base_id, "work-header", run.run_key())),
                 icons,
             );
-            if let Some(anchor) = row_menu(ui, header_start) {
+            if actions.menu.is_none()
+                && let Some(anchor) = row_menu(ui, header_start)
+            {
                 actions.menu = Some(work_context_menu(run, items, open, anchor, language));
             }
             if header_clicked {
@@ -2931,9 +2946,25 @@ pub(super) fn render(
                     let tool_start = ui.cursor().min;
                     state.item_tops[tool_index] = Some(tool_start.y - origin);
                     timeline.connect(ui, palette.edge);
-                    let open = history_node(ui, state, &view, tool_index, width, icons, can_skip);
+                    let open = history_node(
+                        ui,
+                        state,
+                        LogMedia {
+                            view: &view,
+                            cache: images_cache,
+                            actions: &mut actions,
+                            number: assistant_number + 1,
+                            user_stamp,
+                        },
+                        tool_index,
+                        width,
+                        icons,
+                        can_skip,
+                    );
                     body_margin = if open { TOOL_CARD_BOTTOM_GAP } else { 2.0 };
-                    if let Some(anchor) = row_menu(ui, tool_start) {
+                    if actions.menu.is_none()
+                        && let Some(anchor) = row_menu(ui, tool_start)
+                    {
                         actions.menu = Some(item_context_menu(item, anchor, language, None, None));
                     }
                 }
@@ -3051,7 +3082,21 @@ pub(super) fn render(
                     });
                 }
                 ConvItem::Tool { .. } | ConvItem::Reasoning { .. } | ConvItem::Note { .. } => {
-                    history_node(ui, state, &view, index, width, icons, can_skip);
+                    history_node(
+                        ui,
+                        state,
+                        LogMedia {
+                            view: &view,
+                            cache: images_cache,
+                            actions: &mut actions,
+                            number: assistant_number + 1,
+                            user_stamp,
+                        },
+                        index,
+                        width,
+                        icons,
+                        can_skip,
+                    );
                 }
                 ConvItem::Steer { .. } => {
                     let open = state.open_steers.contains(&index);
@@ -3081,7 +3126,9 @@ pub(super) fn render(
                     }
                 }
             }
-            if let Some(anchor) = row_menu(ui, item_start) {
+            if actions.menu.is_none()
+                && let Some(anchor) = row_menu(ui, item_start)
+            {
                 actions.menu = Some(item_context_menu(
                     item,
                     anchor,
@@ -3190,7 +3237,21 @@ pub(super) fn render(
                     gap(ui, 2.0, &mut pending_margin);
                     state.item_tops[index] = Some(ui.cursor().top() - origin);
                     timeline.connect(ui, palette.edge);
-                    let open = history_node(ui, state, &view, index, width, icons, can_skip);
+                    let open = history_node(
+                        ui,
+                        state,
+                        LogMedia {
+                            view: &view,
+                            cache: images_cache,
+                            actions: &mut actions,
+                            number: assistant_number + 1,
+                            user_stamp,
+                        },
+                        index,
+                        width,
+                        icons,
+                        can_skip,
+                    );
                     pending_margin = if open { TOOL_CARD_BOTTOM_GAP } else { 2.0 };
                 }
                 history_bottom = ui.cursor().top();
@@ -3243,7 +3304,20 @@ pub(super) fn render(
                                     width,
                                     id: Id::unique((base_id, "live-reasoning", phases.is_some())),
                                 };
-                                if draw_reasoning_node(ui, &node, palette, language, icons) {
+                                if draw_reasoning_node(
+                                    ui,
+                                    &node,
+                                    palette,
+                                    language,
+                                    icons,
+                                    Some(&mut LogMedia {
+                                        view: &view,
+                                        cache: images_cache,
+                                        actions: &mut actions,
+                                        number: assistant_number + 1,
+                                        user_stamp,
+                                    }),
+                                ) {
                                     *open = !*open;
                                 }
                                 pending_margin = 2.0;
@@ -3753,6 +3827,10 @@ fn user_display_text(text: &str) -> (Cow<'_, str>, Vec<SentFile>) {
     }
 }
 
+fn session_audio(images_dir: &Path, name: &str) -> PathBuf {
+    images_dir.parent().unwrap_or(images_dir).join("audio").join(name)
+}
+
 fn draw_user(
     ui: &mut Ui,
     view: &LogView<'_>,
@@ -3789,8 +3867,16 @@ fn draw_user(
     if !images.is_empty() {
         let mut x = 0.0;
         let mut y = 0.0;
+        let top = ui.cursor().top() + 10.0 + text_height + thumb_gap;
         for name in images {
-            let entry = images_cache.texture(ui.ctx(), &view.images_dir.join(name));
+            // The current thumbnail can wrap at most once. Looking up a measured size
+            // must not admit an off-screen file to the decoder queue or renew its LRU.
+            let visible = !ui.is_sizing_pass()
+                && ui.is_rect_visible(Rect::from_min_size(
+                    Pos2::new(ui.cursor().left(), top + y),
+                    Vec2::new(width, 2.0 * thumb_height + thumb_gap),
+                ));
+            let entry = images_cache.attachment(ui.ctx(), &view.images_dir.join(name), visible);
             let aspect = entry
                 .map(|(_, size)| if size.y > 0.0 { size.x / size.y } else { 1.0 })
                 .unwrap_or(1.0);
@@ -3870,6 +3956,16 @@ fn draw_user(
                             StrokeKind::Inside,
                         );
                     }
+                    if let Some(anchor) = view
+                        .menu_anchor
+                        .filter(|&pos| target.intersect(ui.clip_rect()).contains(pos))
+                    {
+                        actions.menu = Some(ContextMenu::image(
+                            anchor,
+                            language,
+                            super::attachments::ImageSource::Path(view.images_dir.join(&images[image_index])),
+                        ));
+                    }
                     if response.clicked() {
                         actions.open_image = Some(ImageOpen {
                             images: images.to_vec(),
@@ -3898,30 +3994,43 @@ fn draw_user(
                 Pos2::new(rect.left() + 14.0, audio_top + index as f32 * 28.0),
                 Vec2::new(text_width.min(240.0), 24.0),
             );
-            painter.rect_filled(chip, 8.0, palette.fill);
-            painter.rect_stroke(chip, 8.0, Stroke::new(1.0, palette.hair), StrokeKind::Inside);
-            icons.paint(
+            let open = ui
+                .interact(
+                    chip,
+                    Id::unique((base_id, "sent-audio", item_index, index)),
+                    Sense::click(),
+                )
+                .on_hover_cursor(CursorIcon::PointingHand);
+            if open.clicked() {
+                actions.open_file = Some(session_audio(view.images_dir, name));
+            }
+            let hover = barehand_ui::motion::hover(ui.ctx(), open.id.with("edge"), open.hovered());
+            painter.rect_filled(chip, 8.0, palette.fill.lerp_to_gamma(palette.hover, hover));
+            painter.rect_stroke(
+                chip,
+                8.0,
+                Stroke::new(1.0, palette.hair.lerp_to_gamma(palette.edge, hover)),
+                StrokeKind::Inside,
+            );
+            icons.paint_optical(
                 ui.ctx(),
                 &painter,
                 "file",
                 Rect::from_center_size(Pos2::new(chip.left() + 16.0, chip.center().y), Vec2::splat(14.0)),
                 palette.muted,
             );
-            let label = format!("Audio \u{b7} {name}");
             let galley = truncated_line(
                 ui.ctx(),
-                &label,
+                name,
                 FontId::new(12.0, fonts::regular()),
                 palette.soft,
                 (chip.width() - 34.0).max(0.0),
             );
+            if galley.elided {
+                open.clone().on_hover_text(name);
+            }
             let chrome = chrome_cursor(ui);
-            barehand_ui::widgets::paint_galley_text_band_centered(
-                &painter,
-                chip.left() + 30.0,
-                chip.center().y,
-                galley,
-            );
+            barehand_ui::widgets::paint_galley_ink_centered(&painter, chip.left() + 30.0, chip.center().y, galley);
             mark_chrome(ui, chrome);
         }
     }
@@ -4093,7 +4202,7 @@ fn draw_sent_file_pills(
                 Stroke::new(1.0, palette.hair.lerp_to_gamma(palette.faint, hover)),
                 StrokeKind::Inside,
             );
-            icons.paint(
+            icons.paint_optical(
                 &ctx,
                 &painter,
                 "file",
@@ -4104,8 +4213,11 @@ fn draw_sent_file_pills(
                 palette.muted.lerp_to_gamma(palette.ink, hover),
             );
             let name = pills[index].1.clone();
+            if name.elided {
+                response.clone().on_hover_text(&files[index].name);
+            }
             painter.galley(
-                barehand_ui::widgets::text_band_centered_top(
+                barehand_ui::widgets::ink_centered_top(
                     &name,
                     rect.left() + PILL_PAD + ICON + NAME_GAP,
                     rect.center().y,
@@ -4122,6 +4234,47 @@ fn draw_sent_file_pills(
     }
     ui.add_space(6.0);
     clicked
+}
+
+/// A reasoning disclosure belongs to the next assistant ordinal, including while streaming.
+struct LogMedia<'a, 'log> {
+    view: &'a LogView<'log>,
+    cache: &'a mut AttachmentImages,
+    actions: &'a mut LogActions,
+    number: usize,
+    user_stamp: u64,
+}
+
+impl LogMedia<'_, '_> {
+    fn draw(&mut self, ui: &mut Ui, text: &str, width: f32, id: Id, icons: &mut IconCache, reasoning: bool) {
+        let view = self.view;
+        let LogStyle {
+            palette,
+            language,
+            font,
+            font_size,
+            ..
+        } = view.style;
+        let renderer = markdown::Renderer::new(palette, font, font_size, id, icons).in_log(view.menu_anchor, reasoning);
+        let images = view.images_dir.parent().map(|session| markdown::ReplyImages {
+            session,
+            number: self.number,
+            // A chart may be revised between reasoning and the reply at the same ordinal.
+            user_stamp: if reasoning { !self.user_stamp } else { self.user_stamp },
+            cache: self.cache,
+        });
+        match renderer.reply(ui, text, width, view.link_base, images) {
+            Some(markdown::ImageEvent::Open(image)) => self.actions.open_reply_image = Some(image),
+            Some(markdown::ImageEvent::Menu(image, anchor)) => {
+                self.actions.menu = Some(ContextMenu::image(
+                    anchor,
+                    language,
+                    super::attachments::ImageSource::Reply(image),
+                ));
+            }
+            None => {}
+        }
+    }
 }
 
 struct Reply<'a> {
@@ -4151,23 +4304,15 @@ fn draw_assistant(
         user_stamp,
         footer,
     } = reply;
-    let LogStyle {
-        palette,
-        language,
-        font,
-        font_size,
-        ..
-    } = view.style;
-    let renderer = markdown::Renderer::new(palette, font, font_size, base_id, icons);
-    let images = view.images_dir.parent().map(|session| markdown::ReplyImages {
-        session,
+    let LogStyle { palette, language, .. } = view.style;
+    LogMedia {
+        view,
+        cache: images_cache,
+        actions,
         number: assistant,
         user_stamp,
-        cache: images_cache,
-    });
-    if let Some(image) = renderer.reply(ui, text, width, view.link_base, images) {
-        actions.open_reply_image = Some(image);
     }
+    .draw(ui, text, width, base_id, icons, false);
     let Some((ts, decode_tps)) = footer else { return };
     ui.add_space(REPLY_FOOTER_GAP);
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, REPLY_FOOTER_HEIGHT), Sense::hover());
@@ -4319,12 +4464,13 @@ struct ReasoningNode<'a> {
 fn history_node(
     ui: &mut Ui,
     state: &mut ConversationUiState,
-    view: &LogView<'_>,
+    mut media: LogMedia<'_, '_>,
     index: usize,
     width: f32,
     icons: &mut IconCache,
     can_skip: bool,
 ) -> bool {
+    let view = media.view;
     let LogStyle { palette, language, .. } = view.style;
     let (text, phases) = match &view.items[index] {
         ConvItem::Tool {
@@ -4369,15 +4515,16 @@ fn history_node(
     // closing body or cache an intermediate frame as the fully open height.
     let clicked = if phases.is_some()
         && open
+        && !text.contains("![")
         && barehand_ui::motion::fraction_at_rest(ui.ctx(), id.with("unfold").with("progress"), 1.0)
     {
         let mut clicked = false;
         process_node(ui, &mut state.layout, index, width, can_skip, |ui| {
-            clicked = draw_reasoning_node(ui, &node, palette, language, icons);
+            clicked = draw_reasoning_node(ui, &node, palette, language, icons, Some(&mut media));
         });
         clicked
     } else {
-        draw_reasoning_node(ui, &node, palette, language, icons)
+        draw_reasoning_node(ui, &node, palette, language, icons, Some(&mut media))
     };
     if clicked {
         state.layout.process_heights.remove(&index);
@@ -4422,6 +4569,7 @@ fn draw_reasoning_node(
     palette: Palette,
     language: Language,
     icons: &mut IconCache,
+    media: Option<&mut LogMedia<'_, '_>>,
 ) -> bool {
     let ReasoningNode {
         text,
@@ -4477,7 +4625,19 @@ fn draw_reasoning_node(
         } else {
             NoteKind::Reasoning
         };
-        draw_note_body(ui, text, width, palette.muted, kind);
+        if let Some(media) = media.filter(|_| text.contains("![")) {
+            let inner = (width - Timeline::TITLE_X).max(1.0);
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                ui.add_space(Timeline::TITLE_X);
+                ui.vertical(|ui| {
+                    ui.set_width(inner);
+                    media.draw(ui, text, inner, id, icons, true);
+                });
+            });
+        } else {
+            draw_note_body(ui, text, width, palette.muted, kind);
+        }
         let bottom = ui.cursor().min.y;
         Timeline::guide(ui, Timeline::center(rect.min).x, top, bottom - 2.0, palette.hair);
         ui.add_space(5.0);
@@ -5120,12 +5280,7 @@ fn draw_steer(
                             images: images.to_vec(),
                             index,
                         }),
-                        SteerLink::Audio(_, clip) => {
-                            let path = images_dir
-                                .parent()
-                                .map_or_else(|| images_dir.join(clip), |dir| dir.join("audio").join(clip));
-                            SteerAction::Path(path)
-                        }
+                        SteerLink::Audio(_, clip) => SteerAction::File(session_audio(images_dir, clip)),
                         // Recorded relative paths refer to this session, not Barehand's own
                         // working directory. Opening the workbench will resolve the file off-thread.
                         SteerLink::File(name) => {
@@ -5149,7 +5304,6 @@ fn draw_steer(
         Some(SteerAction::OpenImage(open_request)) => {
             actions.open_image = Some(open_request);
         }
-        Some(SteerAction::Path(path)) => actions.open_audio = Some(path),
         Some(SteerAction::File(path)) => actions.open_file = Some(path),
         None => {}
     }
@@ -5158,7 +5312,6 @@ fn draw_steer(
 
 enum SteerAction {
     OpenImage(ImageOpen),
-    Path(PathBuf),
     File(PathBuf),
 }
 
@@ -5295,6 +5448,24 @@ mod tests {
             font_size: 14.0,
             density: Density::Comfortable,
         }
+    }
+
+    #[test]
+    fn sent_message_layout_tracks_the_reading_size() {
+        let ctx = egui::Context::default();
+        fonts::install(&ctx);
+        let mut frame = ctx.run_ui(Default::default(), |_| {
+            let size = |font_size| {
+                let style = LogStyle {
+                    font_size,
+                    ..test_log_style()
+                };
+                user_galley(&ctx, style, "Hello, Barehand", 500.0).size()
+            };
+            let (small, large) = (size(12.0), size(22.0));
+            assert!(large.x > small.x && large.y > small.y);
+        });
+        frame.textures_delta.clear();
     }
 
     fn work_runs(items: &[ConvItem]) -> Vec<WorkGroup> {
@@ -5732,7 +5903,7 @@ mod tests {
                             width,
                             id,
                         };
-                        if draw_reasoning_node(ui, &node, Palette::light(), Language::English, &mut icons) {
+                        if draw_reasoning_node(ui, &node, Palette::light(), Language::English, &mut icons, None) {
                             open = !open;
                         }
                         assert!(ui.min_rect().right() <= width + 0.01);
@@ -6317,7 +6488,7 @@ mod tests {
 {"kind":"step","output_tokens":100,"decode_s":1}
 {"kind":"turn_end","status":"error","ts":4}
 {"kind":"user","text":"ask","ts":10}
-{"kind":"step","output_tokens":30}
+{"kind":"step","output_tokens":30,"decode_s":0.00001437}
 {"kind":"assistant","text":"working","ts":12}
 {"kind":"user","text":"more","queued":true,"ts":15}
 {"kind":"note","text":"tool finished","ts":18}
@@ -6476,6 +6647,95 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         cursor.refresh(&path).unwrap().apply(&mut items);
         assert!(items.is_empty());
+    }
+
+    #[test]
+    fn expanded_reasoning_and_summaries_share_the_log_image_menu_and_preview() {
+        let fixture = crate::test_support::TempSession::new();
+        let folder = &fixture.files.dir;
+        let images_dir = fixture.files.images();
+        image::RgbaImage::from_pixel(97, 23, image::Rgba([55, 44, 33, 255]))
+            .save(folder.join("fig #.png"))
+            .unwrap();
+        let text = "**Plot**\n\n![図](fig%20%23.png?rev=1)";
+        let ctx = egui::Context::default();
+        fonts::install(&ctx);
+        barehand_ui::motion::set_enabled(&ctx, false);
+        for streaming in [false, true] {
+            let mut state = ConversationUiState {
+                live_work_open: true,
+                live_summary_open: true,
+                live_reasoning_open: true,
+                ..Default::default()
+            };
+            let mut items = Vec::new();
+            let mut live = LiveTurn::default();
+            if streaming {
+                // Expanding a disclosure happens after the call has reached the log.
+                state.pacing_call = Some(live.identity());
+                live.apply(AgentEvent::ReasoningDelta { text: text.into() });
+                live.apply(AgentEvent::ReasoningSummaryDelta {
+                    text: text.into(),
+                    phases: 1,
+                });
+            } else {
+                for phases in [None, Some(1)] {
+                    items.push(ConvItem::Reasoning {
+                        text: text.into(),
+                        phases,
+                        ts: 2.0,
+                    });
+                }
+                for i in 0..items.len() {
+                    reveal_find_target(&items, i, &mut state);
+                }
+            }
+            let mut images = AttachmentImages::default();
+            let mut icons = IconCache::default();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let mut anchor = None;
+            loop {
+                let mut menu = None;
+                let mut frame = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    menu = render(
+                        ui,
+                        LogView {
+                            items: &items,
+                            live: streaming.then_some(&live),
+                            width: 500.0,
+                            menu_anchor: anchor,
+                            style: test_log_style(),
+                            base_id: Id::unique("reasoning-media"),
+                            images_dir: &images_dir,
+                            link_base: Some(folder),
+                            find: None,
+                        },
+                        &mut state,
+                        &mut icons,
+                        &mut images,
+                    )
+                    .menu;
+                });
+                frame.textures_delta.clear();
+                if anchor.is_some() {
+                    assert_eq!(menu.unwrap().heading.as_deref(), Some("Image"));
+                    break;
+                }
+                let mut pictures = frame.shapes.iter().filter_map(|shape| match &shape.shape {
+                    egui::Shape::Mesh(m) if m.calc_bounds().size() == Vec2::new(97.0, 23.0) => {
+                        Some(m.calc_bounds().center())
+                    }
+                    _ => None,
+                });
+                // The worker can finish between the two lookups in one frame.
+                // Hit-test only once both the reasoning and summary show their image.
+                if let (Some(pos), Some(_)) = (pictures.next(), pictures.next()) {
+                    anchor = Some(pos);
+                }
+                assert!(std::time::Instant::now() < deadline, "streaming={streaming}");
+                std::thread::yield_now();
+            }
+        }
     }
 
     #[test]
@@ -8342,7 +8602,7 @@ mod tests {
                 width,
                 id,
             };
-            assert!(!draw_reasoning_node(ui, &node, palette, Language::English, icons));
+            assert!(!draw_reasoning_node(ui, &node, palette, Language::English, icons, None));
         });
     }
 
@@ -8573,6 +8833,7 @@ mod tests {
                             palette,
                             language,
                             &mut icons,
+                            None,
                         );
                         timeline.connect(ui, palette.hair);
                         for (key, args) in [
@@ -9947,6 +10208,7 @@ mod tests {
                         Palette::light(),
                         Language::English,
                         &mut icons,
+                        None,
                     );
                     height = ui.cursor().top() - top;
                 },

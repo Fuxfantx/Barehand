@@ -1,21 +1,20 @@
 //! The image viewer behind message and composer thumbnails: zoom, pan, stepping through a
 //! message's pictures, Save As, and copy to the Windows clipboard.
 
-use super::attachments::{self, ImageRequest, ImageSource, LoadedImage};
-use crate::gui::background::Worker;
-use barehand_platform::clipboard::{self, PreparedImage};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::TryRecvError;
 
-use barehand_ui::fonts;
-use barehand_ui::motion;
-use barehand_ui::theme::Palette;
-use barehand_ui::widgets::{ButtonKind, paint_button_label, paint_galley_text_band_centered, truncated_line};
-use egui::{
-    Area, Color32, Context, CursorIcon, FontId, Id, Order, Pos2, Rect, Sense, TextureHandle, TextureOptions, Ui,
-    UiBuilder, Vec2,
-};
+use super::attachments::{self, ImageRequest, ImageSource, LoadedImage};
+use crate::gui::background::Worker;
+use crate::gui::i18n::t;
+use barehand_core::config::Language;
+use barehand_platform::clipboard::{self, PreparedImage};
+use barehand_ui::theme::{self, Palette};
+use barehand_ui::widgets::{self, ButtonKind, paint_galley_ink_centered, truncated_line};
+use barehand_ui::{fonts, icons::IconCache, motion};
+use egui::emath::{GuiRounding as _, Rot2};
+use egui::{Area, Color32, Context, CursorIcon, Id, Order, Pos2, Rect, Sense, TextureHandle, TextureOptions, Vec2};
 
 struct ViewerImage {
     name: String,
@@ -55,6 +54,34 @@ pub(super) struct CopyJob {
 }
 
 impl CopyJob {
+    pub(super) fn start(ctx: &Context, image: ImageSource) -> Result<Self, String> {
+        let sequence = clipboard::sequence_number();
+        let source = match &image {
+            ImageSource::Bytes(bytes) => Arc::downgrade(bytes),
+            _ => std::sync::Weak::new(),
+        };
+        let worker = Worker::spawn(ctx, "barehand-image-copy", move |cancel, done| {
+            if cancel.is_cancelled() {
+                return;
+            }
+            let prepared = match image {
+                ImageSource::Bytes(bytes) => clipboard::prepare_image(&bytes),
+                ImageSource::Path(path) => crate::read_bounded(&path, attachments::MAX_DECODE_BYTES)
+                    .and_then(|bytes| clipboard::prepare_image(&bytes)),
+                ImageSource::Reply(reply) => reply
+                    .content()
+                    .and_then(|(bytes, _, _)| clipboard::prepare_image(&bytes)),
+            };
+            let _ = done.send(prepared);
+        })
+        .map_err(|error| error.to_string())?;
+        Ok(Self {
+            sequence,
+            source,
+            worker,
+        })
+    }
+
     pub(super) fn belongs_to(&self, viewer: &ImageViewer) -> bool {
         viewer
             .bytes
@@ -74,6 +101,46 @@ impl CopyJob {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Pose {
+    zoom: f32,
+    offset: Vec2,
+    angle: f32,
+}
+
+impl Pose {
+    const FIT: Self = Self {
+        zoom: 1.0,
+        offset: Vec2::ZERO,
+        angle: 0.0,
+    };
+
+    fn scaled(self, focus: Vec2, scale: f32, fit: f32) -> Self {
+        let zoom = clamp_zoom(self.zoom * scale, fit);
+        Self {
+            zoom,
+            offset: zoom_offset(self.offset, focus, zoom / self.zoom),
+            ..self
+        }
+    }
+
+    fn towards(self, target: Self, t: f32) -> Self {
+        use std::f32::consts::{PI, TAU};
+        let angle = (target.angle - self.angle + PI).rem_euclid(TAU) - PI;
+        Self {
+            zoom: egui::lerp(self.zoom..=target.zoom, t),
+            offset: self.offset + (target.offset - self.offset) * t,
+            angle: self.angle + angle * t,
+        }
+    }
+}
+
+struct Transition {
+    start: f64,
+    from: Pose,
+    to: Pose,
+}
+
 pub(crate) struct ImageViewer {
     images: Vec<ViewerImage>,
     index: usize,
@@ -85,8 +152,9 @@ pub(crate) struct ImageViewer {
     image_size: Vec2,
     /// The original picture's pixel dimensions; zoom percentages are measured against these.
     original_size: Vec2,
-    zoom: f32,
-    offset: Vec2,
+    pose: Pose,
+    transition: Option<Transition>,
+    pinching: bool,
     load_error: Option<String>,
     error: Option<String>,
     message: Option<String>,
@@ -124,27 +192,20 @@ impl ImageViewer {
         Self::open(images, index)
     }
 
-    pub(super) fn open_reply(reply: crate::gui::reply_images::ReplyImage) -> Self {
-        let name = reply
-            .source
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "image.png".into());
-        Self::open(
-            vec![ViewerImage {
-                name,
-                source: ImageSource::Reply(reply),
-            }],
-            0,
-        )
+    pub(super) fn open_source(source: ImageSource) -> Self {
+        let path = match &source {
+            ImageSource::Path(path) => Some(path),
+            ImageSource::Reply(reply) => Some(&reply.source),
+            ImageSource::Bytes(_) => None,
+        };
+        let name = path
+            .and_then(|path| path.file_name())
+            .map_or_else(|| "image.png".into(), |name| name.to_string_lossy().into_owned());
+        Self::open(vec![ViewerImage { name, source }], 0)
     }
 
     fn open(images: Vec<ViewerImage>, index: usize) -> Self {
-        let index = if images.is_empty() {
-            0
-        } else {
-            index.min(images.len() - 1)
-        };
+        let index = index.min(images.len().saturating_sub(1));
         Self {
             images,
             index,
@@ -154,8 +215,9 @@ impl ImageViewer {
             bytes: None,
             image_size: Vec2::ZERO,
             original_size: Vec2::ZERO,
-            zoom: 1.0,
-            offset: Vec2::ZERO,
+            pose: Pose::FIT,
+            transition: None,
+            pinching: false,
             error: None,
             load_error: None,
             message: None,
@@ -173,8 +235,9 @@ impl ImageViewer {
             self.message = None;
             self.image_size = Vec2::ZERO;
             self.original_size = Vec2::ZERO;
-            self.zoom = 1.0;
-            self.offset = Vec2::ZERO;
+            self.pose = Pose::FIT;
+            self.transition = None;
+            self.pinching = false;
         }
     }
 
@@ -187,6 +250,7 @@ impl ImageViewer {
                 return;
             };
             self.loading = None;
+            self.message = None;
             match result {
                 Ok(loaded) => {
                     if loaded.thumbnail_only {
@@ -270,23 +334,11 @@ impl ImageViewer {
             self.message = Some("Wait for the image to load.".into());
             return;
         };
-        let sequence = clipboard::sequence_number();
-        let source = Arc::downgrade(&bytes);
         self.error = None;
         self.message = None;
-        match Worker::spawn(ctx, "barehand-image-copy", move |cancel, done| {
-            if !cancel.is_cancelled() {
-                let _ = done.send(clipboard::prepare_image(&bytes));
-            }
-        }) {
-            Ok(worker) => {
-                *pending = Some(CopyJob {
-                    sequence,
-                    source,
-                    worker,
-                })
-            }
-            Err(error) => self.error = Some(error.to_string()),
+        match CopyJob::start(ctx, ImageSource::Bytes(bytes)) {
+            Ok(job) => *pending = Some(job),
+            Err(error) => self.error = Some(error),
         }
     }
 
@@ -303,17 +355,102 @@ impl ImageViewer {
         }
     }
 
+    fn target(&self) -> Pose {
+        self.transition.as_ref().map_or(self.pose, |step| step.to)
+    }
+
+    fn animate_to(&mut self, ctx: &Context, to: Pose) {
+        if self.texture.is_none() || to == self.target() {
+            return;
+        }
+        // Repeated clicks accumulate on the destination but depart from the displayed frame.
+        if motion::enabled(ctx) && self.pose != to {
+            self.transition = Some(Transition {
+                start: ctx.input(|i| i.time),
+                from: self.pose,
+                to,
+            });
+        } else {
+            self.pose = to;
+            self.transition = None;
+        }
+        ctx.request_repaint();
+    }
+
+    fn advance(&mut self, ctx: &Context) {
+        let Some(step) = &self.transition else { return };
+        let t = (ctx.input(|i| i.time) - step.start) as f32 / motion::SLIDE_SECONDS;
+        if t >= 1.0 || !motion::enabled(ctx) {
+            self.pose = step.to;
+            self.transition = None;
+        } else {
+            self.pose = step.from.towards(step.to, motion::ease(t.max(0.0)));
+            ctx.request_repaint();
+        }
+    }
+
+    fn transform(&mut self, focus: Vec2, pan: Vec2, scale: f32, angle: f32, fit: f32) {
+        if !scale.is_finite() || scale <= 0.0 || !angle.is_finite() || !focus.is_finite() || !pan.is_finite() {
+            return;
+        }
+        self.transition = None;
+        let mut pose = self.pose.scaled(focus, scale, fit);
+        pose.offset = focus + pan + Rot2::from_angle(angle) * (pose.offset - focus);
+        pose.angle = (pose.angle + angle) % std::f32::consts::TAU;
+        self.pose = pose;
+    }
+
+    fn gestures(&mut self, ctx: &Context, surface: &egui::Response, area: Rect, fit: f32) {
+        let drag = surface.drag_delta();
+        ctx.input_mut(|input| {
+            if let Some(touch) = input.multi_touch() {
+                self.pinching = true;
+                let pan = touch.translation_delta;
+                self.transform(
+                    touch.center_pos - area.center() - pan,
+                    pan,
+                    touch.zoom_delta,
+                    touch.rotation_delta,
+                    fit,
+                );
+            } else if !self.pinching {
+                let focus = input.pointer.hover_pos().unwrap_or(area.center()) - area.center();
+                let mut pan = drag;
+                let mut scale = input.zoom_delta();
+                if matches!(
+                    input.scroll_source(),
+                    Some(
+                        egui::MouseWheelSource::Trackpad
+                            | egui::MouseWheelSource::NativeTrackpad
+                            | egui::MouseWheelSource::Momentum
+                    )
+                ) {
+                    pan += input.smooth_scroll_delta();
+                } else if surface.hovered() && scale == 1.0 {
+                    input.consume_vertical_wheel(|dy| {
+                        scale *= (dy * 0.0015).exp();
+                        false
+                    });
+                }
+                if scale != 1.0 || input.rotation_delta() != 0.0 || pan != Vec2::ZERO {
+                    self.transform(focus, pan, scale, input.rotation_delta(), fit);
+                }
+            }
+        });
+    }
+
     pub(super) fn draw(
         &mut self,
         ctx: &Context,
         viewport: Rect,
         copying: &mut Option<CopyJob>,
         saving: &mut Option<SaveJob>,
+        icons: &mut IconCache,
+        language: Language,
     ) -> bool {
         if self.images.is_empty() {
             return true;
         }
-        // The stage is always black, so its chrome uses the dark palette in either theme.
         let palette = Palette::dark();
         self.retired = None;
         // The viewer owns navigation even at a boundary: an extra arrow must
@@ -342,155 +479,248 @@ impl ImageViewer {
             .order(Order::Foreground)
             .fixed_pos(viewport.min)
             .show(ctx, |ui| {
-                // The viewer fades and comes forward on the shared swift clock, and its closing
-                // frame is replayed by the foreground sweep; egui's own area fade stays off.
                 ui.multiply_opacity(motion::appear(ctx, entrance_id));
                 ui.set_min_size(viewport.size());
-                let painter = ui.painter().clone();
-                painter.rect_filled(viewport, 0.0, Color32::from_black_alpha(250));
-                let blocker = ui.interact(viewport, Id::unique("image-viewer-blocker"), Sense::click());
-                if blocker.clicked() {
-                    close = true;
-                }
-                // The near-opaque backdrop stays put; only the viewer's own chrome and picture
-                // come forward as a sheet.
+                let painter = ui.painter();
+                let id = Id::unique("viewer-chrome");
+                let tr = |en, zh| t(language, en, zh);
+                painter.rect_filled(viewport, 0.0, Color32::from_black_alpha(246));
+                ui.interact(viewport, id.with("shield"), Sense::click());
                 let sheet_mark = motion::mark(ctx, ui.layer_id());
-                let ppp = ui.ctx().pixels_per_point();
-                let top = Rect::from_min_size(viewport.min, Vec2::new(viewport.width(), 44.0));
-                let bottom = Rect::from_min_size(
-                    Pos2::new(viewport.left(), viewport.bottom() - 52.0),
-                    Vec2::new(viewport.width(), 52.0),
-                );
-                let image_area = Rect::from_min_max(
-                    Pos2::new(viewport.left(), top.bottom()),
-                    Pos2::new(viewport.right(), bottom.top()),
-                );
-                let fit = fit_scale(self.image_size, image_area);
-                ui.scope_builder(
-                    UiBuilder::new().max_rect(top).layout(egui::Layout::right_to_left(egui::Align::Center)),
-                    |ui| {
-                        ui.add_space(8.0);
-                        if text_button(ui, "Close", palette) {
+                let area = Rect::from_min_max(viewport.min + Vec2::new(0.0, 62.0), viewport.max - Vec2::new(0.0, 72.0));
+                let fit = fit_scale(self.image_size, area.shrink(12.0));
+                let ppp = ctx.pixels_per_point();
+                let surface = ui.interact(area, id.with("canvas"), Sense::click_and_drag());
+                if let Some(texture_id) = self.texture.as_ref().map(TextureHandle::id) {
+                    self.advance(ctx);
+                    self.gestures(ctx, &surface, area, fit);
+                    let center = area.center() + self.pose.offset;
+                    let size = self.image_size * fit * self.pose.zoom;
+                    let mut mesh = egui::Mesh::with_texture(texture_id);
+                    mesh.add_rect_with_uv(
+                        Rect::from_center_size(center, size),
+                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
+                    if self.pose.angle != 0.0 {
+                        mesh.rotate(Rot2::from_angle(self.pose.angle), center);
+                    }
+                    ui.painter_at(area).add(mesh);
+                    if surface.clicked()
+                        && !self.pinching
+                        && let Some(pos) = surface.interact_pointer_pos()
+                    {
+                        let local = Rot2::from_angle(-self.pose.angle) * (pos - center);
+                        if !Rect::from_center_size(Pos2::ZERO, size).contains(local.to_pos2()) {
                             close = true;
+                        } else if surface.double_clicked() {
+                            let target = if self.target().zoom == 1.0 {
+                                let zoom = (native_scale(self.image_size, self.original_size, ppp) / fit).max(2.0);
+                                self.pose.scaled(pos - area.center(), zoom / self.pose.zoom, fit)
+                            } else {
+                                Pose {
+                                    angle: self.pose.angle,
+                                    ..Pose::FIT
+                                }
+                            };
+                            self.animate_to(ctx, target);
                         }
-                        if text_button(ui, "Copy", palette) {
-                            self.copy_current(ui.ctx(), copying);
-                        }
-                        if text_button(ui, "Save As", palette) {
-                            self.save_current(ui.ctx(), saving);
-                        }
-                        let mut slot = ui.available_rect_before_wrap();
-                        slot.min.x += 16.0;
-                        if slot.is_positive() {
-                            let name = &self.images[self.index].name;
-                            let title = format!("{}  ·  {} / {}", name, self.index + 1, self.images.len());
-                            let font = FontId::new(13.0, fonts::regular());
-                            let galley = truncated_line(ui.ctx(), &title, font, palette.ink, slot.width());
-                            if galley.elided {
-                                ui.interact(slot, Id::unique("image-viewer-title"), Sense::hover()).on_hover_text(title);
-                            }
-                            paint_galley_text_band_centered(&ui.painter_at(slot), slot.left(), top.center().y, galley);
-                        }
-                    },
-                );
-                let area_response = ui.interact(image_area, Id::unique("image-viewer-area"), Sense::click_and_drag());
-                if area_response.dragged() {
-                    self.offset += area_response.drag_delta();
-                }
-                // A plain click dismisses wherever it lands, as on the backdrop around the picture;
-                // only a drag pans.
-                if area_response.clicked() {
-                    close = true;
-                }
-                if self.texture.is_some() && area_response.hovered() {
-                    ui.input_mut(|input| {
-                        let focus = input.pointer.hover_pos().unwrap_or(image_area.center()) - image_area.center();
-                        input.consume_vertical_wheel(|delta| {
-                            let zoom = clamp_zoom(self.zoom * (delta * 0.0015).exp(), fit);
-                            self.offset = zoom_offset(self.offset, focus, zoom / self.zoom);
-                            let limit = zoom == self.zoom;
-                            self.zoom = zoom;
-                            limit
-                        });
-                    });
-                }
-                if let Some(texture) = &self.texture {
-                    let (width, height) = (self.image_size.x.max(1.0), self.image_size.y.max(1.0));
-                    let scale = fit * self.zoom;
-                    let center = image_area.center() + self.offset;
-                    let draw_rect = Rect::from_center_size(center, Vec2::new(width, height) * scale);
-                    let shape = egui::epaint::RectShape::filled(draw_rect, 0.0, Color32::WHITE)
-                        .with_texture(texture.id(), Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)));
-                    ui.painter_at(image_area).add(shape);
-                } else if let Some(error) = &self.load_error {
-                    ui.painter().text(
-                        image_area.center(),
+                    }
+                } else {
+                    painter.text(
+                        area.center(),
                         egui::Align2::CENTER_CENTER,
-                        error,
-                        FontId::new(14.0, fonts::regular()),
+                        self.load_error.as_deref().unwrap_or(tr("Loading…", "加载中…")),
+                        fonts::font(14.0),
                         palette.muted,
                     );
                 }
-                ui.scope_builder(UiBuilder::new().max_rect(bottom), |ui| {
-                    ui.horizontal(|ui| {
-                        ui.add_space(16.0);
-                        if text_button(ui, "Fit", palette) {
-                            self.zoom = 1.0;
-                            self.offset = Vec2::ZERO;
+                if !ctx.input(|i| i.any_touches()) {
+                    self.pinching = false;
+                }
+                let side = theme::CONTROL_HEIGHT;
+                let mut icon = |center: Pos2, glyph: &str, tip: &str| {
+                    let rect = Rect::from_center_size(center, Vec2::splat(side));
+                    widgets::quiet_icon_button(ui, icons, rect, id.with(glyph), glyph, 19.0, palette)
+                        .on_hover_text(tip)
+                        .clicked()
+                };
+                let top = viewport.top() + 31.0;
+                let end = viewport.right() - 31.0;
+                widgets::card(
+                    painter,
+                    Rect::from_center_size(Pos2::new(end - 37.0, top), Vec2::new(116.0, 42.0)),
+                    14.0,
+                    palette.raised,
+                    palette.hair,
+                );
+                close |= icon(Pos2::new(end, top), "close", tr("Close · Esc", "关闭 · Esc"));
+                if icon(Pos2::new(end - 37.0, top), "copy", tr("Copy original", "复制原图")) {
+                    self.copy_current(ctx, copying);
+                }
+                if icon(
+                    Pos2::new(end - 74.0, top),
+                    "download",
+                    tr("Save original as…", "原图另存为…"),
+                ) {
+                    self.save_current(ctx, saving);
+                }
+                let name = &self.images[self.index].name;
+                let width = (viewport.width() - 158.0).max(0.0);
+                let title = truncated_line(ctx, name, fonts::font(14.0), palette.ink, width);
+                let x = viewport.left() + 20.0;
+                if title.elided {
+                    ui.interact(
+                        Rect::from_min_size(Pos2::new(x, top - 19.0), Vec2::new(width, 22.0)),
+                        id.with("name"),
+                        Sense::hover(),
+                    )
+                    .on_hover_text(name);
+                }
+                paint_galley_ink_centered(painter, x, top - 9.0, title);
+                use std::fmt::Write as _;
+                let mut detail = String::with_capacity(56);
+                write!(detail, "{} / {}", self.index + 1, self.images.len()).unwrap();
+                if self.original_size.x > 0.0 {
+                    write!(
+                        detail,
+                        "    ·    {:.0} × {:.0} px",
+                        self.original_size.x, self.original_size.y
+                    )
+                    .unwrap();
+                }
+                if self.pose.angle.abs() > 0.001 {
+                    write!(detail, "    ·    {:.0}°", self.pose.angle.to_degrees()).unwrap();
+                }
+                paint_galley_ink_centered(
+                    painter,
+                    x,
+                    top + 11.0,
+                    truncated_line(ctx, &detail, fonts::font(11.5), palette.muted, width),
+                );
+                // Reserve the widest readout for this image, not this zoom step. Neither
+                // button should move when the percentage gains a digit under the pointer.
+                let preview = preview_is_downscaled(self.image_size, self.original_size);
+                let pad = 6.0;
+                let fit_width = 50.0;
+                let presets = fit_width + 42.0;
+                let width = presets + 3.0 * side + 4.0 * pad + if preview { 112.0 } else { 62.0 };
+                let center = Pos2::new(viewport.center().x, viewport.bottom() - 37.0).round_to_pixels(ppp);
+                let dock = Rect::from_center_size(
+                    center,
+                    Vec2::new(width.min(viewport.width() - 2.0 * pad), side + 2.0 * pad),
+                );
+                widgets::card(painter, dock, theme::PANEL_RADIUS.into(), palette.raised, palette.hair);
+                let row = dock.shrink(pad);
+                let (modes, rest) = row.split_left_right_at_x(row.left() + presets);
+                let (fit_button, native_button) = modes.split_left_right_at_x(modes.left() + fit_width);
+                let (group, rotate) = rest.split_left_right_at_x(rest.right() - side);
+                let zoom = group.shrink2(Vec2::new(pad, 0.0));
+                let readout = zoom.shrink2(Vec2::new(side, 0.0));
+                let button =
+                    |rect, label, key| widgets::button_at(ui, rect, label, ButtonKind::Quiet, id.with(key), palette);
+                if button(fit_button, tr("Fit", "适应"), "fit") {
+                    self.animate_to(ctx, Pose::FIT);
+                }
+                if button(native_button, "1:1", "native") {
+                    let zoom = clamp_zoom(native_scale(self.image_size, self.original_size, ppp) / fit, fit);
+                    self.animate_to(
+                        ctx,
+                        Pose {
+                            zoom,
+                            offset: Vec2::ZERO,
+                            angle: self.target().angle,
+                        },
+                    );
+                }
+                painter.rect_filled(zoom, theme::control_radius(side), palette.fill);
+                let step = Vec2::new(side * 0.5, 0.0);
+                if icon(zoom.left_center() + step, "minimize", tr("Zoom out", "缩小")) {
+                    self.animate_to(ctx, self.target().scaled(Vec2::ZERO, 0.8, fit));
+                }
+                if icon(zoom.right_center() - step, "plus", tr("Zoom in", "放大")) {
+                    self.animate_to(ctx, self.target().scaled(Vec2::ZERO, 1.25, fit));
+                }
+                let percent = drawn_percent(fit * self.pose.zoom, self.image_size, self.original_size, ppp);
+                let text = if preview {
+                    ui.interact(readout, id.with("zoom"), Sense::hover()).on_hover_text(tr(
+                        "Zoom is measured in original pixels. The image is a downscaled preview copy.",
+                        "按原始像素计算缩放比例，当前显示缩小的预览副本。",
+                    ));
+                    format!("{percent:.0}% · {}", tr("preview", "预览"))
+                } else {
+                    format!("{percent:.0}%")
+                };
+                let label = truncated_line(ctx, &text, widgets::button_font(), palette.ink, readout.width());
+                widgets::paint_label(painter, readout.center().x - label.size().x * 0.5, center.y, label);
+                if icon(rotate.center(), "refresh", tr("Rotate clockwise", "顺时针旋转")) {
+                    let angle = (self.target().angle + std::f32::consts::FRAC_PI_2) % std::f32::consts::TAU;
+                    let (sin, cos) = angle.sin_cos();
+                    let extent =
+                        self.image_size * cos.abs() + Vec2::new(self.image_size.y, self.image_size.x) * sin.abs();
+                    let zoom = fit_scale(extent, area.shrink(12.0)) / fit;
+                    self.animate_to(
+                        ctx,
+                        Pose {
+                            zoom,
+                            offset: Vec2::ZERO,
+                            angle,
+                        },
+                    );
+                }
+                let status = if let Some(job) = saving {
+                    Some((job.status.as_str(), palette.muted))
+                } else if copying.as_ref().is_some_and(|job| job.belongs_to(self)) {
+                    Some((tr("Copying image…", "正在复制…"), palette.muted))
+                } else {
+                    self.error
+                        .as_deref()
+                        .map(|e| (e, palette.amber))
+                        .or_else(|| self.message.as_deref().map(|m| (m, palette.soft)))
+                };
+                if let Some((status, color)) = status {
+                    let label = truncated_line(ctx, status, fonts::font(12.0), color, area.width() - 56.0);
+                    let panel = Rect::from_center_size(
+                        area.center_bottom() - Vec2::new(0.0, 22.0),
+                        Vec2::new(label.size().x + 26.0, 32.0),
+                    );
+                    widgets::card(painter, panel, 10.0, palette.raised, palette.hair);
+                    if label.elided {
+                        ui.interact(panel, id.with("status"), Sense::hover())
+                            .on_hover_text(status);
+                    }
+                    paint_galley_ink_centered(painter, panel.left() + 13.0, panel.center().y, label);
+                }
+                for (valid, side, glyph, tip) in [
+                    (self.index > 0, -1.0, "back", tr("Previous · ←", "上一张 · ←")),
+                    (
+                        self.index + 1 < self.images.len(),
+                        1.0,
+                        "forward",
+                        tr("Next · →", "下一张 · →"),
+                    ),
+                ] {
+                    if valid {
+                        let center = area.center() + Vec2::new(side * (area.width() * 0.5 - 30.0), 0.0);
+                        widgets::card(
+                            painter,
+                            Rect::from_center_size(center, Vec2::splat(40.0)),
+                            13.0,
+                            palette.raised,
+                            palette.hair,
+                        );
+                        if icon(center, glyph, tip) {
+                            self.select(if side < 0.0 { self.index - 1 } else { self.index + 1 });
+                            self.load_current(ctx);
+                            ctx.request_repaint();
                         }
-                        if text_button(ui, "1:1", palette) {
-                            // One original pixel per physical pixel: the preview may be a
-                            // downscaled stand-in, and the window's DPI scales points.
-                            let native = native_scale(self.image_size, self.original_size, ppp);
-                            self.zoom = clamp_zoom(native / fit, fit);
-                            self.offset = Vec2::ZERO;
-                        }
-                        if text_button(ui, "−", palette) {
-                            self.zoom = clamp_zoom(self.zoom / 1.25, fit);
-                        }
-                        if text_button(ui, "+", palette) {
-                            self.zoom = clamp_zoom(self.zoom * 1.25, fit);
-                        }
-                        ui.add_space(8.0);
-                        // Physical pixels per original pixel, so 1:1 reads 100% at every DPI and
-                        // for a preview that had to be downscaled.
-                        let downscaled = preview_is_downscaled(self.image_size, self.original_size);
-                        let percent = zoom_label(fit * self.zoom, self.image_size, self.original_size, ppp);
-                        let percent_label = ui.label(egui::RichText::new(percent).size(12.0).color(palette.muted));
-                        if downscaled {
-                            percent_label.on_hover_text(
-                                "Zoom is measured in original pixels, but the picture is drawn from a downscaled preview copy, so fine detail is limited to the preview resolution.",
-                            );
-                        }
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.add_space(8.0);
-                            // A step that would do nothing is not offered.
-                            if self.index + 1 < self.images.len() && text_button(ui, "Next", palette) {
-                                self.select(self.index + 1);
-                                self.load_current(ui.ctx());
-                            }
-                            if self.index > 0 && text_button(ui, "Previous", palette) {
-                                self.select(self.index - 1);
-                                self.load_current(ui.ctx());
-                            }
-                            // A failed Save As or Copy belongs beside the loaded picture; the
-                            // error line takes the slot over any earlier success message.
-                            let status = if let Some(job) = saving {
-                                Some((job.status.as_str(), palette.muted))
-                            } else if copying.as_ref().is_some_and(|job| job.belongs_to(self)) {
-                                Some(("Copying image…", palette.muted))
-                            } else {
-                                self.error
-                                    .as_deref()
-                                    .map(|error| (error, palette.amber))
-                                    .or_else(|| self.message.as_deref().map(|message| (message, palette.muted)))
-                            };
-                            if let Some((status, color)) = status {
-                                ui.add(egui::Label::new(egui::RichText::new(status).size(12.0).color(color)).truncate());
-                            }
-                        });
-                    });
-                });
+                    }
+                }
+                if surface.dragged() && self.texture.is_some() {
+                    ctx.set_cursor_icon(CursorIcon::Grabbing);
+                } else if surface.hovered() {
+                    ctx.set_cursor_icon(CursorIcon::Default);
+                }
                 motion::Entrance::swift(entrance_id).dialog(ctx, ui.layer_id(), sheet_mark, viewport.center());
             });
         close
@@ -504,14 +734,11 @@ fn fit_scale(image_size: Vec2, area: Rect) -> f32 {
         .clamp(0.01, 1.0)
 }
 
-/// Zoom is stored relative to the fit factor, while the percentage and the controls are measured
-/// against the image's own pixels. Clamp the drawn scale to 10%..4000% (or to the fit scale when
-/// a large picture already fits below 10%), so the fixed relative clamp cannot hide the range or
-/// magnify a small picture far past its own pixels.
 fn zoom_offset(offset: Vec2, focus: Vec2, ratio: f32) -> Vec2 {
     offset + (focus - offset) * (1.0 - ratio)
 }
 
+/// Clamp the drawn scale, not the fit-relative multiplier; even tiny fits must remain reachable.
 fn clamp_zoom(zoom: f32, fit: f32) -> f32 {
     let fit = fit.clamp(0.01, 1.0);
     let min_scale = fit.min(0.1);
@@ -531,20 +758,8 @@ fn original_per_texel(preview: Vec2, original: Vec2) -> f32 {
     ratio(original.x, preview.x).max(ratio(original.y, preview.y))
 }
 
-/// Whether the drawn texture is a downscaled stand-in for a larger original picture.
 fn preview_is_downscaled(preview: Vec2, original: Vec2) -> bool {
     original_per_texel(preview, original) > 1.01
-}
-
-/// The footer zoom label. A downscaled preview says so (with a hover explanation) rather than
-/// claiming unqualified `100%` when only the preview copy's geometry is 1:1.
-fn zoom_label(scale: f32, preview: Vec2, original: Vec2, pixels_per_point: f32) -> String {
-    let percent = drawn_percent(scale, preview, original, pixels_per_point);
-    if preview_is_downscaled(preview, original) {
-        format!("{percent:.0}% · preview")
-    } else {
-        format!("{percent:.0}%")
-    }
 }
 
 /// Points per preview texel that draw one original pixel per physical pixel.
@@ -555,8 +770,7 @@ fn native_scale(preview: Vec2, original: Vec2, pixels_per_point: f32) -> f32 {
 /// The drawn scale as physical pixels per original pixel, in percent. Uses the original
 /// dimensions and the window DPI, so 1:1 reads 100% even for a downscaled preview.
 fn drawn_percent(scale: f32, preview: Vec2, original: Vec2, pixels_per_point: f32) -> f32 {
-    let ppp = pixels_per_point.clamp(0.05, 16.0);
-    scale * ppp / original_per_texel(preview, original) * 100.0
+    scale / native_scale(preview, original, pixels_per_point) * 100.0
 }
 
 /// Save As writes the original bytes unmodified, so the default filter and extension must
@@ -576,41 +790,23 @@ fn save_filter(extension: &str) -> (String, String, String) {
     (label.into(), pattern, extension.into())
 }
 
-fn button_width(ui: &Ui, label: &str) -> f32 {
-    (ui.painter()
-        .layout_no_wrap(label.to_owned(), FontId::new(12.0, fonts::regular()), Color32::WHITE)
-        .size()
-        .x
-        + 20.0)
-        .max(34.0)
-}
-
-fn text_button(ui: &mut Ui, label: &str, palette: Palette) -> bool {
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(button_width(ui, label), 26.0), Sense::click());
-    paint_button_label(
-        ui,
-        rect,
-        &response,
-        label,
-        FontId::new(12.0, fonts::regular()),
-        ButtonKind::Secondary,
-        palette,
-    );
-    let clicked = response.clicked();
-    response.on_hover_cursor(CursorIcon::PointingHand);
-    clicked
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{click_at, temp_dir};
+
+    fn test_texture(ctx: &Context) -> TextureHandle {
+        ctx.load_texture(
+            "test-viewer",
+            egui::ColorImage::from_rgba_unmultiplied([2, 2], &[255; 16]),
+            TextureOptions::LINEAR,
+        )
+    }
 
     #[test]
     fn session_constructor_is_lazy_even_if_the_file_appears_later() {
-        let root = std::env::temp_dir().join(format!("barehand-viewer-lazy-{}", std::process::id()));
-        std::fs::create_dir_all(&root).unwrap();
+        let root = temp_dir("viewer-lazy");
         let path = root.join("later.png");
-        let _ = std::fs::remove_file(&path);
         let mut viewer = ImageViewer::open_session(&root, vec!["later.png".into()], 99);
         assert_eq!(viewer.index, 0);
         assert!(viewer.bytes.is_none());
@@ -684,6 +880,18 @@ mod tests {
     }
 
     #[test]
+    fn simultaneous_zoom_rotate_and_pan_keep_the_same_pixel_under_both_fingers() {
+        let mut viewer = ImageViewer::open_bytes(vec![], 0);
+        viewer.pose.offset = Vec2::new(25.0, 8.0);
+        let focus = Vec2::new(110.0, 42.0);
+        let pixel = focus - viewer.pose.offset;
+        let pan = Vec2::new(10.0, -14.0);
+        viewer.transform(focus, pan, 1.6, 0.42, 1.0);
+        let after = viewer.pose.offset + Rot2::from_angle(viewer.pose.angle) * pixel * viewer.pose.zoom;
+        assert!((after - focus - pan).length() < 0.001);
+    }
+
+    #[test]
     fn zoom_preserves_the_pixel_under_the_pointer_after_panning() {
         let offset = Vec2::new(17.0, -23.0);
         let focus = Vec2::new(63.0, 10.0);
@@ -737,11 +945,7 @@ mod tests {
             vec![("a.png".into(), Arc::new(vec![1])), ("b.png".into(), Arc::new(vec![2]))],
             0,
         );
-        viewer.texture = Some(ctx.load_texture(
-            "test-viewer-keys",
-            egui::ColorImage::from_rgba_unmultiplied([2, 2], &[255; 16]),
-            TextureOptions::LINEAR,
-        ));
+        viewer.texture = Some(test_texture(&ctx));
         let key = |key| egui::Event::Key {
             key,
             physical_key: None,
@@ -758,7 +962,14 @@ mod tests {
                     ..Default::default()
                 },
                 |ui| {
-                    let closed = viewer.draw(ui.ctx(), viewport, &mut None, &mut None);
+                    let closed = viewer.draw(
+                        ui.ctx(),
+                        viewport,
+                        &mut None,
+                        &mut None,
+                        &mut IconCache::new(),
+                        Language::English,
+                    );
                     assert!(!closed);
                     assert!(
                         !ui.input(|input| input.key_pressed(egui::Key::ArrowRight)),
@@ -777,7 +988,14 @@ mod tests {
                 ..Default::default()
             },
             |ui| {
-                closed = viewer.draw(ui.ctx(), viewport, &mut None, &mut None);
+                closed = viewer.draw(
+                    ui.ctx(),
+                    viewport,
+                    &mut None,
+                    &mut None,
+                    &mut IconCache::new(),
+                    Language::English,
+                );
                 assert!(!ui.input(|input| input.key_pressed(egui::Key::Escape)));
             },
         );
@@ -824,7 +1042,14 @@ mod tests {
                 ..Default::default()
             },
             |ui| {
-                viewer.draw(ui.ctx(), viewport, &mut None, saving);
+                viewer.draw(
+                    ui.ctx(),
+                    viewport,
+                    &mut None,
+                    saving,
+                    &mut IconCache::new(),
+                    Language::English,
+                );
             },
         );
         output.textures_delta.clear();
@@ -837,19 +1062,6 @@ mod tests {
         let original = Vec2::new(4096.0, 2048.0);
         assert!(preview_is_downscaled(downscaled_preview, original));
         assert!(!preview_is_downscaled(Vec2::new(200.0, 200.0), Vec2::new(200.0, 200.0)));
-        assert_eq!(
-            zoom_label(
-                native_scale(downscaled_preview, original, 1.0),
-                downscaled_preview,
-                original,
-                1.0
-            ),
-            "100% · preview"
-        );
-        assert_eq!(
-            zoom_label(1.0 / 1.5, Vec2::splat(200.0), Vec2::splat(200.0), 1.5),
-            "100%"
-        );
 
         let ctx = Context::default();
         barehand_ui::install(&ctx, false);
@@ -857,41 +1069,19 @@ mod tests {
         let mut viewer = ImageViewer::open_bytes(vec![("wide.png".into(), Arc::new(vec![1, 2, 3]))], 0);
         viewer.image_size = downscaled_preview;
         viewer.original_size = original;
-        viewer.texture = Some(ctx.load_texture(
-            "test-viewer-preview",
-            egui::ColorImage::from_rgba_unmultiplied([2, 2], &[255; 16]),
-            TextureOptions::LINEAR,
-        ));
+        viewer.texture = Some(test_texture(&ctx));
         let _ = viewer_frame(&mut viewer, &ctx, 0.0, Vec::new());
         let first = viewer_frame(&mut viewer, &ctx, 0.05, Vec::new());
         let (pos, size, _) = find_text(&first, "1:1").expect("the 1:1 button label is painted");
-        let button_center = pos + Vec2::new(size.x * 0.5, size.y * 0.5);
-        let down = egui::Event::PointerButton {
-            pos: button_center,
-            button: egui::PointerButton::Primary,
-            pressed: true,
-            modifiers: Default::default(),
-        };
-        let up = egui::Event::PointerButton {
-            pos: button_center,
-            button: egui::PointerButton::Primary,
-            pressed: false,
-            modifiers: Default::default(),
-        };
-        viewer_frame(
-            &mut viewer,
-            &ctx,
-            0.1,
-            vec![egui::Event::PointerMoved(button_center), down],
-        );
-        let _ = viewer_frame(&mut viewer, &ctx, 0.15, vec![up]);
+        let button_center = pos + size * 0.5;
+        viewer_frame(&mut viewer, &ctx, 0.1, click_at(button_center));
         let shapes = viewer_frame(&mut viewer, &ctx, 0.2, Vec::new());
         let (label_pos, label_size, label_text) =
             find_text(&shapes, "100%").expect("the zoom percentage label is painted");
         assert_eq!(label_text, "100% · preview");
 
         // The label carries a hover explanation of the downscaled copy.
-        let label_center = label_pos + Vec2::new(label_size.x * 0.5, label_size.y * 0.5);
+        let label_center = label_pos + label_size * 0.5;
         let mut tooltip_found = false;
         for step in 1..=20 {
             let events = if step == 1 {
@@ -914,16 +1104,86 @@ mod tests {
         let mut plain = ImageViewer::open_bytes(vec![("small.png".into(), Arc::new(vec![1]))], 0);
         plain.image_size = Vec2::splat(200.0);
         plain.original_size = Vec2::splat(200.0);
-        plain.texture = Some(ctx.load_texture(
-            "test-viewer-plain",
-            egui::ColorImage::from_rgba_unmultiplied([2, 2], &[255; 16]),
-            TextureOptions::LINEAR,
-        ));
-        plain.zoom = 1.0;
+        plain.texture = Some(test_texture(&ctx));
         let _ = viewer_frame(&mut plain, &ctx, 5.0, Vec::new());
         let shapes = viewer_frame(&mut plain, &ctx, 5.1, Vec::new());
         assert!(find_text(&shapes, "preview").is_none());
         assert!(find_text(&shapes, "100%").is_some());
+    }
+
+    #[test]
+    fn zoom_clicks_ease_from_the_visible_pose_and_direct_manipulation_takes_over() {
+        let ctx = Context::default();
+        barehand_ui::install(&ctx, false);
+        motion::set_enabled(&ctx, true);
+        let mut viewer =
+            ImageViewer::open_bytes(vec![("one".into(), Arc::default()), ("two".into(), Arc::default())], 0);
+        viewer.texture = Some(test_texture(&ctx));
+        viewer.image_size = Vec2::splat(128.0);
+        viewer.original_size = viewer.image_size;
+        viewer.pose.offset.x = 12.0;
+        for time in [0.0, 0.3, 0.6] {
+            viewer_frame(&mut viewer, &ctx, time, vec![]);
+        }
+        let plus = ctx
+            .read_response(Id::unique("viewer-chrome").with("plus"))
+            .unwrap()
+            .rect
+            .center();
+        viewer_frame(&mut viewer, &ctx, 1.0, click_at(plus));
+        assert_eq!(viewer.target().zoom, 1.25);
+        let halfway = 1.0 + f64::from(motion::SLIDE_SECONDS) * 0.5;
+        viewer_frame(&mut viewer, &ctx, halfway, click_at(plus));
+        assert!(viewer.pose.zoom > 1.125 && viewer.pose.zoom < 1.25);
+        assert!((viewer.pose.offset.x - viewer.pose.zoom * 12.0).abs() < 1e-4);
+        assert_eq!(viewer.target().zoom, 1.25 * 1.25);
+        viewer_frame(&mut viewer, &ctx, 1.4, vec![]);
+        assert_eq!(viewer.pose.zoom, 1.25 * 1.25);
+        assert!(viewer.transition.is_none());
+        viewer.animate_to(&ctx, Pose::FIT);
+        viewer_frame(&mut viewer, &ctx, 1.45, vec![]);
+        let current = viewer.pose;
+        viewer.transform(Vec2::ZERO, Vec2::X, 1.0, 0.0, 1.0);
+        viewer_frame(&mut viewer, &ctx, 1.9, vec![]);
+        assert_eq!(viewer.pose.offset, current.offset + Vec2::X);
+        assert_eq!(viewer.pose.zoom, current.zoom);
+        viewer.animate_to(&ctx, Pose::FIT);
+        viewer.select(1);
+        assert_eq!(viewer.target(), Pose::FIT);
+        assert!(viewer.transition.is_none());
+    }
+
+    #[test]
+    fn zoom_buttons_stay_symmetric_and_stationary_across_digit_changes() {
+        let ctx = Context::default();
+        barehand_ui::install(&ctx, false);
+        fonts::install(&ctx);
+        motion::set_enabled(&ctx, false);
+        ctx.set_pixels_per_point(1.25);
+        let mut viewer = ImageViewer::open_bytes(vec![("image.png".into(), Arc::default())], 0);
+        viewer.texture = Some(test_texture(&ctx));
+        viewer.image_size = Vec2::splat(128.0);
+        viewer.original_size = viewer.image_size * 2.0;
+        viewer.pose.zoom = native_scale(viewer.image_size, viewer.original_size, 1.25);
+        viewer_frame(&mut viewer, &ctx, 0.0, vec![]);
+        viewer_frame(&mut viewer, &ctx, 0.05, vec![]); // settle the Area before hit testing
+        let rect = |key| ctx.read_response(Id::unique("viewer-chrome").with(key)).unwrap().rect;
+        let (minus, plus) = (rect("minimize"), rect("plus"));
+        assert_eq!(minus.size(), plus.size());
+        let slot = rect("zoom");
+        assert_eq!(slot.left_center(), minus.right_center());
+        assert_eq!(slot.right_center(), plus.left_center());
+        for (time, button, value) in [(0.1, minus, "80%"), (0.2, plus, "100%")] {
+            viewer_frame(&mut viewer, &ctx, time, click_at(button.center()));
+            let shapes = viewer_frame(&mut viewer, &ctx, time + 0.05, vec![]);
+            let (pos, size, _) = find_text(&shapes, value).expect("click updates the zoom percentage");
+            assert!((pos.x + 0.5 * size.x - slot.center().x).abs() < 0.01);
+            assert_eq!((rect("minimize"), rect("plus")), (minus, plus));
+        }
+        viewer.pose.zoom = 40.0;
+        let shapes = viewer_frame(&mut viewer, &ctx, 0.3, vec![]);
+        assert!(shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(t) if
+            t.galley.text() == "2500% · preview" && !t.galley.elided && slot.contains_rect(t.visual_bounding_rect()))));
     }
 
     #[test]
@@ -933,25 +1193,13 @@ mod tests {
         let ctx = Context::default();
         barehand_ui::install(&ctx, false);
         motion::set_enabled(&ctx, false);
-        let root = std::env::temp_dir().join(format!(
-            "barehand-viewer-save-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&root).unwrap();
+        let root = temp_dir("viewer-save");
         let payload = vec![137u8, 80, 78, 71, 13, 10, 26, 10];
         let bytes = Arc::new(payload.clone());
         let mut viewer = ImageViewer::open_bytes(vec![("pic.png".into(), bytes.clone())], 0);
         viewer.bytes = Some(bytes);
         viewer.image_size = Vec2::new(8.0, 4.0);
-        viewer.texture = Some(ctx.load_texture(
-            "test-viewer-save",
-            egui::ColorImage::from_rgba_unmultiplied([2, 2], &[255; 16]),
-            TextureOptions::LINEAR,
-        ));
+        viewer.texture = Some(test_texture(&ctx));
 
         // Failure: the destination's parent folder does not exist, so the worker write fails.
         // Warm up the Area so its shapes paint rather than Noop on the first frame.

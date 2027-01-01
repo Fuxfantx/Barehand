@@ -43,7 +43,7 @@ where
 pub enum TokenEstimation {
     Fast,
     #[default]
-    Precise,
+    Typical,
 }
 
 /// How to handle a reminder after a stretch of silent tool calls.
@@ -479,7 +479,8 @@ fn character_class(pattern: &[char], open: usize) -> Option<(CharacterClass, usi
 }
 
 /// A project: a folder the menu groups sessions under.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
 pub struct Project {
     /// Absolute folder path.
     pub path: String,
@@ -644,6 +645,9 @@ impl McpServerConfig {
     }
 }
 
+pub const DEFAULT_TOOL_OUTPUT_SUGGESTION: u32 = 1800;
+pub const HEADLESS_INSTANCES: std::ops::RangeInclusive<u32> = 1..=256;
+
 /// Everything persisted in `config.json`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
@@ -671,6 +675,9 @@ pub struct Config {
     /// Power behavior while GUI or headless tasks are running.
     #[serde(deserialize_with = "de_preference")]
     pub leave_mode: LeaveMode,
+    /// Advisory token budget in the shell tool description, not an output limit.
+    #[serde(deserialize_with = "de_preference")]
+    pub tool_output_suggestion: u32,
     /// HTTP request retries for one model call, 0–100.
     pub request_max_retries: u32,
     /// Stream retries after response output has started (or a truncated stream), 0–100.
@@ -687,29 +694,27 @@ pub struct Config {
     /// Keep retrying when a remote connection fails, until cancelled or the retry budget is spent.
     pub unbounded_connection_retries: bool,
     /// Notification channels.
-    #[serde(default, deserialize_with = "de_null_default")]
+    #[serde(deserialize_with = "de_null_default")]
     pub notifications: Notifications,
     /// Preferred editor for the workspace overview.
     pub editor: String,
     /// Per-service connection overrides, keyed by service id.
-    #[serde(default, deserialize_with = "de_null_default")]
+    #[serde(deserialize_with = "de_null_default")]
     pub connections: BTreeMap<String, ConnectionConfig>,
     /// `<connection>/<model-id>` for new conversations.
     pub default_model: Option<String>,
     /// Reasoning effort for new conversations, when the model takes one.
     pub default_effort: Option<String>,
     /// Projects pinned to the menu.
-    #[serde(default, deserialize_with = "de_null_default")]
+    #[serde(deserialize_with = "de_null_default")]
     pub projects: Vec<Project>,
     /// Project-scoped file suggestions only. Not workspace or snapshot roots.
     pub completion_folders: BTreeMap<String, Vec<String>>,
     /// How many recent rows each menubar list previews before "View all" (`1..=60`).
     pub menubar_limits: MenubarLimits,
     /// Window geometry and pane sizes.
-    #[serde(default, deserialize_with = "de_null_default")]
+    #[serde(deserialize_with = "de_null_default")]
     pub window: WindowState,
-    /// Last opened session id.
-    pub last_session: Option<String>,
     #[serde(deserialize_with = "de_preference")]
     pub side_chat_context: SideChatContext,
     #[serde(deserialize_with = "de_preference")]
@@ -725,10 +730,6 @@ pub struct Config {
     pub token_estimation: TokenEstimation,
     #[serde(deserialize_with = "de_preference")]
     pub progress_updates: ProgressUpdates,
-    /// Send a background notification when a turn finishes while the window is unfocused.
-    pub notify_on_finish: bool,
-    /// Remember the last folder chosen for a new conversation.
-    pub last_folder: Option<String>,
     /// MCP servers the person has explicitly set up, keyed by name.
     pub mcp_servers: BTreeMap<String, McpServerConfig>,
     /// Lifecycle hooks; only this global file may configure them, never a project.
@@ -749,6 +750,7 @@ impl Default for Config {
             show_menubar_provider: true,
             headless_max_instances: 8,
             leave_mode: LeaveMode::Off,
+            tool_output_suggestion: DEFAULT_TOOL_OUTPUT_SUGGESTION,
             request_max_retries: 4,
             stream_max_retries: 5,
             cache_keepalive_s: 240,
@@ -765,7 +767,6 @@ impl Default for Config {
             completion_folders: BTreeMap::new(),
             menubar_limits: MenubarLimits::default(),
             window: WindowState::default(),
-            last_session: None,
             side_chat_context: SideChatContext::default(),
             side_chat_model: SideChatModel::default(),
             side_chat_effort: SideChatEffort::default(),
@@ -773,8 +774,6 @@ impl Default for Config {
             auto_titles: AutoTitles::default(),
             token_estimation: TokenEstimation::default(),
             progress_updates: ProgressUpdates::default(),
-            notify_on_finish: true,
-            last_folder: None,
             mcp_servers: BTreeMap::new(),
             hooks: HooksConfig::default(),
             shell_environment_policy: None,
@@ -843,52 +842,66 @@ impl MenubarLimits {
     }
 }
 
-impl Config {
-    /// Read `config.json`, or return defaults when it does not exist.
-    pub fn load(paths: &Paths) -> Result<Self> {
-        Self::load_snapshot(paths).map(|(config, _)| config)
-    }
-
-    /// Keep the exact bytes that passed validation for the GUI's recovery backup.
-    pub fn load_snapshot(paths: &Paths) -> Result<(Self, Option<Vec<u8>>)> {
-        let path = paths.config_file();
-        match crate::paths::read_replacing(&path) {
-            Ok(bytes) => {
-                let mut config: Self = serde_json::from_slice(&bytes).map_err(|e| Error::json(&path, e))?;
-                config.clamp();
-                Ok((config, Some(bytes)))
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok((Self::default(), None)),
-            Err(error) => Err(Error::io(&path, error)),
+/// Settings have a closed schema: deserialize into the current type (with defaults),
+/// never overlay the original object when writing it back. Keep the source for change detection.
+pub fn read_settings<T: serde::de::DeserializeOwned + Default>(path: &Path) -> Result<(T, Option<Vec<u8>>)> {
+    match crate::paths::read_replacing(path) {
+        Ok(bytes) => {
+            let settings = serde_json::from_slice(&bytes).map_err(|e| Error::json(path, e))?;
+            Ok((settings, Some(bytes)))
         }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok((T::default(), None)),
+        Err(error) => Err(Error::io(path, error)),
+    }
+}
+
+pub fn settings_bytes(settings: &impl Serialize) -> serde_json::Result<Vec<u8>> {
+    let mut bytes = serde_json::to_vec_pretty(settings)?;
+    bytes.push(b'\n');
+    Ok(bytes)
+}
+
+impl Config {
+    pub fn load(paths: &Paths) -> Result<Self> {
+        Self::load_snapshot(&paths.config_file()).map(|(config, _)| config)
     }
 
-    /// Persist atomically.
+    pub fn load_snapshot(path: &Path) -> Result<(Self, Option<Vec<u8>>)> {
+        let (mut config, source) = read_settings::<Self>(path)?;
+        config.clamp();
+        Ok((config, source))
+    }
+
     pub fn save(&self, paths: &Paths) -> Result<()> {
-        self.save_snapshot(paths).map(drop)
-    }
-
-    /// Return the bytes actually written, not a second read of a possibly changed file.
-    pub fn save_snapshot(&self, paths: &Paths) -> Result<Vec<u8>> {
         let path = paths.config_file();
         let bytes = self.snapshot(paths)?;
-        atomic_write(&path, &bytes).map_err(|e| Error::io(&path, e))?;
-        Ok(bytes)
+        atomic_write(&path, &bytes).map_err(|e| Error::io(&path, e))
     }
 
-    /// The canonical settings file, including defaults.
     pub fn snapshot(&self, paths: &Paths) -> Result<Vec<u8>> {
-        let mut bytes = serde_json::to_vec_pretty(self).map_err(|e| Error::json(paths.config_file(), e))?;
-        bytes.push(b'\n');
-        Ok(bytes)
+        settings_bytes(self).map_err(|e| Error::json(paths.config_file(), e))
     }
 
     /// Apply the range limits.
     pub fn clamp(&mut self) {
-        self.headless_max_instances = self.headless_max_instances.clamp(1, 256);
+        self.headless_max_instances = self
+            .headless_max_instances
+            .clamp(*HEADLESS_INSTANCES.start(), *HEADLESS_INSTANCES.end());
+        if self.tool_output_suggestion == 0 {
+            self.tool_output_suggestion = DEFAULT_TOOL_OUTPUT_SUGGESTION;
+        }
         self.request_max_retries = self.request_max_retries.min(100);
         self.stream_max_retries = self.stream_max_retries.min(100);
         self.cache_keepalive_s = self.cache_keepalive_s.min(86_400);
+        self.stream_idle_timeout_ms = self.stream_idle_timeout_ms.clamp(1, 86_400_000);
+        self.retry_budget_s = self.retry_budget_s.filter(|s| s.is_finite() && *s >= 0.0);
+        self.font_size = self.font_size.clamp(12.0, 22.0);
+        self.projects.retain(|p| !p.path.trim().is_empty());
+        for project in &mut self.projects {
+            if project.name.trim().is_empty() {
+                project.name = Project::from_folder(&project.path).name;
+            }
+        }
         self.window.clamp();
         self.menubar_limits.clamp();
     }
@@ -906,8 +919,8 @@ impl Config {
     /// Add a project unless the folder is already listed. Returns true when it was added.
     pub fn add_project(&mut self, folder: impl AsRef<Path>) -> bool {
         let folder = folder.as_ref();
-        let key = folder.to_string_lossy().to_ascii_lowercase();
-        if self.projects.iter().any(|p| p.path.to_ascii_lowercase() == key) {
+        let key = folder.to_string_lossy();
+        if key.trim().is_empty() || self.projects.iter().any(|p| p.path.eq_ignore_ascii_case(&key)) {
             return false;
         }
         self.projects.push(Project::from_folder(folder));
@@ -926,7 +939,7 @@ mod tests {
 
     #[test]
     fn token_estimation_is_optional_and_tolerates_future_methods() {
-        for method in ["fast", "precise"] {
+        for method in ["fast", "typical"] {
             let cfg: Config = serde_json::from_value(serde_json::json!({"token_estimation": method})).unwrap();
             assert_eq!(serde_json::to_value(cfg).unwrap()["token_estimation"], method);
         }
@@ -936,7 +949,7 @@ mod tests {
             r#"{"token_estimation":17}"#,
         ] {
             let cfg: Config = serde_json::from_str(raw).unwrap();
-            assert_eq!(cfg.token_estimation, TokenEstimation::Precise);
+            assert_eq!(cfg.token_estimation, TokenEstimation::Typical);
         }
     }
 
@@ -944,10 +957,11 @@ mod tests {
     fn defaults_match_the_decisions() {
         let c = Config::default();
         assert_eq!(c.headless_max_instances, 8);
+        assert_eq!(c.tool_output_suggestion, 1800);
         assert!(c.shortcuts.is_empty());
         assert_eq!(c.window.menubar_width, 264.0);
         assert_eq!(c.auto_titles, AutoTitles::FirstMessage);
-        assert_eq!(c.token_estimation, TokenEstimation::Precise);
+        assert_eq!(c.token_estimation, TokenEstimation::Typical);
         assert_eq!(c.progress_updates, ProgressUpdates::On);
         assert!(c.notifications.toast && c.notifications.taskbar_flash);
         assert_eq!(c.request_max_retries, 4);
@@ -1084,6 +1098,7 @@ mod tests {
                 "density": 17,
                 "font": null,
                 "leave_mode": "sometimes",
+                "tool_output_suggestion": -1,
                 "shell_environment_policy": {"inherit": "none"},
                 "window": null,
                 "notifications": null,
@@ -1125,6 +1140,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(paths.config_file(), serde_json::to_string(&c).unwrap()).unwrap();
         let loaded = Config::load(&paths).unwrap();
+        assert_eq!(loaded.tool_output_suggestion, DEFAULT_TOOL_OUTPUT_SUGGESTION);
         assert_eq!(loaded.request_max_retries, 100);
         assert_eq!(loaded.stream_max_retries, 100);
         assert_eq!(loaded.editor, "zed");

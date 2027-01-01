@@ -49,6 +49,8 @@ pub enum PreviewAction {
     Reload,
 }
 
+pub const MAX_FAVICON_BYTES: usize = 256 * 1024;
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PreviewTabSnapshot {
     pub id: u64,
@@ -59,7 +61,7 @@ pub struct PreviewTabSnapshot {
     pub can_go_forward: bool,
     pub error: Option<String>,
     /// A PNG returned by WebView2's own favicon cache, if the site has one.
-    pub favicon: Option<Vec<u8>>,
+    pub favicon: Option<Arc<[u8]>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -107,6 +109,7 @@ type SharedUpdates = Arc<Mutex<Updates>>;
 
 #[derive(Clone, PartialEq, Eq)]
 struct Activation {
+    workspace: Option<std::path::PathBuf>,
     id: u64,
     url: String,
     generation: u64,
@@ -259,7 +262,15 @@ impl PreviewHost {
     }
 
     /// Select a stable UI tab. Generation changes represent explicit user commands, not frames.
-    pub fn activate(&self, id: u64, url: &str, generation: u64, action: PreviewAction, retained: &[u64]) {
+    pub fn activate(
+        &self,
+        id: u64,
+        url: &str,
+        generation: u64,
+        action: PreviewAction,
+        retained: &[u64],
+        workspace: Option<&Path>,
+    ) {
         if id == 0 || url.len() > MAX_URL_BYTES {
             return;
         }
@@ -271,11 +282,13 @@ impl PreviewHost {
                     && a.generation == generation
                     && a.action == action
                     && a.url == url
+                    && a.workspace.as_deref() == workspace
                     && sent.retained == retained
             }) {
                 return;
             }
             let activation = Activation {
+                workspace: workspace.map(Path::to_owned),
                 id,
                 url: url.to_owned(),
                 generation,
@@ -501,6 +514,7 @@ impl Drop for LiveView {
     fn drop(&mut self) {
         self.hide_viewport();
         self.document.pending.take();
+        self.document.next_icon();
         unsafe {
             let _ = self.controller.Close();
         }
@@ -582,6 +596,7 @@ fn run_preview(
             let existing = views.iter().position(|view| view.id == request.id);
             if let Some(at) = existing {
                 let view = views.remove(at);
+                view.document.workspace.replace(request.workspace);
                 if view.generation.get() != request.generation {
                     view.document.pending.take();
                     view.menu.take();
@@ -644,6 +659,7 @@ fn run_preview(
                     document: Default::default(),
                     menu: MenuSlot::default(),
                 };
+                view.document.workspace.replace(request.workspace);
                 install_document_preview(&view, env, updates.clone(), wake.clone(), markdown)
                     .map_err(|e| e.to_string())?;
                 unsafe { view.controller.SetIsVisible(false) }.map_err(|e| e.to_string())?;
@@ -810,12 +826,23 @@ pub use local::preview_file_url;
 pub const MAX_MARKDOWN_SOURCE: usize = 2 * 1024 * 1024;
 
 /// Called on the document reader, never on the UI or WebView thread.
-pub type MarkdownRenderer = fn(&Path, &AtomicBool) -> Result<String, String>;
+pub type MarkdownRenderer = fn(&Path, Option<&Path>, &AtomicBool) -> Result<String, String>;
 
 #[derive(Default)]
 struct DocumentSlot {
+    workspace: std::cell::RefCell<Option<std::path::PathBuf>>,
+    icon_request: std::cell::Cell<u64>,
     navigation: std::cell::RefCell<String>,
     pending: std::cell::Cell<Option<DocumentRequest>>,
+}
+
+impl DocumentSlot {
+    // Page-initiated navigations and successive icon changes can share a host generation.
+    fn next_icon(&self) -> u64 {
+        let request = self.icon_request.get().wrapping_add(1);
+        self.icon_request.set(request);
+        request
+    }
 }
 
 // COM requests and their deferrals remain on the WebView STA. Only owned text
@@ -864,6 +891,7 @@ impl Drop for DocumentRequest {
 }
 
 struct DocumentJob {
+    workspace: Option<std::path::PathBuf>,
     uri: String,
     cancelled: Arc<AtomicBool>,
     reply: mpsc::SyncSender<Result<Content, String>>,
@@ -879,7 +907,7 @@ fn document_reader(markdown: MarkdownRenderer) -> std::io::Result<mpsc::SyncSend
                 if job.cancelled.load(Ordering::Relaxed) {
                     continue;
                 }
-                let result = local::read(&job.uri, markdown, &job.cancelled);
+                let result = local::read(&job.uri, job.workspace.as_deref(), markdown, &job.cancelled);
                 if job.reply.try_send(result).is_ok() {
                     unsafe {
                         let _ = PostThreadMessageW(sta, WM_APP, WPARAM(0), LPARAM(0));
@@ -954,6 +982,7 @@ fn install_document_preview(
                 slot.navigation.borrow_mut().clear();
                 let (reply, result) = mpsc::sync_channel(1);
                 let job = DocumentJob {
+                    workspace: slot.workspace.borrow().clone(),
                     uri,
                     cancelled: Arc::default(),
                     reply,
@@ -1229,6 +1258,7 @@ fn install_events(view: &LiveView, updates: SharedUpdates, wake: Rc<dyn Fn()>) -
                             return Ok(());
                         }
                     }
+                    document.next_icon();
                     update(&u, &w, |state| {
                         let tab = state.tab_mut(id);
                         if tab.generation != g.get() {
@@ -1248,11 +1278,12 @@ fn install_events(view: &LiveView, updates: SharedUpdates, wake: Rc<dyn Fn()>) -
         let (u, w) = (updates.clone(), wake.clone());
         if let Ok(webview15) = webview.cast::<ICoreWebView2_15>() {
             let g = generation.clone();
+            let document = view.document.clone();
             webview15
                 .add_FaviconChanged(
                     &FaviconChangedEventHandler::create(Box::new(move |sender, _| {
                         if let Some(webview) = sender {
-                            fetch_favicon(&webview, id, &g, &u, &w);
+                            fetch_favicon(&webview, id, g.get(), &document, &u, &w);
                         }
                         Ok(())
                     })),
@@ -1357,18 +1388,24 @@ fn install_events(view: &LiveView, updates: SharedUpdates, wake: Rc<dyn Fn()>) -
 fn fetch_favicon(
     webview: &ICoreWebView2,
     id: u64,
-    generation: &Rc<std::cell::Cell<u64>>,
+    generation: u64,
+    document: &Rc<DocumentSlot>,
     updates: &SharedUpdates,
     wake: &Rc<dyn Fn()>,
 ) {
     let Ok(webview) = webview.cast::<ICoreWebView2_15>() else {
         return;
     };
-    let (updates, wake, generation) = (updates.clone(), wake.clone(), generation.clone());
+    let request = document.next_icon();
+    let document = Rc::downgrade(document);
+    let (updates, wake) = (updates.clone(), wake.clone());
     let _ = unsafe {
         webview.GetFavicon(
             COREWEBVIEW2_FAVICON_IMAGE_FORMAT_PNG,
             &GetFaviconCompletedHandler::create(Box::new(move |result, stream| {
+                if document.upgrade().is_none_or(|doc| doc.icon_request.get() != request) {
+                    return Ok(());
+                }
                 let bytes = if result.is_ok() {
                     stream.and_then(|stream| read_favicon(&stream))
                 } else {
@@ -1378,7 +1415,7 @@ fn fetch_favicon(
                     // Discard a favicon read that finished after a newer navigation, and clear
                     // the icon when this page has none so the old site's icon never sticks.
                     if let Some(tab) = state.tabs.iter_mut().find(|tab| tab.id == id)
-                        && tab.generation == generation.get()
+                        && tab.generation == generation
                     {
                         tab.favicon = bytes;
                     }
@@ -1389,9 +1426,7 @@ fn fetch_favicon(
     };
 }
 
-fn read_favicon(stream: &windows::Win32::System::Com::IStream) -> Option<Vec<u8>> {
-    // Favicons are tiny; a cap keeps a malformed stream from growing the UI snapshot without bound.
-    const MAX_FAVICON_BYTES: usize = 256 * 1024;
+fn read_favicon(stream: &windows::Win32::System::Com::IStream) -> Option<Arc<[u8]>> {
     let mut bytes = Vec::new();
     let mut buffer = [0u8; 8192];
     loop {
@@ -1408,7 +1443,7 @@ fn read_favicon(stream: &windows::Win32::System::Com::IStream) -> Option<Vec<u8>
         }
         bytes.extend_from_slice(&buffer[..read as usize]);
     }
-    (!bytes.is_empty()).then_some(bytes)
+    (!bytes.is_empty()).then(|| bytes.into())
 }
 
 fn install_shortcuts(view: &LiveView, parent: isize, updates: SharedUpdates, wake: Rc<dyn Fn()>) -> Result<(), String> {
@@ -1616,7 +1651,7 @@ mod tests {
         let host = PreviewHost::new(
             0,
             Path::new("invalid\0profile"),
-            |_, _| unreachable!(),
+            |_, _, _| unreachable!(),
             Box::new(move || {
                 let _ = tx.send(());
             }),
@@ -1633,8 +1668,8 @@ mod tests {
     #[test]
     fn switching_and_pruning_are_one_command_even_when_the_tab_list_changes_again() {
         let host = unstarted_host();
-        host.activate(1, "https://first.invalid", 1, PreviewAction::Navigate, &[1, 2]);
-        host.activate(2, "https://second.invalid", 1, PreviewAction::Navigate, &[2]);
+        host.activate(1, "https://first.invalid", 1, PreviewAction::Navigate, &[1, 2], None);
+        host.activate(2, "https://second.invalid", 1, PreviewAction::Navigate, &[2], None);
         host.retain_tabs(&[2, 3]);
         let mut pending = host.pending.lock().unwrap();
         assert_eq!(pending.activation.take().unwrap().id, 2);
@@ -1644,7 +1679,7 @@ mod tests {
     #[test]
     fn closed_tab_is_not_resurrected_by_pending_activation_and_can_be_restored() {
         let host = unstarted_host();
-        let activate = || host.activate(3, "https://example.org", 1, PreviewAction::Navigate, &[3]);
+        let activate = || host.activate(3, "https://example.org", 1, PreviewAction::Navigate, &[3], None);
         activate();
         host.retain_tabs(&[]);
         {

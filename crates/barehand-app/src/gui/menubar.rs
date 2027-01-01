@@ -11,6 +11,42 @@ const LIST_LABEL_X: f32 = 28.0;
 const ROW_LABEL_X: f32 = LIST_LABEL_X - LIST_INSET;
 const ROW_MARK_X: f32 = ROW_LABEL_X * 0.5;
 
+// The modifier can already be up by the end of the frame containing the click.
+fn activation_modifiers(response: &egui::Response) -> egui::Modifiers {
+    let pointer = response.clicked_by(egui::PointerButton::Primary);
+    response.ctx.input(|input| {
+        input
+            .events
+            .iter()
+            .rev()
+            .find_map(|event| match event {
+                egui::Event::PointerButton {
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers,
+                    ..
+                } if pointer => Some(*modifiers),
+                egui::Event::Key {
+                    key: egui::Key::Enter | egui::Key::Space,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } if !pointer => Some(*modifiers),
+                _ => None,
+            })
+            .unwrap_or(input.modifiers)
+    })
+}
+
+impl MenubarRows {
+    fn history_key<'a>(&'a self, group: Option<&'a [MenubarSession]>, index: usize) -> &'a str {
+        match group {
+            Some(sessions) => &sessions[index].id,
+            None => &self.projects[index].path,
+        }
+    }
+}
+
 // Keep hit targets and drag slots contiguous. Only the surface needs a gutter,
 // including while hover and selection are fading on neighbouring rows.
 fn session_surface(row: Rect) -> Rect {
@@ -298,7 +334,7 @@ impl App {
             nav_bottom = nav.bottom();
             if self.nav_row(ui, nav, &item) {
                 match item {
-                    Navigation::New => self.new_conversation_like_current(),
+                    Navigation::New => self.new_conversation_like_current(&ctx),
                     Navigation::Search => self.open_command_palette(),
                     Navigation::Activity => self.open_activity(),
                 }
@@ -839,6 +875,7 @@ impl App {
             return;
         };
         let now = ctx.input(|input| input.time);
+        let refreshed = page.source_generation != rows.generation;
         if !navigating && page.search_due(now) {
             let (matches, total) = menubar_history_matches(
                 rows,
@@ -851,7 +888,7 @@ impl App {
             page.settle_search(matches);
             page.total = total;
             page.source_generation = rows.generation;
-        } else if page.source_generation != rows.generation {
+        } else if refreshed {
             let (matches, total) = menubar_history_matches(
                 rows,
                 page.kind,
@@ -861,6 +898,14 @@ impl App {
             )
             .unwrap_or_default();
             page.refresh_matches(rows.generation, matches, total);
+        }
+        if refreshed {
+            let group = rows.history_sessions(page.kind, page.project.as_deref());
+            page.selection.reconcile(
+                page.matches[..page.visible_rows()]
+                    .iter()
+                    .map(|&i| rows.history_key(group, i)),
+            );
         }
         if let Some(wait) = page.search_wait(now) {
             ctx.request_repaint_after(wait);
@@ -891,6 +936,13 @@ impl App {
             return;
         };
         let serial = page.serial;
+        if ui
+            .interact(area, Id::unique(("history-background", serial)), Sense::CLICK)
+            .clicked()
+        {
+            page.selection.clear();
+        }
+        let selected = page.selection.ids.len();
         let kind = page.kind;
         let project = page.project.clone();
         let mut query = std::mem::take(&mut page.query);
@@ -902,7 +954,6 @@ impl App {
         let more_previous = page.more_previous;
         let deferred_focus = page.focus_after_scroll.take();
         let wall_clock = now_unix();
-        let scroll = page.scroll;
         let loaded = page.visible_rows();
         let group = rows.history_sessions(kind, project.as_deref());
         let row_height = if let Some(group) = group {
@@ -911,6 +962,8 @@ impl App {
         } else {
             30.0
         };
+        page.measure_scroll(row_height, list_rect.height());
+        let scroll = page.scroll;
         // Keyboard navigation needs neighbours just outside the clip. Ordinary
         // scrolling only resolves the rows that can intersect this viewport.
         let keyboard = ctx.input(|input| {
@@ -925,7 +978,6 @@ impl App {
         };
         let start = window.start;
         let mut y = list_top - scroll + page.top(start, row_height);
-        let content_bottom = list_top - scroll + page.top(loaded, row_height);
         let mut last_period = start.checked_sub(1).map(|at| page.period(at));
         let visible = &page.matches[window];
         let mut items = Vec::with_capacity(visible.len());
@@ -933,7 +985,9 @@ impl App {
             for &index in visible {
                 items.push(HistoryListRow::Project {
                     project: &rows.projects[index],
-                    here: rows.selected_project == Some(index),
+                    here: page
+                        .selection
+                        .highlighted(&rows.projects[index].path, rows.selected_project == Some(index)),
                     count: rows.project_rows[index].len(),
                 });
             }
@@ -942,7 +996,9 @@ impl App {
                 let row = &group[index];
                 items.push(HistoryListRow::Session {
                     row,
-                    current: rows.selected.as_deref() == Some(&row.id),
+                    current: page
+                        .selection
+                        .highlighted(&row.id, rows.selected.as_deref() == Some(&row.id)),
                     period: page.period(start + offset),
                 });
             }
@@ -958,12 +1014,19 @@ impl App {
                 .or_else(|| project.clone())
                 .unwrap_or_default(),
         };
-        let count_text = match kind {
-            PageKind::Sessions => match language {
-                Language::English => format!("{total} {}", if total == 1 { "session" } else { "sessions" }),
-                Language::Chinese => format!("{total} 个对话"),
-            },
-            PageKind::Conversations | PageKind::Projects => total.to_string(),
+        let count_text = if selected != 0 {
+            match language {
+                Language::Chinese => format!("已选 {selected}"),
+                Language::English => format!("{selected} selected"),
+            }
+        } else {
+            match kind {
+                PageKind::Sessions => match language {
+                    Language::English => format!("{total} {}", if total == 1 { "session" } else { "sessions" }),
+                    Language::Chinese => format!("{total} 个对话"),
+                },
+                PageKind::Conversations | PageKind::Projects => total.to_string(),
+            }
         };
         let placeholder = match kind {
             PageKind::Conversations => t(language, "Search conversations", "搜索对话"),
@@ -993,10 +1056,14 @@ impl App {
                             }
                     })
             });
-            if focus_inside
-                && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
-                && self.menubar_history.request_pop(true)
+            if (focus_inside || selected > 0)
+                && ctx.input_mut(|input| consume_key_exact(input, egui::Modifiers::NONE, egui::Key::Escape))
             {
+                if selected > 0 {
+                    self.menubar_history.current_mut().unwrap().selection.clear();
+                } else {
+                    self.menubar_history.request_pop(true);
+                }
                 ctx.request_repaint();
             }
         }
@@ -1176,7 +1243,6 @@ impl App {
         let mut load_more = false;
         let navigation_pending = self.menubar_history.has_pending();
         if let Some(page) = self.menubar_history.current_mut() {
-            page.measure_scroll(content_bottom, sessions_bottom.max(list_top + 1.0));
             if batch_complete && page.more_previous.is_some() && page.more_previous == batch_previous {
                 page.more_previous = None;
             }
@@ -1228,6 +1294,59 @@ impl App {
             }
         }
 
+        if let Some(page) = self.menubar_history.current_mut() {
+            let keys = &page.matches[..page.visible_rows()];
+            let key = |&index: &usize| rows.history_key(group, index);
+            let clicked = actions
+                .open
+                .as_deref()
+                .or_else(|| actions.browse.as_ref()?.1.as_deref());
+            if let Some(id) = clicked {
+                let current = if kind == PageKind::Projects {
+                    rows.selected_project.map(|i| rows.projects[i].path.as_str())
+                } else {
+                    rows.selected.as_deref()
+                };
+                if page
+                    .selection
+                    .select(id, actions.modifiers, keys.iter().map(key), current)
+                {
+                    actions.open = None;
+                    actions.browse = None;
+                }
+                ctx.request_repaint();
+            }
+            let menu = actions
+                .session_menu
+                .as_ref()
+                .map(|(id, pos)| (id.as_str(), *pos))
+                .or_else(|| {
+                    actions
+                        .project_menu
+                        .as_ref()
+                        .map(|(project, pos)| (project.path.as_str(), *pos))
+                });
+            if let Some((id, anchor)) = menu {
+                if !page.selection.ids.contains(id) {
+                    page.selection.clear();
+                } else if page.selection.ids.len() > 1 {
+                    let mut ids = Vec::new();
+                    for &i in keys.iter().filter(|i| page.selection.ids.contains(key(i))) {
+                        match group {
+                            Some(sessions) => ids.push(sessions[i].id.clone()),
+                            None => ids.extend(rows.project_rows[i].iter().map(|row| row.id.clone())),
+                        }
+                    }
+                    actions.session_menu = None;
+                    actions.project_menu = None;
+                    if ids.is_empty() {
+                        self.notice_l("No conversations in these projects.", "所选项目中没有对话。");
+                    } else {
+                        self.open_selection_menu(ids, anchor);
+                    }
+                }
+            }
+        }
         self.menubar_rows = rows;
         if let Some((kind, project, source)) = actions.browse {
             if self.menubar_history.request_push(kind, project, source, 0.0) {
@@ -1244,7 +1363,7 @@ impl App {
                 self.open_project_menu(&project, anchor);
             }
             if let Some(path) = actions.new_in_project {
-                self.new_conversation_in_project(&path);
+                self.new_conversation_in_project(path);
             }
         }
 
@@ -1312,7 +1431,10 @@ impl App {
                         order.push((menubar_session_row_id(&row.id), row_rect));
                     }
                     match self.side_session_row(canvas, *y, row, *current) {
-                        SessionRowAction::Open => actions.open = Some(row.id.clone()),
+                        SessionRowAction::Open(modifiers) => {
+                            actions.open = Some(row.id.clone());
+                            actions.modifiers = modifiers;
+                        }
                         SessionRowAction::Menu(anchor) => actions.session_menu = Some((row.id.clone(), anchor)),
                         SessionRowAction::None => {}
                     }
@@ -1336,7 +1458,8 @@ impl App {
                         *here,
                         ProjectHead::Browse(*count),
                     ) {
-                        ProjectHeadAction::Browse(source) => {
+                        ProjectHeadAction::Browse(source, modifiers) => {
+                            actions.modifiers = modifiers;
                             actions.browse = Some((PageKind::Sessions, Some(project.path.clone()), source));
                         }
                         ProjectHeadAction::NewConversation => actions.new_in_project = Some(project.path.clone()),
@@ -1597,13 +1720,17 @@ impl App {
             *y += 28.0;
         }
 
-        if let Some((id, archived)) = opened
-            && (!archived || self.unarchive_session(&id))
-        {
-            self.open_session(&id);
+        if let Some((id, archived)) = opened {
+            if archived {
+                if self.unarchive_session(ctx, id, true) {
+                    self.close_menubar_filter();
+                }
+            } else {
+                self.open_session(&id);
+            }
         }
         if let Some(path) = new_in_project {
-            self.new_conversation_in_project(&path);
+            self.new_conversation_in_project(path);
         }
     }
 
@@ -1912,7 +2039,7 @@ impl App {
                 ProjectHeadAction::Toggle => toggle_fold = Some(project.path.clone()),
                 ProjectHeadAction::NewConversation => actions.new_in_project = Some(project.path.clone()),
                 ProjectHeadAction::Menu(anchor) => actions.project_menu = Some((project.clone(), anchor)),
-                ProjectHeadAction::Browse(_) => {}
+                ProjectHeadAction::Browse(..) => {}
                 ProjectHeadAction::None => {}
             }
             let content_start = top + 30.0;
@@ -2036,7 +2163,7 @@ impl App {
             self.open_project_menu(&project, anchor);
         }
         if let Some(path) = new_in_project {
-            self.new_conversation_in_project(&path);
+            self.new_conversation_in_project(path);
         }
         if let Some((kind, project, source)) = browse {
             let compact_scroll = self.menubar_scroll;
@@ -2164,7 +2291,7 @@ impl App {
                 );
             }
             match self.side_session_row(canvas, y, row, current == Some(&row.id)) {
-                SessionRowAction::Open => actions.open = Some(row.id.clone()),
+                SessionRowAction::Open(_) => actions.open = Some(row.id.clone()),
                 SessionRowAction::Menu(anchor) => actions.session_menu = Some((row.id.clone(), anchor)),
                 SessionRowAction::None => {}
             }
@@ -2208,15 +2335,16 @@ impl App {
         };
         let response = ui.interact(row, menubar_session_row_id(&session.id), sense);
         let menu_open = self.menu.as_ref().is_some_and(|menu| menu.is_session(&session.id));
-        let more = widgets::trailing_action(ui, &response, response.id.with("more"));
-        let more_rect = more.rect;
-        let axis = more_rect.center().y;
-        let reveal = widgets::trailing_reveal(&response, &more, menu_open);
-        // The trailing action shares the row surface but owns its clicks and drags.
+        let name_x = row.left() + ROW_LABEL_X;
+        let meta = relative_when(canvas.now - session.updated, self.cfg.language);
+        let age = widgets::value_line(ctx, meta, FontId::new(11.5, fonts::regular()), palette.faint);
+        let mut slot = widgets::TrailingMenu::new(ui, &response);
+        slot.set_label(age, name_x);
+        let axis = slot.button.rect.center().y;
         let name_color = widgets::paint_row(
             ui,
             session_surface(row),
-            &response.union(more.clone()),
+            &response.union(slot.button.clone()),
             current,
             palette,
         );
@@ -2237,13 +2365,7 @@ impl App {
                 painter.rect_filled(strip_rect, 1.5, color.gamma_multiply(weight));
             }
         }
-        let meta = relative_when(canvas.now - session.updated, self.cfg.language);
-        let meta_galley = line(ctx, &meta, FontId::new(11.5, fonts::regular()), palette.faint);
-        let meta_w = meta_galley.size().x;
-        // One trailing slot: hovering changes its contents, never the title's truncation.
-        let meta_x = row.right() - 8.0 - meta_w;
-        let name_x = row.left() + ROW_LABEL_X;
-        let name_w = (meta_x.min(more_rect.left()) - 10.0 - name_x).max(0.0);
+        let name_w = (slot.left() - 10.0 - name_x).max(0.0);
         let family = if current || session.unread {
             fonts::named(fonts::SEMIBOLD)
         } else {
@@ -2253,31 +2375,17 @@ impl App {
             widgets::truncated_line(ctx, &session.title, FontId::new(13.5, family), Color32::WHITE, name_w);
         let name_pos = widgets::label_body_top(&name_galley, name_x, axis);
         painter.galley_with_override_text_color(name_pos, name_galley, name_color);
-        // Move only the ink. Both faces ride the same reversible hover clock, one rise apart.
-        let age_weight = 1.0 - reveal;
-        if age_weight > 0.0 {
-            let meta_pos = widgets::label_body_top(&meta_galley, meta_x, axis - motion::RISE_FROM * reveal);
-            painter.galley_with_override_text_color(meta_pos, meta_galley, palette.faint.gamma_multiply(age_weight));
-        }
-        let more_color = widgets::paint_button(ui, more_rect, &more, widgets::ButtonKind::Quiet, palette);
-        self.icons.paint_icon_faded(
-            ctx,
-            painter,
-            "more",
-            centered_square(more_rect, 16.0).translate(Vec2::new(0.0, motion::RISE_FROM * age_weight)),
-            more_color,
-            reveal,
-        );
-        let more_clicked = more.clicked();
+        let more = slot.paint(ui, painter, &mut self.icons, &response, menu_open, palette);
+        let more_rect = more.rect;
+        let menu_clicked = more.clicked() || more.secondary_clicked() || response.secondary_clicked();
         more.on_hover_text(t(self.cfg.language, "Session menu", "对话菜单"));
-        let secondary = response.secondary_clicked();
-        let clicked = response.clicked();
+        let clicked = response.clicked().then(|| activation_modifiers(&response));
         response.on_hover_cursor(CursorIcon::PointingHand);
         let menu_anchor = Pos2::new(more_rect.right(), more_rect.bottom() + 2.0);
-        if more_clicked || secondary {
+        if menu_clicked {
             SessionRowAction::Menu(menu_anchor)
-        } else if clicked {
-            SessionRowAction::Open
+        } else if let Some(modifiers) = clicked {
+            SessionRowAction::Open(modifiers)
         } else {
             SessionRowAction::None
         }
@@ -2445,7 +2553,7 @@ impl App {
             }
         }
         let secondary = response.secondary_clicked();
-        let clicked = NavSource::clicked(&response);
+        let clicked = NavSource::clicked(&response).map(|source| (source, activation_modifiers(&response)));
         let response = response.on_hover_cursor(CursorIcon::PointingHand);
         if response.hovered() && !menu_open && self.ui_state.project_names.contains_key(&project.path) {
             response.on_hover_text(&project.path);
@@ -2454,9 +2562,9 @@ impl App {
             ProjectHeadAction::Menu(anchor)
         } else if plus_clicked || on_plus {
             ProjectHeadAction::NewConversation
-        } else if let Some(source) = clicked {
+        } else if let Some((source, modifiers)) = clicked {
             if browse {
-                ProjectHeadAction::Browse(source)
+                ProjectHeadAction::Browse(source, modifiers)
             } else {
                 ProjectHeadAction::Toggle
             }

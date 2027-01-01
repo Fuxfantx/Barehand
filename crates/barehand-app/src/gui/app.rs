@@ -11,12 +11,10 @@ use std::time::{Duration, Instant};
 use crate::gui::markdown::{LinkMenuRequest, LinkTarget};
 use barehand_agent::{
     AgentEvent, ModelUpdate, Start, SteerMessage, SteerQueue, TurnConfig, TurnOutcome, TurnStatus, run_turn,
-    run_turn_with_steer, shell_tool,
+    run_turn_with_steer,
 };
 use barehand_core::CancelToken;
-use barehand_core::config::{
-    AutoTitles, Config, Density, FontChoice, Language, LeaveMode, Project, ThemeMode, WindowState,
-};
+use barehand_core::config::{AutoTitles, Config, Density, FontChoice, Language, LeaveMode, Project, WindowState};
 use barehand_core::models::{ConnectionConfig, ModelEntry, ModelRef, ServiceAuth};
 use barehand_core::paths::Paths;
 use barehand_core::script::ShellInstance;
@@ -79,6 +77,9 @@ mod rewind_dialog;
 #[path = "send_media.rs"]
 mod send_media;
 use send_media::{MediaBatch, MediaMode, SendImage, SendPrepared};
+#[path = "session_actions.rs"]
+mod session_actions;
+use session_actions::{Batch, SessionAction};
 #[path = "session_index.rs"]
 mod session_index;
 use session_index::{InitialIndex, update_session_index};
@@ -482,17 +483,17 @@ struct HistoryLoaded {
     result: std::io::Result<conversation::JournalDelta>,
 }
 
-/// Branches and exports read the journal and potentially large attachment trees. Retain
-/// their original session through completion, even if another conversation is now open.
+/// Every source remains reserved even when the user navigates away during a batch.
 struct SessionTransfer {
-    source: String,
+    sources: HashSet<String>,
+    follow: bool,
     job: super::background::Worker<Result<TransferResult, String>>,
 }
 
 enum TransferResult {
-    Trashed(String),
+    Batch(Batch),
+    Unarchived(Box<SessionMeta>, bool),
     Branch(Box<SessionMeta>),
-    Export(PathBuf),
 }
 
 struct Rewound {
@@ -670,8 +671,22 @@ impl ToastMark {
     }
 }
 
+enum ToastText {
+    Message(String),
+    Localized(&'static str, &'static str),
+}
+
+impl ToastText {
+    fn label(&self, language: Language) -> &str {
+        match self {
+            Self::Message(text) => text,
+            Self::Localized(en, zh) => t(language, en, zh),
+        }
+    }
+}
+
 struct Toast {
-    text: String,
+    text: ToastText,
     started: Instant,
     until: Instant,
     mark: Option<ToastMark>,
@@ -991,14 +1006,24 @@ struct TrayFileItem {
     rect: Rect,
     name: Arc<egui::Galley>,
     small: Option<Arc<egui::Galley>>,
-    card: bool,
+    can_open: bool,
+    play: bool,
     preview: Option<(egui::TextureId, Vec2)>,
 }
 
 const TRAY_FILE_CARD_WIDTH: f32 = 232.0;
 const TRAY_FILE_CARD_PREVIEW: f32 = 112.0;
-// caption: 11px above + a 24px type icon + 11px below.
-const TRAY_FILE_CARD_CAPTION: f32 = 46.0;
+const CHIP_HEIGHT: f32 = 32.0;
+const CHIP_GAP: f32 = 6.0;
+const CHIP_BUTTON: f32 = 22.0;
+const CHIP_HALF: f32 = CHIP_HEIGHT * 0.5;
+const CHIP_END: f32 = CHIP_HALF + CHIP_BUTTON * 0.5;
+
+enum TrayAction {
+    Remove(u64),
+    Open(u64),
+    Play(u64, bool),
+}
 
 /// Where Up/Down history walking is in one composer draft.
 struct HistoryNav {
@@ -1088,6 +1113,7 @@ struct TrayImageItem {
     texture_size: Vec2,
 }
 
+#[derive(Default)]
 struct TrayLayout {
     height: f32,
     files: Vec<TrayFileItem>,
@@ -1145,7 +1171,7 @@ fn align_tray_rows(mut files: &mut [TrayFileItem], mut images: &mut [TrayImageIt
             .chain(row_images.iter().map(|i| i.rect.bottom()))
             .fold(top, f32::max);
         for file in row_files {
-            if !file.card {
+            if file.preview.is_none() {
                 file.rect = file.rect.translate(Vec2::new(0.0, bottom - file.rect.bottom()));
             }
         }
@@ -1272,6 +1298,7 @@ enum Navigation {
 struct MenubarActions {
     reordered: bool,
     open: Option<String>,
+    modifiers: egui::Modifiers,
     session_menu: Option<(String, Pos2)>,
     project_menu: Option<(Project, Pos2)>,
     new_in_project: Option<String>,
@@ -1488,14 +1515,14 @@ impl TimelineCache {
 
 enum SessionRowAction {
     None,
-    Open,
+    Open(egui::Modifiers),
     Menu(Pos2),
 }
 
 enum ProjectHeadAction {
     None,
     Toggle,
-    Browse(NavSource),
+    Browse(NavSource, egui::Modifiers),
     NewConversation,
     Menu(Pos2),
 }
@@ -1524,6 +1551,7 @@ pub struct App {
     project_availability: super::background::Snapshot<HashSet<String>>,
     project_availability_key: Vec<Project>,
     project_check: Option<ProjectCheck>,
+    project_navigation: Option<super::background::Worker<projects::NewDraft>>,
     store: SessionStore,
     focused: bool,
     file_drag_active: bool,
@@ -1671,9 +1699,12 @@ pub struct App {
     pending_service: Option<&'static str>,
     composer_attachments: Vec<attachments::PendingAttachment>,
     imports: attachments::Imports,
+    playback: attachments::Playback,
+    attachment_preview: super::background::Slot<(PathBuf, Option<String>)>,
     attachment_images: attachments::AttachmentImages,
     file_thumbnails: attachments::FileThumbnails,
     image_viewer: Option<image_viewer::ImageViewer>,
+    pub(super) diagnostics: Option<super::background::Worker<String>>,
     image_copy: Option<image_viewer::CopyJob>,
     image_save: Option<image_viewer::SaveJob>,
     next_attachment_id: u64,
@@ -1776,6 +1807,7 @@ impl App {
             project_availability: super::background::Snapshot::default(),
             project_availability_key: Vec::new(),
             project_check: None,
+            project_navigation: None,
             store,
             focused: true,
             file_drag_active: false,
@@ -1890,9 +1922,12 @@ impl App {
             pending_service: None,
             composer_attachments: Vec::new(),
             imports: attachments::Imports::default(),
+            playback: Default::default(),
+            attachment_preview: Default::default(),
             attachment_images: attachments::AttachmentImages::default(),
             file_thumbnails: attachments::FileThumbnails::default(),
             image_viewer: None,
+            diagnostics: None,
             image_copy: None,
             image_save: None,
             next_attachment_id: 0,
@@ -2023,8 +2058,8 @@ impl App {
             }
             Some((
                 shortcuts::take_pressed(input, &bindings, &ShortcutAction::ALL),
-                input.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::Slash)),
-                input.consume_key(egui::Modifiers::NONE, egui::Key::F2),
+                consume_key_exact(input, egui::Modifiers::CTRL, egui::Key::Slash),
+                consume_key_exact(input, egui::Modifiers::NONE, egui::Key::F2),
             ))
         }) else {
             return;
@@ -2035,7 +2070,7 @@ impl App {
             self.dismiss_model_picker();
         }
         match pressed {
-            Some(action) => self.run_shortcut_action(action, width),
+            Some(action) => self.run_shortcut_action(ctx, action, width),
             None => {
                 if ctrl_slash {
                     self.pending_service = Some("shortcuts");
@@ -2094,10 +2129,10 @@ impl App {
         }
     }
 
-    fn run_shortcut_action(&mut self, action: shortcuts::ShortcutAction, width: f32) {
+    fn run_shortcut_action(&mut self, ctx: &Context, action: shortcuts::ShortcutAction, width: f32) {
         self.dismiss_model_picker();
         match action {
-            shortcuts::ShortcutAction::New => self.new_conversation_like_current(),
+            shortcuts::ShortcutAction::New => self.new_conversation_like_current(ctx),
             shortcuts::ShortcutAction::Switcher => self.open_command_palette(),
             shortcuts::ShortcutAction::Settings => {
                 self.pending_service = Some("settings");
@@ -2379,11 +2414,7 @@ impl App {
     }
 
     pub(super) fn apply_theme(&mut self, ctx: &Context) {
-        let dark = match self.cfg.theme {
-            ThemeMode::System => barehand_platform::system::prefers_dark(),
-            ThemeMode::Light => false,
-            ThemeMode::Dark => true,
-        };
+        let dark = super::theme_is_dark(&self.cfg);
         if dark != self.dark {
             self.dark = dark;
             self.palette = Palette::from_dark(dark);
@@ -2391,8 +2422,7 @@ impl App {
         }
     }
 
-    /// Keep every scroll area on the Windows "Always show scroll bars" policy. The registry is
-    /// checked at most twice a second and again whenever the window regains focus.
+    /// Recheck the Windows scrollbar policy on focus and periodically while drawing.
     fn refresh_scrollbar_policy(&mut self, ctx: &Context) {
         let now = Instant::now();
         if self
@@ -2411,6 +2441,7 @@ impl App {
             self.project_availability.invalidate();
             self.archive_rows.invalidate();
             self.mention.invalidate_files();
+            self.user_commands.invalidate();
         }
         self.focused = focused;
         if !focused {
@@ -2823,6 +2854,20 @@ impl App {
         overlays::draw(self, &ctx, rect);
         rewind_dialog::draw(self, &ctx, rect);
         workbench::confirm(self, &ctx);
+        if let Some(job) = &self.diagnostics {
+            match job.try_recv() {
+                Ok(report) => {
+                    self.diagnostics = None;
+                    ctx.copy_text(report);
+                    self.notify_l("Diagnostics copied", "诊断信息已复制", 2.0, Some(ToastMark::Success));
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.diagnostics = None;
+                    self.notice_l("Could not prepare diagnostics.", "无法生成诊断信息。");
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
         if let Some(job) = &self.image_copy
             && let Some(result) = job.poll()
         {
@@ -2848,10 +2893,16 @@ impl App {
             }
             self.image_save = None;
         }
-        let close_image_viewer = self
-            .image_viewer
-            .as_mut()
-            .is_some_and(|viewer| viewer.draw(&ctx, rect, &mut self.image_copy, &mut self.image_save));
+        let close_image_viewer = self.image_viewer.as_mut().is_some_and(|viewer| {
+            viewer.draw(
+                &ctx,
+                rect,
+                &mut self.image_copy,
+                &mut self.image_save,
+                &mut self.icons,
+                self.cfg.language,
+            )
+        });
         if close_image_viewer {
             self.image_viewer = None;
         }
@@ -2907,6 +2958,7 @@ impl App {
         self.poll_session_transfer();
         self.poll_rewind();
         self.poll_project_check(ui.ctx());
+        self.poll_project_navigation();
         self.poll_git_write(ui.ctx());
         self.poll_project_detach();
         self.poll_shell_actions();
@@ -2915,6 +2967,7 @@ impl App {
             self.report_trim(&session, &result);
         }
         if let Some(receipt) = self.workbench.poll_restore() {
+            self.mention.invalidate_files();
             self.report_restore(receipt);
         }
         if let Some(outcome) = self.workbench.poll_save_copy() {
@@ -2952,9 +3005,18 @@ impl App {
             }
         }
         self.poll_imports(ui.ctx());
+        if let Some(error) = self.playback.poll(&self.composer_attachments) {
+            self.notice_with("Cannot play this audio", "无法播放此音频", error);
+        }
+        if let Some((path, preview)) = self.attachment_preview.take() {
+            if let Some(url) = preview {
+                self.open_in_workbench(url);
+            } else {
+                self.workbench.show_file(path);
+            }
+        }
         self.poll_send_preps(ui.ctx());
         self.poll_queue_writes(ui.ctx());
-        self.refresh_user_commands(ui.ctx());
         self.titlebar_exclusions.clear();
         let caret_color = self.palette.violet;
         if ui.style().visuals.text_cursor.stroke != Stroke::new(2.0, caret_color) {
@@ -3438,18 +3500,8 @@ impl App {
             return;
         }
         let dir = self.paths.root().join("commands");
-        self.user_commands.update(ctx, move |_, cancel| {
-            let taken: Vec<_> = slash::COMMANDS
-                .iter()
-                .map(|info| info.name.trim_start_matches('/'))
-                .collect();
-            Ok(user_commands::load(&dir, &taken, cancel))
-        });
-    }
-
-    /// Picking a conversation or opening Settings reads the commands folder again.
-    fn reload_user_commands(&mut self) {
-        self.user_commands.invalidate();
+        self.user_commands
+            .update(ctx, move |_, cancel| Ok(user_commands::load(&dir, cancel)));
     }
 
     fn current_effort(&self) -> Option<String> {
@@ -3775,17 +3827,17 @@ impl App {
     }
 
     fn notify(&mut self, text: impl Into<String>, seconds: f32, mark: Option<ToastMark>) {
-        self.push_toast(text.into(), seconds, mark, None);
+        self.push_toast(ToastText::Message(text.into()), seconds, mark, None);
     }
 
     fn notify_open(&mut self, text: impl Into<String>, seconds: f32, mark: Option<ToastMark>, session: &str) {
         let mut text: String = text.into();
         text.push_str(t(self.cfg.language, " · Open", " · 打开"));
-        self.push_toast(text, seconds, mark, Some(session.to_owned()));
+        self.push_toast(ToastText::Message(text), seconds, mark, Some(session.to_owned()));
     }
 
-    fn push_toast(&mut self, text: String, seconds: f32, mark: Option<ToastMark>, session: Option<String>) {
-        if text.trim().is_empty() {
+    fn push_toast(&mut self, text: ToastText, seconds: f32, mark: Option<ToastMark>, session: Option<String>) {
+        if text.label(self.cfg.language).trim().is_empty() {
             return;
         }
         let started = Instant::now();
@@ -3865,7 +3917,7 @@ impl App {
 
     /// A notice whose wording follows the interface language.
     fn notice_l(&mut self, english: &'static str, chinese: &'static str) {
-        self.notice(t(self.cfg.language, english, chinese));
+        self.notify_l(english, chinese, 4.0, None);
     }
 
     /// A notice whose prefix follows the interface language, followed by a system detail.
@@ -3879,7 +3931,7 @@ impl App {
 
     /// A toast whose wording follows the interface language.
     fn notify_l(&mut self, english: &'static str, chinese: &'static str, seconds: f32, mark: Option<ToastMark>) {
-        self.notify(t(self.cfg.language, english, chinese), seconds, mark);
+        self.push_toast(ToastText::Localized(english, chinese), seconds, mark, None);
     }
 
     fn remember_sent(&mut self, text: String) {
@@ -3899,7 +3951,7 @@ impl App {
     }
 
     fn new_conversation_with_project(&mut self, folder: Option<String>) {
-        self.keep_project_in_menubar();
+        self.cancel_navigation();
         self.dismiss_model_picker();
         self.discard_pending_final();
         self.clear_reading_state();
@@ -3930,7 +3982,7 @@ impl App {
         self.pick_files_requested = false;
         self.remember_view();
         self.persist_drafts();
-        self.reload_user_commands();
+        self.user_commands.invalidate();
     }
 
     /// Bring the conversation to its latest row. The log itself owns any eased travel (the
@@ -4064,6 +4116,7 @@ impl App {
     }
 
     fn clear_reading_state(&mut self) {
+        self.attachment_preview = Default::default();
         self.reply_link = Default::default();
         self.reading_jump = None;
         self.finish_anchor = None;
@@ -4204,7 +4257,7 @@ impl App {
             0
         };
         let (min_seconds, waiting) = if matches!(jump.kind, ReadingJumpKind::Timeline { .. }) {
-            (READING_JUMP_MIN_SECONDS, self.attachment_images.has_pending())
+            (READING_JUMP_MIN_SECONDS, self.attachment_images.has_pending(ctx))
         } else {
             (0.0, !jump.exact_seen)
         };
@@ -4326,7 +4379,7 @@ impl App {
     }
 
     fn open_session(&mut self, id: &str) {
-        self.keep_project_in_menubar();
+        self.cancel_navigation();
         let already_open = self.view_session.as_deref() == Some(id);
         if !already_open && !self.sessions.iter().any(|session| session.id == id) {
             self.reload_session(id);
@@ -4365,7 +4418,7 @@ impl App {
         self.pick_files_requested = false;
         self.pending_folder = None;
         self.remember_view();
-        self.reload_user_commands();
+        self.user_commands.invalidate();
         if !self.cfg.hooks.on_session_start.is_empty()
             && let Some(cwd) = self.current_meta().map(|session| PathBuf::from(&session.cwd))
         {
@@ -4393,20 +4446,26 @@ impl App {
     }
 
     fn transfer_reads(&self, id: &str) -> bool {
-        self.transfer.as_ref().is_some_and(|transfer| transfer.source == id)
+        self.transfer
+            .as_ref()
+            .is_some_and(|transfer| transfer.sources.contains(id))
     }
 
     fn start_session_transfer(
         &mut self,
         ctx: &Context,
-        source: String,
+        sources: HashSet<String>,
         work: impl FnOnce() -> Result<TransferResult, String> + Send + 'static,
     ) -> bool {
         match super::background::Worker::spawn(ctx, "barehand-session-files", move |_, tx| {
             let _ = tx.send(work());
         }) {
             Ok(job) => {
-                self.transfer = Some(SessionTransfer { source, job });
+                self.transfer = Some(SessionTransfer {
+                    sources,
+                    follow: true,
+                    job,
+                });
                 true
             }
             Err(error) => {
@@ -4429,15 +4488,29 @@ impl App {
             )
             .to_owned()),
         };
-        let still_here = self.view_session.as_deref() == Some(transfer.source.as_str());
-        self.transfer = None;
+        let SessionTransfer { sources, follow, .. } = self.transfer.take().unwrap();
         match result {
-            Ok(TransferResult::Trashed(id)) => self.finish_trash(&id),
+            Ok(TransferResult::Batch(batch)) => self.finish_batch(sources, batch),
+            Ok(TransferResult::Unarchived(meta, open)) => {
+                let id = meta.id.clone();
+                self.index_session(*meta);
+                self.storage.workspaces.invalidate();
+                if open && follow && !self.any_modal() {
+                    self.open_session(&id);
+                } else if open {
+                    self.notify_open(
+                        t(self.cfg.language, "Open restored conversation", "打开恢复的对话"),
+                        5.0,
+                        Some(ToastMark::Success),
+                        &id,
+                    );
+                }
+            }
             Ok(TransferResult::Branch(meta)) => {
                 let id = meta.id.clone();
                 self.index_session(*meta);
                 self.storage.workspaces.invalidate();
-                if still_here && !self.any_modal() {
+                if follow && self.view_session.as_ref().is_some_and(|id| sources.contains(id)) && !self.any_modal() {
                     self.open_session(&id);
                     self.notice_l("Branched in a new chat.", "已在新对话中创建分支。");
                 } else {
@@ -4449,13 +4522,6 @@ impl App {
                     );
                 }
             }
-            Ok(TransferResult::Export(path)) => {
-                let text = match self.cfg.language {
-                    Language::Chinese => format!("已导出到 {}", path.display()),
-                    Language::English => format!("Exported to {}", path.display()),
-                };
-                self.notify(text, 4.0, Some(ToastMark::Success));
-            }
             Err(error) => self.notice(&error),
         }
     }
@@ -4465,11 +4531,7 @@ impl App {
         let Some(source_id) = self.view_session.clone() else {
             return;
         };
-        if self.transfer.is_some() || self.file_operation_busy() {
-            self.notice_l(
-                "Wait for the current file operation to finish.",
-                "请等待当前文件操作完成。",
-            );
+        if !self.transfer_available() {
             return;
         }
         if self.workers.contains_key(&source_id)
@@ -4488,7 +4550,7 @@ impl App {
         };
         let store = self.store.clone();
         let language = self.cfg.language;
-        if self.start_session_transfer(ctx, source_id, move || {
+        if self.start_session_transfer(ctx, HashSet::from([source_id]), move || {
             branch_session(&store, &meta, &request)
                 .map(|meta| TransferResult::Branch(Box::new(meta)))
                 .map_err(|error| detail_text(language, "The branch could not be created", "无法创建分支", &error))
@@ -4588,7 +4650,7 @@ impl App {
         mut state: barehand_platform::webview::PreviewSnapshot,
     ) {
         let request = state.menu.take();
-        self.workbench.update_preview_state(ctx, state, self.cfg.language);
+        self.workbench.update_preview_state(state, self.cfg.language);
         self.preview_notices();
         if let Some(request) = request
             && self.workbench.open
@@ -4706,23 +4768,28 @@ impl App {
     }
 
     fn open_session_menu(&mut self, id: &str, anchor: Pos2) {
-        self.context_menu = None;
-        self.overlay_suppress = true;
-        let busy = self.workers.contains_key(id);
-        let unread = self.unread.contains(id);
-        let Some(meta) = self.sessions.iter().find(|session| session.id == id).cloned() else {
+        let Some(meta) = self.sessions.iter().find(|session| session.id == id) else {
             return;
         };
-        self.dismiss_model_picker();
-        self.menu = Some(overlays::MenuState::session(&meta, busy, unread, anchor));
+        let menu = overlays::MenuState::session(meta, self.retirement_busy(id), self.unread.contains(id), anchor);
+        self.show_menubar_menu(menu);
+    }
+
+    fn open_selection_menu(&mut self, ids: Vec<String>, anchor: Pos2) {
+        let busy = ids.iter().any(|id| self.retirement_busy(id));
+        self.show_menubar_menu(overlays::MenuState::selection(ids, busy, anchor));
     }
 
     fn open_project_menu(&mut self, project: &Project, anchor: Pos2) {
         self.archive_rows.clear();
+        self.show_menubar_menu(overlays::MenuState::project(project, anchor));
+    }
+
+    fn show_menubar_menu(&mut self, menu: overlays::MenuState) {
         self.context_menu = None;
         self.overlay_suppress = true;
         self.dismiss_model_picker();
-        self.menu = Some(overlays::MenuState::project(project, anchor));
+        self.menu = Some(menu);
     }
 
     fn release_text_focus(ctx: &Context) {
@@ -4907,8 +4974,8 @@ impl App {
                 menu.open_in_workbench(language, url.clone());
                 menu.open_in_browser(language, url);
             }
-            LinkTarget::Local { ref path, ref explicit } => {
-                let outside = super::file_links::link_outside_roots(path, &self.local_link_roots());
+            LinkTarget::Local { path, explicit } => {
+                let outside = super::file_links::link_outside_roots(&path, &self.local_link_roots());
                 if outside {
                     if let Some(name) = path.file_name() {
                         menu.heading = Some(name.to_string_lossy().into_owned());
@@ -4927,17 +4994,20 @@ impl App {
                         t(language, "Open in default app", "在默认应用中打开"),
                         Some("external"),
                         None,
-                        ContextAction::OpenLinkExternal(request.target.clone()),
+                        ContextAction::OpenLinkExternal(LinkTarget::Local {
+                            path: path.clone(),
+                            explicit,
+                        }),
                     );
                 }
-                if !outside || *explicit {
+                if !outside || explicit {
                     menu.item(
                         t(language, "Show in Explorer", "在资源管理器中显示"),
                         Some("folder"),
                         None,
                         ContextAction::RevealFileLocation {
                             path: path.clone(),
-                            explicit: *explicit,
+                            explicit,
                         },
                     );
                 }
@@ -4948,7 +5018,7 @@ impl App {
                     t(language, "Copy path", "复制路径"),
                     Some("copy"),
                     None,
-                    ContextAction::Copy(path.display().to_string()),
+                    ContextAction::CopyPath(path),
                 );
             }
         }
@@ -4990,6 +5060,10 @@ impl App {
                     ctx.copy_text(text);
                     self.notice_l("Copied", "已复制");
                 }
+            }
+            ContextAction::CopyPath(path) => {
+                ctx.copy_text(path.to_string_lossy().into_owned());
+                self.notice_l("Path copied", "路径已复制");
             }
             ContextAction::Copy(text) => {
                 ctx.copy_text(text);
@@ -5060,6 +5134,14 @@ impl App {
                     .clear_selection();
                 ctx.request_repaint();
             }
+            ContextAction::PreviewImage(source) => {
+                self.image_viewer = Some(image_viewer::ImageViewer::open_source(*source));
+                ctx.request_repaint();
+            }
+            ContextAction::CopyImage(source) => match image_viewer::CopyJob::start(ctx, *source) {
+                Ok(job) => self.image_copy = Some(job),
+                Err(error) => self.notice(&error),
+            },
             ContextAction::ShowInFiles(path) => {
                 self.workbench.show_file(path);
                 ctx.request_repaint();
@@ -5237,15 +5319,6 @@ impl App {
         self.rename_dialog = Some(overlays::RenameState::new(id, &meta.title));
     }
 
-    fn open_delete_dialog(&mut self, id: &str) {
-        self.overlay_suppress = true;
-        self.dismiss_model_picker();
-        let Some(meta) = self.sessions.iter().find(|session| session.id == id) else {
-            return;
-        };
-        self.delete_dialog = Some(overlays::DeleteState::new(id, &meta.title));
-    }
-
     fn open_rewind(&mut self, request: RewindRequest, ctx: &Context) {
         let Some(session_id) = self.view_session.clone() else {
             return;
@@ -5390,7 +5463,7 @@ impl App {
         self.conversation_ui = ConversationUiState::default();
         self.scroll_conversation_to_latest();
         if done.restored_files {
-            self.workbench.refresh_files();
+            self.refresh_workbench_files();
             self.workbench.refresh_git();
         }
         self.invalidate_session_index();
@@ -5401,8 +5474,8 @@ impl App {
         );
     }
 
-    fn new_conversation_in_project(&mut self, folder: &str) {
-        let Some(project) = projects::by_path(&self.cfg.projects, folder) else {
+    fn new_conversation_in_project(&mut self, mut folder: String) {
+        let Some(project) = projects::by_path(&self.cfg.projects, &folder) else {
             self.notice_l("That project is no longer in the menu.", "该项目已不在菜单中。");
             return;
         };
@@ -5412,7 +5485,10 @@ impl App {
             self.notice_l("That project folder is missing.", "该项目的文件夹不存在。");
             return;
         }
-        self.new_conversation_with_project(Some(project.path.clone()));
+        if folder != project.path {
+            folder.clone_from(&project.path);
+        }
+        self.new_conversation_with_project(Some(folder));
     }
 
     fn add_project(&mut self) {
@@ -5601,104 +5677,6 @@ impl App {
         }
     }
 
-    fn pin_session(&mut self, id: &str, pinned: bool) {
-        let Some(meta) = self.sessions.iter().find(|session| session.id == id).cloned() else {
-            return;
-        };
-        if meta.pinned == pinned {
-            return;
-        }
-        self.profile_writes.edits.entry(id.to_owned()).or_default().pinned = Some(pinned);
-        self.index_session(meta);
-        self.notify(
-            match (self.cfg.language, pinned) {
-                (Language::Chinese, true) => "已置顶",
-                (Language::Chinese, false) => "已取消置顶",
-                (Language::English, true) => "pinned to the top",
-                (Language::English, false) => "unpinned",
-            },
-            4.0,
-            None,
-        );
-    }
-
-    fn archive_session(&mut self, id: &str) {
-        // Removing an active conversation from the index would strand its receipts or imports.
-        if self.workers.contains_key(id)
-            || self.imports.pending(id)
-            || self.send_prep_for(id)
-            || self.transfer_reads(id)
-            || self.history_mutating()
-            || self.waiting.contains_key(id)
-        {
-            self.notice_l(
-                "Wait for the reply and attachments to finish before archiving.",
-                "请等回复及附件加载完成后再归档。",
-            );
-            return;
-        }
-        if self.view_session.as_deref() == Some(id) {
-            self.dismiss_model_picker();
-        }
-        if !self.sessions.iter().any(|session| session.id == id) || !self.set_archived(id, true) {
-            return;
-        }
-        if self.view_session.as_deref() == Some(id) {
-            self.new_conversation();
-        }
-        self.clear_session_unread(id);
-        self.forget_draft_edit_state(id);
-        self.notify_l("archived", "已归档", 4.0, None);
-    }
-
-    fn export_session(&mut self, ctx: &Context, id: &str, format: crate::export::Format) {
-        if self.transfer.is_some() || self.history_mutating() || self.send_prep_for(id) {
-            self.notice_l(
-                "Wait for the current file operation to finish.",
-                "请等待当前文件操作完成。",
-            );
-            return;
-        }
-        let Some(meta) = self.sessions.iter().find(|meta| meta.id == id) else {
-            self.notice_l("That conversation is no longer available.", "该对话已不存在。");
-            return;
-        };
-        // The native Save dialog is modal by design. Do no disk or rendering work on cancel.
-        let label = format.label();
-        let extension = format.extension();
-        let default_name = export_file_name(&meta.title, &meta.id, extension);
-        let filter = format!("{label} file");
-        let pattern = format!("*.{extension}");
-        let destination = match barehand_platform::dialog::save_file(
-            &format!("Export as {label}"),
-            &default_name,
-            &filter,
-            &pattern,
-            extension,
-        ) {
-            Ok(Some(path)) => path,
-            Ok(None) => return,
-            Err(error) => {
-                self.notice_with("The export could not be saved", "无法保存导出文件", error);
-                return;
-            }
-        };
-        let store = self.store.clone();
-        let language = self.cfg.language;
-        let source = id.to_owned();
-        if self.start_session_transfer(ctx, id.to_owned(), move || {
-            let meta = store.load(&source).map_err(|e| e.to_string())?;
-            let files = store.files(&source).map_err(|e| e.to_string())?;
-            let content = crate::export::render_session(&meta, &files, format)
-                .map_err(|e| detail_text(language, "The conversation could not be exported", "无法导出对话", &e))?;
-            barehand_core::paths::atomic_write(&destination, content.as_bytes())
-                .map_err(|e| detail_text(language, "The export could not be written", "无法写入导出文件", &e))?;
-            Ok(TransferResult::Export(destination))
-        }) {
-            self.notify_l("Copying conversation…", "正在复制对话…", 2.0, None);
-        }
-    }
-
     fn undo_latest(&mut self) {
         let Some(id) = &self.view_session else {
             self.notice_l("There is no session yet.", "还没有会话。");
@@ -5755,6 +5733,7 @@ impl App {
     }
 
     fn refresh_workbench_files(&mut self) {
+        self.mention.invalidate_files();
         self.workbench.refresh_files();
     }
 
@@ -5765,7 +5744,7 @@ impl App {
         }
         let cwd = self.current_folder().map(PathBuf::from);
         if let Some(result) = self.workbench.poll_git(cwd.as_deref()) {
-            self.workbench.refresh_files();
+            self.refresh_workbench_files();
             match result {
                 WriteResult::Done => {}
                 WriteResult::Notice(text) => self.notify(text, 4.0, Some(ToastMark::Success)),
@@ -5775,27 +5754,21 @@ impl App {
         }
     }
 
-    fn unarchive_session(&mut self, id: &str) -> bool {
-        self.set_archived(id, false)
-    }
-
-    fn set_archived(&mut self, id: &str, archived: bool) -> bool {
-        match self
-            .store
-            .edit_meta(id, |meta| std::mem::replace(&mut meta.archived, archived) != archived)
-        {
-            Ok(meta) => {
-                if archived {
-                    self.cancel_title(id);
-                }
-                self.index_session(meta);
-                true
-            }
-            Err(error) => {
-                self.notice_with("The conversation could not be saved", "无法保存对话", error);
-                false
-            }
+    fn unarchive_session(&mut self, ctx: &Context, id: String, open: bool) -> bool {
+        if !self.transfer_available() {
+            return false;
         }
+        if open {
+            self.cancel_navigation();
+        }
+        let store = self.store.clone();
+        let language = self.cfg.language;
+        self.start_session_transfer(ctx, HashSet::from([id.clone()]), move || {
+            store
+                .edit_meta(&id, |meta| std::mem::take(&mut meta.archived))
+                .map(|meta| TransferResult::Unarchived(Box::new(meta), open))
+                .map_err(|error| detail_text(language, "The conversation could not be saved", "无法保存对话", &error))
+        })
     }
 
     fn rename_session(&mut self, id: &str, title: &str) {
@@ -5815,65 +5788,6 @@ impl App {
         edit.updated = Some(meta.updated);
         edit.title = Some(session_index::Title::Manual(title.to_owned()));
         self.index_session(meta);
-    }
-
-    fn delete_session(&mut self, ctx: &Context, id: &str) -> bool {
-        if self.transfer.is_some() || self.file_operation_busy() {
-            self.notice_l("Wait for the file operation to finish.", "请等待文件操作完成。");
-            return false;
-        }
-        if self.workers.contains_key(id) || self.send_prep_for(id) || self.waiting.contains_key(id) {
-            self.notice_l(
-                "Stop the running turn before deleting this conversation.",
-                "请先停止正在运行的本轮，再删除此对话。",
-            );
-            return false;
-        }
-        let store = self.store.clone();
-        let language = self.cfg.language;
-        let id = id.to_owned();
-        self.start_session_transfer(ctx, id.clone(), move || {
-            store.trash(&id).map_err(|error| {
-                detail_text(
-                    language,
-                    "The conversation could not be moved to the trash",
-                    "无法将对话移入回收站",
-                    &error,
-                )
-            })?;
-            Ok(TransferResult::Trashed(id))
-        })
-    }
-
-    fn finish_trash(&mut self, id: &str) {
-        self.clear_side_lane(id);
-        self.workbench.stop_terminals_for_session(id);
-        self.cancel_title(id);
-        self.title_attempted.remove(id);
-        self.profile_writes.edits.remove(id);
-        self.profile_writes.unconfirmed.remove(id);
-        self.failed_sessions.remove(id);
-        self.hooks_started.remove(id);
-        self.drafts.remove(id);
-        self.forget_draft_edit_state(id);
-        self.draft_files.pending.remove(id);
-        if self.view_session.as_deref() == Some(id) {
-            self.composer.clear();
-            self.composer_attachments.clear();
-            self.history_nav = None;
-            self.new_conversation();
-        }
-        self.clear_session_unread(id);
-        self.waiting.remove(id);
-        if let Some(index) = &mut self.initial_index {
-            index.removed.insert(id.to_owned());
-        }
-        self.sessions.retain(|session| session.id != id);
-        self.invalidate_session_index();
-        self.conv_cache.remove(id);
-        self.activity_details.remove(id);
-        self.persist_drafts();
-        self.notify(t(self.cfg.language, "moved to the trash", "已移入回收站"), 4.0, None);
     }
 
     /// Keep the actual cwd spelling: the terminal key distinguishes, for example, a folder
@@ -5897,35 +5811,11 @@ impl App {
         }
     }
 
-    fn current_folder(&self) -> Option<&str> {
+    pub(super) fn current_folder(&self) -> Option<&str> {
         if let Some(meta) = self.current_meta() {
             return (!meta.cwd.trim().is_empty()).then_some(meta.cwd.as_str());
         }
         self.pending_folder.as_deref().filter(|_| self.view_new)
-    }
-
-    fn turn_context(&self, journal: Option<PathBuf>) -> impl FnOnce(&mut TurnConfig) + use<> {
-        let projects: Vec<_> = self
-            .cfg
-            .projects
-            .iter()
-            .map(|project| PathBuf::from(&project.path))
-            .collect();
-        move |turn| {
-            turn.tools = vec![shell_tool(&turn.cwd)];
-            let context_cwd = turn.cwd.clone();
-            turn.first_message_context = Some(Arc::new(move || {
-                let host = barehand_agent::context::Host::default();
-                let mut env = barehand_agent::context::EnvInfo::collect(&context_cwd, &host);
-                env.date = barehand_platform::system::local_today();
-                env.journal = journal.clone();
-                let project_instructions = projects
-                    .iter()
-                    .find(|root| crate::folder_is_inside_or_equal(root, &context_cwd))
-                    .and_then(|root| barehand_agent::context::load_project_instructions(root));
-                barehand_agent::context::render_context(&env, project_instructions.as_ref())
-            }));
-        }
     }
 
     fn validate_turnable(&self, choice: &ModelChoice) -> Result<(), String> {
@@ -6001,6 +5891,17 @@ impl App {
         self.cancel_direct_prep();
         self.persist_drafts();
         self.focus_composer = true;
+    }
+
+    fn open_attachment(&mut self, path: PathBuf) {
+        if let Some(queue) = self.workbench.queue_mut() {
+            self.attachment_preview.request(queue, move |_| {
+                let url = barehand_platform::webview::preview_file_url(&path);
+                (path, url)
+            });
+        } else {
+            self.workbench.show_file(path);
+        }
     }
 
     fn open_pending_image(&mut self, id: u64) {
@@ -6195,7 +6096,7 @@ impl App {
             Command::AddDir | Command::RemoveDir => {
                 self.edit_completion_folders(ctx, command == Command::AddDir, argument)
             }
-            Command::New => self.new_conversation_like_current(),
+            Command::New => self.new_conversation_like_current(ctx),
             Command::Model => self.open_model_chooser(ctx, true),
             Command::Effort => self.open_model_chooser(ctx, false),
             Command::Diff => {
@@ -6226,27 +6127,19 @@ impl App {
                     self.notice_l("There is no session yet.", "还没有会话。");
                     return;
                 };
-                self.export_session(ctx, &id, crate::export::Format::Html);
+                self.export_sessions(ctx, vec![id], crate::export::Format::Html, false);
             }
             Command::Copy => self.copy_last_reply(ctx),
-            Command::Pin => {
-                let Some(meta) = self.current_meta().cloned() else {
+            Command::Pin | Command::Archive => {
+                let Some(meta) = self.current_meta() else {
                     self.notice_l("There is no session yet.", "还没有会话。");
                     return;
                 };
-                self.pin_session(&meta.id, !meta.pinned);
-            }
-            Command::Archive => {
-                let Some(meta) = self.current_meta().cloned() else {
-                    self.notice_l("There is no session yet.", "还没有会话。");
-                    return;
-                };
-                if meta.archived {
-                    if !self.unarchive_session(&meta.id) {
-                        self.notice_l("That conversation is no longer available.", "该对话已不存在。");
-                    }
+                let ids = vec![meta.id.clone()];
+                if matches!(command, Command::Pin) {
+                    self.pin_sessions(ids, !meta.pinned);
                 } else {
-                    self.archive_session(&meta.id);
+                    self.start_batch(ctx, ids, SessionAction::Archive);
                 }
             }
             Command::Mcp => settings::open_tools(self, ctx),
@@ -6259,25 +6152,6 @@ impl App {
             Command::Login => settings::open_models(self, ctx, None, false),
             Command::Settings => settings::open_general(self, ctx),
             Command::Help => settings::open_shortcuts(self, ctx),
-        }
-    }
-
-    fn new_conversation_like_current(&mut self) {
-        let folder = self
-            .current_meta()
-            .filter(|meta| !meta.cwd.trim().is_empty())
-            .and_then(|meta| {
-                let index = display_project_index(meta, &self.cfg.projects)?;
-                let root = &self.cfg.projects[index].path;
-                let cwd = Path::new(&meta.cwd);
-                // A lexical descendant can cross a junction out of the displayed project.
-                (Path::new(root) == cwd || crate::folder_is_inside_or_equal(Path::new(root), cwd)).then(|| root.clone())
-            })
-            .or_else(|| self.pending_folder.clone());
-        if let Some(folder) = folder {
-            self.new_conversation_in_project(&folder);
-        } else {
-            self.new_conversation();
         }
     }
 
@@ -6342,7 +6216,7 @@ impl App {
         });
         if let Some(text) = text {
             ctx.copy_text(text);
-            self.notify(t(self.cfg.language, "reply copied", "回复已复制"), 4.0, None);
+            self.notice_l("Reply copied", "回复已复制");
         } else {
             self.notice(t(
                 self.cfg.language,
@@ -6383,6 +6257,7 @@ impl App {
         let animate = motion::enabled(ctx);
         let mut clicked_session = None;
         for toast in self.toasts.iter().rev() {
+            let label = toast.text.label(self.cfg.language);
             const LINE_HEIGHT: f32 = 13.0 * 1.45;
             const PAD_Y: f32 = 18.0;
             let rows = |bottom: f32| (((bottom - rect.top() - 16.0 - PAD_Y) / LINE_HEIGHT) as usize).min(8);
@@ -6400,7 +6275,7 @@ impl App {
                     line_height: Some(LINE_HEIGHT),
                     ..Default::default()
                 };
-                ctx.fonts_mut(|fonts| fonts.layout_text(&toast.text, format, wrap, true))
+                ctx.fonts_mut(|fonts| fonts.layout_text(label, format, wrap, true))
             };
             let place = |size: Vec2, bottom: f32| {
                 let width = (gutter + size.x + 15.0).min(max_width);
@@ -6492,8 +6367,7 @@ impl App {
                     .interactable(true)
                     .show(ctx, |ui| {
                         let (hit, response) = ui.allocate_exact_size(toast_rect.size(), Sense::click());
-                        response
-                            .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, toast.text.as_str()));
+                        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
                         widgets::focus_ring(ui, response.id, hit, radius, response.has_focus(), self.palette);
                         response.on_hover_cursor(CursorIcon::PointingHand).clicked()
                     })
@@ -6655,7 +6529,7 @@ impl App {
             match result {
                 Ok(()) => {
                     self.workbench.refresh_git();
-                    self.workbench.refresh_files();
+                    self.refresh_workbench_files();
                 }
                 Err(error) => self.notify(error, 5.0, None),
             }
@@ -7201,37 +7075,34 @@ impl App {
         )
     }
 
-    fn file_chip_small(file: &attachments::PendingFile, language: Language) -> String {
-        let size = attachments::file_size_text(file.size);
-        match &file.content {
-            attachments::PendingFileContent::Text(_) => {
-                format!("{} · {size}", t(language, "Contents", "文本内容"))
+    fn tray_action(&mut self, ctx: &Context, action: TrayAction) {
+        match action {
+            TrayAction::Remove(id) => self.remove_attachment(id),
+            TrayAction::Open(id) => {
+                if let Some(path) = self
+                    .composer_attachments
+                    .iter()
+                    .find(|a| a.id == id)
+                    .and_then(|a| a.original_path())
+                {
+                    self.open_attachment(path.to_owned());
+                } else {
+                    self.open_pending_image(id);
+                }
             }
-            attachments::PendingFileContent::Path(_) => {
-                let label = t(language, "Local file", "本地文件");
-                let extension = file
-                    .name
-                    .rsplit_once('.')
-                    .map(|(_, extension)| extension)
-                    .filter(|extension| {
-                        !extension.is_empty()
-                            && extension.len() <= 10
-                            && extension.chars().all(|ch| ch.is_ascii_alphanumeric())
-                    });
-                match extension {
-                    Some(extension) => format!("{label} · {} · {size}", extension.to_ascii_uppercase()),
-                    None => format!("{label} · {size}"),
+            TrayAction::Play(id, double) => {
+                if let Some(item) = self.composer_attachments.iter().find(|a| a.id == id)
+                    && let attachments::PendingKind::Audio(audio) = &item.kind
+                    && let Err(error) = self.playback.click(ctx, id, &audio.path, double)
+                {
+                    self.notice_with("Cannot play this audio", "无法播放此音频", error);
                 }
             }
         }
     }
 
     fn attachment_tray_layout(&self, ctx: &Context, width: f32) -> TrayLayout {
-        let mut layout = TrayLayout {
-            height: 0.0,
-            files: Vec::new(),
-            images: Vec::new(),
-        };
+        let mut layout = TrayLayout::default();
         if self.composer_attachments.is_empty() {
             return layout;
         }
@@ -7246,8 +7117,6 @@ impl App {
             0.0
         };
         let inner_width = (width - 28.0 - COMPOSER_SCROLL_GUTTER - overhang).max(1.0);
-        let name_font = FontId::new(12.5, fonts::regular());
-        let small_font = FontId::new(11.0, fonts::regular());
         let mut x = 0.0;
         let mut y = overhang;
         let mut row_height = 0.0_f32;
@@ -7264,6 +7133,8 @@ impl App {
         };
         for attachment in &self.composer_attachments {
             let id = attachment.id;
+            let mut preview = None;
+            let mut play = false;
             let small = match &attachment.kind {
                 attachments::PendingKind::Image(image) => {
                     layout.images.push(TrayImageItem {
@@ -7275,37 +7146,16 @@ impl App {
                     continue;
                 }
                 attachments::PendingKind::File(file) => {
-                    let small = Self::file_chip_small(file, self.cfg.language);
                     if let attachments::PendingFileContent::Path(path) = &file.content {
-                        let preview = self.file_thumbnails.preview(ctx, path);
-                        let width = TRAY_FILE_CARD_WIDTH.min(inner_width);
-                        let height =
-                            TRAY_FILE_CARD_CAPTION + if preview.is_some() { TRAY_FILE_CARD_PREVIEW } else { 0.0 };
-                        let room = (width - 86.0).max(0.0);
-                        layout.files.push(TrayFileItem {
-                            id,
-                            rect: place(Vec2::new(width, height)),
-                            name: widgets::truncated_line(ctx, &file.name, name_font.clone(), self.palette.ink, room),
-                            small: Some(widgets::truncated_line(
-                                ctx,
-                                &small,
-                                small_font.clone(),
-                                self.palette.muted,
-                                room,
-                            )),
-                            card: true,
-                            preview,
-                        });
-                        continue;
+                        preview = self.file_thumbnails.preview(ctx, path);
                     }
-                    small
+                    attachments::file_size_text(file.size)
                 }
-                attachments::PendingKind::Audio(audio) => format!(
-                    "{} · {} · {}",
-                    t(self.cfg.language, "Audio", "音频"),
-                    audio.extension.to_ascii_uppercase(),
+                attachments::PendingKind::Audio(audio) => {
+                    // Raw PCM carries no sample rate or channel layout.
+                    play = !audio.extension.eq_ignore_ascii_case("pcm");
                     attachments::file_size_text(audio.size)
-                ),
+                }
                 attachments::PendingKind::ReturnedImage { missing, .. } => if *missing {
                     t(self.cfg.language, "Unavailable", "不可用")
                 } else {
@@ -7313,33 +7163,32 @@ impl App {
                 }
                 .to_owned(),
             };
-            // Reserve the same icon, gaps and remove target as draw_attachment_tray.
-            // Drop secondary metadata first; neither line can cover the remove button.
-            let limit = inner_width.min(260.0);
-            let fixed = 10.0 + 16.0 + 6.0 + 6.0 + 20.0 + 4.0;
-            let small = line(ctx, &small, small_font.clone(), self.palette.muted);
+            let limit = inner_width.min(if preview.is_some() { TRAY_FILE_CARD_WIDTH } else { 260.0 });
+            let fixed = CHIP_HEIGHT + CHIP_GAP + CHIP_END + if play { CHIP_BUTTON } else { 0.0 };
+            let small = line(ctx, &small, fonts::font(11.0), self.palette.muted);
             let small = (fixed + small.size().x + 46.0 <= limit).then_some(small);
-            let detail = small.as_ref().map_or(0.0, |g| g.size().x + 6.0);
-            let available = limit - fixed - detail;
+            let detail = small.as_ref().map_or(0.0, |g| g.size().x + CHIP_GAP);
+            let room = (limit - fixed - detail).max(0.0);
             let name = widgets::truncated_line(
                 ctx,
-                if available >= 16.0 {
-                    attachment.display_name()
-                } else {
-                    ""
-                },
-                name_font.clone(),
-                self.palette.soft,
-                available,
+                attachment.display_name(),
+                fonts::font(12.5),
+                self.palette.ink,
+                room,
             );
-            let width = (fixed + name.size().x + detail).max(110.0).min(limit);
+            let size = if preview.is_some() {
+                Vec2::new(limit, TRAY_FILE_CARD_PREVIEW + CHIP_HEIGHT)
+            } else {
+                Vec2::new((fixed + name.size().x + detail).max(110.0).min(limit), CHIP_HEIGHT)
+            };
             layout.files.push(TrayFileItem {
                 id,
-                rect: place(Vec2::new(width, 32.0)),
+                rect: place(size),
                 name,
                 small,
-                card: false,
-                preview: None,
+                play,
+                can_open: attachment.original_path().is_some(),
+                preview,
             });
         }
         layout.height = y + row_height;
@@ -7654,7 +7503,7 @@ impl App {
                 match choice {
                     welcome_picker::Choice::Conversation => self.new_conversation(),
                     welcome_picker::Choice::Project(path) => {
-                        self.new_conversation_in_project(&path);
+                        self.new_conversation_in_project(path);
                     }
                     welcome_picker::Choice::AddProject => {
                         self.start_picked_project = true;
@@ -8054,13 +7903,12 @@ impl App {
                                     self.retry_turn(failed_at);
                                 }
                                 if let Some(image) = actions.open_reply_image {
-                                    self.image_viewer = Some(image_viewer::ImageViewer::open_reply(image));
-                                }
-                                if let Some(path) = actions.open_audio {
-                                    self.start_link_action(ui.ctx(), path, false, barehand_platform::system::open_path);
+                                    self.image_viewer = Some(image_viewer::ImageViewer::open_source(
+                                        super::attachments::ImageSource::Reply(image),
+                                    ));
                                 }
                                 if let Some(path) = actions.open_file {
-                                    self.workbench.open_file(path);
+                                    self.open_attachment(path);
                                     ui.ctx().request_repaint();
                                 }
                             });
@@ -8343,7 +8191,7 @@ impl App {
         let mention_active = !slash_active && self.mention.is_active() && composer_focused;
         // Reserve completion keys before TextEdit and send see them, but apply
         // them only after this batch's text and caret changes have been indexed.
-        let completion = (slash_active || mention_active).then(|| ctx.input_mut(completion_keys));
+        let completion = (slash_active || mention_active).then(|| ctx.input_mut(|input| list_keys(input, true)));
         let text_height = layout.text_height;
         self.toast_obstacle = self.toast_obstacle.union(card_rect);
         // Keep the controls at the bottom while the editor grows upward.
@@ -8400,23 +8248,11 @@ impl App {
                 .show(&mut child, |ui| {
                     let origin = ui.cursor().min;
                     ui.allocate_space(Vec2::new(tray_size.x, layout.tray.height));
-                    draw_attachment_tray(
-                        ui,
-                        &ctx,
-                        &ui.painter().clone(),
-                        origin,
-                        &layout.tray,
-                        &mut self.icons,
-                        palette,
-                    )
+                    self.draw_attachment_tray(ui, origin, &layout.tray)
                 });
             widgets::paint_scroll_fades(child.painter(), &tray, card_fill);
-            let (removed, open_image) = tray.inner;
-            if let Some(id) = removed {
-                self.remove_attachment(id);
-            }
-            if let Some(id) = open_image {
-                self.open_pending_image(id);
+            if let Some(action) = tray.inner {
+                self.tray_action(&ctx, action);
             }
         }
 
@@ -8591,8 +8427,12 @@ impl App {
         } else {
             None
         };
-        if popup_focus && self.composer.contains('@') {
+        let may_mention = caret.is_some() && self.composer.contains('@');
+        if may_mention {
             self.refresh_view_paths();
+        }
+        if popup_focus && self.composer.starts_with('/') {
+            self.refresh_user_commands(&ctx);
         }
         self.slash
             .refresh(&self.composer, caret, popup_focus, self.user_commands.value.as_ref());
@@ -8600,7 +8440,7 @@ impl App {
             &ctx,
             &self.composer,
             caret,
-            popup_focus,
+            may_mention,
             self.view_paths.cwd.as_deref().and_then(Path::to_str),
             &self.cfg.completion_folders,
         );
@@ -8629,13 +8469,13 @@ impl App {
             self.slash.dismiss();
             self.mention.dismiss();
         } else if self.slash.is_active() {
-            if let Some(index) = slash::draw(&ctx, card_rect, &self.slash, palette) {
+            if let Some(index) = slash::draw(&ctx, card_rect, &mut self.slash, palette) {
                 self.accept_slash(&ctx, Some(index));
             }
         } else if let Some(index) = mentions::draw(
             &ctx,
             card_rect,
-            &self.mention,
+            &mut self.mention,
             palette,
             &mut self.icons,
             if self.cfg.language == Language::Chinese {
@@ -9094,201 +8934,186 @@ impl App {
     }
 }
 
-fn draw_attachment_tray(
-    ui: &mut Ui,
-    ctx: &Context,
-    painter: &egui::Painter,
-    origin: Pos2,
-    tray: &TrayLayout,
-    icons: &mut IconCache,
-    palette: Palette,
-) -> (Option<u64>, Option<u64>) {
-    let mut removed = None;
-    let mut opened = None;
-    for item in &tray.files {
-        let rect = item.rect.translate(origin.to_vec2());
-        if !ui.is_rect_visible(rect) {
-            continue;
-        }
-        let remove_rect;
-        if item.card {
-            let card_radius = f32::from(barehand_ui::theme::INPUT_RADIUS);
-            painter.rect_filled(rect, card_radius, palette.raised);
-            let mut caption_top = rect.top();
+fn attachment_edge(painter: &egui::Painter, rect: Rect, radius: f32, open: &egui::Response, palette: Palette) {
+    let hover = motion::hover(painter.ctx(), open.id.with("edge"), open.hovered() || open.has_focus());
+    painter.rect_stroke(
+        rect,
+        radius,
+        Stroke::new(1.0, palette.hair.lerp_to_gamma(palette.edge, hover)),
+        StrokeKind::Inside,
+    );
+}
+
+impl App {
+    fn draw_attachment_tray(&mut self, ui: &mut Ui, origin: Pos2, tray: &TrayLayout) -> Option<TrayAction> {
+        use egui::emath::GuiRounding as _;
+        let palette = self.palette;
+        let icons = &mut self.icons;
+        let ctx = ui.ctx();
+        let painter = ui.painter();
+        let tr = |en, zh| t(self.cfg.language, en, zh);
+        let remove_tip = tr("Remove attachment", "移除附件");
+        let mut action = None;
+        for item in &tray.files {
+            let rect = item.rect.translate(origin.to_vec2());
+            if !ui.is_rect_visible(rect) {
+                continue;
+            }
+            let radius = if item.preview.is_some() {
+                f32::from(barehand_ui::theme::INPUT_RADIUS)
+            } else {
+                barehand_ui::theme::ROW_RADIUS
+            };
+            let id = Id::unique(("attachment-file", item.id));
+            let open = ui.interact(rect, id, if item.can_open { Sense::click() } else { Sense::hover() });
+            let open = if item.can_open {
+                open.on_hover_cursor(CursorIcon::PointingHand)
+            } else {
+                open
+            };
+            if open.clicked() {
+                action = Some(TrayAction::Open(item.id));
+            }
+            painter.rect_filled(rect, radius, palette.side);
             if let Some((texture, texture_size)) = item.preview {
-                let preview_height = (rect.height() - TRAY_FILE_CARD_CAPTION).max(0.0);
-                if preview_height > 0.0 {
-                    let preview_rect = Rect::from_min_size(rect.min, Vec2::new(rect.width(), preview_height));
-                    let corners = egui::CornerRadius {
-                        nw: barehand_ui::theme::INPUT_RADIUS,
-                        ne: barehand_ui::theme::INPUT_RADIUS,
-                        sw: 0,
-                        se: 0,
+                let preview_rect = Rect::from_min_size(rect.min, Vec2::new(rect.width(), TRAY_FILE_CARD_PREVIEW));
+                let corners = egui::CornerRadius {
+                    nw: barehand_ui::theme::INPUT_RADIUS,
+                    ne: barehand_ui::theme::INPUT_RADIUS,
+                    sw: 0,
+                    se: 0,
+                };
+                if texture_size.x > 0.0 && texture_size.y > 0.0 {
+                    let target_aspect = preview_rect.width() / preview_rect.height();
+                    let image_aspect = texture_size.x / texture_size.y;
+                    let uv = if image_aspect > target_aspect {
+                        let visible = target_aspect / image_aspect;
+                        Rect::from_min_max(
+                            Pos2::new((1.0 - visible) * 0.5, 0.0),
+                            Pos2::new((1.0 + visible) * 0.5, 1.0),
+                        )
+                    } else {
+                        let visible = image_aspect / target_aspect;
+                        Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, visible))
                     };
-                    painter.rect_filled(preview_rect, corners, palette.side);
-                    if texture_size.x > 0.0 && texture_size.y > 0.0 {
-                        let target_aspect = preview_rect.width() / preview_rect.height();
-                        let image_aspect = texture_size.x / texture_size.y;
-                        let uv = if image_aspect > target_aspect {
-                            let visible = target_aspect / image_aspect;
-                            Rect::from_min_max(
-                                Pos2::new((1.0 - visible) * 0.5, 0.0),
-                                Pos2::new((1.0 + visible) * 0.5, 1.0),
-                            )
-                        } else {
-                            let visible = image_aspect / target_aspect;
-                            Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, visible))
-                        };
-                        let shape = egui::epaint::RectShape::filled(preview_rect, corners, Color32::WHITE)
-                            .with_texture(texture, uv);
-                        painter.add(shape);
-                    }
-                    painter.line_segment(
-                        [
-                            Pos2::new(preview_rect.left(), preview_rect.bottom()),
-                            Pos2::new(preview_rect.right(), preview_rect.bottom()),
-                        ],
-                        Stroke::new(1.0, palette.hair),
-                    );
-                    caption_top = preview_rect.bottom();
+                    let shape = egui::epaint::RectShape::filled(preview_rect, corners, Color32::WHITE)
+                        .with_texture(texture, uv);
+                    painter.add(shape);
+                }
+                painter.line_segment(
+                    [
+                        Pos2::new(preview_rect.left(), preview_rect.bottom()),
+                        Pos2::new(preview_rect.right(), preview_rect.bottom()),
+                    ],
+                    Stroke::new(1.0, palette.hair),
+                );
+            }
+            attachment_edge(painter, rect, radius, &open, palette);
+            // The two end squares and both font sizes share one physical row. Center
+            // actual letter bodies, so a .py suffix doesn't lift a mixed-script name.
+            let axis = (rect.bottom() - CHIP_HALF).round_to_pixels(item.name.pixels_per_point);
+            let remove = Rect::from_center_size(Pos2::new(rect.right() - CHIP_HALF, axis), Vec2::splat(CHIP_BUTTON));
+            let controls = remove.left() - if item.play { CHIP_BUTTON } else { 0.0 };
+            let clip = painter.with_clip_rect(Rect::from_min_max(
+                rect.min,
+                Pos2::new(controls - CHIP_GAP * 0.5, rect.bottom()),
+            ));
+            let icon_rect = Rect::from_center_size(Pos2::new(rect.left() + CHIP_HALF, axis), Vec2::splat(16.0));
+            icons.paint_optical(ctx, &clip, "file", icon_rect, palette.muted);
+            let name_x = rect.left() + CHIP_HEIGHT;
+            widgets::paint_label(&clip, name_x, axis, item.name.clone());
+            if let Some(small) = &item.small {
+                widgets::paint_label(&clip, name_x + item.name.size().x + CHIP_GAP, axis, small.clone());
+            }
+            if item.play {
+                let (glyph, tip) = if self.playback.playing(item.id) {
+                    ("pause", tr("Pause · Double-click to stop", "暂停 · 双击停止并回到开头"))
+                } else {
+                    ("play", tr("Play · Double-click to restart", "播放 · 双击从头播放"))
+                };
+                let rect = remove.translate(Vec2::new(-CHIP_BUTTON, 0.0));
+                let play = widgets::quiet_icon_button(ui, icons, rect, id.with("play"), glyph, 16.0, palette)
+                    .on_hover_text(tip);
+                if play.clicked() {
+                    action = Some(TrayAction::Play(item.id, play.double_clicked()));
                 }
             }
-            let caption = Rect::from_min_max(
-                Pos2::new(rect.left(), caption_top),
-                Pos2::new(rect.right(), caption_top + TRAY_FILE_CARD_CAPTION),
-            );
-            let icon_rect = Rect::from_center_size(
-                Pos2::new(caption.left() + 12.0 + 12.0, caption.center().y),
-                Vec2::splat(24.0),
-            );
-            icons.paint(ctx, painter, "file", icon_rect, palette.muted);
-            remove_rect = Rect::from_min_size(
-                Pos2::new(rect.right() - 8.0 - 24.0, caption.center().y - 12.0),
-                Vec2::splat(24.0),
-            );
-            let name_x = caption.left() + 12.0 + 24.0 + 9.0;
-            let name_height = item.name.size().y;
-            let total = name_height + item.small.as_ref().map_or(0.0, |g| 3.0 + g.size().y);
-            let top = caption.center().y - total * 0.5;
-            paint_galley(painter, Pos2::new(name_x, top), Arc::clone(&item.name));
-            if let Some(meta) = &item.small {
-                paint_galley(painter, Pos2::new(name_x, top + name_height + 3.0), Arc::clone(meta));
+            if widgets::quiet_icon_button(ui, icons, remove, id.with("remove"), "close", 14.0, palette)
+                .on_hover_text(remove_tip)
+                .clicked()
+            {
+                action = Some(TrayAction::Remove(item.id));
             }
-            painter.rect_stroke(rect, card_radius, Stroke::new(1.0, palette.hair), StrokeKind::Inside);
-        } else {
-            painter.rect_filled(rect, barehand_ui::theme::ROW_RADIUS, palette.side);
-            painter.rect_stroke(
-                rect,
-                barehand_ui::theme::ROW_RADIUS,
-                Stroke::new(1.0, palette.hair),
-                StrokeKind::Inside,
-            );
-            let icon_rect =
-                Rect::from_center_size(Pos2::new(rect.left() + 10.0 + 8.0, rect.center().y), Vec2::splat(16.0));
-            icons.paint(ctx, painter, "file", icon_rect, palette.muted);
-            let name_x = rect.left() + 10.0 + 16.0 + 6.0;
-            widgets::paint_galley_text_band_centered(painter, name_x, rect.center().y, Arc::clone(&item.name));
-            if let Some(small) = &item.small {
-                let small_x = name_x + item.name.size().x + 6.0;
-                widgets::paint_galley_text_band_centered(painter, small_x, rect.center().y, Arc::clone(small));
+            // egui gives the first tooltip on a layer priority over overlapping parents.
+            if item.name.elided {
+                open.on_hover_text(item.name.text());
             }
-            remove_rect = Rect::from_min_size(
-                Pos2::new(rect.right() - 4.0 - 20.0, rect.center().y - 10.0),
+        }
+        for item in &tray.images {
+            let rect = item.rect.translate(origin.to_vec2());
+            if !ui.is_rect_visible(rect) {
+                continue;
+            }
+            let open = ui
+                .interact(rect, Id::unique(("attachment-image-open", item.id)), Sense::click())
+                .on_hover_cursor(CursorIcon::PointingHand);
+            let image_radius = f32::from(barehand_ui::theme::INPUT_RADIUS);
+            painter.rect_filled(rect, image_radius, palette.side);
+            attachment_edge(painter, rect, image_radius, &open, palette);
+            if item.texture_size.x > 0.0 && item.texture_size.y > 0.0 {
+                let inner = rect.shrink(THUMB_INSET);
+                let scale = (inner.width() / item.texture_size.x)
+                    .min(inner.height() / item.texture_size.y)
+                    .min(1.0);
+                let fit = Rect::from_center_size(inner.center(), item.texture_size * scale);
+                let shape = egui::epaint::RectShape::filled(
+                    fit,
+                    barehand_ui::theme::nested_radius(image_radius, THUMB_INSET),
+                    Color32::WHITE,
+                )
+                .with_texture(item.texture, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)));
+                painter.add(shape);
+            }
+            let remove_rect = Rect::from_min_size(
+                Pos2::new(rect.right() + REMOVE_OVERHANG - 20.0, rect.top() - REMOVE_OVERHANG),
                 Vec2::splat(20.0),
             );
+            let remove = ui
+                .interact(
+                    remove_rect,
+                    Id::unique(("attachment-image-remove", item.id)),
+                    Sense::click(),
+                )
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .on_hover_text(remove_tip);
+            let hover_t = motion::hover(ctx, remove.id.with("hover"), remove.hovered() || remove.has_focus());
+            let press_t = motion::hover(ctx, remove.id.with("press"), remove.is_pointer_button_down_on());
+            let emphasis = hover_t.max(press_t);
+            let scale = 1.0 - 0.04 * press_t;
+            let visual = Rect::from_center_size(remove_rect.center(), remove_rect.size() * scale);
+            let radius = visual.height() * 0.5;
+            painter.rect_filled(visual, radius, palette.raised.lerp_to_gamma(palette.hover, press_t));
+            painter.rect_stroke(
+                visual,
+                radius,
+                Stroke::new(1.0, palette.hair.lerp_to_gamma(palette.faint, emphasis)),
+                StrokeKind::Inside,
+            );
+            icons.paint_optical(
+                ctx,
+                painter,
+                "close",
+                centered_square(visual, 12.0),
+                palette.muted.lerp_to_gamma(palette.ink, emphasis),
+            );
+            if remove.clicked() {
+                action = Some(TrayAction::Remove(item.id));
+            } else if open.clicked() {
+                action = Some(TrayAction::Open(item.id));
+            }
         }
-        let remove = ui
-            .interact(
-                remove_rect,
-                Id::unique(("attachment-file-remove", item.id)),
-                Sense::click(),
-            )
-            .on_hover_cursor(CursorIcon::PointingHand);
-        let remove_color = widgets::paint_button(ui, remove_rect, &remove, widgets::ButtonKind::Quiet, palette);
-        icons.paint(
-            ctx,
-            painter,
-            "close",
-            centered_square(remove_rect, if item.card { 13.0 } else { 12.0 }),
-            remove_color,
-        );
-        if remove.clicked() {
-            removed = Some(item.id);
-        }
+        action
     }
-    for item in &tray.images {
-        let rect = item.rect.translate(origin.to_vec2());
-        if !ui.is_rect_visible(rect) {
-            continue;
-        }
-        let open = ui
-            .interact(rect, Id::unique(("attachment-image-open", item.id)), Sense::click())
-            .on_hover_cursor(CursorIcon::PointingHand);
-        let image_radius = f32::from(barehand_ui::theme::INPUT_RADIUS);
-        painter.rect_filled(rect, image_radius, palette.side);
-        let hover = motion::hover(ctx, open.id.with("edge"), open.hovered());
-        painter.rect_stroke(
-            rect,
-            image_radius,
-            Stroke::new(1.0, palette.hair.lerp_to_gamma(palette.edge, hover)),
-            StrokeKind::Inside,
-        );
-        if item.texture_size.x > 0.0 && item.texture_size.y > 0.0 {
-            let inner = rect.shrink(THUMB_INSET);
-            let scale = (inner.width() / item.texture_size.x)
-                .min(inner.height() / item.texture_size.y)
-                .min(1.0);
-            let fit = Rect::from_center_size(inner.center(), item.texture_size * scale);
-            let shape = egui::epaint::RectShape::filled(
-                fit,
-                barehand_ui::theme::nested_radius(image_radius, THUMB_INSET),
-                Color32::WHITE,
-            )
-            .with_texture(item.texture, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)));
-            painter.add(shape);
-        }
-        let remove_rect = Rect::from_min_size(
-            Pos2::new(rect.right() + REMOVE_OVERHANG - 20.0, rect.top() - REMOVE_OVERHANG),
-            Vec2::splat(20.0),
-        );
-        let remove = ui
-            .interact(
-                remove_rect,
-                Id::unique(("attachment-image-remove", item.id)),
-                Sense::click(),
-            )
-            .on_hover_cursor(CursorIcon::PointingHand);
-        let remove_radius = remove_rect.height() * 0.5;
-        let hover_t = motion::hover(ctx, remove.id.with("hover"), remove.hovered());
-        let press_t = motion::hover(ctx, remove.id.with("press"), remove.is_pointer_button_down_on());
-        let emphasis = hover_t.max(press_t);
-        // The badge is a small raised control over the thumbnail; it takes the same 0.96 press
-        // scale and ink emphasis as the shared painted buttons rather than only hovering.
-        let scale = 1.0 - 0.04 * press_t;
-        let visual = Rect::from_center_size(remove_rect.center(), remove_rect.size() * scale);
-        let radius = remove_radius * scale;
-        painter.rect_filled(visual, radius, palette.raised.lerp_to_gamma(palette.hover, press_t));
-        painter.rect_stroke(
-            visual,
-            radius,
-            Stroke::new(1.0, palette.hair.lerp_to_gamma(palette.faint, emphasis)),
-            StrokeKind::Inside,
-        );
-        icons.paint(
-            ctx,
-            painter,
-            "close",
-            centered_square(visual, 12.0),
-            palette.muted.lerp_to_gamma(palette.ink, emphasis),
-        );
-        if remove.clicked() {
-            removed = Some(item.id);
-        }
-        if open.clicked() && removed.is_none() {
-            opened = Some(item.id);
-        }
-    }
-    (removed, opened)
 }
 
 fn centered_square(rect: Rect, size: f32) -> Rect {
@@ -9803,20 +9628,22 @@ fn conversations_activity(rows: &[MenubarSession]) -> (usize, usize) {
     (working, fresh)
 }
 
-fn relative_when(age: f64, language: Language) -> std::borrow::Cow<'static, str> {
-    if age < 60.0 || !age.is_finite() {
-        return t(language, "now", "刚刚").into();
-    }
-    let (unit, suffix) = if age < 3600.0 {
-        (60.0, t(language, "m", "分钟"))
-    } else if age < 86_400.0 {
-        (3600.0, t(language, "h", "小时"))
-    } else if age < 604_800.0 {
-        (86_400.0, t(language, "d", "天"))
-    } else {
-        (604_800.0, t(language, "w", "周"))
-    };
-    format!("{}{suffix}", (age / unit) as u64).into()
+fn relative_when(age: f64, language: Language) -> impl std::fmt::Display {
+    std::fmt::from_fn(move |f| {
+        if age < 60.0 || !age.is_finite() {
+            return f.write_str(t(language, "now", "刚刚"));
+        }
+        let (unit, suffix) = if age < 3600.0 {
+            (60.0, t(language, "m", "分钟"))
+        } else if age < 86_400.0 {
+            (3600.0, t(language, "h", "小时"))
+        } else if age < 604_800.0 {
+            (86_400.0, t(language, "d", "天"))
+        } else {
+            (604_800.0, t(language, "w", "周"))
+        };
+        write!(f, "{}{suffix}", (age / unit) as u64)
+    })
 }
 
 pub(super) fn ellipsize_font(ctx: &Context, text: &str, font: FontId, width: f32) -> String {
@@ -10320,9 +10147,13 @@ fn composer_editor(
         })
 }
 
+fn stepped_selection(index: usize, count: usize, step: isize) -> usize {
+    (index as isize + step).rem_euclid(count as isize) as usize
+}
+
 /// Consume the entire batch. Down + Enter in one frame accepts the moved selection;
 /// neither Enter nor a repeat may escape to the send handler underneath the menu.
-fn completion_keys(input: &mut egui::InputState) -> (isize, Option<egui::Key>) {
+fn list_keys(input: &mut egui::InputState, accept_tab: bool) -> (isize, Option<egui::Key>) {
     use egui::Key;
     let mut step = 0;
     let mut action = None;
@@ -10345,8 +10176,11 @@ fn completion_keys(input: &mut egui::InputState) -> (isize, Option<egui::Key>) {
                     step += if *key == Key::ArrowUp { -1 } else { 1 };
                 }
             }
+            Key::Tab if !accept_tab => return true,
             Key::Escape | Key::Tab | Key::Enter => {
-                action.get_or_insert(*key);
+                if !matches!(event, egui::Event::Key { repeat: true, .. }) {
+                    action.get_or_insert(*key);
+                }
             }
             _ => return true,
         }
@@ -10355,24 +10189,26 @@ fn completion_keys(input: &mut egui::InputState) -> (isize, Option<egui::Key>) {
     (step, action)
 }
 
-/// Match modifiers exactly. egui's logical match would also consume Shift+Enter
-/// or Alt+Enter when confirming a completion with plain Enter.
+/// Hold-to-repeat is useful for navigation, never for reopening or confirming a surface.
 fn consume_key_exact(input: &mut egui::InputState, modifiers: egui::Modifiers, key: egui::Key) -> bool {
-    let mut consumed = false;
+    let mut pressed = false;
     input.events.retain(|event| {
-        let hit = matches!(
-            event,
-            egui::Event::Key {
-                key: event_key,
-                modifiers: event_modifiers,
-                pressed: true,
-                ..
-            } if *event_key == key && event_modifiers.matches_exact(modifiers)
-        );
-        consumed |= hit;
-        !hit
+        if let egui::Event::Key {
+            key: event_key,
+            modifiers: event_modifiers,
+            pressed: true,
+            repeat,
+            ..
+        } = event
+            && *event_key == key
+            && event_modifiers.matches_exact(modifiers)
+        {
+            pressed |= !repeat || matches!(key, egui::Key::ArrowUp | egui::Key::ArrowDown);
+            return false;
+        }
+        true
     });
-    consumed
+    pressed
 }
 
 fn composer_shadow(rect: Rect, focus: f32) -> egui::epaint::RectShape {
@@ -10625,7 +10461,13 @@ fn display_project_index(session: &SessionMeta, projects: &[Project]) -> Option<
         .iter()
         .enumerate()
         .filter(|(_, p)| session_belongs_to_project(session, &p.name, &p.path))
-        .max_by_key(|(_, p)| p.path.trim_end_matches(['/', '\\']).len())
+        .max_by_key(|(_, p)| {
+            if session.cwd.trim().is_empty() {
+                p.path.trim().trim_end_matches(['/', '\\']).len()
+            } else {
+                Path::new(p.path.trim()).components().count()
+            }
+        })
         .map(|(index, _)| index)
 }
 
@@ -10820,9 +10662,12 @@ fn restore_stored_draft(
                     }
                     continue;
                 }
-                crate::drafts::StoredFile::Text { name, size, content } => {
-                    (name, size, attachments::PendingFileContent::Text(content))
-                }
+                crate::drafts::StoredFile::Text {
+                    name,
+                    size,
+                    content,
+                    path,
+                } => (name, size, attachments::PendingFileContent::Text(content, path)),
                 crate::drafts::StoredFile::Path { name, size, path } => {
                     let path = PathBuf::from(path);
                     if !path.is_file() {
@@ -10894,7 +10739,7 @@ fn history_step<'a>(
     };
     let Some(entry) = history.nth(index) else { return false };
     let state = nav.get_or_insert_with(|| HistoryNav {
-        draft: composer.clone(),
+        draft: std::mem::take(composer),
         index,
         shown: String::new(),
     });
@@ -10920,29 +10765,6 @@ fn sent_history_entries<'a>(items: &'a [ConvItem], global: &'a [String]) -> impl
         })
         .chain(global.iter().rev().map(String::as_str))
         .filter(move |text| !text.is_empty() && seen.insert(*text))
-}
-
-fn export_file_name(title: &str, id: &str, extension: &str) -> String {
-    let mut cleaned = String::new();
-    for ch in title.chars() {
-        if ch.is_control() || matches!(ch, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
-            cleaned.push(' ');
-        } else {
-            cleaned.push(ch);
-        }
-    }
-    let stem = cleaned
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join("-")
-        .trim_matches(['.', '-'])
-        .to_owned();
-    let stem = if stem.is_empty() {
-        format!("barehand-{id}")
-    } else {
-        format!("barehand-{}", stem.chars().take(80).collect::<String>())
-    };
-    format!("{stem}.{extension}")
 }
 
 fn branch_session(store: &SessionStore, meta: &SessionMeta, request: &BranchRequest) -> Result<SessionMeta, String> {

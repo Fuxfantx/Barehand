@@ -591,7 +591,7 @@ fn composer_applies_same_frame_typing_before_accepting_a_completion() {
     barehand_ui::install(&ctx, false);
     motion::set_enabled(&ctx, false);
     app.user_commands.value = Some(Arc::new(vec![user_commands::Command {
-        name: "review".into(),
+        name: "/review".into(),
         description: "Review".into(),
         body: "Review".into(),
     }]));
@@ -648,8 +648,15 @@ fn rapid_completion_keys_do_not_submit_the_composer_in_the_same_frame() {
         key(Key::Tab, Modifiers::NONE),
         key(Key::Enter, Modifiers::SHIFT),
     ];
-    assert_eq!(completion_keys(&mut input), (1, Some(Key::Enter)));
+    assert_eq!(list_keys(&mut input, true), (1, Some(Key::Enter)));
     assert_eq!(input.events, [key(Key::Enter, Modifiers::SHIFT)]);
+    let mut repeat = key(Key::Enter, Modifiers::NONE);
+    if let Event::Key { repeat, .. } = &mut repeat {
+        *repeat = true;
+    }
+    input.events = vec![repeat, key(Key::Tab, Modifiers::NONE)];
+    assert_eq!(list_keys(&mut input, false), (0, None));
+    assert_eq!(input.events, [key(Key::Tab, Modifiers::NONE)]);
 }
 
 #[test]
@@ -2585,7 +2592,7 @@ fn menubar_history_focus_and_view_all_session_activation() {
         frame(app, click_at(row.rect.center()));
         frame(app, vec![]);
     };
-    app.mark_session_unread(&active.id);
+    app.mark_sessions_unread(vec![active.id.clone()]);
     app.composer = "Draft · 保留".into();
     app.conversation_scroll_to_bottom = false;
     app.conversation_scroll_override = Some(87.5);
@@ -2605,6 +2612,44 @@ fn menubar_history_focus_and_view_all_session_activation() {
     assert_ne!(app.view_items_revision, revision);
     click_session(&mut app, &active.id);
     assert_eq!(app.composer, "Draft · 保留");
+    // Event modifiers, not end-of-frame keyboard state, decide the gesture.
+    let modified_click = |app: &mut App, id: &str, modifiers, button| {
+        let row = ctx.read_response(menubar_session_row_id(id)).unwrap();
+        let mut events = click_at(row.rect.center());
+        for event in &mut events {
+            if let Event::PointerButton {
+                modifiers: m,
+                button: b,
+                ..
+            } = event
+            {
+                *m = modifiers;
+                *b = button;
+            }
+        }
+        frame(app, events);
+        frame(app, vec![]);
+    };
+    let selected = |app: &App| app.menubar_history.current().unwrap().selection.ids.len();
+    modified_click(&mut app, &other.id, Modifiers::SHIFT, egui::PointerButton::Primary);
+    assert_eq!(selected(&app), 2);
+    assert_eq!(app.view_session.as_ref(), Some(&active.id));
+    let blank = ctx
+        .read_response(menubar_session_row_id(&other.id))
+        .unwrap()
+        .rect
+        .center()
+        + Vec2::new(0.0, 180.0);
+    frame(&mut app, click_at(blank));
+    assert_eq!(selected(&app), 0);
+    for id in [&active.id, &other.id] {
+        modified_click(&mut app, id, Modifiers::CTRL, egui::PointerButton::Primary);
+    }
+    assert_eq!(selected(&app), 2);
+    assert_eq!(app.composer, "Draft · 保留");
+    modified_click(&mut app, &active.id, Modifiers::NONE, egui::PointerButton::Secondary);
+    assert!(app.menu.is_some());
+    assert_eq!(selected(&app), 2);
     app.shutdown();
     let _ = std::fs::remove_dir_all(root);
 }
@@ -3334,7 +3379,8 @@ fn tray_file_chips_bottom_align_inside_their_row() {
             rect: Rect::from_min_size(Pos2::ZERO, Vec2::new(100.0, 32.0)),
             name: Arc::clone(&label),
             small: None,
-            card: false,
+            can_open: true,
+            play: false,
             preview: None,
         },
         TrayFileItem {
@@ -3342,15 +3388,17 @@ fn tray_file_chips_bottom_align_inside_their_row() {
             rect: Rect::from_min_size(Pos2::new(108.0, 0.0), Vec2::new(232.0, 158.0)),
             name: Arc::clone(&label),
             small: None,
-            card: true,
-            preview: None,
+            can_open: true,
+            play: false,
+            preview: Some((egui::TextureId::default(), Vec2::splat(1.0))),
         },
         TrayFileItem {
             id: 3,
             rect: Rect::from_min_size(Pos2::new(0.0, 166.0), Vec2::new(100.0, 32.0)),
             name: label,
             small: None,
-            card: false,
+            can_open: true,
+            play: false,
             preview: None,
         },
     ];
@@ -3512,9 +3560,123 @@ fn a_stale_reply_does_not_create_a_branch() {
 }
 
 #[test]
+fn batch_exports_render_both_formats_once_per_row_and_never_replace_a_sibling() {
+    let (mut app, root) = test_app("batch-export");
+    let ctx = Context::default();
+    let mut ids = Vec::new();
+    for title in ["Same: title", "same? title"] {
+        let mut meta = app.store.create("C:/work").unwrap();
+        meta.title = title.into();
+        app.store.save_meta(&meta).unwrap();
+        ids.push(meta.id.clone());
+        app.index_session(meta);
+    }
+    for format in [crate::export::Format::Markdown, crate::export::Format::Html] {
+        let ext = format.extension();
+        let existing = root.join(format!("barehand-same-title.{ext}"));
+        std::fs::write(&existing, "prior").unwrap();
+        assert!(app.start_batch(
+            &ctx,
+            ids.clone(),
+            SessionAction::Export {
+                format,
+                target: root.clone(),
+                folder: true
+            }
+        ));
+        assert!(ids.iter().all(|id| app.transfer_reads(id)));
+        finish_transfer(&mut app);
+        assert_eq!(std::fs::read_to_string(&existing).unwrap(), "prior");
+        for (index, meta) in ids.iter().map(|id| app.store.load(id).unwrap()).enumerate() {
+            let actual = root.join(format!("barehand-same-title ({}).{ext}", index + 2));
+            let text = std::fs::read_to_string(actual).unwrap();
+            assert!(text.contains(&meta.title), "{}", meta.title);
+        }
+    }
+    assert!(
+        !std::fs::read_dir(&root)
+            .unwrap()
+            .flatten()
+            .any(|entry| entry.path().extension().is_some_and(|x| x == "tmp"))
+    );
+    app.shutdown();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn batch_commands_commit_once_and_retire_only_successful_ids() {
+    let (mut app, root) = test_app("batch-commit");
+    let ctx = Context::default();
+    let mut ids = Vec::new();
+    for _ in 0..4 {
+        let meta = app.store.create("C:/work").unwrap();
+        ids.push(meta.id.clone());
+        app.index_session(meta);
+    }
+    app.open_session(&ids[0]);
+    app.mark_sessions_unread(ids.clone());
+    let selected = ids[..3].to_vec();
+    app.pin_sessions(selected.clone(), true);
+    assert!(app.sessions[..3].iter().all(|m| m.pinned));
+    assert_eq!(app.profile_writes.edits.len(), 3);
+    drain_profile(&mut app, &ctx);
+    assert!(app.start_batch(&ctx, selected[1..].to_vec(), SessionAction::Archive));
+    finish_transfer(&mut app);
+    for id in &selected[1..] {
+        let meta = app.store.load(id).unwrap();
+        assert!(meta.archived && meta.pinned);
+        assert!(!app.unread.contains(id) && !app.manual_unread.contains(id));
+    }
+    assert_eq!(app.view_session.as_ref(), Some(&ids[0]));
+    let conflict = app.paths.trash_dir().join(&ids[3]);
+    std::fs::create_dir_all(&conflict).unwrap();
+    let revision = app.session_revision;
+    assert!(app.start_batch(&ctx, vec![ids[0].clone(), ids[3].clone()], SessionAction::Trash));
+    finish_transfer(&mut app);
+    assert_eq!(app.session_revision, revision + 1);
+    assert!(app.view_new);
+    assert_eq!(app.sessions.len(), 1);
+    assert_eq!(app.sessions[0].id, ids[3]);
+    assert_eq!(app.unread, HashSet::from([ids[3].clone()]));
+    assert!(app.store.load(&ids[3]).is_ok() && app.store.restore(&ids[0]).is_ok());
+    app.shutdown();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
 fn export_file_names_strip_reserved_characters() {
+    use session_actions::export_file_name;
     assert_eq!(export_file_name("A/B: C?", "s_1", "md"), "barehand-A-B-C.md");
     assert_eq!(export_file_name("  .  ", "s_1", "html"), "barehand-s_1.html");
+}
+
+#[test]
+fn history_preview_never_replaces_a_draft_on_save_or_switch() {
+    let (mut app, root) = test_app("preview-draft");
+    let key = app.draft_key();
+    for (text, edit) in [("unsent draft", false), ("", false), ("old", true)] {
+        app.composer = text.into();
+        assert!(history_step(
+            ["sent"].into_iter(),
+            &mut app.history_nav,
+            &mut app.composer,
+            true
+        ));
+        if edit {
+            app.composer.push_str(" + file");
+        }
+        let expected = if edit { "sent + file" } else { text };
+        let saved = app.stored_drafts();
+        assert_eq!(
+            saved.get(&key).map(|d| d.text.as_str()),
+            (!expected.is_empty()).then_some(expected)
+        );
+        app.stash_draft();
+        app.restore_draft();
+        assert_eq!(app.composer, expected);
+        assert!(app.history_nav.is_none());
+    }
+    let _ = std::fs::remove_dir_all(root);
 }
 
 #[test]
@@ -3626,7 +3788,7 @@ fn queued_images_restore_in_place_across_edits_navigation_and_another_take_back(
             outbox::WaitingAttachment::File(attachments::PendingFile {
                 name: format!("{id}.txt"),
                 size: 1,
-                content: attachments::PendingFileContent::Text(id.to_string()),
+                content: attachments::PendingFileContent::Text(id.to_string(), None),
             }),
         ],
     };
@@ -3734,36 +3896,134 @@ fn tray_chips_reserve_the_remove_button_before_truncating_long_file_names() {
             kind: attachments::PendingKind::File(attachments::PendingFile {
                 name: long,
                 size: 12,
-                content: attachments::PendingFileContent::Text("data".into()),
+                content: attachments::PendingFileContent::Text("data".into(), None),
             }),
         },
     ];
-    let mut output =
-        ctx.run_ui(egui::RawInput::default(), |_| {
-            for (width, lang) in [142.0, 208.0, 280.0, 620.0]
-                .into_iter()
-                .flat_map(|w| [(w, Language::Chinese), (w, Language::English)])
-            {
-                app.cfg.language = lang;
-                let layout = app.attachment_tray_layout(&ctx, width);
-                assert_eq!(layout.files.len(), 2);
-                if width == 620.0 {
-                    assert!(layout.files[1].small.as_ref().unwrap().text().starts_with(t(
-                        lang,
-                        "Contents",
-                        "文本内容"
-                    )));
-                }
-                for item in layout.files {
-                    let name = item.name;
-                    let detail = item.small.map_or(0.0, |small| small.size().x + 6.0);
-                    assert!(item.rect.right() <= width - 28.0 - COMPOSER_SCROLL_GUTTER + 0.1);
-                    assert!(32.0 + name.size().x + detail + 24.0 <= item.rect.width() + 0.5);
-                    assert!(item.rect.bottom() <= layout.height);
+    let mut output = ctx.run_ui(egui::RawInput::default(), |_| {
+        for (width, lang) in [142.0, 208.0, 280.0, 620.0]
+            .into_iter()
+            .flat_map(|w| [(w, Language::Chinese), (w, Language::English)])
+        {
+            app.cfg.language = lang;
+            let layout = app.attachment_tray_layout(&ctx, width);
+            assert_eq!(layout.files.len(), 2);
+            if width == 620.0 {
+                assert_eq!(
+                    layout.files[1].small.as_ref().unwrap().text(),
+                    attachments::file_size_text(12)
+                );
+            }
+            for item in layout.files {
+                assert!(item.name.elided);
+                let name = item.name;
+                let detail = item.small.map_or(0.0, |small| small.size().x + CHIP_GAP);
+                assert!(item.rect.right() <= width - 28.0 - COMPOSER_SCROLL_GUTTER + 0.1);
+                assert!(
+                    CHIP_HEIGHT + name.size().x + detail + CHIP_END + if item.play { CHIP_BUTTON } else { 0.0 }
+                        <= item.rect.width() + 0.5
+                );
+                assert!(item.rect.bottom() <= layout.height);
+            }
+        }
+    });
+    output.textures_delta.clear();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn tray_file_ink_and_controls_share_the_pixel_row_across_font_fallbacks() {
+    let (mut app, root) = test_app("tray-axis");
+    let ctx = Context::default();
+    fonts::install(&ctx);
+    let mut audio = test_audio_source(&root.join("recording.wav"));
+    for dpi in [1.0, 1.25, 1.5, 1.75, 2.0] {
+        ctx.set_pixels_per_point(dpi);
+        for name in ["graph.py", "中文文档", "中文测试_data.png"] {
+            audio.name = name.into();
+            app.composer_attachments = vec![attachments::PendingAttachment {
+                id: 1,
+                kind: attachments::PendingKind::Audio(audio.clone()),
+            }];
+            let mut frame = ctx.run_ui(Default::default(), |ui| {
+                let tray = app.attachment_tray_layout(&ctx, 420.0);
+                app.draw_attachment_tray(ui, Pos2::new(18.0, 24.37), &tray);
+            });
+            frame.textures_delta.clear();
+            let id = Id::unique(("attachment-file", 1_u64));
+            let axis = ctx.read_response(id.with("remove")).unwrap().rect.center().y * dpi;
+            assert!((axis - axis.round()).abs() < 0.001);
+            assert!((ctx.read_response(id.with("play")).unwrap().rect.center().y * dpi - axis).abs() < 0.001);
+            let (mut labels, mut icons) = (0, 0);
+            for shape in frame.shapes {
+                if let egui::Shape::Text(text) = shape.shape {
+                    let center = (text.pos.y * dpi).round() + widgets::label_body_center(&text.galley) * dpi;
+                    assert!((center - axis).abs() <= 0.501, "{name} @ {dpi}: {center} vs {axis}");
+                    labels += 1;
+                } else if let egui::Shape::Mesh(mesh) = shape.shape {
+                    let center = mesh.calc_bounds().center().y * dpi;
+                    assert!((center - axis).abs() <= 0.501);
+                    icons += 1;
                 }
             }
-        });
-    output.textures_delta.clear();
+            assert_eq!((labels, icons), (2, 3));
+        }
+    }
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn tray_remove_tooltips_and_clicks_belong_to_the_button_not_the_attachment() {
+    let (mut app, root) = test_app("tray-remove");
+    let ctx = Context::default();
+    barehand_ui::install(&ctx, false);
+    fonts::install(&ctx);
+    app.cfg.language = Language::Chinese;
+    let pixels = egui::ColorImage::from_rgba_unmultiplied([1, 1], &[255; 4]);
+    app.composer_attachments = vec![
+        attachments::PendingAttachment {
+            id: 1,
+            kind: attachments::PendingKind::File(attachments::PendingFile {
+                name: "文件 file".repeat(20),
+                size: 1234,
+                content: attachments::PendingFileContent::Text(String::new(), None),
+            }),
+        },
+        attachments::image_attachment_from_color_image(&ctx, 2, &pixels).unwrap(),
+    ];
+    let mut time = 0.0;
+    let mut frame = |events| {
+        time += 0.2;
+        let mut action = None;
+        ctx.run_ui(
+            egui::RawInput {
+                events,
+                time: Some(time),
+                ..Default::default()
+            },
+            |ui| {
+                let tray = app.attachment_tray_layout(&ctx, 460.0);
+                action = app.draw_attachment_tray(ui, Pos2::new(40.0, 40.0), &tray);
+            },
+        )
+        .drop_without_applying_deltas();
+        action
+    };
+    frame(vec![]);
+    let file = Id::unique(("attachment-file", 1_u64));
+    for (button, expected) in [
+        (file.with("remove"), 1),
+        (Id::unique(("attachment-image-remove", 2_u64)), 2),
+    ] {
+        let center = ctx.read_response(button).unwrap().rect.center();
+        frame(vec![egui::Event::PointerMoved(center)]);
+        for _ in 0..6 {
+            frame(vec![]);
+        }
+        assert!(ctx.read_response(button).unwrap().is_tooltip_open(), "{expected}");
+        assert!(!ctx.read_response(file).unwrap().is_tooltip_open());
+        assert!(matches!(frame(click_at(center)), Some(TrayAction::Remove(id)) if id == expected));
+    }
     let _ = std::fs::remove_dir_all(root);
 }
 
@@ -3913,7 +4173,7 @@ fn unsent_followups_preserve_existing_text_order_and_files() {
             attachments: vec![outbox::WaitingAttachment::File(attachments::PendingFile {
                 name: format!("{id}.txt"),
                 size: 1,
-                content: attachments::PendingFileContent::Text(id.to_string()),
+                content: attachments::PendingFileContent::Text(id.to_string(), None),
             })],
         };
         draft.append_waiting(message, &mut next);
@@ -4092,9 +4352,10 @@ fn startup_index_preserves_live_edits_archive_delete_and_unread_without_reopenin
         "new title"
     );
     app.open_session(&archived.id);
-    app.archive_session(&archived.id);
+    assert!(app.start_batch(&Context::default(), vec![archived.id.clone()], SessionAction::Archive));
+    finish_transfer(&mut app);
     app.open_session(&deleted.id);
-    assert!(app.delete_session(&ctx, &deleted.id));
+    assert!(app.start_batch(&ctx, vec![deleted.id.clone()], SessionAction::Trash));
     finish_transfer(&mut app);
     app.composer = "new draft".into();
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -4154,13 +4415,13 @@ fn pin_and_rename_coalesce_keep_unrelated_fields_and_survive_an_older_ack() {
             true
         })
         .unwrap();
-    app.pin_session(id, true);
+    app.pin_sessions(vec![id.clone()], true);
     app.rename_session(id, "older");
     assert_eq!(app.profile_writes.edits.len(), 1);
     let before = app.store.load(id).unwrap();
     assert!(!before.pinned && before.title == meta.title);
     app.flush_profile(&ctx);
-    app.pin_session(id, false);
+    app.pin_sessions(vec![id.clone()], false);
     app.rename_session(id, "newer");
     app.index_session(before.clone());
     let row = app.sessions.iter().find(|m| m.id == *id).unwrap();
@@ -4184,7 +4445,7 @@ fn a_failed_profile_row_can_retry_on_exit_without_replaying_successful_edits() {
     let bad = app.store.create("work").unwrap();
     app.index_session(ok.clone());
     app.index_session(bad.clone());
-    app.pin_session(&bad.id, true);
+    app.pin_sessions(vec![bad.id.clone()], true);
     app.rename_session(&bad.id, "retry");
     app.rename_session(&ok.id, "written");
     let file = app.store.files(&bad.id).unwrap().meta();
@@ -4270,6 +4531,31 @@ fn changing_only_effort_keeps_the_latest_connection_and_pending_rename() {
 }
 
 #[test]
+fn restoring_from_archive_respects_newer_navigation() {
+    let (mut app, root) = test_app("archive-navigation");
+    let ctx = Context::default();
+    let archived = app.store.create("work").unwrap();
+    let other = app.store.create("work").unwrap();
+    app.store
+        .update_meta(&archived.id, |meta| {
+            meta.archived = true;
+            true
+        })
+        .unwrap();
+    app.index_session(other.clone());
+    assert!(app.unarchive_session(&ctx, archived.id.clone(), true));
+    app.open_session(&other.id);
+    finish_transfer(&mut app);
+    assert_eq!(app.view_session.as_ref(), Some(&other.id));
+    assert!(app.sessions.iter().any(|meta| meta.id == archived.id));
+    assert!(app.unarchive_session(&ctx, archived.id.clone(), true));
+    finish_transfer(&mut app);
+    assert_eq!(app.view_session.as_ref(), Some(&archived.id));
+    app.shutdown();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
 fn already_applied_archive_and_restore_still_synchronize_the_index() {
     let (mut app, root) = test_app("archive-repeat");
     let mut meta = app.store.create("work").unwrap();
@@ -4277,13 +4563,16 @@ fn already_applied_archive_and_restore_still_synchronize_the_index() {
     app.open_session(&meta.id);
     meta.archived = true;
     app.store.save_meta(&meta).unwrap();
-    app.archive_session(&meta.id);
+    assert!(app.start_batch(&Context::default(), vec![meta.id.clone()], SessionAction::Archive));
+    finish_transfer(&mut app);
     assert!(app.view_new && app.sessions.is_empty());
     meta.archived = false;
     meta.title = "restored elsewhere".into();
     app.store.save_meta(&meta).unwrap();
-    assert!(app.unarchive_session(&meta.id));
-    assert!(app.unarchive_session(&meta.id));
+    assert!(app.unarchive_session(&Context::default(), meta.id.clone(), false));
+    finish_transfer(&mut app);
+    assert!(app.unarchive_session(&Context::default(), meta.id.clone(), false));
+    finish_transfer(&mut app);
     assert_eq!(app.sessions, [meta]);
     app.shutdown();
     let _ = std::fs::remove_dir_all(root);
@@ -4298,13 +4587,15 @@ fn archiving_and_restoring_never_publishes_an_obsolete_row() {
     app.store
         .update_meta(id, |row| row.rename("outside", now_unix()))
         .unwrap();
-    app.pin_session(id, true);
-    app.archive_session(id);
+    app.pin_sessions(vec![id.clone()], true);
+    assert!(app.start_batch(&Context::default(), vec![id.clone()], SessionAction::Archive));
+    finish_transfer(&mut app);
     assert!(app.sessions.iter().all(|m| m.id != *id));
     let row = app.store.load(id).unwrap();
     assert!(row.archived);
     assert_eq!(row.title, "outside");
-    assert!(app.unarchive_session(id));
+    assert!(app.unarchive_session(&Context::default(), id.clone(), false));
+    finish_transfer(&mut app);
     let restored = app.sessions.iter().find(|m| m.id == *id).unwrap();
     assert!(restored.pinned && !restored.archived);
     assert_eq!(restored.title, "outside");
@@ -4501,7 +4792,7 @@ fn draft_snapshots_keep_text_and_files_only() {
         kind: attachments::PendingKind::File(attachments::PendingFile {
             name: "notes.md".to_owned(),
             size: 4,
-            content: attachments::PendingFileContent::Text("text".to_owned()),
+            content: attachments::PendingFileContent::Text("text".to_owned(), None),
         }),
     };
     let snapshot = store_draft("hello", &[file]).unwrap();
@@ -4518,7 +4809,7 @@ fn draft_snapshots_keep_text_and_files_only() {
     assert_eq!(restored.name, "notes.md");
     assert!(matches!(
         restored.content,
-        attachments::PendingFileContent::Text(ref text) if text == "text"
+        attachments::PendingFileContent::Text(ref text, None) if text == "text"
     ));
     assert!(store_draft("", &[]).is_none());
     let missing = crate::drafts::StoredDraft {
@@ -4565,18 +4856,19 @@ fn menubar_and_activity_share_one_index_until_rows_or_badges_change() {
     app.index_session(first.clone());
     app.index_session(second.clone());
     assert_eq!(overlays::activity_counts(&mut app), (0, 0));
-    app.mark_session_unread(&first.id);
+    app.mark_sessions_unread(vec![first.id.clone()]);
     assert_eq!(overlays::activity_counts(&mut app), (0, 1));
-    app.mark_session_unread(&second.id);
+    app.mark_sessions_unread(vec![second.id.clone()]);
     assert_eq!(overlays::activity_counts(&mut app), (0, 2));
-    app.archive_session(&first.id);
+    assert!(app.start_batch(&Context::default(), vec![first.id.clone()], SessionAction::Archive));
+    finish_transfer(&mut app);
     assert_eq!(overlays::activity_counts(&mut app), (0, 1));
     app.clear_session_unread(&second.id);
     assert_eq!(overlays::activity_counts(&mut app), (0, 0));
-    assert_eq!(relative_when(59.0, Language::Chinese), "刚刚");
-    assert_eq!(relative_when(60.0, Language::Chinese), "1分钟");
-    assert_eq!(relative_when(3_600.0, Language::English), "1h");
-    assert_eq!(relative_when(604_800.0, Language::Chinese), "1周");
+    assert_eq!(relative_when(59.0, Language::Chinese).to_string(), "刚刚");
+    assert_eq!(relative_when(60.0, Language::Chinese).to_string(), "1分钟");
+    assert_eq!(relative_when(3_600.0, Language::English).to_string(), "1h");
+    assert_eq!(relative_when(604_800.0, Language::Chinese).to_string(), "1周");
     let _ = std::fs::remove_dir_all(root);
 }
 
@@ -4626,7 +4918,7 @@ fn workbench_paths_follow_new_projects_and_two_conversations_in_one_folder() {
         name: "root".into(),
         path: path.clone(),
     });
-    app.new_conversation_in_project(&path);
+    app.new_conversation_in_project(path.clone());
     app.refresh_view_paths();
     assert_eq!(app.view_paths.cwd.as_deref(), Some(root.as_path()));
     assert!(app.view_paths.images.parent().is_none());
@@ -4747,7 +5039,7 @@ fn new_drafts_follow_the_visible_folder_across_navigation_and_restart() {
         path
     });
     app.composer = "loose".into();
-    app.new_conversation_in_project(&a);
+    app.new_conversation_in_project(a.clone());
     assert!(app.composer.is_empty());
     app.composer = "first".into();
     app.composer_attachments.push(attachments::PendingAttachment {
@@ -4755,10 +5047,10 @@ fn new_drafts_follow_the_visible_folder_across_navigation_and_restart() {
         kind: attachments::PendingKind::File(attachments::PendingFile {
             name: "first.txt".into(),
             size: 4,
-            content: attachments::PendingFileContent::Text("only".into()),
+            content: attachments::PendingFileContent::Text("only".into(), None),
         }),
     });
-    app.new_conversation_in_project(&b);
+    app.new_conversation_in_project(b.clone());
     assert!(app.composer.is_empty() && app.composer_attachments.is_empty());
     app.composer = "second".into();
     let session = app.store.create(&a).unwrap();
@@ -4766,7 +5058,7 @@ fn new_drafts_follow_the_visible_folder_across_navigation_and_restart() {
     app.open_session(&session.id);
     app.composer = "existing".into();
     app.check_project(&ctx, PathBuf::from(&b), ProjectAction::Open);
-    app.new_conversation_like_current();
+    app.new_conversation_like_current(&ctx);
     finish_project_check(&mut app, &ctx);
     assert_eq!(app.current_folder(), Some(a.as_str()));
     assert_eq!(app.composer, "first");
@@ -4784,7 +5076,7 @@ fn new_drafts_follow_the_visible_folder_across_navigation_and_restart() {
     assert_eq!(restored.composer, "first");
     assert_eq!(restored.draft_files.pending[&a].len(), 1);
     assert_eq!(restored.drafts[&session.id].text, "existing");
-    restored.new_conversation_in_project(&b);
+    restored.new_conversation_in_project(b.clone());
     assert_eq!(restored.composer, "second");
     restored.new_conversation();
     assert_eq!(restored.composer, "loose");
@@ -4978,6 +5270,50 @@ fn explorer_capacity_is_checked_before_another_resolver_starts() {
 }
 
 #[test]
+fn new_draft_checks_descendants_off_thread_and_cannot_steal_newer_navigation() {
+    let (mut app, root) = test_app("draft-descendant");
+    let ctx = Context::default();
+    let cwd = root.join("project").join("sub");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let project = cwd.parent().unwrap().to_string_lossy().into_owned();
+    app.cfg.projects.push(Project {
+        name: "Demo".into(),
+        path: project.clone(),
+    });
+    let session = app.store.create(&cwd.to_string_lossy()).unwrap();
+    app.index_session(session.clone());
+    app.open_session(&session.id);
+    app.new_conversation_like_current(&ctx);
+    assert!(app.project_navigation.is_some());
+    assert_eq!(app.view_session.as_deref(), Some(session.id.as_str()));
+    app.new_conversation();
+    app.composer = "newer draft".into();
+    app.poll_project_navigation();
+    assert!(app.project_navigation.is_none());
+    assert!(app.pending_folder.is_none());
+    assert_eq!(app.composer, "newer draft");
+    let finish = |app: &mut App| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.project_navigation.is_some() {
+            app.poll_project_navigation();
+            assert!(Instant::now() < deadline);
+            thread::yield_now();
+        }
+    };
+    app.open_session(&session.id);
+    app.new_conversation_like_current(&ctx);
+    finish(&mut app);
+    assert_eq!(app.pending_folder.as_deref(), Some(project.as_str()));
+    app.open_session(&session.id);
+    app.new_conversation_like_current(&ctx);
+    app.cfg.projects.clear();
+    finish(&mut app);
+    assert_eq!(app.view_session.as_deref(), Some(session.id.as_str()));
+    app.shutdown();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
 fn new_conversation_like_current_does_not_trust_a_reused_project_name() {
     let root = test_app_root("like-current");
     let b = root.join("B").join("Demo");
@@ -4995,7 +5331,7 @@ fn new_conversation_like_current_does_not_trust_a_reused_project_name() {
     let ctx = Context::default();
     let mut app = App::new(&ctx, paths, config, false, shared_test_event_proxy(), None);
     app.open_session(&meta.id);
-    app.new_conversation_like_current();
+    app.new_conversation_like_current(&ctx);
     assert!(app.view_new);
     assert_eq!(app.pending_folder, None, "stale name must not start in B\\Demo");
     let _ = std::fs::remove_dir_all(root);
@@ -5022,7 +5358,7 @@ fn queued_file_attachments_become_part_of_the_next_prompt() {
             outbox::WaitingAttachment::File(attachments::PendingFile {
                 name: "notes.md".to_owned(),
                 size: 2,
-                content: attachments::PendingFileContent::Text("hi".to_owned()),
+                content: attachments::PendingFileContent::Text("hi".to_owned(), None),
             }),
             outbox::WaitingAttachment::File(attachments::PendingFile {
                 name: "report.pdf".to_owned(),
@@ -5533,13 +5869,25 @@ fn foreground_overlays_own_pointer_input_over_the_main_page() {
 }
 
 #[test]
+fn copy_path_feedback_follows_language_without_translating_the_path() {
+    let (mut app, dir) = test_app("copy-path-language");
+    let ctx = Context::default();
+    app.handle_context_action(&ctx, ContextAction::CopyPath("Rename.txt".into()));
+    let toast = &app.toasts.last().unwrap().text;
+    assert_eq!(toast.label(Language::English), "Path copied");
+    assert_eq!(toast.label(Language::Chinese), "路径已复制");
+    drop(app);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn toasts_use_the_bottom_gap_until_the_measured_label_hits_the_composer() {
     let (mut app, dir) = test_app("toast-bottom");
     let ctx = egui::Context::default();
     let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 680.0));
     let now = Instant::now();
     let toast = |text: &str| Toast {
-        text: text.to_owned(),
+        text: ToastText::Message(text.to_owned()),
         started: now - Duration::from_secs(1),
         until: now + Duration::from_secs(60),
         mark: None,
@@ -5582,7 +5930,7 @@ fn toasts_use_the_bottom_gap_until_the_measured_label_hits_the_composer() {
 fn toast_motion_sleeps_on_the_readable_plateau_and_respects_reduced_motion() {
     let started = Instant::now();
     let toast = Toast {
-        text: "saved".into(),
+        text: ToastText::Message("saved".into()),
         started,
         until: started + Duration::from_secs(4),
         mark: None,
@@ -6353,7 +6701,6 @@ fn test_model(id: &str, context_window: Option<u32>, efforts: &[&str]) -> ModelE
         label: id.to_owned(),
         context_window,
         efforts: efforts.iter().map(|effort| (*effort).to_owned()).collect(),
-        reasoning: !efforts.is_empty(),
         ..ModelEntry::default()
     }
 }
@@ -7916,7 +8263,7 @@ fn restore_feedback_distinguishes_conflicts_failures_and_background_sessions() {
             assert_eq!(toast.session.as_deref(), Some("original"));
             assert_eq!(toast.mark, Some(mark));
             assert_eq!(
-                toast.text.contains(t(language, "conflicts", "冲突")),
+                toast.text.label(language).contains(t(language, "conflicts", "冲突")),
                 mark == ToastMark::Warning
             );
         }
@@ -8202,7 +8549,7 @@ fn archive_refuses_while_a_worker_runs_or_an_import_is_pending() {
             unconfirmed: None,
         },
     );
-    app.archive_session(&meta.id);
+    assert!(!app.start_batch(&Context::default(), vec![meta.id.clone()], SessionAction::Archive));
     assert!(!app.store.load(&meta.id).unwrap().archived);
     assert!(
         app.sessions
@@ -8216,7 +8563,7 @@ fn archive_refuses_while_a_worker_runs_or_an_import_is_pending() {
         app.imports
             .push(&meta.id, 1, [attachments::Import::Path(PathBuf::from("C:\\gone.txt"))])
     );
-    app.archive_session(&meta.id);
+    assert!(!app.start_batch(&Context::default(), vec![meta.id.clone()], SessionAction::Archive));
     assert!(!app.store.load(&meta.id).unwrap().archived);
     assert!(app.sessions.iter().any(|session| session.id == meta.id));
     let _ = std::fs::remove_dir_all(root);
@@ -8312,7 +8659,7 @@ fn the_context_menu_and_overlays_block_file_drops() {
 
 #[test]
 fn indexed_grouping_agrees_with_individual_lookups_across_reorders() {
-    let mut projects = [r"C:\Work", r"c:\work\sub", r"D:\different\sub"].map(|path| Project {
+    let mut projects = [r"C:\Work\.\.\.\.\", r"c:\work\sub", r"D:\different\sub"].map(|path| Project {
         path: path.into(),
         name: crate::file_label(path).into(),
     });
@@ -8616,9 +8963,9 @@ fn a_background_followup_survives_navigation_and_cannot_be_started_twice() {
     app.new_conversation();
     assert!(app.queued_prep_for(&session.id));
     assert!(app.start_next_waiting(&ctx, &session.id));
-    app.archive_session(&session.id);
+    assert!(!app.start_batch(&Context::default(), vec![session.id.clone()], SessionAction::Archive));
     assert!(!app.store.load(&session.id).unwrap().archived);
-    assert!(!app.delete_session(&ctx, &session.id));
+    assert!(!app.start_batch(&ctx, vec![session.id.clone()], SessionAction::Trash));
     app.connections.clear();
     drain_send_preps(&mut app, &ctx);
     assert_eq!(app.drafts[&session.id].text, "follow-up");

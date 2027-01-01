@@ -86,6 +86,7 @@ pub const ICONS: &[(&str, &str)] = &[
     ("folderOpen", "M3 20L3 5L9 5L11 7L19 7L19 10M3 20L6 10L21 10L18 20Z"),
     ("refresh", "M20 5L20 10L15 10M20 10A8 8 0 1 0 19 17"),
     ("terminal", "M3 5L21 5L21 19L3 19ZM6 9L9 12L6 15M12 15L17 15"),
+    ("pause", "M8 5.5L8 18.5M16 5.5L16 18.5"),
     ("play", "M8 5.5L8 18.5L18.5 12Z"),
     ("panel", "M4 5L20 5L20 19L4 19ZM14.5 5L14.5 19"),
     // A right chevron in the main pane, not a cramped glyph inside the divider strip.

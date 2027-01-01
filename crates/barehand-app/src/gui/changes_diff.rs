@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use barehand_ui::fonts;
 use barehand_ui::icons::IconCache;
 use barehand_ui::theme::{self, Palette};
-use barehand_ui::widgets::{layout_text, paint_galley};
+use barehand_ui::widgets::{self, layout_text, paint_galley};
 use egui::text::{LayoutJob, TextFormat};
 use egui::{Color32, FontId, Pos2, Rect, Ui, Vec2};
 
@@ -804,7 +804,6 @@ fn draw_hunks(ui: &mut Ui, file: &FileDiff, hunks: &[Hunk], width: f32, palette:
         line_height,
         ..Default::default()
     };
-    let header_format = format(colors.marker, Color32::TRANSPARENT);
     let marker_format = format(colors.marker, Color32::TRANSPARENT);
     let context_format = format(colors.context, Color32::TRANSPARENT);
     let same_format = format(colors.same, Color32::TRANSPARENT);
@@ -812,14 +811,17 @@ fn draw_hunks(ui: &mut Ui, file: &FileDiff, hunks: &[Hunk], width: f32, palette:
     // removed/added line keeps the neutral text colour on top of the row wash.
     let removed_format = format(colors.removed, colors.mark_removed);
     let added_format = format(colors.added, colors.mark_added);
-    let gutter_format = format(colors.gutter, Color32::TRANSPARENT);
 
     let width = width.max(1.0);
     let painter = ui.painter().clone();
-    let mut measure = LayoutJob::default();
-    measure.append(&"9".repeat(file.digits), 0.0, gutter_format.clone());
-    let gutter = painter.layout_job(measure).size().x + 16.0;
-    let gutter_width = if width >= gutter + 24.0 { gutter } else { 0.0 };
+    let number = widgets::value_line(
+        ui.ctx(),
+        format_args!("{:0width$}", 0, width = file.digits),
+        font.clone(),
+        colors.gutter,
+    );
+    let gutter = number.size().x.ceil() + 2.0 * super::review::GAP;
+    let gutter_width = if width >= gutter + 2.0 * font.size { gutter } else { 0.0 };
     let code_width = width - gutter_width;
     let pad_x = HUNK_BAND_PAD_X.min((width - 1.0) * 0.5);
     let inner_width = width - pad_x * 2.0;
@@ -832,7 +834,7 @@ fn draw_hunks(ui: &mut Ui, file: &FileDiff, hunks: &[Hunk], width: f32, palette:
             text.push('\n');
             text.push_str(&marker);
         }
-        job.append(&text, 0.0, header_format.clone());
+        job.append(&text, 0.0, marker_format.clone());
         painter.layout_job(job)
     };
     let code = |line: &DiffLine| {
@@ -901,6 +903,7 @@ fn draw_hunks(ui: &mut Ui, file: &FileDiff, hunks: &[Hunk], width: f32, palette:
                         Vec2::new(width, galley.size().y + HUNK_BAND_PAD_Y * 2.0),
                     );
                     painter.rect_filled(band, theme::ROW_RADIUS * 0.5, colors.hunk);
+                    super::review::stripe(&painter, band, palette.violet);
                     (band.shrink2(Vec2::new(pad_x, HUNK_BAND_PAD_Y)), galley)
                 } else {
                     let line = &hunk.lines[index - hunk.first_row - 1];
@@ -912,7 +915,17 @@ fn draw_hunks(ui: &mut Ui, file: &FileDiff, hunks: &[Hunk], width: f32, palette:
                     };
                     if let Some(wash) = wash {
                         painter.rect_filled(band, 0.0, wash);
+                        super::review::stripe(
+                            &painter,
+                            band,
+                            if matches!(line.kind, LineKind::Added) {
+                                colors.added
+                            } else {
+                                colors.removed
+                            },
+                        );
                     }
+                    let contents = code(line);
                     let number = match line.kind {
                         LineKind::Removed => line.old_line.or(line.new_line),
                         LineKind::Added | LineKind::Context => line.new_line.or(line.old_line),
@@ -920,20 +933,18 @@ fn draw_hunks(ui: &mut Ui, file: &FileDiff, hunks: &[Hunk], width: f32, palette:
                     if gutter_width > 0.0
                         && let Some(number) = number
                     {
-                        let mut job = LayoutJob::default();
-                        job.append(&number.to_string(), 0.0, gutter_format.clone());
-                        let galley = painter.layout_job(job);
+                        let galley = widgets::value_line(ui.ctx(), number, font.clone(), colors.gutter);
                         painter.galley(
-                            Pos2::new(rect.left() + gutter_width - 8.0 - galley.size().x, y),
+                            Pos2::new(
+                                rect.left() + gutter_width - super::review::GAP - galley.size().x,
+                                widgets::gutter_number_top(Some(&contents), &galley, y, 18.0),
+                            ),
                             galley,
                             Color32::PLACEHOLDER,
                         );
                     }
                     let pos = Pos2::new(rect.left() + gutter_width, y);
-                    (
-                        Rect::from_min_size(pos, Vec2::new(code_width, band.height())),
-                        code(line),
-                    )
+                    (Rect::from_min_size(pos, Vec2::new(code_width, band.height())), contents)
                 };
                 let mut text_ui = ui.new_child(egui::UiBuilder::new().max_rect(text_rect));
                 text_ui.set_clip_rect(clip);

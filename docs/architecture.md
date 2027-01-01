@@ -48,7 +48,7 @@ The workspace denies unsafe code by default. Keep native ownership rules at the 
 - **WinHTTP is asynchronous.** A timeout does not prove a buffer is free. The request transfers outstanding storage to the callback owner until the handle-closing notification. Do not retry a POST merely because a pooled connection failed.
 - **The shell is not a sandbox.** A non-shared process starts suspended and joins its Job Object before resuming. Polling readable bytes avoids blocking on a pipe held by a surviving descendant. A desktop turn reserves a launch handle, not a PowerShell process. The first tool command, interactive Shell tab or project script starts the shared ConPTY on a worker. Concurrent users of the same handle share the result. Fallback to a separate process is only safe before a command was submitted. An explicit shell environment policy selects separate filtered processes.
 
-Shell receipts use `[exit <status>, <n> tok, <seconds>s]`. `n` counts the ordinary text actually returned, including the separator and receipt, not the transport envelope, image payload, or omitted bytes. It uses the selected local estimator, not the provider’s billing counters. Older two-field receipts still parse.
+Shell receipts use `[exit <status>, <n>tok, <seconds>s]`. `n` is the local estimate for the complete `function_call_output` item: returned text, separator, receipt (including its own digits), and six framing tokens. It excludes omitted bytes and media and is not a provider billing counter. Trim and context-full recovery keep the original receipt followed by ` see journal.jsonl`; older receipts keep the fields they recorded.
 
 ## Three files, three different jobs
 

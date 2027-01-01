@@ -165,6 +165,19 @@ pub fn line(ctx: &Context, text: &str, font_id: FontId, color: Color32) -> Arc<G
     layout_text(ctx, text, font_id, color, f32::INFINITY, None)
 }
 
+/// Format short measurements without allocating a temporary String on each paint.
+pub fn value_line(ctx: &Context, value: impl std::fmt::Display, font: FontId, ink: Color32) -> Arc<Galley> {
+    use std::io::Write as _;
+    let mut bytes = [0; 32];
+    let mut buf = bytes.as_mut_slice();
+    if write!(buf, "{value}").is_err() {
+        return line(ctx, &value.to_string(), font, ink);
+    }
+    let remaining = buf.len();
+    let text = str::from_utf8(&bytes[..bytes.len() - remaining]).expect("Display writes UTF-8");
+    line(ctx, text, font, ink)
+}
+
 /// Paint an already laid-out galley at a top-left point.
 pub fn paint_galley(painter: &Painter, pos: Pos2, galley: Arc<Galley>) {
     painter.galley(pos, galley, Color32::PLACEHOLDER);
@@ -269,10 +282,26 @@ pub fn paint_weighted_label(
     ink: Color32,
     weight: f32,
 ) {
+    paint_weights(painter, slot, label, size, ink, weight, |galley| {
+        let x = slot.left() + align.to_factor() * (slot.width() - galley.size().x);
+        label_body_top(galley, x, slot.center().y)
+    });
+}
+
+fn paint_weights(
+    painter: &Painter,
+    slot: Rect,
+    label: &str,
+    size: f32,
+    ink: Color32,
+    weight: f32,
+    position: impl Fn(&Galley) -> Pos2,
+) -> bool {
     if !slot.is_positive() || !painter.clip_rect().intersects(slot) {
-        return;
+        return false;
     }
     let painter = painter.with_clip_rect(slot);
+    let mut elided = false;
     for (bold, opacity) in [(false, 1.0 - weight), (true, weight)] {
         if opacity <= 0.001 {
             continue;
@@ -289,14 +318,15 @@ pub fn paint_weighted_label(
             Color32::WHITE,
             slot.width(),
         );
-        let x = slot.left() + align.to_factor() * (slot.width() - galley.size().x);
-        let pos = label_body_top(&galley, x, slot.center().y);
+        elided |= galley.elided;
+        let pos = position(&galley);
         painter.add(egui::Shape::Text(
             egui::epaint::TextShape::new(pos, galley, Color32::PLACEHOLDER)
                 .with_override_text_color(ink)
                 .with_opacity_factor(opacity),
         ));
     }
+    elided
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -411,23 +441,51 @@ pub enum SegFit {
     /// Stretch the segments across the whole rect, so the pill reads as one full-width control
     /// (the model picker's reasoning-effort bar).
     Fill,
+    /// Full-width navigation. Keep icon + title groups together; collapse the whole
+    /// track to titles, then icons with accessible names, as the space runs out.
+    FillIconLabels,
     /// Reserve half of one equal share for a trailing symbol. Give the text labels
     /// the rest, with even spacing around their measured widths.
     FillHalfLast,
 }
 
-fn segment_width(ui: &Ui, option: &SegOption<'_>, metrics: SegMetrics) -> f32 {
+const SEG_ICON: f32 = 16.0;
+const SEG_PREFIX: f32 = SEG_ICON + 4.0;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SegmentFace {
+    Icon,
+    Label,
+    Both,
+}
+
+fn segment_title_width(ui: &Ui, title: &str, size: f32) -> f32 {
+    [fonts::regular(), fonts::named(fonts::SEMIBOLD)]
+        .into_iter()
+        .map(|family| {
+            line(ui.ctx(), title, FontId::new(size, family), Color32::WHITE)
+                .size()
+                .x
+        })
+        .fold(0.0, f32::max)
+}
+
+fn segment_width(ui: &Ui, option: SegOption<'_>, metrics: SegMetrics, fit: SegFit) -> f32 {
     if option.glyph.is_some() {
         return 38.0;
     }
-    let font = FontId::new(metrics.font_size, crate::fonts::named(crate::fonts::SEMIBOLD));
-    line(ui.ctx(), option.label, font, Color32::WHITE).size().x + metrics.padding_x * 2.0
+    if fit == SegFit::Natural {
+        return segment_title_width(ui, option.label, metrics.font_size).ceil() + metrics.padding_x * 2.0;
+    }
+    // Filled tracks distribute spare space themselves. Keep fractional advances.
+    let font = FontId::new(metrics.font_size, fonts::named(fonts::SEMIBOLD));
+    line(ui.ctx(), option.label, font, Color32::WHITE).size().x
 }
 
 pub fn seg_width(ui: &Ui, options: &[SegOption], metrics: SegMetrics) -> f32 {
     options
         .iter()
-        .map(|option| segment_width(ui, option, metrics))
+        .map(|&option| segment_width(ui, option, metrics, SegFit::Natural))
         .sum::<f32>()
         + options.len().saturating_sub(1) as f32 * metrics.gap
         + (metrics.outer_padding + metrics.border) * 2.0
@@ -464,28 +522,67 @@ pub fn paint_segmented(
     }
     let painter = ui.painter();
     let inset = metrics.outer_padding + metrics.border;
-    let mut common = [0.0; 12];
+    let navigation = fit == SegFit::FillIconLabels;
+    let size = options.len() * if navigation { 2 } else { 1 };
+    let mut common = [0.0; 24];
     let mut custom;
-    let widths = if let Some(widths) = common.get_mut(..options.len()) {
-        widths
+    let scratch = if let Some(scratch) = common.get_mut(..size) {
+        scratch
     } else {
-        custom = vec![0.0; options.len()];
+        custom = vec![0.0; size];
         &mut custom[..]
     };
-    // Filled tracks divide the space left over after the labels. Padding is the
-    // surplus inside each button, not another inset to subtract when painting.
-    let mut measure = metrics;
-    if fit != SegFit::Natural {
-        measure.padding_x = 0.0;
-    }
-    for (width, option) in widths.iter_mut().zip(options) {
-        *width = segment_width(ui, option, measure);
-    }
-    let inner = fit_segments(rect.shrink(inset), widths, metrics.gap, fit);
+    let (widths, titles) = scratch.split_at_mut(options.len());
+    // Snap the two track edges first. Independent rounding of the plate, glyphs and
+    // text when the parent scrolls can otherwise put them on different pixel axes.
+    let (rect, padding) = if navigation {
+        use egui::emath::GuiRounding as _;
+        let scale = ui.ctx().pixels_per_point();
+        let mut track = rect;
+        track.min.y = track.top().round_to_pixels(scale);
+        track.max.y = track.bottom().round_to_pixels(scale);
+        (track, Vec2::new(inset, inset.round_to_pixels(scale)))
+    } else {
+        (rect, Vec2::splat(inset))
+    };
+    let inner = rect.shrink2(padding);
+    let face = if navigation {
+        // Reserve the larger weight so the glyph doesn't slide as the label crossfades.
+        let room = inner.width() - metrics.gap * (widths.len() - 1) as f32;
+        for ((width, title), option) in widths.iter_mut().zip(titles.iter_mut()).zip(options) {
+            *title = segment_title_width(ui, option.label, metrics.font_size).ceil();
+            *width = *title + 2.0 * metrics.padding_x;
+        }
+        let needed = widths.iter().sum::<f32>();
+        if icons.is_none() || options.iter().any(|option| option.glyph.is_none()) {
+            SegmentFace::Label
+        } else if needed + widths.len() as f32 * SEG_PREFIX <= room {
+            for width in &mut *widths {
+                *width += SEG_PREFIX;
+            }
+            SegmentFace::Both
+        } else if needed <= room {
+            SegmentFace::Label
+        } else {
+            widths.fill(SEG_ICON);
+            SegmentFace::Icon
+        }
+    } else {
+        for (width, &option) in widths.iter_mut().zip(options) {
+            let glyph = option.glyph.filter(|_| icons.is_some());
+            *width = segment_width(ui, SegOption { glyph, ..option }, metrics, fit);
+        }
+        if icons.is_some() {
+            SegmentFace::Icon
+        } else {
+            SegmentFace::Label
+        }
+    };
+    let inner = fit_segments(inner, widths, metrics.gap, fit, metrics.padding_x);
     if !inner.is_positive() {
         return None;
     }
-    let rect = inner.expand(inset);
+    let rect = inner.expand2(padding);
     let columns = column_rects(inner, widths, metrics.gap);
     let radius = rect.height() * 0.5;
     painter.rect_filled(rect, radius, palette.fill);
@@ -501,9 +598,12 @@ pub fn paint_segmented(
         // Animate inside the track. Moving a parent (e.g. an expanding picker) must not
         // make the plate chase its own control or clip it out of sight.
         let origin = inner.min.to_vec2();
-        let plate = motion::selection_rect(ui.ctx(), id.with("seg-plate"), target.translate(-origin))
+        let mut plate = motion::selection_rect(ui.ctx(), id.with("seg-plate"), target.translate(-origin))
             .translate(origin)
             .intersect(inner);
+        // Only the horizontal span slides. A DPI or height change takes effect immediately.
+        plate.min.y = inner.top();
+        plate.max.y = inner.bottom();
         if plate.is_positive() {
             painter.rect_filled(plate, inner.height() * 0.5, seg_thumb_color(palette));
         }
@@ -535,33 +635,51 @@ pub fn paint_segmented(
         let selected_t = motion::toggle(ui.ctx(), response.id.with("label-selected"), index == selected);
         let hover = motion::hover(ui.ctx(), response.id.with("label-hover"), response.hovered());
         let color = palette.muted.lerp_to_gamma(palette.ink, selected_t.max(hover));
-        if let Some(glyph) = option.glyph {
+        let glyph = option.glyph.filter(|_| face != SegmentFace::Label);
+        let icon_only = glyph.is_some() && face == SegmentFace::Icon;
+        let axis = inner.center().y;
+        let mut title = button;
+        if let (Some(glyph), Some(icons)) = (glyph, icons.as_deref_mut()) {
+            let mut center = Pos2::new(button.center().x, axis);
+            if !icon_only {
+                let width = titles[index];
+                let left = center.x - (width + SEG_PREFIX) * 0.5;
+                center.x = left + SEG_ICON * 0.5;
+                title.min.x = left + SEG_PREFIX;
+                title.max.x = title.min.x + width;
+            }
+            let size = if navigation { SEG_ICON } else { 17.0 };
+            icons.paint_optical(
+                ui.ctx(),
+                &painter.with_clip_rect(button),
+                glyph,
+                Rect::from_center_size(center, Vec2::splat(size)),
+                color,
+            );
+        }
+        let needs_tip = icon_only
+            || paint_weights(
+                painter,
+                title,
+                option.label,
+                metrics.font_size,
+                color,
+                selected_t,
+                |galley| {
+                    let left = title.center().x - galley.size().x * 0.5;
+                    if navigation {
+                        pixel_ink_top(galley, left, axis)
+                    } else {
+                        label_body_top(galley, left, title.center().y)
+                    }
+                },
+            );
+        if needs_tip {
             if response.has_focus() && !response.hovered() {
                 response.show_tooltip_text(option.label);
             } else {
-                egui::Tooltip::for_enabled(&response).show(|ui| {
-                    ui.label(option.label);
-                });
+                response.clone().on_hover_text(option.label);
             }
-            if let Some(icons) = icons.as_deref_mut() {
-                icons.paint(
-                    ui.ctx(),
-                    &painter.with_clip_rect(button),
-                    glyph,
-                    Rect::from_center_size(button.center(), Vec2::new(17.0, 17.0)),
-                    color,
-                );
-            }
-        } else {
-            paint_weighted_label(
-                painter,
-                button,
-                option.label,
-                metrics.font_size,
-                egui::Align::Center,
-                color,
-                selected_t,
-            );
         }
         if response.clicked() {
             clicked = Some(index);
@@ -570,7 +688,7 @@ pub fn paint_segmented(
     clicked
 }
 
-/// Menubar and picker rows share a fixed trailing hit target. Only the ink travels;
+/// List rows share a fixed trailing hit target. Only the ink travels;
 /// neither the hit box nor the neighbouring label changes width on hover.
 pub fn trailing_action(ui: &Ui, row: &Response, id: Id) -> Response {
     use egui::emath::GuiRounding as _;
@@ -590,6 +708,66 @@ pub fn trailing_action(ui: &Ui, row: &Response, id: Id) -> Response {
 pub fn trailing_reveal(row: &Response, button: &Response, keep_open: bool) -> f32 {
     let show = row.hovered() || row.has_focus() || button.hovered() || button.has_focus() || keep_open;
     motion::slide_hover(&row.ctx, button.id.with("reveal"), show)
+}
+
+/// One slot for a resting label and its menu. Reserve the wider face even at
+/// the ends of the animation. Never ellipsize a measurement (it can lose its unit).
+pub struct TrailingMenu {
+    pub button: Response,
+    meta: Option<(f32, Arc<Galley>)>,
+}
+
+impl TrailingMenu {
+    pub fn new(ui: &Ui, row: &Response) -> Self {
+        Self {
+            button: trailing_action(ui, row, row.id.with("more")),
+            meta: None,
+        }
+    }
+
+    pub fn set_label(&mut self, label: Arc<Galley>, min_left: f32) {
+        let x = self.button.rect.right() - 5.0 - label.size().x;
+        self.meta = (x >= min_left).then_some((x, label));
+    }
+
+    pub fn left(&self) -> f32 {
+        let edge = self.button.rect.left();
+        self.meta.as_ref().map_or(edge, |(x, _)| edge.min(*x))
+    }
+
+    pub fn paint(
+        self,
+        ui: &Ui,
+        painter: &Painter,
+        icons: &mut IconCache,
+        row: &Response,
+        keep_open: bool,
+        palette: Palette,
+    ) -> Response {
+        let button = self.button;
+        let rect = button.rect;
+        let reveal = trailing_reveal(row, &button, keep_open);
+        let rest = 1.0 - reveal;
+        if rest > 0.0
+            && let Some((x, label)) = self.meta
+        {
+            let pos = label_body_top(&label, x, rect.center().y - motion::RISE_FROM * reveal);
+            painter.galley_with_override_text_color(pos, label, palette.faint.gamma_multiply(rest));
+        }
+        let tint = paint_button(ui, rect, &button, ButtonKind::Quiet, palette);
+        icons.paint_icon_faded(
+            ui.ctx(),
+            painter,
+            "more",
+            Rect::from_center_size(
+                rect.center() + Vec2::new(0.0, motion::RISE_FROM * rest),
+                Vec2::splat(16.0),
+            ),
+            tint,
+            reveal,
+        );
+        button
+    }
 }
 
 /// Paint the surface and return its text/icon colour. Focus, hover, press, disabled and radius
@@ -646,6 +824,25 @@ pub fn paint_button(ui: &Ui, rect: Rect, response: &Response, kind: ButtonKind, 
         );
     }
     ink
+}
+
+/// Quiet toolbar action with a fixed hit target, independent of the glyph's ink bounds.
+pub fn quiet_icon_button(
+    ui: &Ui,
+    icons: &mut IconCache,
+    rect: Rect,
+    id: Id,
+    glyph: &str,
+    size: f32,
+    palette: Palette,
+) -> Response {
+    let response = ui
+        .interact(rect, id, egui::Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    let ink = paint_button(ui, rect, &response, ButtonKind::Quiet, palette);
+    let icon = Rect::from_center_size(rect.center(), Vec2::splat(size));
+    icons.paint_optical(ui.ctx(), ui.painter(), glyph, icon, ink);
+    response
 }
 
 pub const BUTTON_LABEL_PADDING: f32 = 20.0;
@@ -1015,11 +1212,21 @@ pub fn elevated_panel(painter: &Painter, rect: Rect, radius: f32, dark: bool, fi
     painter.rect_filled(rect, radius, fill);
 }
 
-fn fit_segments(mut inner: Rect, widths: &mut [f32], gap: f32, fit: SegFit) -> Rect {
+fn fit_segments(mut inner: Rect, widths: &mut [f32], gap: f32, fit: SegFit, padding_x: f32) -> Rect {
     let gaps = gap * widths.len().saturating_sub(1) as f32;
     if fit == SegFit::Natural {
         let natural = widths.iter().sum::<f32>() + gaps;
-        inner.min.x = inner.left().max(inner.right() - natural);
+        let deficit = natural - inner.width();
+        if deficit > 0.0 {
+            // Compress the shared padding first. Scaling whole buttons immediately
+            // truncates long labels while short ones still have room to spare.
+            let trim = (deficit / widths.len() as f32).min(2.0 * padding_x);
+            for width in widths {
+                *width = (*width - trim).max(0.0);
+            }
+        } else {
+            inner.min.x = inner.right() - natural;
+        }
         return inner;
     }
     let mut room = (inner.width() - gaps).max(0.0);
@@ -1233,6 +1440,15 @@ pub fn paint_label(painter: &Painter, x: f32, axis: f32, galley: Arc<Galley>) {
 
 pub fn ink_center_y(galley: &Galley) -> f32 {
     label_axis(galley, true)
+}
+
+/// Static row labels share one physical axis. Coverage is an integral number
+/// of pixels, so even and odd heights can differ by half a pixel. Resolve ties
+/// consistently, including above the origin while scrolling.
+pub fn pixel_ink_top(galley: &Galley, x: f32, axis: f32) -> Pos2 {
+    let scale = galley.pixels_per_point;
+    let center = (ink_center_y(galley) * scale * 2.0).round() * 0.5;
+    Pos2::new(x, (axis * scale - center + 0.5).floor() / scale)
 }
 
 pub fn ink_centered_top(galley: &Galley, x: f32, center_y: f32) -> Pos2 {
@@ -1530,16 +1746,25 @@ mod tests {
             ([20.0, 60.0], [30.0, 70.0]),
             ([30.0, 120.0], [20.0, 80.0]),
         ] {
-            fit_segments(parent, &mut widths, 0.0, SegFit::Fill);
+            fit_segments(parent, &mut widths, 0.0, SegFit::Fill, 0.0);
             assert_eq!(widths, expected);
         }
+    }
+
+    #[test]
+    fn compressed_segments_spend_padding_before_clipping_ink() {
+        let parent = Rect::from_min_size(Pos2::ZERO, Vec2::new(152.0, 28.0));
+        let mut widths = [38.0, 138.0];
+        let inner = fit_segments(parent, &mut widths, 0.0, SegFit::Natural, 9.0);
+        assert_eq!(inner, parent);
+        assert_eq!(widths, [26.0, 126.0]);
     }
 
     #[test]
     fn natural_columns_keep_the_label_gap_and_stay_inside_a_wide_row() {
         let parent = Rect::from_min_size(Pos2::new(40.0, 10.0), Vec2::new(320.0, 28.0));
         let mut preferred = [58.0, 96.0, 104.0];
-        let inner = fit_segments(parent, &mut preferred, 1.0, SegFit::Natural);
+        let inner = fit_segments(parent, &mut preferred, 1.0, SegFit::Natural, 9.0);
         let columns = fitted_columns(inner, &preferred, 1.0);
         assert_eq!(columns.len(), 3);
         // Each segment keeps exactly its measured width: the gap between labels does not grow
@@ -1553,7 +1778,7 @@ mod tests {
         assert!((columns.last().unwrap().right() - parent.right()).abs() < 0.001);
         assert!(columns[0].left() > parent.left());
         let narrow = Rect::from_min_size(Pos2::new(40.0, 10.0), Vec2::new(120.0, 28.0));
-        let inner = fit_segments(narrow, &mut preferred, 1.0, SegFit::Natural);
+        let inner = fit_segments(narrow, &mut preferred, 1.0, SegFit::Natural, 9.0);
         let squeezed = fitted_columns(inner, &preferred, 1.0);
         assert_eq!(squeezed.len(), 3);
         assert!(squeezed[0].left() >= narrow.left() - 0.001);

@@ -27,6 +27,8 @@ pub enum StoredFile {
         name: String,
         size: u64,
         content: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<std::path::PathBuf>,
     },
     Path {
         name: String,
@@ -76,6 +78,7 @@ mod tests {
                         name: "notes.md".to_owned(),
                         size: 4,
                         content: "text".to_owned(),
+                        path: None,
                     },
                     StoredFile::Path {
                         name: "data.csv".to_owned(),

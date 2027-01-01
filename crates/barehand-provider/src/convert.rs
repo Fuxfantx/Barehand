@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use serde_json::{Map, Value, json};
 
 use barehand_core::models::InputType;
-use barehand_core::transcript;
+use barehand_core::{CancelToken, base64, transcript};
 
 use crate::ToolSpec;
 
@@ -165,7 +165,7 @@ fn short_call_id<'a>(ids: &'a HashMap<&str, String>, item: &Value) -> &'a str {
         .map_or("", String::as_str)
 }
 
-fn chat_user_content(parts: &[Part<'_>]) -> Value {
+fn chat_user_content(parts: &[Part<'_>], cancel: &CancelToken) -> Value {
     if parts.iter().all(|part| matches!(part, Part::Text(_))) {
         let joined: String = parts
             .iter()
@@ -193,24 +193,16 @@ fn chat_user_content(parts: &[Part<'_>]) -> Value {
                 name,
                 path,
             } => {
-                if let Some((_, data)) = audio_data_uri(url) {
-                    let format = chat_audio_format(format, url);
-                    if matches!(format, "wav" | "mp3") {
-                        content.push(json!({
-                            "type": "input_audio",
-                            "input_audio": {"data": data, "format": format}
-                        }));
-                    } else {
-                        content.push(json!({
-                            "type": "text",
-                            "text": audio_fallback_text(name, *path, format)
-                        }));
-                    }
+                if let Some(wav) = wire_wav(url, format, cancel) {
+                    let mut part = json!({"type":"input_audio", "input_audio":{"format":"wav"}});
+                    part["input_audio"]["data"] = Value::String(wav);
+                    content.push(part);
+                } else if let Some((_, data)) = audio_data_uri(url)
+                    && matches!(chat_audio_format(format, url), "wav" | "mp3")
+                {
+                    content.push(json!({"type":"input_audio", "input_audio":{"data":data,"format":chat_audio_format(format, url)}}));
                 } else {
-                    content.push(json!({
-                        "type": "text",
-                        "text": audio_fallback_text(name, *path, format)
-                    }));
+                    content.push(json!({"type":"text", "text":audio_fallback_text(name,*path,format)}));
                 }
             }
         }
@@ -218,7 +210,7 @@ fn chat_user_content(parts: &[Part<'_>]) -> Value {
     Value::Array(content)
 }
 
-fn responses_parts(parts: &[Part<'_>]) -> Vec<Value> {
+fn responses_parts(parts: &[Part<'_>], cancel: &CancelToken) -> Vec<Value> {
     let mut out = Vec::new();
     for part in parts {
         match part {
@@ -232,7 +224,12 @@ fn responses_parts(parts: &[Part<'_>]) -> Vec<Value> {
                 name,
                 path,
             } => {
-                if audio_data_uri(url).is_some() && !is_pcm_audio(format, url) {
+                if let Some(mut wav) = wire_wav(url, format, cancel) {
+                    wav.insert_str(0, "data:audio/wav;base64,");
+                    let mut part = json!({"type":"input_audio"});
+                    part["audio_url"] = Value::String(wav);
+                    out.push(part);
+                } else if audio_data_uri(url).is_some() && !is_pcm_audio(format, url) {
                     out.push(json!({"type": "input_audio", "audio_url": url}));
                 } else {
                     out.push(json!({
@@ -264,6 +261,60 @@ fn audio_data_uri(url: &str) -> Option<(&str, &str)> {
         return None;
     }
     Some((media_type, data))
+}
+
+// Convert only at the wire boundary. A tool loop replays the same immutable media
+// on every step; keep a bounded worker-local cache, not a second session artifact.
+fn wire_wav(url: &str, format: &str, cancel: &CancelToken) -> Option<String> {
+    use barehand_platform::audio;
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
+    const CACHE_BYTES: usize = 32 * 1024 * 1024;
+    thread_local! {
+        static CACHE: RefCell<VecDeque<(String, String)>> = const { RefCell::new(VecDeque::new()) };
+    }
+    let (mime, data) = audio_data_uri(url)?;
+    if cancel.is_cancelled()
+        || data.len() > audio::MAX_BYTES.div_ceil(3) * 4
+        || format.eq_ignore_ascii_case("wav")
+        || !matches!(
+            mime,
+            "audio/mpeg"
+                | "audio/mp3"
+                | "audio/mp4"
+                | "audio/x-m4a"
+                | "audio/webm"
+                | "audio/ogg"
+                | "audio/flac"
+                | "audio/x-flac"
+                | "audio/aac"
+                | "audio/x-ms-wma"
+                | "audio/opus"
+        )
+    {
+        return None;
+    }
+    if let Some(wav) = CACHE.with_borrow(|cache| cache.iter().find(|(key, _)| key == url).map(|(_, wav)| wav.clone())) {
+        return Some(wav);
+    }
+    // Unsupported system codec, malformed media or excessive expansion: preserve
+    // each protocol's original native/pass-by-reference fallback, never partial PCM.
+    let bytes = base64::decode(data).ok()?;
+    let wav = audio::wav(&bytes, mime, cancel).ok()?;
+    drop(bytes);
+    let encoded = base64::encode(&wav);
+    let cost = encoded.len() + url.len();
+    if cost <= CACHE_BYTES {
+        CACHE.with_borrow_mut(|cache| {
+            let mut size = cache.iter().map(|(k, v)| k.len() + v.len()).sum::<usize>() + cost;
+            while size > CACHE_BYTES || cache.len() >= 8 {
+                let (k, v) = cache.pop_front().unwrap();
+                size -= k.len() + v.len();
+            }
+            cache.push_back((url.to_owned(), encoded.clone()));
+        });
+    }
+    Some(encoded)
 }
 
 fn chat_audio_format<'a>(format: &'a str, url: &str) -> &'a str {
@@ -333,11 +384,11 @@ fn anthropic_parts(parts: &[Part<'_>]) -> Vec<Value> {
 /// messages.
 #[cfg(test)]
 pub(crate) fn chat_messages(items: &[Value]) -> Vec<Value> {
-    chat_messages_with(items, InputType::Full)
+    chat_messages_with(items, InputType::Full, &CancelToken::new())
 }
 
 /// Chat Completions messages for a model with the given input tier.
-pub(crate) fn chat_messages_with(items: &[Value], input_type: InputType) -> Vec<Value> {
+pub(crate) fn chat_messages_with(items: &[Value], input_type: InputType, cancel: &CancelToken) -> Vec<Value> {
     let mut out = Vec::with_capacity(items.len());
     if let Some(system) = transcript::all_system_text(items) {
         let mut message = json!({"role":"system"});
@@ -358,7 +409,7 @@ pub(crate) fn chat_messages_with(items: &[Value], input_type: InputType) -> Vec<
                     "user" => {
                         let parts = parts_of_with(item, input_type);
                         let mut message = json!({"role": "user"});
-                        message["content"] = chat_user_content(&parts);
+                        message["content"] = chat_user_content(&parts, cancel);
                         out.push(message);
                     }
                     "assistant" => {
@@ -412,7 +463,7 @@ pub(crate) fn chat_messages_with(items: &[Value], input_type: InputType) -> Vec<
 /// Responses input without a fixed prefix.
 #[cfg(test)]
 pub(crate) fn responses_input(items: &[Value]) -> Vec<Value> {
-    responses_input_with(items, InputType::Full, None, None)
+    responses_input_with(items, InputType::Full, None, None, &CancelToken::new())
 }
 
 /// Responses API `input` items for a model with the given input tier.
@@ -421,6 +472,7 @@ pub(crate) fn responses_input_with(
     input_type: InputType,
     prefix: Option<String>,
     scope: Option<&str>,
+    cancel: &CancelToken,
 ) -> Vec<Value> {
     let mut out = Vec::with_capacity(items.len());
     if let Some(text) = prefix {
@@ -440,7 +492,7 @@ pub(crate) fn responses_input_with(
                     "system" => {}
                     "developer" => out.push(transcript::developer_note(&transcript::message_text(item))),
                     "user" => {
-                        let parts = responses_parts(&parts_of_with(item, input_type));
+                        let parts = responses_parts(&parts_of_with(item, input_type), cancel);
                         if !parts.is_empty() {
                             let mut message = json!({"type": "message", "role": "user"});
                             message["content"] = Value::Array(parts);
@@ -740,6 +792,29 @@ mod tests {
     }
 
     #[test]
+    fn compressed_audio_is_wav_only_on_the_wire() {
+        // Empty MPEG-1 Layer III frames at 128 kbit/s, 44.1 kHz.
+        let mut frame = [0; 417];
+        frame[..4].copy_from_slice(&[0xff, 0xfb, 0x90, 0x00]);
+        let url = format!("data:audio/mpeg;base64,{}", base64::encode(&frame.repeat(40)));
+        let audio = transcript::audio_part(&url, "mp3", "silence.mp3", None);
+        let items = vec![transcript::user_message_with_audio("listen", &[], &[audio])];
+        let chat = chat_messages(&items);
+        let clip = &chat[0]["content"][1]["input_audio"];
+        assert_eq!(clip["format"], "wav");
+        let encoded = clip["data"].as_str().unwrap();
+        let wav = base64::decode(encoded).unwrap();
+        assert_eq!(&wav[..4], b"RIFF");
+        assert_eq!(&wav[8..12], b"WAVE");
+        let responses = responses_input(&items);
+        assert_eq!(
+            responses[0]["content"][1]["audio_url"],
+            format!("data:audio/wav;base64,{encoded}")
+        );
+        assert_eq!(items[0]["content"][1]["audio_url"], url);
+    }
+
+    #[test]
     fn audio_uses_native_shapes_where_supported_and_a_file_reference_elsewhere() {
         let url = "data:audio/wav;base64,QUJD";
         let audio = transcript::audio_part(url, "wav", "clip.wav", Some(r"C:\work\clip.wav"));
@@ -763,7 +838,7 @@ mod tests {
                 .contains("clip.wav")
         );
 
-        // Chat Completions accepts only wav/mp3; m4a still travels natively on Responses.
+        // Invalid compressed data keeps the previous per-protocol fallback.
         let m4a_url = "data:audio/mp4;base64,QUJD";
         let m4a = transcript::audio_part(m4a_url, "m4a", "clip.m4a", None);
         let items = vec![transcript::user_message_with_audio("listen", &[], &[m4a])];

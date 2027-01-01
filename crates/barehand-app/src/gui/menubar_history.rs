@@ -1,5 +1,6 @@
 //! Menubar navigation, debounced search and viewport geometry for local history.
 
+use std::collections::HashSet;
 use std::time::Duration;
 
 use barehand_ui::motion;
@@ -87,8 +88,87 @@ pub(crate) enum NavChange {
     Compact,
 }
 
+/// Stable keys, never viewport slots. The open conversation remains independent
+/// of a temporary selection, so extending it cannot switch drafts or mark rows read.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Selection {
+    pub ids: HashSet<String>,
+    anchor: Option<String>,
+}
+
+impl Selection {
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn highlighted(&self, id: &str, current: bool) -> bool {
+        if self.ids.is_empty() {
+            current
+        } else {
+            self.ids.contains(id)
+        }
+    }
+
+    pub fn reconcile<'a>(&mut self, order: impl Iterator<Item = &'a str> + Clone) {
+        if self
+            .anchor
+            .as_ref()
+            .is_some_and(|key| !order.clone().any(|id| id == key))
+        {
+            self.anchor = None;
+        }
+        if !self.ids.is_empty() {
+            self.ids = order.filter_map(|id| self.ids.take(id)).collect();
+        }
+    }
+
+    /// Returns true when the gesture replaces ordinary activation.
+    pub fn select<'a>(
+        &mut self,
+        id: &str,
+        modifiers: egui::Modifiers,
+        order: impl Iterator<Item = &'a str> + Clone,
+        current: Option<&str>,
+    ) -> bool {
+        if modifiers.shift {
+            let anchor = self.anchor.as_deref().or(current);
+            let Some(to) = order.clone().position(|key| key == id) else {
+                return true;
+            };
+            let from = order.clone().position(|key| Some(key) == anchor).unwrap_or(to);
+            if !modifiers.ctrl {
+                self.ids.clear();
+            }
+            if self.anchor.is_none() {
+                self.anchor = order.clone().nth(from).map(str::to_owned);
+            }
+            for key in order.skip(from.min(to)).take(from.abs_diff(to) + 1) {
+                if !self.ids.contains(key) {
+                    self.ids.insert(key.to_owned());
+                }
+            }
+        } else if modifiers.ctrl {
+            if self.ids.is_empty()
+                && let Some(anchor) = self.anchor.take()
+            {
+                self.ids.insert(anchor);
+            }
+            if !self.ids.remove(id) {
+                self.ids.insert(id.to_owned());
+            }
+            self.anchor = (!self.ids.is_empty()).then(|| id.to_owned());
+        } else {
+            self.clear();
+            self.anchor = Some(id.to_owned());
+            return false;
+        }
+        true
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct Page {
+    pub selection: Selection,
     pub kind: PageKind,
     /// The configured project path for a Sessions page; the page is invalid if it disappears.
     pub project: Option<String>,
@@ -123,6 +203,7 @@ impl Page {
     fn new(serial: u64, kind: PageKind, project: Option<String>, opened_from: Id) -> Self {
         Self {
             kind,
+            selection: Selection::default(),
             project,
             query: String::new(),
             applied_query: String::new(),
@@ -248,6 +329,7 @@ impl Page {
         self.pending_search_at = None;
         self.classified = 0;
         if changed {
+            self.selection.clear();
             self.focus_after_scroll = None;
             self.pages = 1;
             self.scroll = 0.0;
@@ -280,10 +362,10 @@ impl Page {
         self.scroll = self.scroll.min(self.scroll_max).max(0.0);
     }
 
-    /// The final row's painted edge already includes `-scroll`. Recover the content
-    /// edge before clamping, or the scrollbar shrinks as the reader approaches the end.
-    pub(crate) fn measure_scroll(&mut self, painted_bottom: f32, viewport_bottom: f32) {
-        self.scroll_max = (painted_bottom + self.scroll - viewport_bottom).max(0.0);
+    /// Clamp against the full loaded extent *before* resolving the viewport. A batch
+    /// removal can otherwise paint one frame entirely beyond the last surviving row.
+    pub(crate) fn measure_scroll(&mut self, row_height: f32, viewport: f32) {
+        self.scroll_max = (self.top(self.visible_rows(), row_height) - viewport.max(1.0)).max(0.0);
         self.clamp_scroll();
     }
 
@@ -513,6 +595,29 @@ pub(crate) fn history_more_entrance_id(serial: u64, revision: u64, previous: usi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selection_follows_keys_through_filtered_ranges_reordering_and_paging() {
+        use egui::Modifiers as M;
+        let keys: Vec<_> = (0..135).map(|n| format!("s-{n}")).collect();
+        let order = keys.iter().map(String::as_str).step_by(2);
+        let mut s = Selection::default();
+        assert!(!s.select("s-128", M::NONE, order.clone(), None));
+        assert!(s.select("s-0", M::SHIFT, order.clone(), None));
+        assert_eq!(s.ids.len(), 65);
+        assert!(!s.ids.contains("s-3"));
+        s.select("s-124", M::SHIFT, order.clone(), None);
+        assert_eq!(s.ids.len(), 3);
+        s.select("s-126", M::CTRL, order.clone(), None);
+        assert!(!s.ids.contains("s-126"));
+        s.select("s-132", M::CTRL | M::SHIFT, order.clone(), None);
+        assert_eq!(s.ids.len(), 5);
+        s.reconcile(["s-130", "s-1", "s-128"].into_iter());
+        assert_eq!(s.ids, HashSet::from(["s-130".into(), "s-128".into()]));
+        s.select("s-4", M::SHIFT, order, Some("s-8"));
+        assert_eq!(s.ids.len(), 3);
+        assert!(s.ids.contains("s-6"));
+    }
 
     fn items(count: usize) -> Vec<(String, String)> {
         (0..count)
@@ -805,9 +910,11 @@ mod tests {
     #[test]
     fn scrolling_to_the_bottom_does_not_halve_the_history_extent() {
         let mut page = Page::new(1, PageKind::Conversations, None, history_back_id(0));
+        page.matches = (0..50).collect();
+        page.prepare_periods(0.0, |_| 0.0);
         for offset in [0.0, 150.0, 850.0, 975.0, 1000.0] {
             page.scroll = offset;
-            page.measure_scroll(1450.0 - offset, 450.0);
+            page.measure_scroll(28.0, 430.0);
             assert_eq!(page.scroll_max, 1000.0);
             assert_eq!(page.scroll, offset);
         }
@@ -820,6 +927,10 @@ mod tests {
         );
         assert_eq!(page.scroll, 970.0);
         assert_eq!(page.focus_after_scroll, Some(id));
+        page.matches.truncate(4);
+        page.prepare_periods(0.0, |_| 0.0);
+        page.measure_scroll(28.0, 430.0);
+        assert_eq!(page.paint_range(28.0, 430.0), 0..4);
     }
 
     #[test]

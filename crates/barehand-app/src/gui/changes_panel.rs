@@ -6,7 +6,7 @@
 //! big patch never holds a frame; confirmed restores run on a separate worker. A 20,000-turn session
 //! keeps one `Entry` per row here — a label, two hashes and a time — not a patch per row.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::mpsc::TryRecvError;
@@ -18,25 +18,17 @@ use barehand_ui::fonts;
 use barehand_ui::icons::IconCache;
 use barehand_ui::motion;
 use barehand_ui::theme::Palette;
-use barehand_ui::widgets::{self, ButtonKind, fold_body, layout_text, paint_galley, small_button};
-use egui::{Color32, Context, CursorIcon, FontId, Id, Pos2, Rect, Sense, Ui, Vec2};
+use barehand_ui::widgets::{self, ButtonKind, fold_body, small_button};
+use egui::{Align, Color32, Context, CursorIcon, FontId, Id, Pos2, Rect, Sense, Ui, Vec2};
 
-use super::workbench_header;
+use super::{review, workbench_header};
 use crate::gui::background;
 use crate::gui::changes_diff::{self, FileDiff};
 use crate::gui::i18n::t;
 
-/// Every list row (and its hover/selection wash) keeps the same 18 px inset as Git rows.
-const CHANGES_LIST_INSET: f32 = 18.0;
+use super::workbench_header::LEFT_INSET as CHANGES_LIST_INSET;
 const CHECKPOINT_HEIGHT: f32 = 34.0;
-/// Inner label inset inside the 18 px row wash, matching the expanded diff block so labels never
-/// touch the rounded wash edge and the wash still reads as the row boundary.
-const CHANGES_ROW_INNER_INSET: f32 = 10.0;
-/// Gap between the checkpoint rows and the footer actions.
 const CHANGES_ACTIONS_GAP: f32 = 16.0;
-/// Every file row and the table header above them share this height, so their labels sit on one
-/// horizontal centre instead of the header's smaller box floating above the rows.
-const CHANGES_ROW_HEIGHT: f32 = 28.0;
 /// Maximum receipts kept for the current and for each stashed conversation/folder context.
 const MAX_RECOVERIES: usize = 16;
 /// Saved conversation/folder pairs, evicted oldest-saved first so leaving a conversation does
@@ -70,18 +62,35 @@ enum Readout {
         entries: Vec<Entry>,
         selected: Option<u32>,
         patch: Option<Patch>,
-        diffs: Vec<FileDiff>,
+        details: PatchDetails,
         error: Option<String>,
     },
 }
 
-fn patch_fingerprint(patch: &str) -> (usize, u64) {
-    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
-    for byte in patch.bytes() {
-        hash ^= u64::from(byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+/// Compute both the summary and the expandable rows on the reader, outside the repo lock.
+#[derive(Clone, Default)]
+struct PatchDetails {
+    totals: (u64, u64),
+    largest: (u64, u64),
+    diffs: Vec<FileDiff>,
+}
+
+impl PatchDetails {
+    fn new(patch: &Patch) -> Self {
+        let mut totals = (0u64, 0u64);
+        let mut largest = (0, 0);
+        for file in &patch.files {
+            totals.0 = totals.0.saturating_add(file.added);
+            totals.1 = totals.1.saturating_add(file.deleted);
+            largest.0 = largest.0.max(file.added);
+            largest.1 = largest.1.max(file.deleted);
+        }
+        Self {
+            totals,
+            largest,
+            diffs: changes_diff::parse(&patch.patch),
+        }
     }
-    (patch.len(), hash)
 }
 
 /// Owned by the selected patch. Changing that patch or dismissing the dialog
@@ -139,7 +148,7 @@ pub(crate) struct ChangesState {
     entries: Vec<Entry>,
     selected: Option<u32>,
     patch: Option<Patch>,
-    diffs: Vec<FileDiff>,
+    details: PatchDetails,
     /// The table of the turn that was just left, kept only while its departure plays out: a stale
     /// ghost replays it for one exit instead of the whole table vanishing in the frame the
     /// selection changed. Released when the exit clock ends, or when another departure replaces it.
@@ -152,15 +161,16 @@ pub(crate) struct ChangesState {
     /// Last context that drew the panel, so `release_payloads` (which has no context argument) can
     /// still cancel pending departure cache entries.
     last_ctx: Option<Context>,
-    /// Fingerprint of the released patch, so reopening the same checkpoint keeps expanded files
-    /// without retaining the patch and parsed diffs while the workbench is closed.
-    released_patch: Option<(Option<u32>, usize, u64)>,
+    /// Snapshot endpoints are immutable. Retain their identity, not a hash of a truncated diff.
+    released_patch: Option<(SnapshotId, SnapshotId)>,
     error: Option<String>,
     undo: Option<Undo>,
     result: Option<Counts>,
     /// Indices into `patch.files` whose per-file diff is expanded. Every file starts collapsed.
-    expanded: HashSet<usize>,
+    expanded: BTreeSet<usize>,
+    closing: BTreeSet<usize>,
     auto_confirm: bool,
+    all_turns: bool,
     /// The working folder the last read was asked for.
     requested_for: Option<PathBuf>,
     /// Where a queued read stores its readout; empty while nothing is running.
@@ -186,11 +196,11 @@ pub(crate) struct ChangesState {
 struct LeavingTurn {
     turn: Option<u32>,
     patch: Option<Patch>,
-    diffs: Vec<FileDiff>,
+    details: PatchDetails,
     /// The measured bounds the live table occupied before it was parked.
     rect: Option<Rect>,
     /// The file bodies that were open on the table being left, so the ghost replays them open.
-    expanded: HashSet<usize>,
+    expanded: BTreeSet<usize>,
     parked_at: f64,
 }
 
@@ -242,7 +252,7 @@ impl Default for ChangesState {
             entries: Vec::new(),
             selected: None,
             patch: None,
-            diffs: Vec::new(),
+            details: PatchDetails::default(),
             leaving: None,
             table_rect: None,
             last_departure_viewport: None,
@@ -251,8 +261,10 @@ impl Default for ChangesState {
             error: None,
             undo: None,
             result: None,
-            expanded: HashSet::new(),
+            expanded: BTreeSet::new(),
+            closing: BTreeSet::new(),
             auto_confirm: false,
+            all_turns: false,
             requested_for: None,
             slot: background::Slot::empty(),
             file_action: None,
@@ -282,16 +294,17 @@ impl ChangesState {
     pub(crate) fn release_payloads(&mut self) {
         self.auto_confirm = false;
         let slot_had_result = self.slot.pending();
-        let heavy = self.patch.is_some() || !self.diffs.is_empty() || self.leaving.is_some() || self.undo.is_some();
+        let heavy =
+            self.patch.is_some() || !self.details.diffs.is_empty() || self.leaving.is_some() || self.undo.is_some();
         if !slot_had_result && !heavy {
             return;
         }
         self.drop_queued_read();
+        self.closing.clear();
         if let Some(patch) = self.patch.take() {
-            let (len, hash) = patch_fingerprint(&patch.patch);
-            self.released_patch = Some((self.selected, len, hash));
+            self.released_patch = Some((patch.from, patch.to));
         }
-        self.diffs.clear();
+        self.details = PatchDetails::default();
         // A departure ghost belongs to the closed frame; the workbench has left.
         self.cancel_departure();
         self.table_rect = None;
@@ -451,18 +464,17 @@ impl ChangesState {
                 entries,
                 selected,
                 patch,
-                diffs: Vec::new(),
+                details: PatchDetails::default(),
                 error,
             })
         })?;
-        // Character comparisons need no repository lock.
         if let Readout::Full {
             patch: Some(patch),
-            diffs,
+            details,
             ..
         } = &mut readout
         {
-            *diffs = changes_diff::parse(&patch.patch);
+            *details = PatchDetails::new(patch);
         }
         Ok(readout)
     }
@@ -475,30 +487,27 @@ impl ChangesState {
                 entries,
                 selected,
                 patch,
-                diffs,
+                details,
                 error,
             })) => {
                 let same_patch = self.selected == selected
                     && match (&self.patch, &patch) {
-                        (Some(current), Some(incoming)) => current.patch == incoming.patch,
-                        (None, Some(incoming)) => self.released_patch.is_some_and(|(turn, len, hash)| {
-                            turn == selected && patch_fingerprint(&incoming.patch) == (len, hash)
-                        }),
+                        (Some(current), Some(incoming)) => {
+                            current.from == incoming.from
+                                && current.to == incoming.to
+                                && current.patch == incoming.patch
+                        }
+                        (None, Some(incoming)) => self
+                            .released_patch
+                            .as_ref()
+                            .is_some_and(|(from, to)| *from == incoming.from && *to == incoming.to),
                         (None, None) => true,
                         (Some(_), None) => false,
                     };
-                if !same_patch
-                    || self
-                        .patch
-                        .as_ref()
-                        .zip(patch.as_ref())
-                        .is_some_and(|(old, new)| old.from != new.from || old.to != new.to)
-                {
+                if !same_patch {
                     self.undo = None;
                     self.result = None;
                     self.result_retained = None;
-                }
-                if !same_patch {
                     // A new file can occupy the old index after a refresh. Do not reveal a different
                     // file or leave a pending destructive action attached to the wrong disclosure.
                     self.expanded.retain(|&index| {
@@ -510,10 +519,11 @@ impl ChangesState {
                 }
                 if !same_patch || self.patch.is_none() {
                     // Equal refreshes retain the parsed payload and its measured wrap heights.
-                    self.diffs = diffs;
+                    self.details = details;
                 }
                 self.entries = entries;
                 self.selected = selected;
+                self.closing.clear();
                 self.patch = patch;
                 self.released_patch = None;
                 self.error = error;
@@ -527,14 +537,16 @@ impl ChangesState {
     }
 
     fn clear(&mut self) {
+        self.all_turns = false;
         self.entries.clear();
         self.selected = None;
         self.patch = None;
-        self.diffs.clear();
+        self.details = PatchDetails::default();
         self.cancel_departure();
         self.table_rect = None;
         self.released_patch = None;
         self.expanded.clear();
+        self.closing.clear();
         self.undo = None;
         self.result = None;
         self.result_retained = None;
@@ -552,13 +564,13 @@ impl ChangesState {
     /// rows and expanded diffs replay for one exit instead of vanishing in a frame.
     fn park_leaving(&mut self, now: f64) {
         self.cancel_departure();
-        if self.patch.is_none() && self.diffs.is_empty() {
+        if self.patch.is_none() && self.details.diffs.is_empty() {
             return;
         }
         self.leaving = Some(LeavingTurn {
             turn: self.selected,
             patch: self.patch.take(),
-            diffs: std::mem::take(&mut self.diffs),
+            details: std::mem::take(&mut self.details),
             rect: self.table_rect.take(),
             expanded: std::mem::take(&mut self.expanded),
             parked_at: now,
@@ -592,6 +604,7 @@ impl ChangesState {
         self.released_patch = None;
         // The new turn's file indices have nothing to do with the old turn's open files.
         self.expanded.clear();
+        self.closing.clear();
         self.needs_refresh = true;
     }
 
@@ -606,7 +619,25 @@ impl ChangesState {
         self.undo = None;
         self.result = None;
         self.expanded.clear();
+        self.closing.clear();
         self.file_action = None;
+    }
+
+    fn toggle_file(&mut self, index: usize) {
+        if self.expanded.remove(&index) {
+            self.closing.insert(index);
+            if self.file_action.as_ref().is_some_and(|a| {
+                self.patch
+                    .as_ref()
+                    .and_then(|p| p.files.get(index))
+                    .is_some_and(|f| f.path == a.path)
+            }) {
+                self.file_action = None;
+            }
+        } else {
+            self.closing.remove(&index);
+            self.expanded.insert(index);
+        }
     }
 
     fn open_confirm(&mut self, turn: u32, session: &Path, workdir: &Path, ctx: &Context) {
@@ -819,208 +850,194 @@ fn load_patch(store: &Store, entry: &Entry) -> (Option<Patch>, Option<String>) {
     }
 }
 
-/// One 18 px status/notice line at the list's 18 px inset. `ui.weak` and a painted galley at the
-/// cursor top both inherit a 34 px horizontal row, which would leave 16 px of blank below a
-/// one-line message.
 fn status_line(ui: &mut Ui, width: f32, text: &str, color: Color32) {
-    let galley = layout_text(
-        ui.ctx(),
-        text,
-        FontId::new(12.0, fonts::regular()),
-        color,
-        width,
-        Some(18.0),
-    );
-    let (row, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), galley.size().y), Sense::hover());
-    paint_galley(
-        &ui.painter().clone(),
-        Pos2::new(row.left() + CHANGES_LIST_INSET, row.top()),
-        galley,
-    );
+    review::text_row(ui, width, text, FontId::new(12.0, fonts::regular()), color, Some(18.0));
 }
 
 fn checkpoint_labels(ui: &Ui, rect: Rect, title: &str, turn: &str, palette: Palette) {
-    let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
-    // Inset the text inside the already-inset row wash without moving the wash itself.
-    let inset = CHANGES_ROW_INNER_INSET.min(rect.width() * 0.5);
-    let inner = Rect::from_min_max(
-        Pos2::new(rect.left() + inset, rect.top()),
-        Pos2::new(rect.right() - inset, rect.bottom()),
-    );
+    let painter = ui.painter_at(rect);
+    let (_, mut inner) = review::timeline_columns(rect);
     let meta = widgets::truncated_line(
         ui.ctx(),
         turn,
         FontId::new(11.0, fonts::regular()),
-        palette.faint,
-        inner.width().min(70.0),
+        palette.violet,
+        (inner.width() * 0.5 - 2.0 * review::CHIP_PAD).max(0.0),
     );
-    let title_width = (inner.width() - meta.size().x - 12.0).max(0.0);
+    let badge = review::take_right(&mut inner, meta.size().x + 2.0 * review::CHIP_PAD, review::GAP);
     let title = widgets::truncated_line(
         ui.ctx(),
         title,
         FontId::new(12.5, fonts::regular()),
         palette.ink,
-        title_width,
+        inner.width(),
     );
-    widgets::paint_galley_text_band_centered(&painter, inner.left(), rect.center().y, title);
-    widgets::paint_galley_text_band_centered(&painter, inner.right() - meta.size().x, rect.center().y, meta);
+    review::label(&painter, inner, Align::Min, title);
+    review::badge_label(&painter, badge, meta, palette.violet);
 }
 
-/// The clickable/washable checkpoint row inside its full-width layout slot. Both the file rows
-/// and this row end at the same 18 px inset, so the list edges line up with the page head.
-fn checkpoint_row_rect(outer: Rect) -> Rect {
-    let inset = CHANGES_LIST_INSET.min(outer.width() * 0.5);
-    Rect::from_min_max(
-        Pos2::new(outer.left() + inset, outer.top()),
-        Pos2::new(outer.right() - inset, outer.bottom()),
-    )
+#[derive(Clone, Copy)]
+struct FileColumns {
+    status: Rect,
+    path: Rect,
+    counts: Rect,
+    disclosure: Rect,
 }
 
-fn changes_list_width(full_width: f32) -> f32 {
-    (full_width - 2.0 * CHANGES_LIST_INSET).max(1.0)
+impl FileColumns {
+    fn new(row: Rect, count_width: f32) -> Self {
+        let mut row = review::item(row);
+        let disclosure = review::take_right(&mut row, review::NODE_SIZE, review::GAP);
+        let status = review::take_left(&mut row, review::BADGE_HEIGHT, review::GAP);
+        // Counts are atomic. Keep the file and disclosure usable rather than
+        // ellipsizing one number or leaving a gap for an empty column.
+        let counts = if row.width() >= count_width + review::GAP + review::NODE_SIZE {
+            review::take_right(&mut row, count_width, review::GAP)
+        } else {
+            review::take_right(&mut row, 0.0, 0.0)
+        };
+        Self {
+            status,
+            path: row,
+            counts,
+            disclosure,
+        }
+    }
 }
 
-fn changes_columns(width: f32) -> [f32; 3] {
-    // Preserve the wide layout. On narrow workbenches release the 14px breathing room first,
-    // then share the remainder without ever painting counts under the disclosure chevron.
-    let available = (width - 18.0).max(0.0);
-    let status = (available * 0.2).min(26.0);
-    let counts = ((available - status) * 0.55).min(86.0);
-    let free = available - status - counts;
-    let path = free - (free - 40.0).clamp(0.0, 14.0);
-    [status, path, counts]
+/// Measured once for the table. Totals can be much wider than any individual
+/// file, and neither the widest number nor a binary file needs to be on screen.
+#[derive(Clone, Copy)]
+struct CountColumn {
+    width: f32,
+    removed: f32,
 }
 
-fn changes_header_label(ui: &mut Ui, x: f32, column: f32, y: f32, text: &str, palette: Palette, right_aligned: bool) {
-    let galley = widgets::truncated_line(
-        ui.ctx(),
-        text,
-        FontId::new(11.0, fonts::regular()),
+fn changes_table_header(ui: &mut Ui, largest: (u64, u64), palette: Palette, language: Language) -> CountColumn {
+    let heading = t(language, "Change", "改动");
+    let font = FontId::new(11.0, fonts::regular());
+    let ctx = ui.ctx();
+    let added = widgets::value_line(ctx, format_args!("+{}", largest.0), review::badge_font(), palette.ok);
+    let removed = widgets::value_line(ctx, format_args!("−{}", largest.1), review::badge_font(), palette.red);
+    let binary = widgets::line(
+        ctx,
+        t(language, "binary", "二进制"),
+        review::badge_font(),
         palette.faint,
-        (column - 6.0).max(0.0),
     );
-    // The counts below are right-aligned in their column; the "Change" heading follows them.
-    let text_x = if right_aligned {
-        x + column - 6.0 - galley.size().x
-    } else {
-        x
+    let counts = CountColumn {
+        width: (added.size().x + review::GAP + removed.size().x)
+            .max(widgets::line(ctx, heading, font.clone(), palette.faint).size().x)
+            .max(binary.size().x)
+            .ceil(),
+        removed: removed.size().x,
     };
-    widgets::paint_galley_text_band_centered(
-        &ui.painter().with_clip_rect(Rect::from_min_size(
-            Pos2::new(x, y),
-            Vec2::new(column, CHANGES_ROW_HEIGHT),
-        )),
-        text_x,
-        y + CHANGES_ROW_HEIGHT * 0.5,
-        galley,
-    );
-}
-
-/// Keep the horizontal row's vertical centring without creating a child Ui for every file.
-fn table_row_rect(ui: &mut Ui, width: f32) -> Rect {
-    let height = ui.spacing().interact_size.y.max(CHANGES_ROW_HEIGHT);
-    let (_, slot) = ui.allocate_space(Vec2::new(ui.available_width(), height));
-    Rect::from_min_size(
-        Pos2::new(
-            slot.left() + CHANGES_LIST_INSET,
-            slot.center().y - CHANGES_ROW_HEIGHT * 0.5,
-        ),
-        Vec2::new(width, CHANGES_ROW_HEIGHT),
-    )
-}
-
-fn changes_table_header(ui: &mut Ui, width: f32, palette: Palette, language: Language) {
-    let rect = table_row_rect(ui, width);
-    let columns = changes_columns(width);
-    // The status glyph is a one-character column and cannot show a readable heading. Leaving
-    // that header cell empty is better than a permanent `St…` ellipsis.
-    let mut x = rect.left() + columns[0];
-    for (label, column, right_aligned) in [
-        (t(language, "File", "文件"), columns[1], false),
-        (t(language, "Change", "改动"), columns[2], true),
+    let columns = FileColumns::new(review::row(ui, review::ROW_HEIGHT), counts.width);
+    for (slot, text, align) in [
+        (columns.path, t(language, "File", "文件"), Align::Min),
+        (columns.counts, heading, Align::Max),
     ] {
-        changes_header_label(ui, x, column, rect.top(), label, palette, right_aligned);
-        x += column;
+        if slot.is_positive() {
+            let galley = widgets::truncated_line(ui.ctx(), text, font.clone(), palette.faint, slot.width());
+            review::label(ui.painter(), slot, align, galley);
+        }
+    }
+    counts
+}
+
+/// Only open and still-closing disclosures have variable height. Reserve each run
+/// between them as a single virtual list, including in the departure snapshot.
+fn file_rows(
+    ui: &mut Ui,
+    count: usize,
+    active: impl Iterator<Item = usize>,
+    mut paint: impl FnMut(&mut Ui, usize, Rect, bool),
+) {
+    let mut first = 0;
+    for end in active.take_while(|&i| i < count).chain(std::iter::once(count)) {
+        for (i, outer) in changes_diff::visible_rows(ui, end - first, review::ROW_HEIGHT) {
+            paint(ui, first + i, review::inset(outer), false);
+        }
+        if end < count {
+            let rect = review::row(ui, review::ROW_HEIGHT);
+            paint(ui, end, rect, true);
+            first = end + 1;
+        }
     }
 }
 
 fn changes_file_row(
-    ui: &mut Ui,
+    ui: &Ui,
     file: &barehand_snapshot::FileStatus,
-    index: usize,
+    rect: Rect,
     open: bool,
-    width: f32,
+    counts: CountColumn,
     palette: Palette,
     language: Language,
 ) -> bool {
-    let rect = table_row_rect(ui, width);
     if !ui.is_rect_visible(rect) {
         return false;
     }
-    let columns = changes_columns(width);
+    let columns = FileColumns::new(rect, counts.width);
     let status_color = match file.status {
         'A' => palette.ok,
         'D' => palette.red,
         'M' => palette.amber,
         _ => palette.muted,
     };
-    let row_id = ui.make_persistent_id(("changes-file-row", index));
+    let row_id = ui.make_persistent_id(("changes-file-row", &file.path));
     let response = ui.is_enabled().then(|| ui.interact(rect, row_id, Sense::click()));
     if let Some(response) = &response {
-        widgets::paint_row(ui, rect, response, false, palette);
+        widgets::disclosure_info(response, &file.path, open);
+        widgets::paint_row(ui, rect, response, open, palette);
     }
-    let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
-    let status = layout_text(
-        ui.ctx(),
-        &file.status.to_string(),
-        FontId::new(11.0, fonts::named(fonts::MONO)),
-        status_color,
-        columns[0],
-        None,
-    );
-    // Status, path, binary/count label and the disclosure chevron all share the row's
-    // optical midline; ink-centering the text would lift labels with descenders off it.
-    widgets::paint_galley_midline_centered(&painter, rect.left(), rect.center().y, status);
-    let name = widgets::truncated_line(
-        ui.ctx(),
-        &file.path,
-        FontId::new(12.0, fonts::regular()),
-        palette.ink,
-        (columns[1] - 6.0).max(0.0),
-    );
-    widgets::paint_galley_midline_centered(&painter, rect.left() + columns[0], rect.center().y, name);
-    let counts = if file.binary {
-        t(language, "binary", "二进制").to_owned()
-    } else {
-        format!("+{} −{}", file.added, file.deleted)
-    };
-    let counts = widgets::truncated_line(
-        ui.ctx(),
-        &counts,
-        FontId::new(11.0, fonts::regular()),
-        palette.faint,
-        (columns[2] - 6.0).max(0.0),
-    );
-    widgets::paint_galley_midline_centered(
+    let painter = ui.painter_at(rect);
+    review::badge(
         &painter,
-        rect.left() + columns[0] + columns[1] + columns[2] - 6.0 - counts.size().x,
-        rect.center().y,
-        counts,
+        columns.status,
+        file.status.encode_utf8(&mut [0; 4]),
+        status_color,
     );
+    let elided = review::path(&painter, columns.path, &file.path, palette);
+    let binary = t(language, "binary", "二进制");
+    let mut added = columns.counts;
+    if added.is_positive() {
+        if file.binary {
+            let text = widgets::line(ui.ctx(), binary, review::badge_font(), palette.faint);
+            review::label(&painter, added, Align::Max, text);
+        } else {
+            let removed = review::take_right(&mut added, counts.removed, review::GAP);
+            for (slot, sign, value, ink) in [
+                (added, '+', file.added, palette.ok),
+                (removed, '−', file.deleted, palette.red),
+            ] {
+                let text = widgets::value_line(ui.ctx(), format_args!("{sign}{value}"), review::badge_font(), ink);
+                review::label(&painter, slot, Align::Max, text);
+            }
+        }
+    }
     widgets::disclosure(
         ui,
-        ui.painter(),
+        &ui.painter_at(columns.disclosure),
         row_id.with("changes-file-disclosure"),
-        Pos2::new(rect.right() - 11.0, rect.center().y),
+        columns.disclosure.center(),
         open,
         palette.faint,
     );
-    response.is_some_and(|response| {
-        response
-            .on_hover_cursor(CursorIcon::PointingHand)
-            .on_hover_text(t(language, "Show or hide this file's diff", "展开或收起此文件的差异"))
-            .clicked()
-    })
+    let Some(response) = response else { return false };
+    let clicked = response.clicked();
+    let response = response.on_hover_cursor(CursorIcon::PointingHand);
+    if elided || !columns.counts.is_positive() {
+        response.on_hover_ui(|ui| {
+            ui.label(&file.path);
+            if file.binary {
+                ui.label(binary);
+            } else {
+                ui.label(format!("+{}  −{}", file.added, file.deleted));
+            }
+        });
+    }
+    clicked
 }
 
 pub(crate) fn draw(
@@ -1049,7 +1066,7 @@ pub(crate) fn draw(
         }
     }
     let full_width = ui.available_width();
-    let width = changes_list_width(full_width);
+    let width = review::width(full_width);
     let (Some(session), Some(workdir)) = (session, workdir) else {
         let available = ui.available_size();
         changes_diff::empty_panel(
@@ -1072,17 +1089,17 @@ pub(crate) fn draw(
     } else {
         t(language, "Changes · checkpoints", "改动 · 检查点")
     };
-    workbench_header::Header {
+    let head = workbench_header::Header {
         site: "changes",
         title: title_text,
         leading_icon: None,
         subtitle: None,
-        action: None,
+        action: Some(("refresh", t(language, "Refresh checkpoints", "刷新检查点"))),
     }
     .draw(ui, icons, palette);
-    // The restoring line eases in and out of the layout on the slide clock instead of pushing the
-    // list down in one frame. The closed target is registered every frame so a restore opens from
-    // zero rather than jumping open.
+    if head.clicked() {
+        state.request_refresh();
+    }
     fold_body(
         ui,
         Id::unique("changes-restoring"),
@@ -1099,8 +1116,6 @@ pub(crate) fn draw(
             );
         },
     );
-    // The header error line eases open and shut on the slide clock, keeping its last text while
-    // its fold closes (for example when a failed undo preview cancels its confirmation).
     if state.error.is_some() && state.error != state.error_retained {
         state.error_retained.clone_from(&state.error);
     }
@@ -1162,20 +1177,46 @@ pub(crate) fn draw(
             ui.add_space((CHECKPOINT_HEIGHT - workbench_header::ROW_HEIGHT) * 0.5);
             let mut choose_select: Option<u32> = None;
             let mut collapse = false;
-            for (index, outer) in changes_diff::visible_rows(ui, state.entries.len(), CHECKPOINT_HEIGHT) {
-                let entry = &state.entries[state.entries.len() - index - 1];
+            let total = state.entries.len();
+            let count = if state.all_turns { total } else { total.min(4) };
+            // Retain an older selection alongside the newest three checkpoints.
+            let pinned = if total > count {
+                state
+                    .selected
+                    .and_then(|turn| state.entries.binary_search_by_key(&turn, |e| e.turn).ok())
+                    .filter(|i| *i < total - count)
+            } else {
+                None
+            };
+            for (index, outer) in changes_diff::visible_rows(ui, count, CHECKPOINT_HEIGHT) {
+                let source = if index + 1 == count {
+                    pinned.unwrap_or(total - index - 1)
+                } else {
+                    total - index - 1
+                };
+                let entry = &state.entries[source];
                 let selected = state.selected == Some(entry.turn);
-                // Match the file rows and header: the wash and the clickable row are inset by 18 px, not
-                // run to the panel edges.
-                let rect = checkpoint_row_rect(outer);
+                let rect = review::inset(outer);
                 let response = ui.interact(
                     rect,
                     ui.make_persistent_id(("changes-checkpoint", entry.turn)),
                     Sense::click(),
                 );
-                widgets::paint_row(ui, rect, &response, selected, palette);
+                review::timeline(ui, &response, selected, index == 0, index + 1 == count, palette);
                 let turn = turn_text(language, entry.turn);
-                let title = if entry.label.is_empty() { &turn } else { &entry.label };
+                let title = if entry.label.is_empty() {
+                    t(language, "Checkpoint", "检查点")
+                } else {
+                    &entry.label
+                };
+                response.widget_info(|| {
+                    egui::WidgetInfo::selected(
+                        egui::Role::Button,
+                        response.enabled(),
+                        selected,
+                        format!("{turn} · {title}"),
+                    )
+                });
                 checkpoint_labels(ui, rect, title, &turn, palette);
                 let clicked = response.clicked();
                 response.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(title);
@@ -1187,7 +1228,32 @@ pub(crate) fn draw(
                     }
                 }
             }
+            if total > 4 {
+                let slot = review::row(ui, 26.0);
+                let label = if state.all_turns {
+                    t(language, "Show recent", "只看最近").to_owned()
+                } else {
+                    format!("{}  ·  {total}", t(language, "All checkpoints", "全部检查点"))
+                };
+                if widgets::button_at(
+                    ui,
+                    slot,
+                    &label,
+                    ButtonKind::Quiet,
+                    Id::unique("checkpoint-list"),
+                    palette,
+                ) {
+                    if state.all_turns {
+                        ui.scroll_to_rect(head.rect, Some(egui::Align::Min));
+                    }
+                    state.all_turns = !state.all_turns;
+                }
+            }
             if let Some(turn) = choose_select {
+                if state.all_turns {
+                    ui.scroll_to_rect(head.rect, Some(egui::Align::Min));
+                }
+                state.all_turns = false;
                 state.select(turn, now);
             }
             if collapse {
@@ -1219,90 +1285,103 @@ pub(crate) fn draw(
                     if opacity <= 0.0 || state.busy() {
                         ui.disable();
                     }
-                    let Some(width) = begin_file_table(ui, patch, selected, icons, palette, language) else {
+                    let Some(counts) = begin_file_table(ui, patch, &state.details, selected, icons, palette, language)
+                    else {
                         return;
                     };
                     let truncated_global = patch.cut || patch.over_capture_limit;
                     let mut toggle_file: Option<usize> = None;
                     let mut execute = None;
-                    for (index, file) in patch.files.iter().enumerate() {
-                        let open = state.expanded.contains(&index);
-                        if changes_file_row(ui, file, index, open, width, palette, language) {
-                            toggle_file = Some(index);
-                        }
-                        // The diff, its file actions and the files below move on the disclosure's eased
-                        // height instead of appearing in one frame. The body is rendered while it closes
-                        // too, so collapsing is the same clip and fade in reverse.
-                        let fold_id = Id::unique(("changes-file", selected, index));
-                        // Register the closed endpoint on the click frame. Otherwise
-                        // the first open starts at 1 and jumps straight to full height.
-                        if open
-                            || toggle_file == Some(index)
-                            || !motion::fraction_at_rest(ui.ctx(), fold_id.with("progress"), 0.0)
-                        {
-                            fold_body(ui, fold_id, open, full_width, 0.0, true, |ui| {
-                                if !open {
-                                    ui.disable();
-                                }
-                                // Destructive actions live inside the expanded file, never on top of
-                                // its counts, disclosure or click target. Keep confirmation beside it.
-                                if matches!(file.status, 'A' | 'D' | 'M') {
-                                    ui.push_id(("file-action", index), |ui| {
-                                        ui.horizontal(|ui| {
-                                            ui.spacing_mut().item_spacing.x = 0.0;
-                                            ui.add_space(CHANGES_LIST_INSET);
-                                            ui.vertical(|ui| {
-                                                ui.set_width(width);
-                                                if let Some(job) = &state.file_job {
-                                                    if job.path.as_deref() == Some(file.path.as_str()) {
-                                                        ui.weak(t(language, "Updating file…", "正在更新文件…"));
+                    let file_id =
+                        |index: usize| Id::unique(("changes-file", selected, patch.files[index].path.as_str()));
+                    state.closing.retain(|&i| {
+                        i < patch.files.len() && !motion::fraction_at_rest(ui.ctx(), file_id(i).with("progress"), 0.0)
+                    });
+                    file_rows(
+                        ui,
+                        patch.files.len(),
+                        state.expanded.union(&state.closing).copied(),
+                        |ui, index, rect, active| {
+                            let file = &patch.files[index];
+                            let open = state.expanded.contains(&index);
+                            let clicked = changes_file_row(ui, file, rect, open, counts, palette, language);
+                            if clicked {
+                                toggle_file = Some(index);
+                            }
+                            // Seed the closed endpoint on the click frame, so first open also eases in.
+                            if active || clicked {
+                                let fold_id = file_id(index);
+                                fold_body(ui, fold_id, open, full_width, 0.0, true, |ui| {
+                                    if !open {
+                                        ui.disable();
+                                    }
+                                    // Destructive actions live inside the expanded file, never on top of
+                                    // its counts, disclosure or click target. Keep confirmation beside it.
+                                    if matches!(file.status, 'A' | 'D' | 'M') {
+                                        ui.push_id(("file-action", index), |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 0.0;
+                                                ui.add_space(CHANGES_LIST_INSET);
+                                                ui.vertical(|ui| {
+                                                    ui.set_width(width);
+                                                    if let Some(job) = &state.file_job {
+                                                        if job.path.as_deref() == Some(file.path.as_str()) {
+                                                            ui.weak(t(language, "Updating file…", "正在更新文件…"));
+                                                        }
+                                                        return;
                                                     }
-                                                    return;
-                                                }
-                                                if let Some(receipt) = state
-                                                    .recoveries
-                                                    .iter()
-                                                    .find(|r| r.path == file.path && r.expected == patch.from)
-                                                {
-                                                    ui.weak(t(language, "File reverted", "已还原文件"));
-                                                    if small_button(
+                                                    if let Some(receipt) = state
+                                                        .recoveries
+                                                        .iter()
+                                                        .find(|r| r.path == file.path && r.expected == patch.from)
+                                                    {
+                                                        ui.weak(t(language, "File reverted", "已还原文件"));
+                                                        if small_button(
+                                                            ui,
+                                                            t(language, "Put it back", "找回改动"),
+                                                            ButtonKind::Secondary,
+                                                            palette,
+                                                        ) {
+                                                            execute = Some(receipt.clone());
+                                                        }
+                                                        return;
+                                                    }
+                                                    if let Some(action) = file_confirmation(
                                                         ui,
-                                                        t(language, "Put it back", "找回改动"),
-                                                        ButtonKind::Secondary,
+                                                        patch,
+                                                        selected,
+                                                        index,
+                                                        &mut state.file_action,
                                                         palette,
+                                                        language,
                                                     ) {
-                                                        execute = Some(receipt.clone());
+                                                        execute = Some(action);
                                                     }
-                                                    return;
-                                                }
-                                                if let Some(action) = file_confirmation(
-                                                    ui,
-                                                    patch,
-                                                    selected,
-                                                    index,
-                                                    &mut state.file_action,
-                                                    palette,
-                                                    language,
-                                                ) {
-                                                    execute = Some(action);
-                                                }
+                                                });
                                             });
                                         });
-                                    });
-                                }
-                                file_diff(ui, &state.diffs, index, truncated_global, width, palette, language);
-                            });
-                        }
-                    }
-                    if let Some(index) = toggle_file
-                        && !state.expanded.remove(&index)
-                    {
-                        state.expanded.insert(index);
+                                    }
+                                    file_diff(
+                                        ui,
+                                        &state.details.diffs,
+                                        index,
+                                        truncated_global,
+                                        width,
+                                        palette,
+                                        language,
+                                    );
+                                });
+                            }
+                        },
+                    );
+                    if let Some(index) = toggle_file {
+                        state.toggle_file(index);
                     }
                     if truncated_global {
                         ui.add_space(4.0);
-                        let galley = layout_text(
-                            ui.ctx(),
+                        review::text_row(
+                            ui,
+                            width,
                             t(
                                 language,
                                 "Diff truncated — the stored patch is capped at 400,000 characters.",
@@ -1310,18 +1389,9 @@ pub(crate) fn draw(
                             ),
                             FontId::new(11.0, fonts::regular()),
                             palette.faint,
-                            width,
                             Some(18.0),
                         );
-                        let (row, _) =
-                            ui.allocate_exact_size(Vec2::new(ui.available_width(), galley.size().y), Sense::hover());
-                        paint_galley(
-                            &ui.painter().clone(),
-                            Pos2::new(row.left() + CHANGES_LIST_INSET, row.top()),
-                            galley,
-                        );
                     }
-                    // The layout's own item spacing already adds 4 px after the last row.
                     ui.add_space((CHANGES_ACTIONS_GAP - ui.spacing().item_spacing.y).max(0.0));
                     let undo = ui
                         .horizontal(|ui| {
@@ -1522,8 +1592,8 @@ fn paint_changes_departure(
         if let Some(leaving) = state.leaving.as_mut() {
             // Subsequent frames replay shapes, never the parsed patch or its wrap cache.
             leaving.patch = None;
-            leaving.diffs = Vec::new();
-            leaving.expanded = HashSet::new();
+            leaving.details = PatchDetails::default();
+            leaving.expanded = BTreeSet::new();
         }
         state.last_departure_viewport = Some(viewport);
     }
@@ -1533,11 +1603,12 @@ fn paint_changes_departure(
 fn begin_file_table(
     ui: &mut Ui,
     patch: &Patch,
+    details: &PatchDetails,
     turn: u32,
     icons: &mut IconCache,
     palette: Palette,
     language: Language,
-) -> Option<f32> {
+) -> Option<CountColumn> {
     if patch.files.is_empty() {
         changes_diff::empty_panel(
             ui,
@@ -1550,7 +1621,6 @@ fn begin_file_table(
         );
         return None;
     }
-    let width = changes_list_width(ui.available_width());
     let heading = match language {
         Language::Chinese => format!("{} 个文件 · 第 {turn} 轮", patch.files.len()),
         Language::English => format!(
@@ -1559,23 +1629,25 @@ fn begin_file_table(
             if patch.files.len() == 1 { "" } else { "s" }
         ),
     };
-    let galley = layout_text(
-        ui.ctx(),
+    let (added, removed) = details.totals;
+    let overview = review::overview(
+        ui,
         &heading,
-        FontId::new(11.5, fonts::named(fonts::SEMIBOLD)),
-        palette.muted,
-        width,
-        Some(18.0),
+        [
+            (added, format!("+{added}"), palette.ok),
+            (removed, format!("−{removed}"), palette.red),
+        ],
+        palette,
     );
-    let (row, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), galley.size().y), Sense::hover());
-    paint_galley(
-        &ui.painter().clone(),
-        Pos2::new(row.left() + CHANGES_LIST_INSET, row.top()),
-        galley,
-    );
-    ui.add_space(6.0);
-    changes_table_header(ui, width, palette, language);
-    Some(width)
+    ui.interact(
+        overview,
+        ui.make_persistent_id(("change-summary", turn)),
+        Sense::hover(),
+    )
+    .on_hover_ui(|ui| {
+        ui.label(format!("{heading}   +{added}  −{removed}"));
+    });
+    Some(changes_table_header(ui, details.largest, palette, language))
 }
 
 fn file_diff(
@@ -1590,18 +1662,8 @@ fn file_diff(
     // A cut can lose entire file sections or stop part-way through the final section emitted.
     let truncated = cut && index + 1 >= diffs.len();
     ui.add_space(2.0);
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 0.0;
-        ui.add_space(CHANGES_LIST_INSET);
-        egui::Frame::new()
-            .fill(palette.codebg)
-            .corner_radius(barehand_ui::theme::ROW_RADIUS)
-            .inner_margin(egui::Margin::symmetric(10, 8))
-            .show(ui, |ui| {
-                let inner = (width - 20.0).max(1.0);
-                ui.set_width(inner);
-                changes_diff::draw(ui, diffs.get(index), truncated, inner, palette, language);
-            });
+    review::patch_frame(ui, width, palette, |ui, inner| {
+        changes_diff::draw(ui, diffs.get(index), truncated, inner, palette, language);
     });
     ui.add_space(2.0);
 }
@@ -1619,32 +1681,40 @@ fn paint_changes_table(
     };
     let turn = leaving.turn.unwrap_or_default();
     let full_width = ui.available_width();
-    let Some(width) = begin_file_table(ui, patch, turn, icons, palette, language) else {
+    let width = review::width(full_width);
+    let Some(counts) = begin_file_table(ui, patch, &leaving.details, turn, icons, palette, language) else {
         return;
     };
-    for (index, file) in patch.files.iter().enumerate() {
-        let open = leaving.expanded.contains(&index);
-        let _ = changes_file_row(ui, file, index, open, width, palette, language);
-        fold_body(
-            ui,
-            Id::unique(("changes-ghost-file", turn, index)),
-            open,
-            full_width,
-            0.0,
-            true,
-            |ui| {
-                file_diff(
-                    ui,
-                    &leaving.diffs,
-                    index,
-                    patch.cut || patch.over_capture_limit,
-                    width,
-                    palette,
-                    language,
-                );
-            },
-        );
-    }
+    file_rows(
+        ui,
+        patch.files.len(),
+        leaving.expanded.iter().copied(),
+        |ui, index, rect, open| {
+            let _ = changes_file_row(ui, &patch.files[index], rect, open, counts, palette, language);
+            if !open {
+                return;
+            }
+            fold_body(
+                ui,
+                Id::unique(("changes-ghost-file", turn, index)),
+                open,
+                full_width,
+                0.0,
+                true,
+                |ui| {
+                    file_diff(
+                        ui,
+                        &leaving.details.diffs,
+                        index,
+                        patch.cut || patch.over_capture_limit,
+                        width,
+                        palette,
+                        language,
+                    );
+                },
+            );
+        },
+    );
 }
 
 #[cfg(test)]
@@ -1756,21 +1826,16 @@ mod tests {
                 })
                 .collect();
             assert_eq!(text.len(), 2);
+            let atlas = ctx.fonts(|fonts| fonts.image());
             for label in &text {
                 assert_eq!(label.galley.rows.len(), 1);
-                let band_center = label.pos.y + widgets::text_band(&label.galley).unwrap().center();
+                let band_center = crate::test_support::text_axis(label, &atlas, 1.0);
                 assert!(
-                    (band_center - rect.center().y).abs() < 0.01,
+                    (band_center - rect.center().y).abs() <= 0.5,
                     "label band centre {band_center} vs {}",
                     rect.center().y
                 );
             }
-            // Labels of different content share one optical axis on the same row.
-            let axes: Vec<f32> = text
-                .iter()
-                .map(|l| l.pos.y + widgets::midline_center(&l.galley))
-                .collect();
-            assert!((axes[0] - axes[1]).abs() < 0.01);
             output.textures_delta.clear();
         }
     }
@@ -1801,7 +1866,7 @@ mod tests {
         state.needs_refresh = false;
         state.entries = vec![entry];
         state.selected = Some(1);
-        state.diffs = changes_diff::parse(&patch.patch);
+        state.details = PatchDetails::new(&patch);
         state.patch = Some(patch);
         state
     }
@@ -1996,7 +2061,7 @@ mod tests {
         );
         assert!(texts.iter().any(|text| text == "src/added.rs"), "{texts:?}");
 
-        state.expanded.clear();
+        state.toggle_file(1);
         texts = run(&mut state);
         assert!(
             texts.iter().any(|text| text.contains("+second line")),
@@ -2087,13 +2152,44 @@ mod tests {
     }
 
     #[test]
+    fn collapsed_files_are_virtualized_around_live_disclosures() {
+        let ctx = egui::Context::default();
+        let output = ctx.run_ui(Default::default(), |ui| {
+            ui.set_width(400.0);
+            ui.spacing_mut().item_spacing.y = 4.0;
+            let start = ui.cursor().min;
+            let pitch = review::ROW_HEIGHT + 4.0;
+            let body = 100.0;
+            ui.set_clip_rect(Rect::from_min_size(
+                start + Vec2::new(0.0, pitch * 9000.0 + body),
+                Vec2::new(400.0, pitch * 2.0),
+            ));
+            let mut visited = Vec::new();
+            file_rows(ui, 20000, [20, 19000].into_iter(), |ui, i, _, active| {
+                visited.push(i);
+                if active {
+                    ui.add_space(body);
+                }
+            });
+            assert_eq!(visited, [20, 9000, 9001, 19000]);
+            assert_eq!(ui.cursor().top() - start.y, 20000.0 * pitch + 2.0 * body);
+        });
+        output.drop_without_applying_deltas();
+    }
+
+    #[test]
     fn narrow_changes_columns_reserve_the_disclosure_without_overflow() {
         for width in [24.0, 50.0, 90.0, 120.0, 150.0, 210.0, 380.0] {
-            let columns = changes_columns(width);
-            assert!(columns.iter().all(|w| *w >= 0.0));
-            assert!(columns.iter().sum::<f32>() + 18.0 <= width + 0.01);
+            let row = Rect::from_min_size(Pos2::ZERO, Vec2::new(width, review::ROW_HEIGHT));
+            let c = FileColumns::new(row, 120.0);
+            let slots = [c.status, c.path, c.counts, c.disclosure];
+            assert!(
+                slots
+                    .iter()
+                    .all(|slot| review::item(row).contains_rect(*slot) && slot.width() >= 0.0)
+            );
+            assert!(slots.windows(2).all(|pair| pair[0].right() <= pair[1].left()));
         }
-        assert_eq!(changes_columns(380.0), [26.0, 236.0, 86.0]);
     }
 
     #[test]
@@ -2104,7 +2200,7 @@ mod tests {
         let readout = Readout::Full {
             entries: state.entries.clone(),
             selected: state.selected,
-            diffs: changes_diff::parse(&patch.patch),
+            details: PatchDetails::new(&patch),
             patch: Some(patch),
             error: None,
         };
@@ -2147,13 +2243,13 @@ mod tests {
             entries: state.entries.clone(),
             selected: state.selected,
             patch: state.patch.clone(),
-            diffs: state.diffs.clone(),
+            details: state.details.clone(),
             error: None,
         };
         state.needs_refresh = false;
         state.release_payloads();
         assert!(state.patch.is_none());
-        assert!(state.diffs.is_empty());
+        assert!(state.details.diffs.is_empty());
         assert_eq!(state.selected, Some(1));
         assert_eq!(state.entries.len(), 1);
         assert!(state.expanded.contains(&0), "the expanded file survives the release");
@@ -2177,7 +2273,7 @@ mod tests {
             entries: state.entries.clone(),
             selected: state.selected,
             patch: state.patch.clone(),
-            diffs: state.diffs.clone(),
+            details: state.details.clone(),
             error: None,
         };
 
@@ -2195,7 +2291,7 @@ mod tests {
             state.patch.is_none(),
             "the turn being left keeps neither patch nor file rows"
         );
-        assert!(state.diffs.is_empty());
+        assert!(state.details.diffs.is_empty());
         assert!(state.needs_refresh, "the new selection is still owed a read");
 
         let mut state = checkpoint_state(Path::new("session"), Path::new("work"), one_file_patch());
@@ -2204,7 +2300,7 @@ mod tests {
             entries: Vec::new(),
             selected: Some(7),
             patch: None,
-            diffs: Vec::new(),
+            details: PatchDetails::default(),
             error: None,
         };
         let land = state.slot.fill();
@@ -2363,7 +2459,7 @@ mod tests {
         let language = Language::English;
         for width in [640.0_f32, 300.0] {
             let outer = Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 34.0));
-            let row = checkpoint_row_rect(outer);
+            let row = review::inset(outer);
             assert!((row.left() - CHANGES_LIST_INSET).abs() < 0.01);
             assert!((row.right() - (width - CHANGES_LIST_INSET)).abs() < 0.01);
 
@@ -2396,7 +2492,7 @@ mod tests {
                 })
                 .expect("checkpoint title was not painted");
             assert!(
-                (title.x - (CHANGES_LIST_INSET + CHANGES_ROW_INNER_INSET)).abs() < 0.01,
+                (title.x - (CHANGES_LIST_INSET + review::ITEM_PAD + review::NODE_SIZE + review::GAP)).abs() < 0.01,
                 "width {width}: checkpoint title starts at {}, expected wash + inner inset",
                 title.x
             );
@@ -2410,7 +2506,7 @@ mod tests {
                 .expect("checkpoint turn label was not painted");
             let turn_right = turn.pos.x + turn.galley.size().x;
             assert!(
-                (turn_right - (width - CHANGES_LIST_INSET - CHANGES_ROW_INNER_INSET)).abs() < 0.01,
+                (turn_right - (width - CHANGES_LIST_INSET - review::ITEM_PAD - review::CHIP_PAD)).abs() < 0.01,
                 "width {width}: checkpoint turn label ends at {turn_right}, expected wash - inner inset"
             );
         }
@@ -2434,7 +2530,19 @@ mod tests {
         };
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
             ui.set_width(420.0);
-            let _ = changes_file_row(ui, &file, 0, false, 380.0, palette, Language::English);
+            let rect = review::row(ui, review::ROW_HEIGHT);
+            let _ = changes_file_row(
+                ui,
+                &file,
+                rect,
+                false,
+                CountColumn {
+                    width: 80.0,
+                    removed: 0.0,
+                },
+                palette,
+                Language::English,
+            );
         });
         output.textures_delta.clear();
         let row = output
@@ -2442,14 +2550,14 @@ mod tests {
             .iter()
             .find_map(|shape| match &shape.shape {
                 Shape::Rect(rect)
-                    if (rect.rect.height() - 28.0).abs() < 0.01 && (rect.rect.width() - 380.0).abs() < 0.01 =>
+                    if (rect.rect.height() - 28.0).abs() < 0.01 && (rect.rect.width() - 384.0).abs() < 0.01 =>
                 {
                     Some(rect.rect)
                 }
                 _ => None,
             })
             .expect("file row was not painted");
-        let columns = changes_columns(380.0);
+        let columns = FileColumns::new(row, 80.0);
         let mut labels = Vec::new();
         let mut disclosure = None;
         for shape in &output.shapes {
@@ -2462,10 +2570,11 @@ mod tests {
             }
         }
         assert_eq!(labels.len(), 3);
+        let atlas = ctx.fonts(|fonts| fonts.image());
         for label in labels {
-            let axis = label.pos.y + widgets::midline_center(&label.galley);
+            let axis = crate::test_support::text_axis(label, &atlas, 1.0);
             assert!(
-                (axis - row.center().y).abs() < 0.1,
+                (axis - row.center().y).abs() <= 0.5,
                 "{} axis {axis}, row centre {}",
                 label.galley.job.text,
                 row.center().y
@@ -2479,11 +2588,11 @@ mod tests {
                 _ => None,
             })
             .unwrap();
-        assert!((path.x - (row.left() + columns[0])).abs() < 0.01);
+        assert!((path.x - columns.path.left()).abs() < 0.01);
         let disclosure = disclosure.expect("disclosure chevron was not painted");
         let chest = Rect::from_points(&disclosure);
         assert!((chest.center().y - row.center().y).abs() < 0.01);
-        assert!((chest.center().x - (row.right() - 11.0)).abs() < 0.01);
+        assert!((chest.center().x - (row.right() - review::ITEM_PAD - review::NODE_SIZE * 0.5)).abs() < 0.01);
     }
 
     #[test]
@@ -2505,9 +2614,10 @@ mod tests {
         };
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
             ui.set_width(width + 36.0);
-            changes_table_header(ui, width, palette, Language::English);
+            let counts = changes_table_header(ui, (12, 3), palette, Language::English);
             ui.add_space(4.0);
-            let _ = changes_file_row(ui, &file, 0, false, width, palette, Language::English);
+            let rect = review::row(ui, review::ROW_HEIGHT);
+            let _ = changes_file_row(ui, &file, rect, false, counts, palette, Language::English);
         });
         output.textures_delta.clear();
         let text = |label: &str| {
@@ -2520,22 +2630,22 @@ mod tests {
                 })
                 .unwrap_or_else(|| panic!("{label:?} was not painted"))
         };
-        let axis = |text: &egui::epaint::TextShape| {
-            text.pos.y + widgets::text_band(&text.galley).expect("one-line band").center()
-        };
+        let atlas = ctx.fonts(|fonts| fonts.image());
+        let axis = |text: &egui::epaint::TextShape| crate::test_support::text_axis(text, &atlas, 1.0);
         let header = text("Change");
         let path = text("src/one.rs");
-        let counts = text("+12 −3");
+        let plus = text("+12");
+        let counts = text("−3");
+        assert!((counts.0.pos.x - (plus.0.pos.x + plus.0.galley.size().x) - review::GAP).abs() < 0.01);
         // Both the heading and the row label are centred in a box of this height; their own clip
         // rects are those boxes, so the off-box axis must match.
         let header_axis = axis(header.0) - header.1.top();
         let row_axis = axis(path.0) - path.1.top();
         assert!(
-            (header_axis - row_axis).abs() < 0.01,
+            (header_axis - row_axis).abs() <= 0.5,
             "Change heading axis {header_axis} below its box top vs file row axis {row_axis}"
         );
-        let columns = changes_columns(width);
-        let right = CHANGES_LIST_INSET + columns[0] + columns[1] + columns[2] - 6.0;
+        let right = CHANGES_LIST_INSET + width - review::ITEM_PAD - review::NODE_SIZE - review::GAP;
         for label in [header, counts] {
             let edge = label.0.pos.x + label.0.galley.size().x;
             assert!(
@@ -2543,6 +2653,91 @@ mod tests {
                 "{:?} ends at {edge}, expected the column's right edge {right}",
                 label.0.galley.text()
             );
+        }
+    }
+
+    #[test]
+    fn review_rows_align_actual_pixels_and_hide_counts_as_a_unit() {
+        use crate::test_support::text_ink;
+        let ctx = egui::Context::default();
+        barehand_ui::install(&ctx, true);
+        motion::set_enabled(&ctx, false);
+        let palette = Palette::dark();
+        let path = "开发_gyp/中文Mix_Qy.rs";
+        let binary = "tools/资源_jg.bin";
+        let make = |name: &str, added, deleted, binary| barehand_snapshot::FileStatus {
+            path: name.into(),
+            status: 'M',
+            added,
+            deleted,
+            binary,
+        };
+        let files = [
+            make(path, 1234, 7, false),
+            make("abc_py.rs", 1, 567, false),
+            make(binary, 0, 0, true),
+        ];
+        for scale in [1.0, 1.25, 1.5, 1.75, 2.0] {
+            ctx.set_pixels_per_point(scale);
+            for language in [Language::Chinese, Language::English] {
+                for width in [158.0, 440.0] {
+                    let mut rows = [Rect::NOTHING; 4];
+                    let output = ctx.run_ui(Default::default(), |ui| {
+                        ui.set_width(width);
+                        ui.add_space(3.25);
+                        rows[0] = review::row(ui, CHECKPOINT_HEIGHT);
+                        checkpoint_labels(ui, rows[0], "部署_Qg_y → Build", &turn_text(language, 19), palette);
+                        let counts = changes_table_header(ui, (1234, 567), palette, language);
+                        for (file, row) in files.iter().zip(&mut rows[1..]) {
+                            *row = review::row(ui, review::ROW_HEIGHT);
+                            changes_file_row(ui, file, *row, false, counts, palette, language);
+                        }
+                    });
+                    let atlas = ctx.fonts(|f| f.image());
+                    let mut right = [None; 2];
+                    for (index, row) in rows.iter().enumerate() {
+                        let mut axes = Vec::new();
+                        let mut end = row.left();
+                        for shape in &output.shapes {
+                            let egui::Shape::Text(text) = &shape.shape else {
+                                continue;
+                            };
+                            if !row.contains(shape.clip_rect.center()) {
+                                continue;
+                            }
+                            assert!(row.contains_rect(shape.clip_rect));
+                            assert!(shape.clip_rect.left() >= end, "overlapping cells on {index}");
+                            end = shape.clip_rect.right();
+                            let ink = text_ink(text, &atlas, scale);
+                            let axis = ink.center().y;
+                            assert!(
+                                (axis - row.center().y * scale).abs() <= 0.501,
+                                "{scale}: {} axis {axis} vs {row:?}",
+                                text.galley.text()
+                            );
+                            axes.push(axis);
+                            let label = text.galley.text();
+                            if label.starts_with(['+', '−']) {
+                                assert!(!text.galley.elided && width == 440.0);
+                                let column = usize::from(label.starts_with('−'));
+                                let x = text.pos.x + text.galley.size().x;
+                                assert_eq!(*right[column].get_or_insert(x), x);
+                            }
+                        }
+                        let expected = if width < 200.0 || index == 0 {
+                            2
+                        } else if index == 3 {
+                            3
+                        } else {
+                            4
+                        };
+                        assert_eq!(axes.len(), expected, "{index} at {width}x{scale}");
+                        axes.sort_by(f32::total_cmp);
+                        assert!(axes.last().unwrap() - axes[0] <= 0.501, "{index} at {scale}: {axes:?}");
+                    }
+                    output.drop_without_applying_deltas();
+                }
+            }
         }
     }
 
@@ -3013,7 +3208,7 @@ mod tests {
         let readout = Readout::Full {
             entries: vec![entry],
             selected: Some(1),
-            diffs: changes_diff::parse(&patch.patch),
+            details: PatchDetails::new(&patch),
             patch: Some(patch),
             error: None,
         };
@@ -3199,7 +3394,7 @@ mod tests {
         let viewport = state.last_departure_viewport.expect("departure viewport recorded");
         let leaving = state.leaving.as_ref().expect("departure clock still active");
         assert!(
-            leaving.patch.is_none() && leaving.diffs.is_empty(),
+            leaving.patch.is_none() && leaving.details.diffs.is_empty(),
             "only shapes survive capture"
         );
         assert!(viewport.is_positive() && viewport.height().is_finite() && viewport.height() < 2000.0);
@@ -3245,7 +3440,7 @@ mod tests {
         let workdir = Path::new("work");
         let mut state = checkpoint_state(session, workdir, one_file_patch());
         state.patch = None;
-        state.diffs.clear();
+        state.details.diffs.clear();
         state.needs_refresh = false;
         let mut icons = IconCache::default();
         let mut now = 0.0_f64;
@@ -3277,7 +3472,7 @@ mod tests {
             assert_eq!(frame(&mut state), None, "no patch has arrived, so nothing is painted");
         }
         let patch = one_file_patch();
-        state.diffs = changes_diff::parse(&patch.patch);
+        state.details = PatchDetails::new(&patch);
         state.patch = Some(patch);
         assert!(
             frame(&mut state).is_none_or(|alpha| alpha < 255),
@@ -3351,7 +3546,7 @@ mod tests {
         // ghost is still covering the slot. The incoming table is invisible and disabled.
         state.select(2, now.get());
         let incoming = patch_for_path("src/incoming.rs");
-        state.diffs = changes_diff::parse(&incoming.patch);
+        state.details = PatchDetails::new(&incoming);
         state.patch = Some(incoming);
         state.needs_refresh = false;
 

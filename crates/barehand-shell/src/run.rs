@@ -703,11 +703,6 @@ pub fn run(request: &RunRequest<'_>, on_chunk: &mut dyn FnMut(&[u8])) -> Result<
     })
 }
 
-/// Build the shell tool's description for the model.
-pub fn tool_description(cwd: &Path) -> String {
-    format!("Run a PS script in {} and receive its output.", cwd.display())
-}
-
 /// A value-only environment for tests of the block builder.
 #[cfg(test)]
 fn environment_pairs(block: &[u16]) -> Vec<String> {
@@ -833,12 +828,6 @@ mod tests {
         assert!(!pairs.iter().any(|p| p.starts_with("DROP_ME=")));
         assert!(pairs.iter().any(|p| p == "SET_BY_POLICY=5"));
         assert!(pairs.iter().any(|p| p == "OVERRIDE=4"));
-    }
-
-    #[test]
-    fn the_description_is_the_short_ps_sentence() {
-        let text = tool_description(Path::new(r"C:\work"));
-        assert_eq!(text, r"Run a PS script in C:\work and receive its output.");
     }
 
     #[test]

@@ -478,6 +478,7 @@ fn boundary(text: &str, near: usize) -> Option<usize> {
 
 // Nested large messages and concurrent Context reads share a worker budget.
 // The caller processes the tail, or the entire input if spawning fails.
+pub(super) const LANE_BYTES: usize = 128 * 1024;
 const LANES: usize = 6;
 static WORKERS: LazyLock<AtomicUsize> = LazyLock::new(|| {
     let cpus = std::thread::available_parallelism().map_or(1, usize::from);
@@ -532,7 +533,7 @@ pub(super) fn partition<T: Send>(
 }
 
 pub(crate) fn encode_len(text: &str) -> u64 {
-    let lanes = text.len() / (128 * 1024);
+    let lanes = text.len() / LANE_BYTES;
     if lanes < 2 || WORKERS.load(Ordering::Relaxed) == 0 {
         return serial(text);
     }
@@ -547,10 +548,13 @@ fn serial(mut text: &str) -> u64 {
     }
     let mut merges = Merges::default();
     let mut total = 0;
-    let mut recent = if text.len() >= 512 {
-        vec![(&[][..], 0); 512]
+    // Borrowed pieces live only for this serial run. Small inputs skip initialization.
+    let mut cache;
+    let recent: &mut [_] = if text.len() >= 512 {
+        cache = [(&[][..], 0); 512];
+        &mut cache
     } else {
-        Vec::new()
+        &mut []
     };
     while !text.is_empty() {
         // ASCII triples always encode as one token. Leave any suffix shorter

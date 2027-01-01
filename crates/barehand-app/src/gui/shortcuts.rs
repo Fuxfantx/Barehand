@@ -270,6 +270,7 @@ fn capture_events(events: &mut Vec<Event>) -> Option<Capture> {
             if let Event::Key {
                 key,
                 pressed: true,
+                repeat: false,
                 modifiers,
                 ..
             } = event
@@ -401,9 +402,6 @@ pub fn take_pressed(
 ) -> Option<ShortcutAction> {
     let mut pressed = None;
     input.events.retain(|event| {
-        if pressed.is_some() {
-            return true;
-        }
         let Event::Key {
             key,
             pressed: true,
@@ -418,7 +416,7 @@ pub fn take_pressed(
             let chord = bindings.chord(action);
             if *key == chord.key && modifiers.matches_exact(chord.modifiers) {
                 if !repeat {
-                    pressed = Some(action);
+                    pressed.get_or_insert(action);
                 }
                 return false;
             }
@@ -560,6 +558,31 @@ mod tests {
         assert!(matches!(capture_events(&mut events), Some(Capture::Invalid)));
         let mut events = vec![Event::Copy];
         assert!(matches!(capture_events(&mut events), Some(Capture::Invalid)));
+    }
+
+    #[test]
+    fn a_held_key_neither_records_nor_leaks_to_the_next_surface() {
+        let mut repeat = press(Key::N, Modifiers::CTRL);
+        if let Event::Key { repeat, .. } = &mut repeat {
+            *repeat = true;
+        }
+        let mut events = vec![repeat.clone(), press(Key::B, Modifiers::ALT)];
+        assert!(matches!(
+            capture_events(&mut events),
+            Some(Capture::Chord(Chord { key: Key::B, .. }))
+        ));
+        let mut input = InputState::default();
+        input.events = vec![
+            press(Key::N, Modifiers::CTRL),
+            repeat,
+            press(Key::K, Modifiers::CTRL),
+            press(Key::A, Modifiers::NONE),
+        ];
+        assert_eq!(
+            take_pressed(&mut input, &KeyBindings::default(), &ShortcutAction::ALL),
+            Some(ShortcutAction::New)
+        );
+        assert_eq!(input.events, [press(Key::A, Modifiers::NONE)]);
     }
 
     #[test]

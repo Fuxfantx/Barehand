@@ -41,8 +41,11 @@ pub enum EditAction {
 /// conversation state that would otherwise be cloned into every menu.
 #[derive(Debug)]
 pub enum ContextAction {
+    PreviewImage(Box<super::attachments::ImageSource>),
+    CopyImage(Box<super::attachments::ImageSource>),
     CopySelectedOr(String),
     Copy(String),
+    CopyPath(std::path::PathBuf),
     RenameCurrent,
     Address(Id, EditAction),
     Page(barehand_platform::webview::PageCommand),
@@ -102,6 +105,35 @@ pub struct ContextMenu {
 }
 
 impl ContextMenu {
+    pub(super) fn image(anchor: Pos2, language: Language, image: super::attachments::ImageSource) -> Self {
+        let mut menu = Self::new(anchor);
+        menu.heading = Some(t(language, "Image", "图片").into());
+        menu.item(
+            t(language, "Preview image", "预览图片"),
+            Some("image"),
+            None,
+            ContextAction::PreviewImage(Box::new(image.clone())),
+        );
+        menu.item(
+            t(language, "Copy image", "复制图片"),
+            Some("copy"),
+            None,
+            ContextAction::CopyImage(Box::new(image.clone())),
+        );
+        let path = match image {
+            super::attachments::ImageSource::Reply(reply) => reply.source,
+            super::attachments::ImageSource::Path(path) => path,
+            super::attachments::ImageSource::Bytes(_) => return menu,
+        };
+        menu.item(
+            t(language, "Copy image source", "复制图片来源"),
+            None,
+            None,
+            ContextAction::Copy(path.to_string_lossy().into_owned()),
+        );
+        menu
+    }
+
     pub fn new(anchor: Pos2) -> Self {
         Self {
             anchor,

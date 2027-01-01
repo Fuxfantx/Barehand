@@ -143,14 +143,9 @@ pub struct State {
     #[cfg_attr(feature = "serde", serde(skip))]
     scroll_bar_hold_until: [f64; 2],
 
-    /// Did the viewport width change last frame? A continuous resize must not request a
-    /// multi-pass replay on every frame; only the first frame of a width-change run does.
+    /// Avoid replaying every frame of a continuous resize or animated collapse.
     #[cfg_attr(feature = "serde", serde(skip))]
-    viewport_width_changed_last_frame: bool,
-    /// The displayed frame that last observed a width change. Replay passes of that frame must
-    /// not clear the run flag, or the next drag frame would look like a fresh run again.
-    #[cfg_attr(feature = "serde", serde(skip))]
-    viewport_width_changed_frame: Option<u64>,
+    last_reflow_frame: Option<u64>,
 }
 
 impl Default for State {
@@ -175,8 +170,7 @@ impl Default for State {
             last_viewport_size: Vec2::ZERO,
             frame_advanced: None,
             scroll_bar_hold_until: [f64::NEG_INFINITY; 2],
-            viewport_width_changed_last_frame: false,
-            viewport_width_changed_frame: None,
+            last_reflow_frame: None,
         }
     }
 }
@@ -1764,7 +1758,7 @@ impl Prepared {
             auto_hide_extra,
             scroll_bar_rect,
             content_ui,
-            layout_offset: _,
+            layout_offset,
             mut applied_wheel,
             deferred_wheel,
             viewport: _,
@@ -2023,19 +2017,24 @@ impl Prepared {
         // making the bottom lag behind a window resize or drawer toggle.
         let viewport_width_changed = state.last_viewport_size.x > 0.0
             && (state.last_viewport_size.x - inner_rect.width()).abs() > 0.01;
-        // A continuously resizing or animated viewport changes width every frame. Replaying the
-        // whole UI on every one of those frames is both expensive and makes egui print its
-        // repeated-discard warning; the corrected offset is already stored for the next frame.
-        // Only the first frame of a width-change run needs the same-frame replay.
+        // A shrinking list can be laid out beyond its new end. Clamping the saved
+        // offset alone would leave an empty strip (or the entire viewport blank)
+        // until the next input event. Do not interfere with deliberate overscroll.
+        let past_end = (0..2).any(|d| {
+            !rubber_banding[d]
+                && max_offset[d] < previous_max_offset[d]
+                && layout_offset[d] > max_offset[d].max(0.0).round_to_pixels(ui.pixels_per_point())
+        });
         let frame = ui.ctx().cumulative_frame_nr();
-        let same_frame = state.viewport_width_changed_frame == Some(frame);
-        let repeated_width_change =
-            viewport_width_changed && !same_frame && state.viewport_width_changed_last_frame;
-        if viewport_width_changed {
-            state.viewport_width_changed_last_frame = true;
-            state.viewport_width_changed_frame = Some(frame);
-        } else if !same_frame {
-            state.viewport_width_changed_last_frame = false;
+        let replay = state.last_reflow_frame.is_none_or(|last| frame.saturating_sub(last) > 1);
+        if viewport_width_changed || past_end {
+            state.last_reflow_frame = Some(frame);
+        }
+        if past_end {
+            if replay {
+                ui.ctx().request_discard("ScrollArea: clamp after shrink");
+            }
+            ui.request_repaint();
         }
         for d in 0..2 {
             // maybe force increase in offset to keep scroll stuck to end position,
@@ -2059,7 +2058,7 @@ impl Prepared {
                     // The content was laid out at the pre-growth offset. Without another frame the
                     // corrected offset would wait for an unrelated event, leaving the viewport
                     // visibly short of the end.
-                    if viewport_width_changed && !repeated_width_change {
+                    if viewport_width_changed && replay {
                         // Do not show the half-reflowed frame at all; re-run it at the new offset.
                         ui.ctx()
                             .request_discard("ScrollArea: stick after width reflow");
@@ -2562,6 +2561,7 @@ mod tests {
 
     #[derive(Debug, Default, Clone, Copy)]
     struct Probe {
+        layout_offset: f32,
         offset: f32,
         raw_offset: f32,
         max: f32,
@@ -2570,16 +2570,20 @@ mod tests {
         passes: usize,
     }
 
+    enum Follow {
+        Off,
+        On,
+        Rearm,
+    }
+
     /// Drive one frame of a vertical log with optional wheel input and optional programmatic
     /// scrolling to `target` (content coordinates, instant).
-    #[expect(clippy::too_many_arguments)]
     fn scroll_frame(
         ctx: &Context,
         time: f64,
         events: Vec<crate::Event>,
         content: f32,
-        stick: bool,
-        rearm: bool,
+        follow: Follow,
         target: Option<f32>,
         discard: bool,
     ) -> Probe {
@@ -2599,8 +2603,8 @@ mod tests {
                         let mut area = ScrollArea::vertical()
                             .id_salt("log")
                             .auto_shrink([false, false])
-                            .stick_to_bottom(stick);
-                        if rearm {
+                            .stick_to_bottom(!matches!(follow, Follow::Off));
+                        if matches!(follow, Follow::Rearm) {
                             area = area.rearm_stick_to_end();
                         }
                         let out = area.show(ui, |ui| {
@@ -2620,6 +2624,7 @@ mod tests {
                             }
                         });
                         probe = Probe {
+                            layout_offset: out.layout_offset.y,
                             offset: out.state.clamped_offset().y,
                             raw_offset: out.state.unclamped_offset().y,
                             max: (content - out.inner_rect.height()).max(0.0),
@@ -2669,7 +2674,7 @@ mod tests {
         for cancel in [false, true] {
             let ctx = Context::default();
             let frame =
-                |t, events| scroll_frame(&ctx, t, events, 1500.0, false, false, None, false);
+                |t, events| scroll_frame(&ctx, t, events, 1500.0, Follow::Off, None, false);
             let touch = |phase, y| {
                 let pos = Pos2::new(100.0, y);
                 let mut events = vec![Event::Touch {
@@ -2737,7 +2742,8 @@ mod tests {
                 let run = |split: bool| {
                     let ctx = Context::default();
                     let frame = |t, events| {
-                        scroll_frame(&ctx, t, events, 550.0, sign < 0.0, false, None, false)
+                        let follow = if sign < 0.0 { Follow::On } else { Follow::Off };
+                        scroll_frame(&ctx, t, events, 550.0, follow, None, false)
                     };
                     frame(0.0, vec![pointer()]);
                     let mut events = vec![wheel_phase_from(NativeTrackpad, Start, 0.0), wheel_from(NativeTrackpad, sign * 100.0)];
@@ -2757,7 +2763,7 @@ mod tests {
     #[test]
     fn fractional_pan_packets_survive_a_multi_million_point_offset() {
         let ctx = Context::default();
-        let frame = |t, events| scroll_frame(&ctx, t, events, 4_000_300.0, true, false, None, false);
+        let frame = |t, events| scroll_frame(&ctx, t, events, 4_000_300.0, Follow::On, None, false);
         let bottom = frame(0.0, vec![pointer()]);
         let mut position = bottom.offset;
         for i in 1..=160 {
@@ -2777,7 +2783,8 @@ mod tests {
                 for external in [false, true] {
                     let ctx = Context::default();
                     let frame = |t, events| {
-                        scroll_frame(&ctx, t, events, 550.0, sign < 0.0, false, None, false)
+                        let follow = if sign < 0.0 { Follow::On } else { Follow::Off };
+                        scroll_frame(&ctx, t, events, 550.0, follow, None, false)
                     };
                     let edge = frame(0.0, vec![pointer()]).offset;
                     let pull = frame(0.016, vec![wheel_phase_from(Trackpad, Start, 0.0), wheel_from(Trackpad, sign * 100.0)]);
@@ -2804,7 +2811,7 @@ mod tests {
     fn a_discarded_pass_cannot_hand_a_finger_scroll_back_to_find() {
         let ctx = Context::default();
         let frame = |t, events, target, discard| {
-            scroll_frame(&ctx, t, events, 3000.0, true, false, target, discard)
+            scroll_frame(&ctx, t, events, 3000.0, Follow::On, target, discard)
         };
         let old = frame(0.0, vec![pointer()], None, false);
         let pan = frame(0.016, vec![wheel_from(MouseWheelSource::NativeTrackpad, 27.0)], Some(5.0), true);
@@ -2819,7 +2826,7 @@ mod tests {
         use crate::TouchPhase::{End, Start};
         for split in [false, true] {
             let ctx = Context::default();
-            let frame = |t, events| scroll_frame(&ctx, t, events, 550.0, true, false, None, false);
+            let frame = |t, events| scroll_frame(&ctx, t, events, 550.0, Follow::On, None, false);
             let edge = frame(0.0, vec![pointer()]).offset;
             let pull = frame(0.016, vec![wheel_phase_from(Trackpad, Start, 0.0), wheel_from(Trackpad, -100.0)]);
             let mut events = vec![wheel_from(Trackpad, pull.raw_offset - edge + 0.125)];
@@ -2838,7 +2845,7 @@ mod tests {
         use crate::MouseWheelSource::{Momentum, Trackpad};
         use crate::TouchPhase::{End, Start};
         let ctx = Context::default();
-        let frame = |t, events| scroll_frame(&ctx, t, events, 550.0, true, false, None, false);
+        let frame = |t, events| scroll_frame(&ctx, t, events, 550.0, Follow::On, None, false);
         frame(0.0, vec![pointer()]);
         frame(0.016, vec![wheel_phase_from(Trackpad, Start, 0.0), wheel_from(Trackpad, 80.0),
             wheel_phase_from(Trackpad, End, 0.0), wheel_from(Momentum, 1.0)]);
@@ -2857,7 +2864,8 @@ mod tests {
         for sign in [-1.0, 1.0] {
             let ctx = Context::default();
             let frame = |time, events| {
-                scroll_frame(&ctx, time, events, 550.0, sign < 0.0, false, None, false)
+                let follow = if sign < 0.0 { Follow::On } else { Follow::Off };
+                scroll_frame(&ctx, time, events, 550.0, follow, None, false)
             };
             let max = frame(0.0, vec![pointer()]).max;
             let edge = if sign > 0.0 { 0.0 } else { max };
@@ -2882,7 +2890,7 @@ mod tests {
     fn edge_impact_retires_the_generated_coast_but_keeps_the_return_spring() {
         let ctx = Context::default();
         let finger = MouseWheelSource::Trackpad;
-        let frame = |time, events| scroll_frame(&ctx, time, events, 3000.0, true, false, None, false);
+        let frame = |time, events| scroll_frame(&ctx, time, events, 3000.0, Follow::On, None, false);
         frame(0.0, vec![pointer()]);
         let pull = frame(
             0.016,
@@ -3006,7 +3014,7 @@ mod tests {
         let mut t = 0.0;
         let mut tick = |events, height| {
             t += 0.016;
-            scroll_frame(&ctx, t, events, height, true, false, None, false)
+            scroll_frame(&ctx, t, events, height, Follow::On, None, false)
         };
         tick(vec![pointer()], 1000.0);
         let pull = tick(
@@ -3036,7 +3044,7 @@ mod tests {
             let mut t = 0.0;
             let mut tick = |events| {
                 t += 1.0 / hz;
-                scroll_frame(&ctx, t, events, 4_000_000.0, true, false, None, false)
+                scroll_frame(&ctx, t, events, 4_000_000.0, Follow::On, None, false)
             };
             let fingers = MouseWheelSource::Trackpad;
             tick(vec![pointer()]);
@@ -3058,7 +3066,7 @@ mod tests {
         let mut t = 0.0;
         let mut tick = |events| {
             t += 0.016;
-            scroll_frame(&ctx, t, events, 1200.0, true, false, None, false)
+            scroll_frame(&ctx, t, events, 1200.0, Follow::On, None, false)
         };
         let fingers = MouseWheelSource::Trackpad;
         tick(vec![pointer()]);
@@ -3091,7 +3099,7 @@ mod tests {
         let mut t = 0.0;
         let mut tick = |events: Vec<crate::Event>, content: f32| {
             t += 0.016;
-            scroll_frame(&ctx, t, events, content, true, false, None, false)
+            scroll_frame(&ctx, t, events, content, Follow::On, None, false)
         };
         let at_end = tick(vec![pointer()], 1000.0);
         assert!(at_end.stuck && at_end.offset == at_end.max);
@@ -3154,7 +3162,7 @@ mod tests {
         let mut t = 0.0;
         let mut tick = |events: Vec<crate::Event>, content: f32| {
             t += 0.016;
-            scroll_frame(&ctx, t, events, content, true, false, None, false)
+            scroll_frame(&ctx, t, events, content, Follow::On, None, false)
         };
 
         // A new reply starts with less content than the viewport. There is nothing to scroll
@@ -3191,7 +3199,7 @@ mod tests {
         let mut t = 0.0;
         let mut tick = |events: Vec<crate::Event>, content: f32| {
             t += 0.016;
-            scroll_frame(&ctx, t, events, content, true, false, None, false)
+            scroll_frame(&ctx, t, events, content, Follow::On, None, false)
         };
         let start = tick(vec![pointer()], 1000.0);
         assert!(start.stuck);
@@ -3219,7 +3227,7 @@ mod tests {
         let mut t = 0.0;
         let mut tick = |events: Vec<crate::Event>, content: f32| {
             t += 0.016;
-            scroll_frame(&ctx, t, events, content, true, false, None, false)
+            scroll_frame(&ctx, t, events, content, Follow::On, None, false)
         };
         let start = tick(vec![pointer()], 1000.0);
         assert!(start.stuck);
@@ -3230,6 +3238,7 @@ mod tests {
         // the new end. That is geometry, not a request to follow.
         let shrunk = tick(vec![pointer()], 700.0);
         assert_eq!(shrunk.offset, shrunk.max);
+        assert_eq!(shrunk.layout_offset, shrunk.max);
         assert!(!shrunk.stuck, "clamping to the end re-armed follow");
 
         // When content grows again the reader must not be dragged to the new end.
@@ -3245,7 +3254,7 @@ mod tests {
         macro_rules! tick {
             ($events:expr, $content:expr) => {{
                 t += 0.016;
-                scroll_frame(&ctx, t, $events, $content, true, false, None, false)
+                scroll_frame(&ctx, t, $events, $content, Follow::On, None, false)
             }};
         }
         let start = tick!(vec![pointer()], 1000.0);
@@ -3307,7 +3316,7 @@ mod tests {
         macro_rules! tick {
             ($events:expr, $content:expr) => {{
                 t += 0.016;
-                scroll_frame(&ctx, t, $events, $content, true, false, None, false)
+                scroll_frame(&ctx, t, $events, $content, Follow::On, None, false)
             }};
         }
         let start = tick!(vec![pointer()], 1000.0);
@@ -3378,8 +3387,7 @@ mod tests {
                 t,
                 vec![pointer()],
                 1000.0,
-                true,
-                false,
+                Follow::On,
                 Some(699.0),
                 false,
             )
@@ -3411,7 +3419,8 @@ mod tests {
         let mut tick =
             |events: Vec<crate::Event>, content: f32, rearm: bool, target: Option<f32>| {
                 t += 0.016;
-                scroll_frame(&ctx, t, events, content, true, rearm, target, false)
+                let follow = if rearm { Follow::Rearm } else { Follow::On };
+                scroll_frame(&ctx, t, events, content, follow, target, false)
             };
         let start = tick(vec![pointer()], 1000.0, false, None);
         assert!(start.stuck);
@@ -3450,7 +3459,8 @@ mod tests {
         let mut t = 0.0;
         let mut tick = |events: Vec<crate::Event>, content: f32, rearm: bool| {
             t += 0.016;
-            scroll_frame(&ctx, t, events, content, true, rearm, None, false)
+            let follow = if rearm { Follow::Rearm } else { Follow::On };
+            scroll_frame(&ctx, t, events, content, follow, None, false)
         };
         let start = tick(vec![pointer()], 1000.0, false);
         assert!(start.stuck);
@@ -3485,7 +3495,7 @@ mod tests {
         let mut t = 0.0;
         let mut tick = |events: Vec<crate::Event>, content: f32| {
             t += 0.016;
-            scroll_frame(&ctx, t, events, content, true, false, None, false)
+            scroll_frame(&ctx, t, events, content, Follow::On, None, false)
         };
         let start = tick(vec![pointer()], 1000.0);
         assert!(start.stuck);
@@ -3533,7 +3543,7 @@ mod tests {
         let mut t = 0.0;
         let mut tick = |events: Vec<crate::Event>, content: f32| {
             t += 0.016;
-            scroll_frame(&ctx, t, events, content, false, false, None, false)
+            scroll_frame(&ctx, t, events, content, Follow::Off, None, false)
         };
         let start = tick(vec![pointer()], 1000.0);
         assert_eq!(start.raw_offset, 0.0);
@@ -3586,7 +3596,8 @@ mod tests {
         let mut t = 0.0;
         let mut tick = |events: Vec<crate::Event>, content: f32, rearm: bool| {
             t += 0.016;
-            scroll_frame(&ctx, t, events, content, true, rearm, None, false)
+            let follow = if rearm { Follow::Rearm } else { Follow::On };
+            scroll_frame(&ctx, t, events, content, follow, None, false)
         };
         let start = tick(vec![pointer()], 1000.0, false);
         assert!(start.stuck);
@@ -3751,7 +3762,7 @@ mod tests {
         let mut t = 0.0;
         let mut tick = |events: Vec<crate::Event>, content: f32| {
             t += 0.016;
-            scroll_frame(&ctx, t, events, content, true, false, None, false)
+            scroll_frame(&ctx, t, events, content, Follow::On, None, false)
         };
         let start = tick(vec![pointer()], 1000.0);
         assert!(start.stuck);
@@ -3887,8 +3898,7 @@ mod tests {
                 0.016,
                 vec![pointer()],
                 1000.0,
-                true,
-                false,
+                Follow::On,
                 None,
                 false,
             );
@@ -3898,8 +3908,7 @@ mod tests {
             0.032,
             vec![pointer(), wheel(120.0)],
             1000.0,
-            true,
-            false,
+            Follow::On,
             None,
             false,
         );
@@ -3908,8 +3917,7 @@ mod tests {
             0.032,
             vec![pointer(), wheel(120.0)],
             1000.0,
-            true,
-            false,
+            Follow::On,
             None,
             true,
         );
@@ -3934,8 +3942,7 @@ mod tests {
             0.048,
             vec![pointer(), wheel(120.0)],
             1000.0,
-            true,
-            false,
+            Follow::On,
             None,
             false,
         );

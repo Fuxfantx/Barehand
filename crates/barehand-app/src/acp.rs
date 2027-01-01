@@ -15,7 +15,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use barehand_agent::{AgentEvent, Start, TurnConfig, TurnStatus, UserImage, run_turn, shell_tool};
+use barehand_agent::{AgentEvent, Start, TurnConfig, TurnStatus, UserImage, run_turn};
 use barehand_core::CancelToken;
 use barehand_core::config::{Config, McpServerConfig};
 use barehand_core::models::{ApiStyle, ModelRef, efforts_for_model, fit_effort_choice};
@@ -728,7 +728,6 @@ impl Runtime {
             }
             return;
         }
-        turn.tools = vec![shell_tool(&session.cwd)];
         let mut mcp_handler: Option<McpHandler> = None;
         if !session.mcp.tools.is_empty() {
             turn.tools.extend_from_slice(&session.mcp.tools);

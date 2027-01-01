@@ -1,7 +1,7 @@
 //! Local link policy. Build menus lexically; resolve targets only on a worker. Outside the
 //! session roots Explorer may visit only the absolute location named by the link itself.
 
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 
 /// Shared by explicit file menus and automatic local image reads. No filesystem probes here.
 pub(super) fn roots(cwd: Option<&Path>, session: Option<&Path>, home: &Path) -> Vec<PathBuf> {
@@ -55,41 +55,43 @@ pub(super) fn lexical_clean(path: &Path) -> PathBuf {
     out
 }
 
+/// A document may use sibling assets in its workspace, never arbitrary file: or UNC targets.
+pub(crate) fn document_image(path: &Path, root: &Path) -> Option<PathBuf> {
+    if !matches!(path.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
+        || path
+            .components()
+            .any(|c| matches!(c, Component::Normal(n) if n.as_encoded_bytes().contains(&b':')))
+        || !lexical_clean(path).starts_with(root)
+    {
+        return None;
+    }
+    resolve_file(path, &[root.to_owned()], false).ok()
+}
+
 fn comparable_key(path: &Path) -> String {
     let text = path.to_string_lossy();
-    let stripped = if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
-        format!(r"\\{rest}")
-    } else if let Some(rest) = text.strip_prefix(r"\\?\") {
-        rest.to_owned()
+    let mut key = if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        format!("//{}", rest.replace('\\', "/"))
     } else {
-        text.into_owned()
+        text.strip_prefix(r"\\?\").unwrap_or(&text).replace('\\', "/")
     };
-    let mut key: String = stripped
-        .chars()
-        .map(|c| if c == '\\' { '/' } else { c.to_ascii_lowercase() })
-        .collect();
+    key.make_ascii_lowercase();
     while key.len() > 3 && key.ends_with('/') {
         key.pop();
     }
     key
 }
 
-fn inside_any(path: &Path, roots: &[PathBuf]) -> bool {
-    let key = comparable_key(path);
-    roots.iter().any(|root| {
-        let root_key = comparable_key(root);
-        if root_key.is_empty() {
-            return false;
-        }
-        let root_key = root_key.strip_suffix('/').unwrap_or(&root_key);
-        key == root_key || key.strip_prefix(root_key).is_some_and(|rest| rest.starts_with('/'))
-    })
+fn inside(key: &str, root: &Path) -> bool {
+    let root = comparable_key(root);
+    let root = root.strip_suffix('/').unwrap_or(&root);
+    !root.is_empty() && (key == root || key.strip_prefix(root).is_some_and(|rest| rest.starts_with('/')))
 }
 
 /// Pure lexical containment check for building the menu without touching the disk.
 pub(super) fn link_outside_roots(path: &Path, roots: &[PathBuf]) -> bool {
-    let clean = lexical_clean(path);
-    !inside_any(&clean, roots)
+    let key = comparable_key(&lexical_clean(path));
+    !roots.iter().any(|root| inside(&key, root))
 }
 
 /// Only an unanchored relative reply can also name a file in this session.
@@ -111,6 +113,38 @@ fn session_candidate(relative: &Path, session: &Path) -> Option<PathBuf> {
         }
     }
     (candidate != session).then_some(candidate)
+}
+
+/// Only the explicitly named file can be previewed outside the session roots.
+/// Never turn a relative reference, a mapped share or a device path into an external read.
+pub(super) fn resolve_reply_image(
+    source: &Path,
+    cwd: &Path,
+    session: &Path,
+    roots: &[PathBuf],
+) -> Result<PathBuf, RevealError> {
+    if !source.is_absolute() {
+        return resolve_reply_file(&mut cwd.join(source), roots, Some((source, session)));
+    }
+    if !link_outside_roots(source, roots) {
+        return resolve_file(source, roots, false);
+    }
+    let mut parts = source.components();
+    let Some(Component::Prefix(prefix)) = parts.next() else {
+        return Err(RevealError::Outside);
+    };
+    let Prefix::Disk(drive) = prefix.kind() else {
+        return Err(RevealError::Outside);
+    };
+    if !parts.all(|part| match part {
+        Component::RootDir => true,
+        Component::Normal(name) => name.to_str().is_some_and(barehand_core::paths::is_file_name),
+        _ => false,
+    }) || !barehand_platform::system::is_local_drive(drive)
+    {
+        return Err(RevealError::Outside);
+    }
+    resolve_file(source, &[], true)
 }
 
 /// Resolve the same destination for the link menu and inline images. Only a missing
@@ -148,17 +182,17 @@ fn resolve_file(path: &Path, roots: &[PathBuf], allow_external: bool) -> Result<
 
 pub(super) fn resolve(path: &Path, roots: &[PathBuf], allow_external: bool) -> Result<PathBuf, RevealError> {
     let resolved = path.canonicalize().map_err(|_| RevealError::NotFound)?;
-    let resolved_roots: Vec<PathBuf> = roots
+    let key = comparable_key(&resolved);
+    if roots
         .iter()
-        .map(|root| root.canonicalize().unwrap_or_else(|_| lexical_clean(root)))
-        .collect();
-    if inside_any(&resolved, &resolved_roots) {
+        .any(|root| root.canonicalize().is_ok_and(|root| inside(&key, &root)))
+    {
         return Ok(resolved);
     }
     let has_parent = path
         .components()
         .any(|component| matches!(component, Component::ParentDir));
-    if allow_external && !has_parent && comparable_key(&resolved) == comparable_key(&lexical_clean(path)) {
+    if allow_external && !has_parent && key == comparable_key(&lexical_clean(path)) {
         return Ok(resolved);
     }
     Err(RevealError::Outside)
@@ -167,6 +201,38 @@ pub(super) fn resolve(path: &Path, roots: &[PathBuf], allow_external: bool) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_direct_disk_images_can_be_previewed_outside_session_roots() {
+        let base = crate::test_support::temp_dir("outside-image");
+        let work = base.join("work");
+        std::fs::create_dir(&work).unwrap();
+        let roots = [work.clone()];
+        let screenshot = base.join("屏幕截图 2027-01-01 221114.png");
+        std::fs::write(&screenshot, b"fixture").unwrap();
+        let image = |path: &Path| resolve_reply_image(path, &work, &work, &roots);
+        assert_eq!(image(&screenshot), Ok(screenshot.canonicalize().unwrap()));
+        assert_eq!(resolve_file(&screenshot, &roots, false), Err(RevealError::Outside));
+        assert!(document_image(&screenshot, &work).is_none());
+        let alias = Path::new("..").join(screenshot.file_name().unwrap());
+        assert_eq!(image(&alias), Err(RevealError::Outside));
+        assert_eq!(image(&work.join(alias)), Err(RevealError::Outside));
+        for raw in [
+            r"\\server\share\file.png",
+            r"\\.\pipe\test",
+            r"C:\file:alt.png",
+            r"C:\COM1.png",
+            r"C:\NUL.png",
+            r"\\?\C:\file.png",
+        ] {
+            assert_eq!(image(Path::new(raw)), Err(RevealError::Outside));
+        }
+        let link = base.join("alias.png");
+        if std::os::windows::fs::symlink_file(&screenshot, &link).is_ok() {
+            assert_eq!(image(&link), Err(RevealError::Outside));
+        }
+        std::fs::remove_dir_all(base).unwrap();
+    }
 
     #[test]
     fn session_fallback_is_limited_to_the_current_session() {

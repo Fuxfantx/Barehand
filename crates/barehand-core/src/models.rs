@@ -109,8 +109,6 @@ pub struct BuiltinModel {
     pub efforts: &'static [&'static str],
     /// Input modalities; "text" is always present.
     pub input_modalities: &'static [&'static str],
-    /// Whether the model reasons.
-    pub reasoning: bool,
 }
 
 /// A user or fetched model entry.
@@ -129,8 +127,6 @@ pub struct ModelEntry {
     pub efforts: Vec<String>,
     /// Input modalities.
     pub input_modalities: Vec<String>,
-    /// Whether the model reasons.
-    pub reasoning: bool,
     /// Advertise to `-h` and allow `-d`.
     pub delegate_allowed: bool,
 }
@@ -144,7 +140,6 @@ impl Default for ModelEntry {
             max_output: None,
             efforts: Vec::new(),
             input_modalities: vec!["text".into()],
-            reasoning: false,
             delegate_allowed: true,
         }
     }
@@ -160,7 +155,6 @@ impl ModelEntry {
             max_output: model.max_output,
             efforts: model.efforts.iter().map(|s| (*s).to_owned()).collect(),
             input_modalities: model.input_modalities.iter().map(|s| (*s).to_owned()).collect(),
-            reasoning: model.reasoning,
             delegate_allowed: true,
         }
     }
@@ -247,8 +241,6 @@ pub struct ServiceDef {
     pub default_model: Option<&'static str>,
     /// False when this build lists the service for fidelity but cannot complete its sign-in.
     pub supported: bool,
-    /// Whether the connection requires a user-entered base URL.
-    pub custom_base: bool,
 }
 
 /// One connection override saved in `config.json`.
@@ -424,7 +416,6 @@ const ANTHROPIC_MODELS: &[BuiltinModel] = &[
         max_output: Some(128_000),
         efforts: EFFORT_LOW_HIGH,
         input_modalities: MODALITY_TEXT_IMAGE,
-        reasoning: true,
     },
     BuiltinModel {
         id: "claude-mythos-5-2",
@@ -433,7 +424,6 @@ const ANTHROPIC_MODELS: &[BuiltinModel] = &[
         max_output: None,
         efforts: EFFORT_LOW_HIGH,
         input_modalities: MODALITY_TEXT_IMAGE,
-        reasoning: true,
     },
     BuiltinModel {
         id: "claude-opus-5",
@@ -442,7 +432,6 @@ const ANTHROPIC_MODELS: &[BuiltinModel] = &[
         max_output: Some(128_000),
         efforts: EFFORT_ALL,
         input_modalities: MODALITY_TEXT_IMAGE,
-        reasoning: true,
     },
     BuiltinModel {
         id: "claude-sonnet-5",
@@ -451,7 +440,6 @@ const ANTHROPIC_MODELS: &[BuiltinModel] = &[
         max_output: Some(64_000),
         efforts: EFFORT_ALL,
         input_modalities: MODALITY_TEXT_IMAGE,
-        reasoning: true,
     },
     BuiltinModel {
         id: "claude-haiku-5-5",
@@ -460,7 +448,6 @@ const ANTHROPIC_MODELS: &[BuiltinModel] = &[
         max_output: Some(128_000),
         efforts: EFFORT_ALL,
         input_modalities: MODALITY_TEXT,
-        reasoning: true,
     },
 ];
 
@@ -472,7 +459,6 @@ const GEMINI_MODELS: &[BuiltinModel] = &[
         max_output: Some(32_768),
         efforts: EFFORT_SMALL,
         input_modalities: MODALITY_TEXT_IMAGE,
-        reasoning: true,
     },
     BuiltinModel {
         id: "gemini-4-argon",
@@ -481,7 +467,6 @@ const GEMINI_MODELS: &[BuiltinModel] = &[
         max_output: Some(65_536),
         efforts: EFFORT_SMALL,
         input_modalities: MODALITY_TEXT_IMAGE,
-        reasoning: true,
     },
     BuiltinModel {
         id: "gemini-4-hydrogen",
@@ -490,7 +475,6 @@ const GEMINI_MODELS: &[BuiltinModel] = &[
         max_output: Some(65_536),
         efforts: EFFORT_SMALL,
         input_modalities: MODALITY_TEXT_IMAGE,
-        reasoning: true,
     },
 ];
 
@@ -502,7 +486,6 @@ const DEEPSEEK_MODELS: &[BuiltinModel] = &[
         max_output: Some(64_000),
         efforts: EFFORT_DS,
         input_modalities: MODALITY_TEXT,
-        reasoning: true,
     },
     BuiltinModel {
         id: "deepseek-v4-pro",
@@ -511,7 +494,6 @@ const DEEPSEEK_MODELS: &[BuiltinModel] = &[
         max_output: Some(64_000),
         efforts: EFFORT_DS,
         input_modalities: MODALITY_TEXT,
-        reasoning: true,
     },
     BuiltinModel {
         id: "deepseek-flash",
@@ -520,7 +502,6 @@ const DEEPSEEK_MODELS: &[BuiltinModel] = &[
         max_output: Some(65_536),
         efforts: EFFORT_DS,
         input_modalities: MODALITY_TEXT,
-        reasoning: true,
     },
 ];
 
@@ -532,7 +513,6 @@ const KIMI_MODELS: &[BuiltinModel] = &[
         max_output: Some(16_000),
         efforts: EFFORT_KIMI,
         input_modalities: MODALITY_TEXT,
-        reasoning: true,
     },
     BuiltinModel {
         id: "kimi-k3.1-pro",
@@ -541,7 +521,6 @@ const KIMI_MODELS: &[BuiltinModel] = &[
         max_output: Some(32_000),
         efforts: EFFORT_KIMI,
         input_modalities: MODALITY_TEXT,
-        reasoning: true,
     },
     BuiltinModel {
         id: "kimi-k2.7-code",
@@ -550,7 +529,6 @@ const KIMI_MODELS: &[BuiltinModel] = &[
         max_output: Some(32_000),
         efforts: EFFORT_NONE,
         input_modalities: MODALITY_TEXT,
-        reasoning: false,
     },
 ];
 
@@ -562,7 +540,6 @@ const QWEN_MODELS: &[BuiltinModel] = &[
         max_output: Some(131_072),
         efforts: EFFORT_QWEN,
         input_modalities: MODALITY_TEXT_IMAGE,
-        reasoning: true,
     },
     BuiltinModel {
         id: "qwen4-35b-a3b",
@@ -571,7 +548,6 @@ const QWEN_MODELS: &[BuiltinModel] = &[
         max_output: Some(32_768),
         efforts: EFFORT_QWEN,
         input_modalities: MODALITY_TEXT,
-        reasoning: true,
     },
 ];
 
@@ -583,7 +559,6 @@ const ZAI_MODELS: &[BuiltinModel] = &[
         max_output: Some(32_768),
         efforts: EFFORT_DS,
         input_modalities: MODALITY_TEXT,
-        reasoning: true,
     },
     BuiltinModel {
         id: "glm-5",
@@ -592,7 +567,6 @@ const ZAI_MODELS: &[BuiltinModel] = &[
         max_output: Some(32_768),
         efforts: EFFORT_DS,
         input_modalities: MODALITY_TEXT,
-        reasoning: true,
     },
 ];
 
@@ -604,7 +578,6 @@ const MINIMAX_MODELS: &[BuiltinModel] = &[
         max_output: Some(64_000),
         efforts: EFFORT_DS,
         input_modalities: MODALITY_TEXT,
-        reasoning: true,
     },
     BuiltinModel {
         id: "MiniMax-M3.1-Flash",
@@ -613,7 +586,6 @@ const MINIMAX_MODELS: &[BuiltinModel] = &[
         max_output: Some(64_000),
         efforts: EFFORT_DS,
         input_modalities: MODALITY_TEXT,
-        reasoning: true,
     },
 ];
 
@@ -625,7 +597,6 @@ const OPENROUTER_MODELS: &[BuiltinModel] = &[
         max_output: Some(128_000),
         efforts: EFFORT_LOW_HIGH,
         input_modalities: MODALITY_TEXT,
-        reasoning: true,
     },
     BuiltinModel {
         id: "anthropic/claude-opus-5.5",
@@ -634,7 +605,6 @@ const OPENROUTER_MODELS: &[BuiltinModel] = &[
         max_output: Some(128_000),
         efforts: EFFORT_LOW_HIGH,
         input_modalities: MODALITY_TEXT_IMAGE,
-        reasoning: true,
     },
     BuiltinModel {
         id: "google/gemini-4-carbon",
@@ -643,7 +613,6 @@ const OPENROUTER_MODELS: &[BuiltinModel] = &[
         max_output: Some(32_768),
         efforts: EFFORT_SMALL,
         input_modalities: MODALITY_TEXT_IMAGE,
-        reasoning: true,
     },
     BuiltinModel {
         id: "deepseek/deepseek-v4.1-flash",
@@ -652,7 +621,6 @@ const OPENROUTER_MODELS: &[BuiltinModel] = &[
         max_output: Some(64_000),
         efforts: EFFORT_DS,
         input_modalities: MODALITY_TEXT,
-        reasoning: true,
     },
 ];
 
@@ -665,7 +633,6 @@ const BEDROCK_CLAUDE_MODELS: &[BuiltinModel] = &[BuiltinModel {
     max_output: Some(128_000),
     efforts: EFFORT_LOW_HIGH,
     input_modalities: MODALITY_TEXT_IMAGE,
-    reasoning: true,
 }];
 
 const BEDROCK_OPENAI_MODELS: &[BuiltinModel] = &[BuiltinModel {
@@ -675,7 +642,6 @@ const BEDROCK_OPENAI_MODELS: &[BuiltinModel] = &[BuiltinModel {
     max_output: Some(128_000),
     efforts: EFFORT_SMALL,
     input_modalities: MODALITY_TEXT,
-    reasoning: true,
 }];
 
 /// Every service, in the order setup tiles and pickers use.
@@ -693,7 +659,6 @@ pub const SERVICES: &[ServiceDef] = &[
         models: NO_MODELS,
         default_model: None,
         supported: true,
-        custom_base: false,
     },
     ServiceDef {
         id: "copilot",
@@ -706,7 +671,6 @@ pub const SERVICES: &[ServiceDef] = &[
         models: NO_MODELS,
         default_model: None,
         supported: true,
-        custom_base: false,
     },
     ServiceDef {
         id: "anthropic",
@@ -719,7 +683,6 @@ pub const SERVICES: &[ServiceDef] = &[
         models: ANTHROPIC_MODELS,
         default_model: Some("claude-opus-5-5"),
         supported: true,
-        custom_base: false,
     },
     ServiceDef {
         id: "openrouter",
@@ -732,7 +695,6 @@ pub const SERVICES: &[ServiceDef] = &[
         models: OPENROUTER_MODELS,
         default_model: Some("openai/gpt-6.1-sol"),
         supported: true,
-        custom_base: false,
     },
     ServiceDef {
         id: "gemini",
@@ -745,7 +707,6 @@ pub const SERVICES: &[ServiceDef] = &[
         models: GEMINI_MODELS,
         default_model: Some("gemini-4-carbon"),
         supported: true,
-        custom_base: false,
     },
     ServiceDef {
         id: "deepseek",
@@ -758,7 +719,6 @@ pub const SERVICES: &[ServiceDef] = &[
         models: DEEPSEEK_MODELS,
         default_model: Some("deepseek-v4.1-flash"),
         supported: true,
-        custom_base: false,
     },
     ServiceDef {
         id: "moonshot",
@@ -771,7 +731,6 @@ pub const SERVICES: &[ServiceDef] = &[
         models: KIMI_MODELS,
         default_model: Some("kimi-k3"),
         supported: true,
-        custom_base: false,
     },
     ServiceDef {
         id: "moonshot-cn",
@@ -784,7 +743,6 @@ pub const SERVICES: &[ServiceDef] = &[
         models: KIMI_MODELS,
         default_model: Some("kimi-k3"),
         supported: true,
-        custom_base: false,
     },
     ServiceDef {
         id: "qwen",
@@ -797,7 +755,6 @@ pub const SERVICES: &[ServiceDef] = &[
         models: QWEN_MODELS,
         default_model: Some("qwen4-max"),
         supported: true,
-        custom_base: false,
     },
     ServiceDef {
         id: "qwen-cn",
@@ -810,7 +767,6 @@ pub const SERVICES: &[ServiceDef] = &[
         models: QWEN_MODELS,
         default_model: Some("qwen4-max"),
         supported: true,
-        custom_base: false,
     },
     ServiceDef {
         id: "zai",
@@ -823,7 +779,6 @@ pub const SERVICES: &[ServiceDef] = &[
         models: ZAI_MODELS,
         default_model: Some("glm-5.3"),
         supported: true,
-        custom_base: false,
     },
     ServiceDef {
         id: "zhipu",
@@ -836,7 +791,6 @@ pub const SERVICES: &[ServiceDef] = &[
         models: ZAI_MODELS,
         default_model: Some("glm-5.3"),
         supported: true,
-        custom_base: false,
     },
     ServiceDef {
         id: "minimax",
@@ -849,7 +803,6 @@ pub const SERVICES: &[ServiceDef] = &[
         models: MINIMAX_MODELS,
         default_model: Some("MiniMax-M3"),
         supported: true,
-        custom_base: false,
     },
     ServiceDef {
         id: "minimax-cn",
@@ -862,7 +815,6 @@ pub const SERVICES: &[ServiceDef] = &[
         models: MINIMAX_MODELS,
         default_model: Some("MiniMax-M3"),
         supported: true,
-        custom_base: false,
     },
     ServiceDef {
         id: "xai",
@@ -875,7 +827,6 @@ pub const SERVICES: &[ServiceDef] = &[
         models: NO_MODELS,
         default_model: None,
         supported: true,
-        custom_base: false,
     },
     ServiceDef {
         id: "groq",
@@ -888,7 +839,6 @@ pub const SERVICES: &[ServiceDef] = &[
         models: NO_MODELS,
         default_model: None,
         supported: true,
-        custom_base: false,
     },
     ServiceDef {
         id: "mistral",
@@ -901,7 +851,6 @@ pub const SERVICES: &[ServiceDef] = &[
         models: NO_MODELS,
         default_model: None,
         supported: true,
-        custom_base: false,
     },
     ServiceDef {
         id: "bedrock",
@@ -914,7 +863,6 @@ pub const SERVICES: &[ServiceDef] = &[
         models: BEDROCK_CLAUDE_MODELS,
         default_model: Some("global.anthropic.claude-opus-5-5"),
         supported: true,
-        custom_base: true,
     },
     ServiceDef {
         id: "bedrock-openai",
@@ -927,7 +875,6 @@ pub const SERVICES: &[ServiceDef] = &[
         models: BEDROCK_OPENAI_MODELS,
         default_model: Some("openai.gpt-oss-120b-1:0"),
         supported: true,
-        custom_base: true,
     },
     ServiceDef {
         id: "azure-openai",
@@ -940,7 +887,6 @@ pub const SERVICES: &[ServiceDef] = &[
         models: NO_MODELS,
         default_model: None,
         supported: true,
-        custom_base: true,
     },
     ServiceDef {
         id: "azure-claude",
@@ -953,7 +899,6 @@ pub const SERVICES: &[ServiceDef] = &[
         models: NO_MODELS,
         default_model: None,
         supported: true,
-        custom_base: true,
     },
     ServiceDef {
         id: "vertex",
@@ -966,7 +911,6 @@ pub const SERVICES: &[ServiceDef] = &[
         models: NO_MODELS,
         default_model: None,
         supported: true,
-        custom_base: false,
     },
     ServiceDef {
         id: "vertex-claude",
@@ -979,7 +923,6 @@ pub const SERVICES: &[ServiceDef] = &[
         models: NO_MODELS,
         default_model: None,
         supported: true,
-        custom_base: false,
     },
     ServiceDef {
         id: "ollama",
@@ -992,7 +935,6 @@ pub const SERVICES: &[ServiceDef] = &[
         models: NO_MODELS,
         default_model: None,
         supported: true,
-        custom_base: false,
     },
     ServiceDef {
         id: "lmstudio",
@@ -1005,7 +947,6 @@ pub const SERVICES: &[ServiceDef] = &[
         models: NO_MODELS,
         default_model: None,
         supported: true,
-        custom_base: false,
     },
     ServiceDef {
         id: "aimlapi",
@@ -1018,7 +959,6 @@ pub const SERVICES: &[ServiceDef] = &[
         models: NO_MODELS,
         default_model: None,
         supported: true,
-        custom_base: false,
     },
     ServiceDef {
         id: "custom",
@@ -1031,7 +971,6 @@ pub const SERVICES: &[ServiceDef] = &[
         models: NO_MODELS,
         default_model: None,
         supported: true,
-        custom_base: true,
     },
 ];
 

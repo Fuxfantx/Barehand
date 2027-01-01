@@ -105,6 +105,12 @@ pub(super) enum ProjectAction {
     Promote,
 }
 
+pub(super) struct NewDraft {
+    cwd: String,
+    root: String,
+    inside: bool,
+}
+
 pub(super) struct ProjectCheck {
     path: PathBuf,
     action: ProjectAction,
@@ -180,17 +186,79 @@ impl App {
             );
             return;
         }
+        if action == ProjectAction::Open {
+            self.cancel_navigation();
+        }
         let projects = self.cfg.projects.clone();
         let target = path.clone();
-        match Worker::spawn(ctx, "barehand-project", move |_, tx| {
-            let _ = tx.send(find_project(&target, &projects).map(|index| (projects, index)));
+        match Worker::read(ctx, "barehand-project", move |_| {
+            find_project(&target, &projects).map(|index| (projects, index))
         }) {
             Ok(job) => self.project_check = Some(ProjectCheck { path, action, job }),
             Err(error) => self.notice_with("Could not check the folder", "无法检查文件夹", error),
         }
     }
 
-    pub(super) fn keep_project_in_menubar(&mut self) {
+    fn draft_source(&self) -> Option<(&str, &str)> {
+        let meta = self.current_meta().filter(|meta| !meta.cwd.trim().is_empty())?;
+        let index = super::display_project_index(meta, &self.cfg.projects)?;
+        Some((&meta.cwd, &self.cfg.projects[index].path))
+    }
+
+    pub(super) fn new_conversation_like_current(&mut self, ctx: &Context) {
+        let Some((cwd, root)) = self.draft_source() else {
+            if let Some(folder) = self.pending_folder.clone() {
+                self.new_conversation_in_project(folder);
+            } else {
+                self.new_conversation();
+            }
+            return;
+        };
+        if Path::new(root) == Path::new(cwd) {
+            return self.new_conversation_in_project(root.to_owned());
+        }
+        // A descendant may cross a junction or live on an offline share. Coalesce
+        // repeated shortcuts, but never serialize navigation behind another probe.
+        if self.project_navigation.is_some() {
+            return;
+        }
+        let (cwd, root) = (cwd.to_owned(), root.to_owned());
+        self.cancel_navigation();
+        match Worker::read(ctx, "barehand-draft-root", move |_| {
+            let inside = crate::context_project(std::slice::from_ref(&root), Path::new(&cwd)).is_some();
+            NewDraft { cwd, root, inside }
+        }) {
+            Ok(job) => self.project_navigation = Some(job),
+            Err(error) => self.notice_with("Could not check the folder", "无法检查文件夹", error),
+        }
+    }
+
+    pub(super) fn poll_project_navigation(&mut self) {
+        let Some(job) = &self.project_navigation else { return };
+        let result = job.try_recv();
+        if matches!(result, Err(std::sync::mpsc::TryRecvError::Empty)) {
+            return;
+        }
+        self.project_navigation = None;
+        let Ok(NewDraft { cwd, root, inside }) = result else {
+            return self.notice_l("Folder check failed.", "无法检查文件夹。");
+        };
+        if self.draft_source() != Some((&cwd, &root)) || self.current_preparing() {
+            return;
+        }
+        if inside {
+            self.new_conversation_in_project(root);
+        } else {
+            self.new_conversation();
+        }
+    }
+
+    pub(super) fn cancel_navigation(&mut self) {
+        // A newer navigation or send supersedes a pending destination, not its disk operation.
+        if let Some(transfer) = &mut self.transfer {
+            transfer.follow = false;
+        }
+        self.project_navigation = None;
         if let Some(check) = &mut self.project_check
             && check.action == ProjectAction::Open
         {

@@ -63,7 +63,9 @@ impl BranchChip {
 
     pub(super) fn ensure(&mut self, queue: Option<&mut Queue>) {
         let generation = git_panel::probe_generation();
-        if self.asked == Some(generation) {
+        let Some(cwd) = &self.cwd else { return };
+        if self.asked.is_some_and(|since| !git_panel::invalidated(cwd, since)) {
+            self.asked = Some(generation);
             if let Some(list) = self.pending.take() {
                 self.root = list.root;
                 self.branch = list.current;
@@ -72,7 +74,7 @@ impl BranchChip {
             }
             return;
         }
-        let (Some(cwd), Some(queue)) = (&self.cwd, queue) else {
+        let Some(queue) = queue else {
             return;
         };
         self.asked = Some(generation);

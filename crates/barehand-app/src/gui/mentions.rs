@@ -1,8 +1,8 @@
 //! Composer `@file` completion.
 
-use std::cell::Cell;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BinaryHeap, HashSet};
-use std::path::{Component, Path};
+use std::path::Path;
 use std::sync::mpsc;
 
 use super::char_to_byte;
@@ -42,13 +42,30 @@ struct IndexedPath {
     folded: Option<Box<str>>,
 }
 
+/// Match prefixes independently of surrounding letters (e.g. a Greek sigma
+/// before a file extension). Already normalized ASCII paths need no copy.
+fn folded_path(path: &str) -> Cow<'_, str> {
+    if path.is_ascii() && !path.bytes().any(|b| b.is_ascii_uppercase() || b == b'\\') {
+        return Cow::Borrowed(path);
+    }
+    let mut folded = String::with_capacity(path.len());
+    for ch in path.chars() {
+        if ch == '\\' {
+            folded.push('/');
+        } else if ch.is_ascii() {
+            folded.push(ch.to_ascii_lowercase());
+        } else {
+            folded.extend(ch.to_uppercase().flat_map(char::to_lowercase));
+        }
+    }
+    Cow::Owned(folded)
+}
+
 impl IndexedPath {
     fn new(original: String) -> Self {
-        let folded = if original.is_ascii() && !original.bytes().any(|b| b.is_ascii_uppercase()) {
-            None
-        } else {
-            let lower = original.to_lowercase();
-            (lower != original).then(|| lower.into_boxed_str())
+        let folded = match folded_path(&original) {
+            Cow::Owned(text) if text != original => Some(text.into_boxed_str()),
+            _ => None,
         };
         Self { original, folded }
     }
@@ -58,19 +75,33 @@ impl IndexedPath {
     }
 }
 
+#[derive(Default)]
+pub(super) struct Selection {
+    pub index: usize,
+    pub reveal: bool,
+}
+
+impl Selection {
+    pub fn step(&mut self, count: usize, delta: isize) {
+        if count != 0 {
+            self.index = super::stepped_selection(self.index, count, delta);
+            self.reveal = true;
+        }
+    }
+}
+
 /// Composer completion state. The file list is cached while the working folder is unchanged.
 #[derive(Default)]
 pub struct State {
     token: Option<Token>,
     candidates: Vec<usize>,
-    selected: usize,
+    selection: Selection,
     dismissed: Option<(usize, String)>,
     cwd: String,
     folder_key: String,
     references: Vec<String>,
     pending: Option<Worker<Vec<IndexedPath>>>,
     files: Vec<IndexedPath>,
-    scroll_to_selected: Cell<bool>,
 }
 
 impl State {
@@ -88,6 +119,7 @@ impl State {
         self.pending = None;
         self.files = Vec::new();
         self.cwd.clear();
+        self.references.clear();
         self.folder_key.clear();
     }
 
@@ -99,16 +131,11 @@ impl State {
     fn clear_active(&mut self) {
         self.token = None;
         self.candidates.clear();
-        self.selected = 0;
+        self.selection.index = 0;
     }
 
     pub fn move_selection(&mut self, delta: isize) {
-        if self.candidates.is_empty() {
-            return;
-        }
-        let count = self.candidates.len() as isize;
-        self.selected = ((self.selected as isize + delta).rem_euclid(count)) as usize;
-        self.scroll_to_selected.set(true);
+        self.selection.step(self.candidates.len(), delta);
     }
 
     /// Refresh the completion from the composer's text, caret and current working folder.
@@ -121,7 +148,7 @@ impl State {
         cwd: Option<&str>,
         folders: &BTreeMap<String, Vec<String>>,
     ) {
-        if !focused || !text.contains('@') {
+        if !focused {
             self.clear();
             return;
         }
@@ -153,12 +180,12 @@ impl State {
             if !self.cwd.is_empty() {
                 let root = self.cwd.clone();
                 let extra = self.references.clone();
-                self.pending = Worker::spawn(ctx, "file-completion", move |cancel, send| {
-                    let files = project_files(&root, &extra, cancel)
+                self.pending = Worker::read(ctx, "file-completion", move |cancel| {
+                    project_files(&root, &extra, cancel)
                         .into_iter()
+                        .take_while(|_| !cancel.is_cancelled())
                         .map(IndexedPath::new)
-                        .collect();
-                    let _ = send.send(files);
+                        .collect()
                 })
                 .ok();
             }
@@ -175,9 +202,9 @@ impl State {
         }
         let query_changed = self.token.as_ref().is_none_or(|old| old.query != query);
         if query_changed || cwd_changed || loaded {
-            self.scroll_to_selected.set(true);
+            self.selection.reveal = true;
             filter_files(&self.files, query, &mut self.candidates);
-            self.selected = 0;
+            self.selection.index = 0;
         }
         if let Some(token) = &mut self.token {
             token.start = start;
@@ -195,24 +222,34 @@ impl State {
     }
 
     pub fn accept_selected(&mut self, text: &mut String) -> Option<usize> {
-        self.accept(text, self.selected)
+        self.accept(text, self.selection.index)
     }
 
     pub fn accept(&mut self, text: &mut String, index: usize) -> Option<usize> {
         let token = self.token.as_ref()?;
         let candidate = &self.files[*self.candidates.get(index)?].original;
         let current = completion_parts(text, token.end)
-            .and_then(|(before, _)| before.get(token.start..))
-            .and_then(|word| word.strip_prefix('@'));
+            .and_then(|(before, _)| before.split_at_checked(token.start))
+            .filter(|(prefix, _)| prefix.is_empty() || prefix.ends_with(char::is_whitespace))
+            .and_then(|(_, word)| word.strip_prefix('@'));
         if current != Some(&token.query) {
             self.clear();
             return None;
         }
         let caret = text[..token.start].chars().count() + candidate.chars().count() + 1;
-        let end = token.end + usize::from(text[token.end..].starts_with(' '));
-        text.replace_range(token.start..end, &format!("{candidate} "));
+        replace_completion(text, token.start..token.end, candidate);
         self.clear();
         Some(caret)
+    }
+}
+
+/// Reuse the first separator, leaving indentation and line breaks after the caret intact.
+pub(super) fn replace_completion(text: &mut String, range: std::ops::Range<usize>, word: &str) {
+    let insert = range.start + word.len();
+    text.reserve((word.len() + 1).saturating_sub(range.len()));
+    text.replace_range(range, word);
+    if !text[insert..].starts_with(' ') {
+        text.insert(insert, ' ');
     }
 }
 
@@ -226,14 +263,9 @@ pub(super) fn completion_parts(text: &str, end: usize) -> Option<(&str, &str)> {
 fn token_slice(text: &str, caret_char: usize) -> Option<(usize, usize, &str)> {
     let caret = char_to_byte(text, caret_char);
     let (before, _) = completion_parts(text, caret)?;
-    let mut start = before.len();
-    for (index, ch) in before.char_indices().rev() {
-        if ch.is_whitespace() {
-            start = index + ch.len_utf8();
-            break;
-        }
-        start = index;
-    }
+    let start = before
+        .rsplit_once(char::is_whitespace)
+        .map_or(0, |(_, word)| before.len() - word.len());
     let query = before[start..].strip_prefix('@')?;
     if query.contains('@') {
         return None;
@@ -310,9 +342,12 @@ fn walk(
     let mut entries: Vec<_> = entries
         .take(MAX_VISITS - *visits)
         .take_while(|_| !cancel.is_cancelled())
-        .filter_map(Result::ok)
+        .inspect(|_| *visits += 1)
+        .flatten()
         .collect();
-    *visits += entries.len();
+    if cancel.is_cancelled() {
+        return;
+    }
     entries.sort_by_cached_key(|entry| entry.file_name());
     for entry in entries {
         if cancel.is_cancelled() || files.len() >= limit {
@@ -337,49 +372,46 @@ fn walk(
 }
 
 fn ignored_directory(name: &str) -> bool {
-    matches!(
-        name,
-        "node_modules" | "target" | "dist" | "build" | "out" | "coverage" | "__pycache__" | "venv"
-    )
+    [
+        "node_modules",
+        "target",
+        "dist",
+        "build",
+        "out",
+        "coverage",
+        "__pycache__",
+        "venv",
+    ]
+    .iter()
+    .any(|ignored| name.eq_ignore_ascii_case(ignored))
 }
 
 fn relative_path(root: &Path, path: &Path) -> Option<String> {
-    let relative = path.strip_prefix(root).ok()?;
-    let mut out = String::new();
-    for component in relative.components() {
-        let Component::Normal(part) = component else {
-            continue;
-        };
-        if !out.is_empty() {
-            out.push('/');
-        }
-        out.push_str(&part.to_string_lossy());
-    }
-    (!out.is_empty()).then_some(out)
+    let relative = path.strip_prefix(root).ok()?.to_str()?;
+    (!relative.is_empty()).then(|| relative.replace('\\', "/"))
 }
 
 /// Keep only visible results. The underlying index outlives a completion and owns the strings.
 fn filter_files(files: &[IndexedPath], query: &str, candidates: &mut Vec<usize>) {
     candidates.clear();
-    let mut query = query.trim().to_lowercase();
+    let query = query.trim();
     if query.is_empty() {
         candidates.extend(0..files.len().min(MAX_CANDIDATES));
         return;
     }
-    if query.contains('\\') {
-        query = query.replace('\\', "/");
-    }
+    let folded = folded_path(query);
+    let needle = folded.as_ref();
     let mut best = BinaryHeap::with_capacity(MAX_CANDIDATES);
     for (index, file) in files.iter().enumerate() {
         let lower = file.lower();
         let base = lower.rsplit('/').next().unwrap_or(lower);
-        let score = if base.starts_with(&query) {
+        let score = if base.starts_with(needle) {
             0
-        } else if base.contains(&query) {
+        } else if base.contains(needle) {
             1
-        } else if lower.starts_with(&query) {
+        } else if lower.starts_with(needle) {
             2
-        } else if lower.contains(&query) {
+        } else if lower.contains(needle) {
             3
         } else {
             continue;
@@ -400,7 +432,7 @@ fn filter_files(files: &[IndexedPath], query: &str, candidates: &mut Vec<usize>)
 pub fn draw(
     ctx: &Context,
     anchor: Rect,
-    state: &State,
+    state: &mut State,
     palette: Palette,
     icons: &mut IconCache,
     loading: &str,
@@ -415,8 +447,8 @@ pub fn draw(
         palette,
         CompletionList {
             count: state.candidates.len().max(1),
-            selected: state.selected,
-            scroll_to_selected: state.scroll_to_selected.replace(false),
+            selected: state.selection.index,
+            scroll_to_selected: std::mem::take(&mut state.selection.reveal),
             limits: [240.0, 420.0, LIST_HEIGHT],
         },
         |ui, index, row, emphasis| {
@@ -490,28 +522,13 @@ pub(super) fn completion_label(
 }
 
 pub(super) fn completion_geometry(screen: Rect, anchor: Rect, count: usize, limits: [f32; 3]) -> Rect {
-    let inset = 8.0_f32
-        .min(screen.width().max(0.0) * 0.5)
-        .min(screen.height().max(0.0) * 0.5);
-    let bounds = screen.shrink(inset);
-    let width = anchor.width().clamp(limits[0], limits[1]).min(bounds.width());
-    let desired = (count as f32 * ROW_HEIGHT).min(limits[2]) + CHROME;
-    let above = (anchor.top() - 6.0 - bounds.top()).clamp(0.0, bounds.height());
-    let below = (bounds.bottom() - anchor.bottom() - 6.0).clamp(0.0, bounds.height());
-    let use_above = desired <= above || above >= below;
-    let available = if use_above { above } else { below }
-        .max(ROW_HEIGHT + CHROME)
-        .min(bounds.height());
-    let height = desired.min(available);
-    let top = if use_above {
-        anchor.top() - 6.0 - height
-    } else {
-        anchor.bottom() + 6.0
-    }
-    .clamp(bounds.top(), bounds.bottom() - height);
-    let left = anchor.left().clamp(bounds.left(), bounds.right() - width);
-    Rect::from_min_size(Pos2::new(left, top), Vec2::new(width, height))
+    let desired = Vec2::new(
+        anchor.width().clamp(limits[0], limits[1]),
+        (count as f32 * ROW_HEIGHT).min(limits[2]) + CHROME,
+    );
+    crate::gui::dropdown::list_panel(screen, anchor, egui::RectAlign::TOP_START, desired, ROW_HEIGHT + CHROME)
 }
+
 /// A completion list's entries and the selection the popup shows.
 pub(super) struct CompletionList {
     pub(super) count: usize,
@@ -534,18 +551,20 @@ pub(super) fn completion_popup(
         scroll_to_selected,
         limits,
     } = list;
-    let panel = completion_geometry(ctx.input(|input| input.viewport_rect()), anchor, count, limits);
+    let panel = completion_geometry(ctx.content_rect(), anchor, count, limits);
     let mut clicked = None;
     egui::Area::new(id)
         .order(Order::Foreground)
         .fade_in(false)
         .fixed_pos(panel.min)
+        .default_size(panel.size())
+        .constrain(false)
         .show(ctx, |ui| {
             ui.multiply_opacity(motion::appear(ctx, id.with(1)));
             Frame::new()
                 .fill(palette.raised)
                 .stroke(Stroke::new(BORDER, palette.hair))
-                .corner_radius(10.0)
+                .corner_radius(theme::MENU_RADIUS)
                 .inner_margin(Margin::same(INSET))
                 .shadow(theme::popup_shadow(palette.dark))
                 .show(ui, |ui| {
@@ -558,11 +577,8 @@ pub(super) fn completion_popup(
                         .auto_shrink([false, true])
                         .scroll_bar_visibility(barehand_ui::widgets::scroll_bar_visibility(ui.ctx()))
                         .show_rows(ui, ROW_HEIGHT, count, |ui, visible| {
-                            // The selected row need not have a widget in this viewport yet.
                             if scroll_to_selected && selected < count {
-                                let top = ui.max_rect().top() + (selected as f32 - visible.start as f32) * ROW_HEIGHT;
-                                let target = Rect::from_x_y_ranges(ui.max_rect().x_range(), top..=top + ROW_HEIGHT);
-                                ui.scroll_to_rect_animation(target, None, egui::style::ScrollAnimation::none());
+                                barehand_ui::widgets::reveal_virtual_row(ui, visible.start, selected, ROW_HEIGHT);
                             }
                             for index in visible {
                                 let (row, response) =
@@ -587,7 +603,6 @@ pub(super) fn completion_popup(
                             }
                         });
                 });
-            // The reference's popup rises into place rather than scaling.
             motion::Entrance::swift(id.with(1)).settle_layer(ctx, ui.layer_id(), Vec2::new(0.0, motion::RISE_FROM));
         });
     clicked
@@ -672,12 +687,12 @@ mod tests {
         frame(0.0, 0, true);
         frame(0.1, 0, false);
         state.move_selection(-1);
-        assert_eq!(state.selected, 29);
-        assert!(state.scroll_to_selected.replace(false));
-        assert!(!state.scroll_to_selected.get());
-        frame(0.2, state.selected, true);
-        frame(0.6, state.selected, false);
-        assert!(frame(1.0, state.selected, false).is_some_and(|rect| rect.height() > 25.0));
+        assert_eq!(state.selection.index, 29);
+        assert!(std::mem::take(&mut state.selection.reveal));
+        assert!(!state.selection.reveal);
+        frame(0.2, state.selection.index, true);
+        frame(0.6, state.selection.index, false);
+        assert!(frame(1.0, state.selection.index, false).is_some_and(|rect| rect.height() > 25.0));
     }
 
     #[test]
@@ -843,6 +858,30 @@ mod tests {
         assert!(files.contains(&format!("{}/lib/shared.js", elsewhere.replace('\\', "/"))));
         let _ = std::fs::remove_dir_all(root);
         let _ = std::fs::remove_dir_all(other);
+    }
+
+    #[test]
+    fn file_queries_use_the_same_unicode_lowercasing_as_the_index() {
+        let files = [IndexedPath::new("dir/ΚΟΣ.txt".into())];
+        let mut candidates = vec![];
+        for query in [r"DIR\ΚΟΣ", "dir/κος", "κοσ", "ΚΟΣ.txt"] {
+            filter_files(&files, query, &mut candidates);
+            assert_eq!(candidates, [0]);
+        }
+    }
+
+    #[test]
+    fn stale_at_word_is_not_accepted_inside_an_email() {
+        let mut state = State {
+            token: token_at("a @src", 6),
+            candidates: vec![0],
+            files: vec![IndexedPath::new("src/one.rs".into())],
+            ..State::default()
+        };
+        let mut draft = String::from("ab@src");
+        assert!(state.accept_selected(&mut draft).is_none());
+        assert_eq!(draft, "ab@src");
+        assert!(ignored_directory("NoDe_MoDuLeS"));
     }
 
     #[test]

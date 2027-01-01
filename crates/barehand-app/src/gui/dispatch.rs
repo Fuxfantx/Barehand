@@ -205,7 +205,7 @@ impl App {
             PathBuf::from(&meta.cwd),
             meta.id.clone(),
         )?;
-        let prepare_context = self.turn_context(Some(files.journal()));
+        let prepare_context = crate::turn_context(&self.cfg, Some(files.journal()));
         let published = prepared.publish()?;
         let managed = self.paths.root().join("conversations").join(&meta.id) == turn.cwd;
         turn.new_user_audio = std::mem::take(&mut prepared.audio);
@@ -363,6 +363,7 @@ impl App {
                 slash::Parsed::Unknown { name, near } => {
                     // A local file can override /init or /review. Don't send an old body while
                     // the new catalogue is still being read, and never consume the draft on failure.
+                    self.refresh_user_commands(ctx);
                     if self.user_commands.pending() {
                         self.notice_l(
                             "Still reading commands. Try again shortly.",
@@ -370,13 +371,17 @@ impl App {
                         );
                         return;
                     }
-                    if let Some(commands) = self.user_commands.value.as_deref()
-                        && let Some(expanded) = user_commands::expand(commands, &typed)
-                    {
-                        typed = expanded;
-                    } else {
-                        self.notice(&slash::unknown_message(&name, near));
-                        return;
+                    let commands = self.user_commands.value.as_deref().map_or(&[][..], Vec::as_slice);
+                    match user_commands::expand(commands, &typed) {
+                        Ok(Some(expanded)) => typed = expanded,
+                        Ok(None) => {
+                            self.notice(&slash::unknown_message(name, near));
+                            return;
+                        }
+                        Err(user_commands::TooLarge) => {
+                            self.notice_l("The expanded command exceeds 2 MiB.", "命令展开后超过 2 MiB。");
+                            return;
+                        }
                     }
                 }
                 slash::Parsed::Message => {}
@@ -605,7 +610,9 @@ impl App {
             match attachment {
                 outbox::WaitingAttachment::File(file) => files.push(match &file.content {
                     attachments::PendingFileContent::Path(path) => path.to_string_lossy().into_owned(),
-                    attachments::PendingFileContent::Text(_) => file.name.clone(),
+                    attachments::PendingFileContent::Text(_, path) => path
+                        .as_ref()
+                        .map_or_else(|| file.name.clone(), |p| p.to_string_lossy().into_owned()),
                 }),
                 outbox::WaitingAttachment::Audio(clip) if !send.supports_audio => {
                     files.push(clip.path.to_string_lossy().into_owned())
@@ -753,7 +760,7 @@ impl App {
     }
 
     fn finish_direct_send(&mut self, send: DirectSend, mut prepared: SendPrepared) {
-        self.keep_project_in_menubar();
+        self.cancel_navigation();
         // First-send images belong to the published session even before InputAccepted.
         // Preserve their names before direct_text moves non-native images into the prompt.
         let published_images = send.was_new.then(|| prepared.image_names.clone());
@@ -1009,7 +1016,7 @@ impl App {
         let name = format!("{}-{worker_id}", std::process::id());
         let temp_dir = self.paths.root().join("side-chat").join(&name);
         let (mut turn, source) = self.prepare_side_turn(choice, key, &temp_dir, &name)?;
-        let prepare_context = self.turn_context(source.as_ref().map(|files| files.journal()));
+        let prepare_context = crate::turn_context(&self.cfg, source.as_ref().map(|files| files.journal()));
         let cancel = CancelToken::new();
         let worker_cancel = cancel.clone();
         let tx = self.worker_tx.clone();
@@ -1424,8 +1431,7 @@ impl App {
         let away = !self.focused;
         self.activity_details.remove(&session_id);
         if current {
-            self.mention.invalidate_files();
-            self.workbench.refresh_files();
+            self.refresh_workbench_files();
             self.workbench.refresh_git();
             self.acknowledge_optimistic_final();
         }

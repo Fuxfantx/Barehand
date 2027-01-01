@@ -445,6 +445,7 @@ fn item_occurrences(item: &ConvItem, query: &Query, include_work: bool, language
 /// between separate fields.
 fn visit_item_fields(item: &ConvItem, language: Language, mut visit: impl FnMut(&str)) {
     match item {
+        ConvItem::Reasoning { text, .. } if text.contains("![") => markdown::visit_searchable(text, visit),
         ConvItem::User { text, .. }
         | ConvItem::Steer { text, .. }
         | ConvItem::Reasoning { text, phases: None, .. }

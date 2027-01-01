@@ -167,7 +167,6 @@ impl FileWatch {
         self.worker = None;
     }
 
-    #[cfg(test)]
     pub fn running(&self) -> bool {
         self.worker.is_some()
     }

@@ -1069,7 +1069,7 @@ mod tests {
                 WaitingAttachment::File(PendingFile {
                     name: "notes.txt".to_owned(),
                     size: 12,
-                    content: super::super::attachments::PendingFileContent::Text("hello".to_owned()),
+                    content: super::super::attachments::PendingFileContent::Text("hello".to_owned(), None),
                 }),
             ],
         };

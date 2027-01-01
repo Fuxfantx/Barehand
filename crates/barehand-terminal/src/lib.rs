@@ -553,6 +553,23 @@ mod tests {
     }
 
     #[test]
+    fn sgr_subparameters_are_local_to_their_attribute() {
+        let mut t = Terminal::new(10, 2);
+        t.feed(b"\x1b[1;38;2;1;22;33;4:3m");
+        assert!(t.screen().pen().has(flag::UNDERLINE));
+        assert!(!t.screen().pen().has(flag::ITALIC));
+        t.feed(b"\x1b[4:0;48:2::9:8:7;9m");
+        let pen = t.screen().pen();
+        assert!(!pen.has(flag::UNDERLINE));
+        assert!(pen.has(flag::BOLD) && pen.has(flag::STRIKE));
+        assert_eq!(pen.fg, ColorWord::rgb(1, 22, 33));
+        assert_eq!(pen.bg, ColorWord::rgb(9, 8, 7));
+        t.feed(b"\x1b[38:2:1:2:3;4:2m");
+        assert_eq!(t.screen().pen().fg, ColorWord::rgb(1, 2, 3));
+        assert!(!t.screen().pen().has(flag::DIM));
+    }
+
+    #[test]
     fn attributes_do_not_leak_across_a_line_wrap() {
         // The failure this exists to catch: a renderer that tracks "the colour of the current row" instead of
         // stamping each cell. After `SGR 0` following a wrap the next text must be plain, and the wrapped

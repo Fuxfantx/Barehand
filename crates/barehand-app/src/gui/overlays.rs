@@ -18,7 +18,9 @@ use crate::gui::i18n::t;
 use crate::gui::{context_menu, dropdown};
 
 use super::App;
+use super::SessionAction;
 use super::shortcuts::{KeyBindings, ShortcutAction};
+use crate::export::Format;
 use barehand_ui::widgets::{self, ButtonKind};
 
 pub struct PaletteState {
@@ -116,17 +118,8 @@ impl RenameState {
 }
 
 pub struct DeleteState {
-    session_id: String,
+    ids: Vec<String>,
     title: String,
-}
-
-impl DeleteState {
-    pub fn new(session_id: &str, title: &str) -> Self {
-        Self {
-            session_id: session_id.to_owned(),
-            title: title.to_owned(),
-        }
-    }
 }
 
 pub struct GitQuickState {
@@ -263,12 +256,10 @@ pub struct MenuState {
 }
 
 enum MenuKind {
-    Session {
-        id: String,
-        pinned: bool,
-        cwd: String,
+    Sessions {
+        ids: Vec<String>,
+        single: Option<SingleSession>,
         busy: bool,
-        unread: bool,
     },
     Project {
         name: String,
@@ -276,94 +267,93 @@ enum MenuKind {
     },
 }
 
-#[derive(Clone)]
+struct SingleSession {
+    pinned: bool,
+    cwd: String,
+    unread: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum MenuAction {
-    Rename(String),
-    RenameProject(String),
-    Pin(String, bool),
-    MarkUnread(String),
-    Archive(String),
-    Delete(String),
-    Copy(String, &'static str),
-    CopyWorkingDirectory(String),
-    Context(String),
+    Rename,
+    RenameProject,
+    Pin(bool),
+    MarkUnread,
+    Archive,
+    Delete,
+    CopyPath,
+    CopyWorkingDirectory,
+    Context,
     UndoChanges,
     Rewind,
     CopyLastReply,
-    ExportMarkdown(String),
-    ExportHtml(String),
-    NewInProject(String),
-    RemoveProject(String),
-    ArchivedProject(String, String),
+    Export(Format),
+    NewInProject,
+    RemoveProject,
+    ArchivedProject,
+}
+
+impl MenuAction {
+    fn icon(self) -> Option<&'static str> {
+        Some(match self {
+            Self::Rename | Self::RenameProject => "pencil",
+            Self::Pin(_) => "pin",
+            Self::MarkUnread => "unread",
+            Self::Archive => "archive",
+            Self::Delete | Self::RemoveProject => "trash",
+            Self::CopyPath | Self::CopyLastReply => "copy",
+            Self::Context => "overview",
+            Self::UndoChanges => "refresh",
+            Self::Rewind => "rewind",
+            Self::Export(Format::Markdown) => "external",
+            // Only the primary copy/export command carries an icon.
+            Self::CopyWorkingDirectory | Self::Export(Format::Html) => return None,
+            Self::NewInProject => "plus",
+            Self::ArchivedProject => "inbox",
+        })
+    }
 }
 
 enum MenuEntry {
     Separator,
     Item {
-        label: String,
-        action: Option<MenuAction>,
-        danger: bool,
+        label: Cow<'static, str>,
+        action: MenuAction,
         disabled: bool,
     },
 }
 
-fn menu_entry_icon(action: Option<&MenuAction>) -> Option<&'static str> {
-    Some(match action? {
-        MenuAction::Rename(_) | MenuAction::RenameProject(_) => "pencil",
-        MenuAction::Pin(_, _) => "pin",
-        MenuAction::MarkUnread(_) => "unread",
-        MenuAction::Archive(_) => "archive",
-        MenuAction::Delete(_) => "trash",
-        MenuAction::Copy(_, _) => "copy",
-        MenuAction::CopyWorkingDirectory(_) => return None,
-        MenuAction::Context(_) => "overview",
-        MenuAction::UndoChanges => "refresh",
-        MenuAction::Rewind => "rewind",
-        MenuAction::CopyLastReply => "copy",
-        MenuAction::ExportMarkdown(_) => "external",
-        // Apple's Human Interface Guidelines, and FreeHand before it, keep menus quiet: among
-        // items doing the same kind of job only the first carries the SVG icon, while every label
-        // keeps the same left edge. `Copy the last reply` is the primary copy action and `Export as
-        // Markdown` the primary export; their companions (`Copy working directory`, `Export as
-        // HTML`) stay text-only even in menus where the primary row is absent.
-        MenuAction::ExportHtml(_) => return None,
-        MenuAction::NewInProject(_) => "plus",
-        MenuAction::RemoveProject(_) => "trash",
-        MenuAction::ArchivedProject(_, _) => "inbox",
-    })
-}
-
-/// Resolve each row's icon under the one-icon-per-kind rule above. Returns an entry for every menu
-/// entry, including separators.
-fn menu_entry_icons(entries: &[MenuEntry]) -> Vec<Option<&'static str>> {
-    let mut painted: Vec<&'static str> = Vec::new();
-    entries
-        .iter()
-        .map(|entry| match entry {
-            MenuEntry::Separator => None,
-            MenuEntry::Item { action, .. } => {
-                let icon = menu_entry_icon(action.as_ref())?;
-                if painted.contains(&icon) {
-                    None
-                } else {
-                    painted.push(icon);
-                    Some(icon)
-                }
-            }
-        })
-        .collect()
+fn item(label: impl Into<Cow<'static, str>>, action: MenuAction, disabled: bool) -> MenuEntry {
+    MenuEntry::Item {
+        label: label.into(),
+        action,
+        disabled,
+    }
 }
 
 impl MenuState {
     pub fn session(meta: &SessionMeta, busy: bool, unread: bool, anchor: Pos2) -> Self {
         Self {
             anchor,
-            kind: MenuKind::Session {
-                id: meta.id.clone(),
-                pinned: meta.pinned,
-                cwd: meta.cwd.clone(),
+            kind: MenuKind::Sessions {
+                ids: vec![meta.id.clone()],
+                single: Some(SingleSession {
+                    pinned: meta.pinned,
+                    cwd: meta.cwd.clone(),
+                    unread,
+                }),
                 busy,
-                unread,
+            },
+        }
+    }
+
+    pub fn selection(ids: Vec<String>, busy: bool, anchor: Pos2) -> Self {
+        Self {
+            anchor,
+            kind: MenuKind::Sessions {
+                ids,
+                single: None,
+                busy,
             },
         }
     }
@@ -379,7 +369,7 @@ impl MenuState {
     }
 
     pub fn is_session(&self, id: &str) -> bool {
-        matches!(&self.kind, MenuKind::Session { id: other, .. } if other == id)
+        matches!(&self.kind, MenuKind::Sessions { ids, single: Some(_), .. } if ids[0] == id)
     }
 
     pub fn is_project(&self, path: &str) -> bool {
@@ -730,7 +720,7 @@ fn draw_palette(app: &mut App, ctx: &Context, screen: Rect) {
         });
 
     if let Some(action) = action {
-        apply_palette_action(app, &action, screen.width());
+        apply_palette_action(app, ctx, &action, screen.width());
     } else if close {
         app.command_palette = None;
     } else {
@@ -937,16 +927,14 @@ fn choices_height(choices: &[Choice]) -> f32 {
     height
 }
 
-fn apply_palette_action(app: &mut App, action: &PaletteAction, screen_width: f32) {
+fn apply_palette_action(app: &mut App, ctx: &Context, action: &PaletteAction, screen_width: f32) {
     match action {
         PaletteAction::OpenSession(id) => app.open_session(id),
         PaletteAction::OpenArchived(id) => {
-            if app.unarchive_session(id) {
-                app.open_session(id);
-            }
+            app.unarchive_session(ctx, id.clone(), true);
         }
-        PaletteAction::NewInProject(path) => app.new_conversation_in_project(path),
-        PaletteAction::NewConversation => app.new_conversation_like_current(),
+        PaletteAction::NewInProject(path) => app.new_conversation_in_project(path.clone()),
+        PaletteAction::NewConversation => app.new_conversation_like_current(ctx),
         PaletteAction::Settings => {
             app.pending_service = Some("settings");
         }
@@ -1010,102 +998,70 @@ pub(super) fn begin_sheet(ui: &mut Ui, screen: Rect, id: Id) -> (egui::Response,
 }
 
 fn session_menu_entries(
-    id: &str,
-    pinned: bool,
-    cwd: &str,
+    single: Option<&SingleSession>,
     busy: bool,
-    unread: bool,
     current: bool,
     language: Language,
 ) -> Vec<MenuEntry> {
-    let mut entries = vec![
-        MenuEntry::Item {
-            label: t(language, "Rename", "重命名").into(),
-            action: Some(MenuAction::Rename(id.to_owned())),
-            danger: false,
-            disabled: false,
-        },
-        MenuEntry::Item {
-            label: if pinned {
-                t(language, "Unpin", "取消置顶").into()
-            } else {
-                t(language, "Pin to the top", "置顶").into()
-            },
-            action: Some(MenuAction::Pin(id.to_owned(), !pinned)),
-            danger: false,
-            disabled: false,
-        },
-    ];
-    if !busy && !unread {
-        entries.push(MenuEntry::Item {
-            label: t(language, "Mark as unread", "标为未读").into(),
-            action: Some(MenuAction::MarkUnread(id.to_owned())),
-            danger: false,
-            disabled: false,
-        });
+    use MenuAction::*;
+    let mut entries = Vec::with_capacity(if single.is_some() { 13 } else { 7 });
+    if single.is_some() {
+        entries.push(item(t(language, "Rename", "重命名"), Rename, false));
     }
-    entries.push(MenuEntry::Item {
-        label: t(language, "Archive", "归档").into(),
-        action: Some(MenuAction::Archive(id.to_owned())),
-        danger: false,
-        // Archiving drops the conversation out of the live index while its worker is still
-        // running; the reply then has nowhere to land and its queued follow-ups go missing.
-        // The row refuses until the worker is done.
-        disabled: busy,
-    });
-    if current {
-        entries.push(MenuEntry::Item {
-            label: t(language, "Undo those changes", "撤销这些改动").into(),
-            action: Some(MenuAction::UndoChanges),
-            danger: false,
-            disabled: busy,
-        });
-        entries.push(MenuEntry::Item {
-            label: t(language, "Go back to an earlier message", "回到较早的消息").into(),
-            action: Some(MenuAction::Rewind),
-            danger: false,
-            disabled: busy,
-        });
+    let pinned = single.is_some_and(|s| s.pinned);
+    let pin = if pinned {
+        t(language, "Unpin", "取消置顶")
+    } else {
+        t(language, "Pin to the top", "置顶")
+    };
+    entries.push(item(pin, Pin(!pinned), false));
+    if single.is_none_or(|s| !busy && !s.unread) {
+        entries.push(item(t(language, "Mark as unread", "标为未读"), MarkUnread, busy));
     }
-    entries.push(MenuEntry::Item {
-        label: t(language, "Look inside the model's context", "查看模型的上下文").into(),
-        action: Some(MenuAction::Context(id.to_owned())),
-        danger: false,
-        disabled: false,
-    });
-    if current {
-        entries.push(MenuEntry::Item {
-            label: t(language, "Copy the last reply", "复制上一条回复").into(),
-            action: Some(MenuAction::CopyLastReply),
-            danger: false,
-            disabled: false,
-        });
+    entries.push(item(t(language, "Archive", "归档"), Archive, busy));
+    if single.is_some() {
+        if current {
+            entries.push(item(
+                t(language, "Undo those changes", "撤销这些改动"),
+                UndoChanges,
+                busy,
+            ));
+            entries.push(item(
+                t(language, "Go back to an earlier message", "回到较早的消息"),
+                Rewind,
+                busy,
+            ));
+        }
+        entries.push(item(
+            t(language, "Look inside the model's context", "查看模型的上下文"),
+            Context,
+            false,
+        ));
+        if current {
+            entries.push(item(
+                t(language, "Copy the last reply", "复制上一条回复"),
+                CopyLastReply,
+                false,
+            ));
+        }
+        entries.push(item(
+            t(language, "Copy working directory", "复制工作目录"),
+            CopyWorkingDirectory,
+            false,
+        ));
     }
-    entries.push(MenuEntry::Item {
-        label: t(language, "Copy working directory", "复制工作目录").into(),
-        action: Some(MenuAction::CopyWorkingDirectory(cwd.to_owned())),
-        danger: false,
-        disabled: false,
-    });
-    entries.push(MenuEntry::Item {
-        label: t(language, "Export as Markdown…", "导出为 Markdown…").into(),
-        action: Some(MenuAction::ExportMarkdown(id.to_owned())),
-        danger: false,
-        disabled: false,
-    });
-    entries.push(MenuEntry::Item {
-        label: t(language, "Export as HTML…", "导出为 HTML…").into(),
-        action: Some(MenuAction::ExportHtml(id.to_owned())),
-        danger: false,
-        disabled: false,
-    });
+    entries.push(item(
+        t(language, "Export as Markdown…", "导出为 Markdown…"),
+        Export(Format::Markdown),
+        false,
+    ));
+    entries.push(item(
+        t(language, "Export as HTML…", "导出为 HTML…"),
+        Export(Format::Html),
+        false,
+    ));
     entries.push(MenuEntry::Separator);
-    entries.push(MenuEntry::Item {
-        label: t(language, "Delete", "删除").into(),
-        action: Some(MenuAction::Delete(id.to_owned())),
-        danger: true,
-        disabled: busy,
-    });
+    entries.push(item(t(language, "Delete", "删除"), Delete, busy));
     entries
 }
 
@@ -1123,63 +1079,41 @@ fn draw_menu(app: &mut App, ctx: &Context, screen: Rect) {
         return;
     };
     let entries: Vec<MenuEntry> = match &menu.kind {
-        MenuKind::Session {
-            id,
-            pinned,
-            cwd,
-            busy,
-            unread,
-        } => {
-            let current = app.view_session.as_deref() == Some(id.as_str());
-            session_menu_entries(id, *pinned, cwd, *busy, *unread, current, app.cfg.language)
+        MenuKind::Sessions { ids, single, busy } => {
+            let current = app.view_session.as_ref() == ids.first();
+            session_menu_entries(single.as_ref(), *busy, current, app.cfg.language)
         }
         MenuKind::Project { name, path } => {
+            let language = app.cfg.language;
             let exists = app.project_available(path);
             let mut entries = vec![
-                MenuEntry::Item {
-                    label: t(app.cfg.language, "New Conversation Here", "在此新建对话").into(),
-                    action: Some(MenuAction::NewInProject(path.clone())),
-                    danger: false,
-                    disabled: !exists,
-                },
-                MenuEntry::Item {
-                    label: t(app.cfg.language, "Rename…", "重命名…").into(),
-                    action: Some(MenuAction::RenameProject(path.clone())),
-                    danger: false,
-                    disabled: !exists,
-                },
-                MenuEntry::Item {
-                    label: t(app.cfg.language, "Copy its path", "复制项目路径").into(),
-                    action: Some(MenuAction::Copy(
-                        path.clone(),
-                        t(app.cfg.language, "project path copied", "项目路径已复制"),
-                    )),
-                    danger: false,
-                    disabled: false,
-                },
+                item(
+                    t(language, "New Conversation Here", "在此新建对话"),
+                    MenuAction::NewInProject,
+                    !exists,
+                ),
+                item(t(language, "Rename…", "重命名…"), MenuAction::RenameProject, !exists),
+                item(
+                    t(language, "Copy its path", "复制项目路径"),
+                    MenuAction::CopyPath,
+                    false,
+                ),
             ];
             read_archive(app, ctx, Some((name, path)));
             let archived = app.archive_rows.value.as_deref().map_or(0, Vec::len);
             if archived > 0 {
-                entries.push(MenuEntry::Item {
-                    label: match app.cfg.language {
-                        Language::Chinese => format!("已归档对话（{archived}）…"),
-                        Language::English => {
-                            format!("Archived sessions ({archived})\u{2026}")
-                        }
-                    },
-                    action: Some(MenuAction::ArchivedProject(name.clone(), path.clone())),
-                    danger: false,
-                    disabled: false,
-                });
+                let label = match language {
+                    Language::Chinese => format!("已归档对话（{archived}）…"),
+                    Language::English => format!("Archived sessions ({archived})…"),
+                };
+                entries.push(item(label, MenuAction::ArchivedProject, false));
             }
             entries.push(MenuEntry::Separator);
-            entries.push(MenuEntry::Item {
-                label: t(app.cfg.language, "Remove from the menu", "从菜单移除").into(),
-                action: Some(MenuAction::RemoveProject(path.clone())),
-                danger: false,
-                disabled: false,
-            });
+            entries.push(item(
+                t(language, "Remove from the menu", "从菜单移除"),
+                MenuAction::RemoveProject,
+                false,
+            ));
             entries
         }
     };
@@ -1226,11 +1160,10 @@ fn draw_menu(app: &mut App, ctx: &Context, screen: Rect) {
                 if suppress {
                     ui.scroll_to_cursor_animation(Some(Align::Min), egui::style::ScrollAnimation::none());
                 }
-                for (index, (entry, icon)) in entries.iter().zip(menu_entry_icons(&entries)).enumerate() {
+                for entry in &entries {
                     let MenuEntry::Item {
                         label,
                         action: item_action,
-                        danger,
                         disabled,
                     } = entry
                     else {
@@ -1238,12 +1171,17 @@ fn draw_menu(app: &mut App, ctx: &Context, screen: Rect) {
                         continue;
                     };
                     let (_, rect) = ui.allocate_space(Vec2::new(ui.available_width(), 30.0));
-                    let response = ui.interact(rect, Id::unique(("menu-item", index)), Sense::click());
+                    let response = ui.interact_enabled(
+                        rect,
+                        Id::unique(("menu-item", label.as_ref())),
+                        Sense::click(),
+                        !*disabled,
+                    );
                     context_menu::MenuLabel {
                         text: label,
-                        icon,
+                        icon: item_action.icon(),
                         shortcut: None,
-                        danger: *danger,
+                        danger: matches!(item_action, MenuAction::Delete | MenuAction::RemoveProject),
                         disabled: *disabled,
                     }
                     .paint(
@@ -1254,7 +1192,7 @@ fn draw_menu(app: &mut App, ctx: &Context, screen: Rect) {
                         palette,
                     );
                     if response.clicked() && !*disabled {
-                        action = item_action.clone();
+                        action = Some(*item_action);
                     }
                 }
             });
@@ -1269,7 +1207,7 @@ fn draw_menu(app: &mut App, ctx: &Context, screen: Rect) {
             pop.pop(ui, menu.anchor);
         });
     if let Some(action) = action {
-        handle_menu_action(app, ctx, action);
+        handle_menu_action(app, ctx, menu.kind, action);
         app.menu = None;
     } else if close {
         app.menu = None;
@@ -1278,47 +1216,53 @@ fn draw_menu(app: &mut App, ctx: &Context, screen: Rect) {
     }
 }
 
-fn handle_menu_action(app: &mut App, ctx: &Context, action: MenuAction) {
-    match action {
-        MenuAction::Rename(id) => app.open_rename_dialog(&id),
-        MenuAction::RenameProject(path) => app.open_project_rename(&path),
-        MenuAction::Pin(id, pinned) => app.pin_session(&id, pinned),
-        MenuAction::MarkUnread(id) => app.mark_session_unread(&id),
-        MenuAction::Archive(id) => {
-            // The menu captured `busy` when it opened; re-check the live worker here so an
-            // action scheduled on the same frame as a new turn still cannot archive a running
-            // conversation.
-            if app.workers.contains_key(&id) {
-                app.notice_l(
-                    "Wait for the reply to finish before archiving.",
-                    "请等回复完成后再归档。",
-                );
-            } else {
-                app.archive_session(&id);
+fn handle_menu_action(app: &mut App, ctx: &Context, kind: MenuKind, action: MenuAction) {
+    use MenuAction::*;
+    match kind {
+        MenuKind::Project { name, path } => match action {
+            NewInProject => app.new_conversation_in_project(path),
+            RenameProject => app.open_project_rename(&path),
+            CopyPath => {
+                ctx.copy_text(path);
+                app.notify_l("project path copied", "项目路径已复制", 4.0, None);
             }
-        }
-        MenuAction::Delete(id) => app.open_delete_dialog(&id),
-        MenuAction::Copy(text, message) => {
-            ctx.copy_text(text);
-            app.notify(message, 4.0, None);
-        }
-        MenuAction::CopyWorkingDirectory(path) => {
-            ctx.copy_text(path);
-            app.notify(
-                t(app.cfg.language, "working directory copied", "工作目录已复制"),
-                4.0,
-                None,
-            );
-        }
-        MenuAction::ExportMarkdown(id) => app.export_session(ctx, &id, crate::export::Format::Markdown),
-        MenuAction::ExportHtml(id) => app.export_session(ctx, &id, crate::export::Format::Html),
-        MenuAction::Context(id) => app.show_context_view(&id),
-        MenuAction::UndoChanges => app.undo_latest(),
-        MenuAction::Rewind => app.open_rewind_latest(ctx),
-        MenuAction::CopyLastReply => app.copy_last_reply(ctx),
-        MenuAction::NewInProject(path) => app.new_conversation_in_project(&path),
-        MenuAction::RemoveProject(path) => app.remove_project(ctx, &path),
-        MenuAction::ArchivedProject(name, path) => app.open_archived_project(&name, &path),
+            RemoveProject => app.remove_project(ctx, &path),
+            ArchivedProject => app.open_archived_project(&name, &path),
+            _ => unreachable!("project menu action"),
+        },
+        MenuKind::Sessions { ids, single, .. } => match action {
+            Pin(pinned) => app.pin_sessions(ids, pinned),
+            MarkUnread => app.mark_sessions_unread(ids),
+            Archive => {
+                app.start_batch(ctx, ids, SessionAction::Archive);
+            }
+            Export(format) => app.export_sessions(ctx, ids, format, single.is_none()),
+            Delete => {
+                app.overlay_suppress = true;
+                app.dismiss_model_picker();
+                let title = if ids.len() == 1 {
+                    let Some(meta) = app.sessions.iter().find(|s| s.id == ids[0]) else {
+                        return;
+                    };
+                    meta.title.clone()
+                } else {
+                    String::new()
+                };
+                app.delete_dialog = Some(DeleteState { ids, title });
+            }
+            Rename => app.open_rename_dialog(&ids[0]),
+            Context => app.show_context_view(&ids[0]),
+            UndoChanges => app.undo_latest(),
+            Rewind => app.open_rewind_latest(ctx),
+            CopyLastReply => app.copy_last_reply(ctx),
+            CopyWorkingDirectory => {
+                if let Some(single) = single {
+                    ctx.copy_text(single.cwd);
+                    app.notify_l("working directory copied", "工作目录已复制", 4.0, None);
+                }
+            }
+            _ => unreachable!("conversation menu action"),
+        },
     }
 }
 
@@ -1722,7 +1666,11 @@ fn draw_delete(app: &mut App, ctx: &Context, screen: Rect) {
     let delete = t(language, "Delete", "删除");
     let heading = layout_text(
         ctx,
-        t(language, "Delete this session?", "删除此会话？"),
+        if state.ids.len() > 1 {
+            t(language, "Delete selected sessions?", "删除所选会话？")
+        } else {
+            t(language, "Delete this session?", "删除此会话？")
+        },
         FontId::new(15.5, fonts::named(fonts::SEMIBOLD)),
         palette.ink,
         SheetLayout::text_width(screen, 480.0),
@@ -1734,7 +1682,12 @@ fn draw_delete(app: &mut App, ctx: &Context, screen: Rect) {
     } else {
         &state.title
     };
+    let count = state.ids.len();
     let body_text = match language {
+        Language::English if count > 1 => {
+            format!("{count} sessions will move to Trash. Files they changed stay as they are.")
+        }
+        Language::Chinese if count > 1 => format!("将把 {count} 个会话移入回收站。这些会话更改过的文件将保持原样。"),
         Language::English => format!(
             "“{title}”\nThe session moves to the trash folder in Barehand’s home. Files it changed stay as they are."
         ),
@@ -1771,7 +1724,7 @@ fn draw_delete(app: &mut App, ctx: &Context, screen: Rect) {
             sheet_content(
                 ui,
                 layout.body,
-                Id::unique(("delete-body", state.session_id.as_str())),
+                Id::unique(("delete-body", &state.ids[0], count)),
                 content_height,
                 |ui, origin| {
                     ui.painter().galley(origin, heading, Color32::PLACEHOLDER);
@@ -1798,15 +1751,7 @@ fn draw_delete(app: &mut App, ctx: &Context, screen: Rect) {
             }
             pop.dialog(ui, panel.center());
         });
-    if confirm {
-        if app.delete_session(ctx, &state.session_id) {
-            app.delete_dialog = None;
-        } else {
-            app.delete_dialog = Some(state);
-        }
-    } else if close {
-        app.delete_dialog = None;
-    } else {
+    if !close && (!confirm || !app.start_batch(ctx, state.ids.clone(), SessionAction::Trash)) {
         app.delete_dialog = Some(state);
     }
 }
@@ -2710,6 +2655,7 @@ fn draw_archived(app: &mut App, ctx: &Context, screen: Rect) {
         ctx,
         scope.as_ref().map(|(name, path)| (name.as_str(), path.as_str())),
     );
+    let ready = app.transfer.is_none() && !app.archive_rows.pending();
     let archived = app.archive_rows.value.as_deref().map_or(&[][..], Vec::as_slice);
     let panel_w = SheetLayout::width(screen, 560.0);
     let body_line = 13.0 * 1.55;
@@ -2809,10 +2755,11 @@ fn draw_archived(app: &mut App, ctx: &Context, screen: Rect) {
                                 for session in &archived[visible] {
                                     let (rect, _) =
                                         ui.allocate_exact_size(Vec2::new(row_width, row_height), Sense::hover());
-                                    let response = ui.interact(
+                                    let response = ui.interact_enabled(
                                         rect,
                                         Id::unique(("archived-row", session.id.as_str())),
                                         Sense::click(),
+                                        ready,
                                     );
                                     if !ui.is_rect_visible(rect) {
                                         continue;
@@ -2822,13 +2769,14 @@ fn draw_archived(app: &mut App, ctx: &Context, screen: Rect) {
                                         Pos2::new(rect.right() - 8.0 - 84.0, rect.center().y - 14.0),
                                         Vec2::new(84.0, 28.0),
                                     );
-                                    let restore_clicked = dialog_button_with_id(
+                                    let restore_clicked = widgets::button_at_enabled(
                                         ui,
                                         restore_rect,
                                         t(language, "Restore", "恢复"),
                                         ButtonKind::Secondary,
-                                        palette,
                                         Id::unique(("archive-restore", session.id.as_str())),
+                                        palette,
+                                        ready,
                                     );
                                     let text_w = (rect.width() - 8.0 - 84.0 - 12.0 - 8.0).max(20.0);
                                     let title_text = if session.title.trim().is_empty() {
@@ -2906,13 +2854,12 @@ fn draw_archived(app: &mut App, ctx: &Context, screen: Rect) {
             pop.dialog(ui, panel.center());
         });
     if let Some(id) = restore_open {
-        if app.unarchive_session(&id) {
-            app.open_session(&id);
+        if app.unarchive_session(ctx, id, true) {
+            app.archived_open = false;
+            app.archived_project = None;
         }
-        app.archived_open = false;
-        app.archived_project = None;
     } else if let Some(id) = restore_only {
-        app.unarchive_session(&id);
+        app.unarchive_session(ctx, id, false);
     } else if close {
         app.archived_open = false;
         app.archived_project = None;
@@ -2990,11 +2937,46 @@ mod tests {
     }
 
     #[test]
+    fn selection_menu_is_exact_even_for_current_and_busy_rows() {
+        for busy in [true, false] {
+            let menu = session_menu_entries(None, busy, true, Language::English);
+            let actions: Vec<_> = menu
+                .iter()
+                .filter_map(|entry| match entry {
+                    MenuEntry::Item { label, .. } => Some(label.as_ref()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                actions,
+                [
+                    "Pin to the top",
+                    "Mark as unread",
+                    "Archive",
+                    "Export as Markdown…",
+                    "Export as HTML…",
+                    "Delete"
+                ]
+            );
+        }
+    }
+
+    #[test]
     fn the_session_menu_adds_current_conversation_actions() {
-        let current = session_menu_entries("s_1", false, r"C:\work", false, false, true, Language::English);
-        let other = session_menu_entries("s_1", false, r"C:\work", false, false, false, Language::English);
-        let busy = session_menu_entries("s_1", false, r"C:\work", true, false, true, Language::English);
-        let unread = session_menu_entries("s_1", false, r"C:\work", false, true, false, Language::English);
+        let single = SingleSession {
+            pinned: false,
+            cwd: String::new(),
+            unread: false,
+        };
+        let current = session_menu_entries(Some(&single), false, true, Language::English);
+        let other = session_menu_entries(Some(&single), false, false, Language::English);
+        let busy = session_menu_entries(Some(&single), true, true, Language::English);
+        let unread = session_menu_entries(
+            Some(&SingleSession { unread: true, ..single }),
+            false,
+            false,
+            Language::English,
+        );
         let has = |entries: &[MenuEntry], wanted: &str| {
             entries
                 .iter()
@@ -3030,14 +3012,10 @@ mod tests {
         assert!(disabled(&busy, "Go back to an earlier message"));
         assert!(!disabled(&busy, "Copy the last reply"));
 
-        // A run of same-purpose rows shows one icon on its first item only, and the label column
-        // never moves because the menu keeps the same left inset for text-only rows.
-        let icons = menu_entry_icons(&current);
         let icon_for = |wanted: &str| {
-            current.iter().zip(icons.iter()).find_map(|(entry, icon)| {
-                matches!(entry, MenuEntry::Item { label, .. } if label == wanted)
-                    .then_some(*icon)
-                    .flatten()
+            current.iter().find_map(|entry| match entry {
+                MenuEntry::Item { label, action, .. } if label == wanted => action.icon(),
+                _ => None,
             })
         };
         assert_eq!(icon_for("Copy the last reply"), Some("copy"));

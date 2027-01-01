@@ -79,7 +79,7 @@ enum State {
 ///
 /// Bundled rather than passed as six arguments because the parameter list is already a fixed array and every
 /// dispatch needs the whole of it: a partial list is *why* the sequence is dropped, and threading `n` and
-/// `colon` separately through an 8-argument signature is exactly how a later edit swaps two of them. `Copy`,
+/// `colons` separately through an 8-argument signature is exactly how a later edit swaps two of them. `Copy`,
 /// so the parser can reset its own state before dispatch and still hand the sequence over intact.
 #[derive(Clone, Copy)]
 struct Csi {
@@ -91,7 +91,7 @@ struct Csi {
     fin: u8,
     params: [u16; MAX_PARAMS],
     n: usize,
-    colon: bool,
+    colons: u16,
 }
 
 /// The parser. Deliberately separate from [`Screen`], so a screen can be built and inspected without one
@@ -108,7 +108,7 @@ pub struct Parser {
     /// Digits typed into the current parameter, for the saturation cap.
     digits: usize,
     /// Any `:` was seen, switching on the `SGR 38:2::r:g:b` sub-parameter grammar.
-    colon: bool,
+    colons: u16,
     /// `?`, `>`, `<` or `=` after `ESC [`.
     private: u8,
     /// Intermediate bytes of an ESC or CSI sequence.
@@ -140,7 +140,7 @@ impl Parser {
             n: 0,
             cur: None,
             digits: 0,
-            colon: false,
+            colons: 0,
             private: 0,
             inter: [0; 2],
             n_inter: 0,
@@ -303,7 +303,7 @@ impl Parser {
         self.n = 0;
         self.cur = None;
         self.digits = 0;
-        self.colon = false;
+        self.colons = 0;
         self.private = 0;
         self.n_inter = 0;
         self.inter = [0; 2];
@@ -544,7 +544,10 @@ impl Parser {
             }
             b';' => self.close_param(),
             b':' => {
-                self.colon = true;
+                // Bit i joins parameter i to i+1, not the whole SGR list.
+                if self.n < MAX_PARAMS {
+                    self.colons |= 1 << self.n;
+                }
                 self.close_param();
             }
             0x3C..=0x3F if self.state == State::CsiEntry => {
@@ -585,7 +588,7 @@ impl Parser {
                     fin: b,
                     params: self.params,
                     n: self.n,
-                    colon: self.colon,
+                    colons: self.colons,
                 };
                 self.reset_sequence();
                 self.state = State::Ground;
@@ -753,7 +756,7 @@ impl Parser {
                 }
             }
             b'g' => screen.clear_tab_stops(one(0, 0)),
-            b'm' => self.sgr(screen, &c.params, c.n, c.colon),
+            b'm' => self.sgr(screen, &c.params, c.n, c.colons),
             b'h' | b'l' => {
                 let on = c.fin == b'h';
                 if c.n == 0 {
@@ -829,7 +832,7 @@ impl Parser {
     /// The list is walked with a mutable index because `38`, `48` and `58` *consume* their followers:
     /// `38;5;196` is one attribute, and a per-parameter loop would then read `5` as "slow blink" and `196`
     /// as an unknown code — the kind of wrong-colour bug that survives review because the colour is close.
-    fn sgr(&mut self, screen: &mut Screen, p: &[u16; MAX_PARAMS], n: usize, colon: bool) {
+    fn sgr(&mut self, screen: &mut Screen, p: &[u16; MAX_PARAMS], n: usize, colons: u16) {
         if n == 0 {
             // `ESC [ m` is `SGR 0`: the whole rendition resets, hyperlink included.
             screen.reset_pen();
@@ -837,7 +840,9 @@ impl Parser {
         }
         let mut i = 0usize;
         while i < n {
-            let Some(&raw) = p.get(i) else { break };
+            let raw = p[i];
+            let end = (i + 1 + (colons >> i).trailing_ones() as usize).min(n);
+            let sub = &p[i + 1..end];
             // An omitted parameter inside a list (`ESC [ 1;m`) means 0, i.e. reset.
             let v = if raw == OMITTED { 0 } else { raw };
             match v {
@@ -845,6 +850,7 @@ impl Parser {
                 1 => screen.with_pen(|a| a.set(flag::BOLD)),
                 2 => screen.with_pen(|a| a.set(flag::DIM)),
                 3 => screen.with_pen(|a| a.set(flag::ITALIC)),
+                4 if sub.first() == Some(&0) => screen.with_pen(|a| a.clear(flag::UNDERLINE)),
                 4 => screen.with_pen(|a| a.set(flag::UNDERLINE)),
                 5 | 6 => screen.with_pen(|a| a.set(flag::BLINK)),
                 7 => screen.with_pen(|a| a.set(flag::REVERSE)),
@@ -870,14 +876,6 @@ impl Parser {
                 54 => screen.with_pen(|a| a.clear(flag::FRAMED)),
                 53 => screen.with_pen(|a| a.set(flag::OVERLINE)),
                 55 => screen.with_pen(|a| a.clear(flag::OVERLINE)),
-                58 => {
-                    if let Some((w, used)) = color_param(p, n, i + 1, colon) {
-                        screen.with_pen(move |a| a.ul = w);
-                        i += used;
-                    } else {
-                        screen.ignore(1);
-                    }
-                }
                 59 => screen.with_pen(|a| a.ul = ColorWord::DEFAULT),
                 30..=37 => {
                     let idx = (v - 30) as u8;
@@ -898,20 +896,19 @@ impl Parser {
                     let idx = (v - 100 + 8) as u8;
                     screen.with_pen(move |a| a.bg = ColorWord::indexed(idx));
                 }
-                38 | 48 => {
-                    let is_fg = v == 38;
-                    if let Some((w, used)) = color_param(p, n, i + 1, colon) {
-                        screen.with_pen(move |a| {
-                            if is_fg {
-                                a.fg = w;
-                            } else {
-                                a.bg = w;
-                            }
+                38 | 48 | 58 => {
+                    let colon = !sub.is_empty();
+                    let tail = if colon { sub } else { &p[end..n] };
+                    if let Some((color, used)) = color_param(tail, colon) {
+                        screen.with_pen(|a| match v {
+                            38 => a.fg = color,
+                            48 => a.bg = color,
+                            _ => a.ul = color,
                         });
-                        i += used;
+                        if !colon {
+                            i += used;
+                        }
                     } else {
-                        // A truncated `SGR 38` must not leave the pen half-set and must not swallow the rest
-                        // of the list either: count it, move on by one parameter.
                         screen.ignore(1);
                     }
                 }
@@ -920,7 +917,7 @@ impl Parser {
                 // them is not broken and neither is the screen.
                 _ => screen.ignore(1),
             }
-            i += 1;
+            i = (i + 1).max(end);
         }
     }
 
@@ -1064,33 +1061,12 @@ const OSC_BG_QUERY_ANSWER: &[u8] = b"\x1b]11;rgb:1111/1111/1313\x1b\\";
 /// Returns the colour and how many *following* parameters it consumed, because the caller must skip them;
 /// getting this off by one shifts every attribute after it in the same sequence.
 #[must_use]
-fn color_param(p: &[u16; MAX_PARAMS], n: usize, at: usize, colon: bool) -> Option<(ColorWord, usize)> {
-    let kind = if at < n {
-        match p.get(at) {
-            Some(&OMITTED) | None => return None,
-            Some(&v) => v,
-        }
-    } else {
-        return None;
-    };
-    match kind {
-        // `38;5;n` / `38:5:n`
-        5 => {
-            let idx = param_at(p, n, at + 1, 0);
-            Some((ColorWord::indexed((idx & 0xFF) as u8), 2))
-        }
-        // `38;2;r;g;b`. In the colon grammar a colour-space id may precede the triple.
-        2 => {
-            let skip = if colon && n > at + 1 && param_at(p, n, at + 1, 0) == 1 {
-                2
-            } else {
-                1
-            };
-            let r = param_at(p, n, at + skip, 0) as u8;
-            let g = param_at(p, n, at + skip + 1, 0) as u8;
-            let b = param_at(p, n, at + skip + 2, 0) as u8;
-            Some((ColorWord::rgb(r, g, b), skip + 2))
-        }
+fn color_param(tail: &[u16], colon: bool) -> Option<(ColorWord, usize)> {
+    match *tail {
+        [5, index, ..] if index != OMITTED => Some((ColorWord::indexed(index as u8), 2)),
+        // The optional colour-space field (including an empty one) belongs only to this group.
+        [2, _, r, g, b] if colon => Some((ColorWord::rgb(r as u8, g as u8, b as u8), 5)),
+        [2, r, g, b, ..] => Some((ColorWord::rgb(r as u8, g as u8, b as u8), 4)),
         _ => None,
     }
 }

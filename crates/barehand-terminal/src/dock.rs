@@ -950,7 +950,7 @@ pub fn event_action(ev: &TermEvent) -> Option<Action> {
 /// Whether the caret is drawn at this instant.
 ///
 /// Four conditions, and only the last is the view's: a program that asked for a steady caret never gets a
-/// blinking one, a pane without focus shows a steady block rather than a metronome, reduced motion means no
+/// blinking one, a pane without focus shows a steady outline rather than a metronome, reduced motion means no
 /// phase at all, and no period means no animation — `barehand-terminal`'s documented default (`barehand-terminal`'s notes;
 /// DECSCUSR *blinking* is stored and drawn, never animated).
 #[must_use]

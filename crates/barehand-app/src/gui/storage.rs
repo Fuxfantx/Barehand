@@ -71,21 +71,24 @@ impl Storage {
         };
         self.pending = None;
         self.transferring = None;
-        // After a write the old rows may offer a destructive action against a retired ID.
-        if matches!(result, Ok(Change::Trimmed(_))) {
-            self.workspaces.clear();
-        } else if matches!(result, Ok(Change::Project(_) | Change::Cleaned(_) | Change::Deleted(_))) {
-            self.clear_inventories();
-        } else {
-            self.invalidate();
-        }
         Some(result)
     }
 
-    /// A successful move or deletion retires IDs in both lists immediately.
-    pub fn clear_inventories(&mut self) {
-        self.workspaces.clear();
-        self.trash.clear();
+    // Invalidate before the write, never scan through it. A pending snapshot is
+    // paint-only: the next successful read publishes the new rows and actions together.
+    pub fn refresh_trash(&mut self, ctx: &egui::Context, store: &SessionStore) {
+        if !self.busy() && self.trash.needs_load() {
+            let store = store.clone();
+            self.trash.update(ctx, move |_, cancel| collect_trash(&store, cancel));
+        }
+    }
+
+    pub fn refresh_workspaces(&mut self, ctx: &egui::Context, store: &SessionStore) {
+        if !self.busy() && self.workspaces.needs_load() {
+            let store = store.clone();
+            self.workspaces
+                .update(ctx, move |_, cancel| collect_workspaces(&store, cancel));
+        }
     }
 
     /// Re-read both inventories; the old rows stay visible until the new ones land.
@@ -501,7 +504,8 @@ mod tests {
             assert!(std::time::Instant::now() < deadline);
             std::thread::yield_now();
         }
-        assert!(!storage.busy() && storage.trash.value.is_none());
+        assert!(!storage.busy() && storage.trash.value.is_some());
+        assert!(storage.trash.pending());
         assert!(storage.trash.needs_load());
     }
 

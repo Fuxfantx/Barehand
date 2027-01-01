@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use windows::Win32::Foundation::{FILETIME, RPC_E_CHANGED_MODE, SYSTEMTIME};
 use windows::Win32::Security::Cryptography::{BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom};
 use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
-use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize};
+use windows::Win32::System::Com::{COINIT, COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize};
 use windows::Win32::System::Diagnostics::Debug::MessageBeep;
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
@@ -29,14 +29,18 @@ impl Drop for ShellApartment {
 }
 
 pub(crate) fn shell_apartment() -> Result<Option<ShellApartment>, String> {
-    let status = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    apartment(COINIT_APARTMENTTHREADED)
+}
+
+pub(crate) fn apartment(model: COINIT) -> Result<Option<ShellApartment>, String> {
+    let status = unsafe { CoInitializeEx(None, model) };
     if status == RPC_E_CHANGED_MODE {
         // Already initialized with a different model; do not uninitialize the caller's COM.
         return Ok(None);
     }
     status
         .ok()
-        .map_err(|error| format!("Windows could not initialize the Shell: {error}"))?;
+        .map_err(|error| format!("Windows could not initialize COM: {error}"))?;
     Ok(Some(ShellApartment(std::marker::PhantomData)))
 }
 
@@ -47,6 +51,23 @@ pub(crate) fn wide_path(path: &Path) -> Result<Vec<u16>, String> {
     }
     wide.push(0);
     Ok(wide)
+}
+
+/// Publish a staged sibling without overwriting an existing name. Unlike a
+/// hard link this also works on removable FAT/exFAT volumes.
+pub fn move_if_absent(from: &Path, to: &Path) -> Result<bool, String> {
+    use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS};
+    use windows::Win32::Storage::FileSystem::MoveFileW;
+    let from = wide_path(from)?;
+    let to = wide_path(to)?;
+    // SAFETY: both paths are live NUL-terminated UTF-16 buffers.
+    match unsafe { MoveFileW(PCWSTR(from.as_ptr()), PCWSTR(to.as_ptr())) } {
+        Ok(()) => Ok(true),
+        Err(e) if e.code() == ERROR_ALREADY_EXISTS.to_hresult() || e.code() == ERROR_FILE_EXISTS.to_hresult() => {
+            Ok(false)
+        }
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 /// Explorer consumes DOS/UNC display names, not the verbatim paths returned by
@@ -214,6 +235,15 @@ pub fn open_url(url: &str) -> Result<(), String> {
     }
     let wide: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
     launch(w!("open"), &wide, None, None).map_err(|error| format!("Windows could not open the browser: {error}"))
+}
+
+/// Worker-only: a drive letter can also refer to a mapped network share.
+pub fn is_local_drive(letter: u8) -> bool {
+    use windows::Win32::Storage::FileSystem::GetDriveTypeW;
+    let root = [letter as u16, b':' as u16, b'\\' as u16, 0];
+    // SAFETY: root is a NUL-terminated drive root, live for the call.
+    let kind = unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) };
+    matches!(kind, 2 | 3 | 6) // DRIVE_REMOVABLE, DRIVE_FIXED, DRIVE_RAMDISK
 }
 
 pub fn is_web_address(url: &str) -> bool {

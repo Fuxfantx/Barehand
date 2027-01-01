@@ -268,10 +268,6 @@ fn parse_models(value: Value) -> Result<Vec<ModelEntry>, String> {
         };
         let efforts = reasoning_efforts(object);
         let modalities = input_modalities(object);
-        let has_efforts = !efforts.is_empty()
-            || object
-                .get("supported_reasoning_levels")
-                .is_some_and(|levels| levels.as_array().is_some_and(|levels| !levels.is_empty()));
         models.push(ModelEntry {
             id: id.to_owned(),
             label: label.chars().filter(|c| !c.is_control()).take(200).collect(),
@@ -284,7 +280,6 @@ fn parse_models(value: Value) -> Result<Vec<ModelEntry>, String> {
             } else {
                 modalities
             },
-            reasoning: has_efforts,
             delegate_allowed: true,
         });
     }
@@ -965,7 +960,6 @@ mod tests {
             astra.efforts,
             ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"]
         );
-        assert!(astra.reasoning);
         // Nothing is appended when the listing omits persistent, even for an Astra model.
         let snapshot = models
             .iter()
@@ -1048,7 +1042,6 @@ mod tests {
             max_output: Some(128_000),
             efforts: vec!["low".into(), "ultra".into()],
             input_modalities: vec!["text".into(), "image".into()],
-            reasoning: true,
             delegate_allowed: false,
         }];
         let added = merge_models(
@@ -1060,7 +1053,6 @@ mod tests {
                 max_output: Some(128_000),
                 efforts: vec!["low".into(), "high".into(), "max".into(), "persistent".into()],
                 input_modalities: vec!["text".into(), "image".into(), "audio".into()],
-                reasoning: true,
                 delegate_allowed: true,
             }],
         );
@@ -1078,7 +1070,6 @@ mod tests {
                 max_output: Some(128_000),
                 efforts: vec!["low".into(), "persistent".into()],
                 input_modalities: vec!["text".into()],
-                reasoning: true,
                 delegate_allowed: true,
             }],
         );

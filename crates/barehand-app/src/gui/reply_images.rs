@@ -6,7 +6,7 @@ use super::attachments::{
 };
 use super::file_links;
 use barehand_core::paths::atomic_replace;
-use image::{DynamicImage, ImageEncoder};
+use image::DynamicImage;
 use std::fs;
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -15,8 +15,8 @@ use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 const DIRECTORY: &str = "reply-thumbnails";
 const MAX_PNG: usize = PREVIEW_PIXELS as usize * PREVIEW_PIXELS as usize * 4 + 8192;
 
-#[derive(Clone)]
-pub(super) struct ReplyImage {
+#[derive(Clone, Debug)]
+pub(crate) struct ReplyImage {
     pub source: PathBuf,
     thumbnail: PathBuf,
     cwd: PathBuf,
@@ -58,10 +58,7 @@ fn save_thumbnail(path: &Path, pixels: &image::RgbaImage) {
     {
         return;
     }
-    let mut png = Vec::new();
-    if image::codecs::png::PngEncoder::new(&mut png)
-        .write_image(pixels, pixels.width(), pixels.height(), image::ExtendedColorType::Rgba8)
-        .is_ok()
+    if let Some(png) = crate::media::encode_png(pixels)
         && png.len() <= MAX_PNG
     {
         let _ = atomic_replace(path, &png);
@@ -108,9 +105,8 @@ impl ReplyImage {
             .and_then(Path::parent)
             .ok_or("Invalid session folder")?;
         let roots = file_links::roots(Some(&self.cwd), Some(session), home);
-        let mut primary = self.cwd.join(&self.source);
-        let path = file_links::resolve_reply_file(&mut primary, &roots, Some((&self.source, session)))
-            .map_err(|e| e.message().0)?;
+        let path =
+            file_links::resolve_reply_image(&self.source, &self.cwd, session, &roots).map_err(|e| e.message().0)?;
         let bytes = crate::read_bounded(&path, MAX_DECODE_BYTES)?;
         let image = decode_image(&bytes)?;
         Ok((bytes, image))
@@ -134,7 +130,7 @@ impl ReplyImage {
     }
 
     /// Only offer the current full-size file if it still produces this preview.
-    pub fn open(&self, max: u32) -> Result<LoadedImage, String> {
+    pub fn content(&self) -> Result<(Vec<u8>, DynamicImage, bool), String> {
         let cached = self.cached();
         let original = self.original();
         if let Some((bytes, preview)) = cached
@@ -142,9 +138,14 @@ impl ReplyImage {
                 .as_ref()
                 .is_ok_and(|(_, full)| preview.as_rgba8() == Some(&preview_pixels(full, PREVIEW_PIXELS)))
         {
-            return Ok(LoadedImage::new(bytes.into(), preview, max, true));
+            return Ok((bytes, preview, true));
         }
-        original.map(|(bytes, image)| LoadedImage::new(bytes.into(), image, max, false))
+        original.map(|(bytes, image)| (bytes, image, false))
+    }
+
+    pub(super) fn open(&self, max: u32) -> Result<LoadedImage, String> {
+        let (bytes, image, thumbnail_only) = self.content()?;
+        Ok(LoadedImage::new(bytes.into(), image, max, thumbnail_only))
     }
 }
 

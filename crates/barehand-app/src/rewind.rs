@@ -356,7 +356,9 @@ mod tests {
         for index in 0..5 {
             let id = format!("call-{index}");
             items.push(json!({"type":"function_call", "call_id":id, "name":"shell", "arguments":r#"{"command":"ls", "description":"List files"}"#}));
-            items.push(json!({"type":"function_call_output", "call_id":id,"output":"long output\n[exit 0, 1.2s]"}));
+            items.push(
+                json!({"type":"function_call_output", "call_id":id,"output":"long output\n[exit 0, 14tok, 1.2s]"}),
+            );
         }
         items.push(transcript::developer_note("[Turn 2] Context 30k"));
         let raw = json!({"items": items, "extra-key": 7}).to_string();
@@ -369,7 +371,7 @@ mod tests {
         assert_eq!(after.items[0], items[0]);
         let args: serde_json::Value = serde_json::from_str(after.items[1]["arguments"].as_str().unwrap()).unwrap();
         assert_eq!(args["command"], "[summarized] List files");
-        assert_eq!(after.items[2]["output"], "Exit 0, see journal.jsonl");
+        assert_eq!(after.items[2]["output"], "[exit 0, 14tok, 1.2s] see journal.jsonl");
         assert_eq!(&after.items[5..], &items[6..]);
         let saved = stamp();
         assert!(!trim_context(&path, saved).unwrap());

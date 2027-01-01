@@ -104,39 +104,49 @@ pub(super) const MENU_ITEM_TEXT_X: f32 = 28.0;
 pub(super) const MENU_ITEM_FONT: f32 = 12.5;
 
 fn choose_align(preferred: RectAlign, screen: Rect, anchor: &Rect, size: Vec2, gap: f32) -> RectAlign {
-    let fallbacks: &[RectAlign] = if preferred.parent.y() == Align::Max {
-        &[
-            preferred,
-            RectAlign::BOTTOM_END,
-            RectAlign::TOP_START,
-            RectAlign::TOP_END,
-        ]
-    } else if preferred.parent.y() == Align::Min {
-        &[
-            preferred,
-            RectAlign::TOP_END,
-            RectAlign::BOTTOM_START,
-            RectAlign::BOTTOM_END,
-        ]
-    } else {
-        &[preferred]
-    };
-    RectAlign::find_best_align(
-        fallbacks.iter().copied(),
-        screen.shrink(SCREEN_INSET),
-        *anchor,
-        gap,
-        size,
-    )
-    .unwrap_or(preferred)
+    let fallbacks = [
+        preferred,
+        preferred.flipped_x(),
+        preferred.flipped_y(),
+        preferred.flipped(),
+    ];
+    RectAlign::find_best_align(fallbacks.into_iter(), menu_bounds(screen), *anchor, gap, size).unwrap_or(preferred)
+}
+
+fn menu_bounds(screen: Rect) -> Rect {
+    let inset = ((screen.size() - Vec2::splat(1.0)) * 0.5).clamp(Vec2::ZERO, Vec2::splat(SCREEN_INSET));
+    screen.shrink2(inset)
 }
 
 pub(super) fn constrain_to_screen(rect: Rect, screen: Rect) -> Rect {
-    let inset = ((screen.size() - Vec2::splat(1.0)) * 0.5).clamp(Vec2::ZERO, Vec2::splat(SCREEN_INSET));
-    let bounds = screen.shrink2(inset);
+    fit(rect, menu_bounds(screen))
+}
+
+fn fit(rect: Rect, bounds: Rect) -> Rect {
     let size = rect.size().min(bounds.size()).max(Vec2::ZERO);
     let origin = rect.min.clamp(bounds.min, (bounds.max - size).max(bounds.min));
     Rect::from_min_size(origin, size)
+}
+
+/// Prefer the requested side when the full list fits. Otherwise scroll on the
+/// roomier side, overlapping the anchor only to keep the fixed tools and one row.
+pub(super) fn list_panel(screen: Rect, anchor: Rect, preferred: RectAlign, desired: Vec2, minimum_height: f32) -> Rect {
+    const GAP: f32 = 6.0;
+    let bounds = menu_bounds(screen);
+    let above = (anchor.top() - GAP - bounds.top()).max(0.0);
+    let below = (bounds.bottom() - GAP - anchor.bottom()).max(0.0);
+    let (room, opposite) = if preferred.parent.y() == Align::Min {
+        (above, below)
+    } else {
+        (below, above)
+    };
+    let (align, room) = if room < desired.y && room < opposite {
+        (preferred.flipped_y(), opposite)
+    } else {
+        (preferred, room)
+    };
+    let size = Vec2::new(desired.x, desired.y.min(room.max(minimum_height))).min(bounds.size());
+    fit(align.align_rect(&anchor, size, GAP), bounds)
 }
 
 /// Draw a Barehand picker trigger (text + chevron that turns with the menu). `form` selects the
@@ -433,7 +443,7 @@ pub(super) fn menu(
     let screen = ctx.content_rect();
     // Constrain the actual layout, not just the final anchor. The layer transform translates
     // the frame and every hit target; it cannot shrink an already oversized local frame.
-    let room = screen.shrink(SCREEN_INSET).size().max(Vec2::splat(1.0));
+    let room = menu_bounds(screen).size().max(Vec2::splat(1.0));
     let size_hint = Vec2::new(spec.width.max(80.0), spec.max_height).min(room);
     let initial_align = choose_align(spec.align, screen, &anchor, size_hint, spec.gap);
     let provisional = initial_align.align_rect(&anchor, size_hint, spec.gap);

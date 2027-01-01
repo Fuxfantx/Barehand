@@ -2,14 +2,13 @@
 
 use barehand_ui::fonts;
 use barehand_ui::theme::Palette;
-use std::cell::Cell;
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 
 use barehand_ui::widgets::line;
 use egui::{Context, FontId, Id, Rect};
 
 use super::char_to_byte;
-use super::mentions::completion_parts;
+use super::mentions::{Selection, completion_parts};
 use super::user_commands::Command as UserCommand;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,24 +41,20 @@ pub struct Info {
     pub detail: &'static str,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy)]
 enum Candidate {
     Builtin(&'static Info),
-    Message { name: String, detail: String },
+    Message(usize),
 }
 
 impl Candidate {
-    fn name(&self) -> &str {
+    fn label(self, messages: &[UserCommand]) -> (&str, &str) {
         match self {
-            Self::Builtin(info) => info.name,
-            Self::Message { name, .. } => name,
-        }
-    }
-
-    fn detail(&self) -> &str {
-        match self {
-            Self::Builtin(info) => info.detail,
-            Self::Message { detail, .. } => detail,
+            Self::Builtin(info) => (info.name, info.detail),
+            Self::Message(index) => {
+                let command = &messages[index];
+                (&command.name, &command.description)
+            }
         }
     }
 }
@@ -166,37 +161,35 @@ pub fn lookup(name: &str) -> Option<Command> {
     COMMANDS.iter().find(|info| info.name == name).map(|info| info.command)
 }
 
-fn matching(prefix: &str, messages: &[UserCommand]) -> Vec<Candidate> {
-    let lower = prefix.to_ascii_lowercase();
-    let mut candidates: Vec<Candidate> = COMMANDS
+fn matching<'a>(prefix: &'a str, messages: &'a [UserCommand]) -> impl Iterator<Item = Candidate> + 'a {
+    let matches = move |name: &str| {
+        name.get(..prefix.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
+    };
+    let builtins = COMMANDS
         .iter()
-        .filter(|info| info.name.starts_with(&lower))
-        .map(Candidate::Builtin)
-        .collect();
-    let stem = lower.strip_prefix('/').unwrap_or(&lower);
-    for message in messages {
-        if message.name.starts_with(stem) && !COMMANDS.iter().any(|info| info.name[1..] == message.name) {
-            candidates.push(Candidate::Message {
-                name: format!("/{}", message.name),
-                detail: message.description.clone(),
-            });
-        }
-    }
-    candidates
+        .filter(move |info| matches(info.name))
+        .map(Candidate::Builtin);
+    builtins.chain(
+        messages
+            .iter()
+            .enumerate()
+            .filter_map(move |(index, command)| matches(&command.name).then_some(Candidate::Message(index))),
+    )
 }
 
-pub enum Parsed {
+pub enum Parsed<'a> {
     Command(Command),
     /// A slash string that is meant for the model rather than the command registry.
     Message,
     Unknown {
-        name: String,
+        name: &'a str,
         near: Option<&'static str>,
     },
 }
 
 /// Decide how a trimmed composer line that starts with `/` is handled.
-pub fn parse(text: &str) -> Parsed {
+pub fn parse(text: &str) -> Parsed<'_> {
     let name = text.split_whitespace().next().unwrap_or("");
     if let Some(command) = lookup(name) {
         return Parsed::Command(command);
@@ -209,10 +202,7 @@ pub fn parse(text: &str) -> Parsed {
         .iter()
         .find(|info| !stem.is_empty() && info.name[1..].chars().take(2).eq(stem.chars().take(2)))
         .map(|info| info.name);
-    Parsed::Unknown {
-        name: name.to_owned(),
-        near,
-    }
+    Parsed::Unknown { name, near }
 }
 
 pub fn unknown_message(name: &str, near: Option<&str>) -> String {
@@ -232,11 +222,10 @@ pub enum Accepted {
 pub struct State {
     prefix: String,
     candidates: Vec<Candidate>,
-    selected: usize,
+    selection: Selection,
     dismissed: Option<String>,
-    scroll_to_selected: Cell<bool>,
-    catalogue: Weak<Vec<UserCommand>>,
-    name_width: Cell<Option<(f32, f32)>>,
+    catalogue: Option<Arc<Vec<UserCommand>>>,
+    name_width: Option<(f32, f32)>,
 }
 
 impl State {
@@ -252,7 +241,8 @@ impl State {
     fn clear_active(&mut self) {
         self.prefix.clear();
         self.candidates.clear();
-        self.selected = 0;
+        self.catalogue = None;
+        self.selection.index = 0;
     }
 
     pub fn dismiss(&mut self) {
@@ -263,12 +253,11 @@ impl State {
     }
 
     pub fn move_selection(&mut self, delta: isize) {
-        if self.candidates.is_empty() {
-            return;
-        }
-        let count = self.candidates.len() as isize;
-        self.selected = ((self.selected as isize + delta).rem_euclid(count)) as usize;
-        self.scroll_to_selected.set(true);
+        self.selection.step(self.candidates.len(), delta);
+    }
+
+    fn messages(&self) -> &[UserCommand] {
+        self.catalogue.as_deref().map_or(&[], Vec::as_slice)
     }
 
     /// Refresh from the text before the caret. A command only completes from the start of the draft.
@@ -295,26 +284,38 @@ impl State {
         }
         self.dismissed = None;
         let same_prefix = self.prefix == before;
-        let catalogue = messages.map(Arc::downgrade).unwrap_or_default();
-        if same_prefix && self.catalogue.ptr_eq(&catalogue) {
+        let same_catalogue = match (self.catalogue.as_ref(), messages) {
+            (Some(old), Some(new)) => Arc::ptr_eq(old, new),
+            (None, None) => true,
+            _ => false,
+        };
+        if same_prefix && same_catalogue {
             return;
         }
-        let candidates = matching(before, messages.map_or(&[], |entries| entries.as_slice()));
-        self.selected = self
+        // Candidate indices belong to the immutable snapshot. Only borrow the old
+        // label until selection has been transferred to the replacement snapshot.
+        let previous = self.catalogue.as_deref().map_or(&[][..], Vec::as_slice);
+        let selected = self
             .candidates
-            .get(self.selected)
+            .get(self.selection.index)
             .filter(|_| same_prefix)
-            .and_then(|old| candidates.iter().position(|entry| entry.name() == old.name()))
+            .map(|c| c.label(previous).0);
+        let entries = messages.map_or(&[][..], |entries| entries.as_slice());
+        self.candidates.clear();
+        self.candidates.extend(matching(before, entries));
+        self.selection.index = selected
+            .and_then(|name| self.candidates.iter().position(|c| c.label(entries).0 == name))
             .unwrap_or(0);
-        self.candidates = candidates;
-        self.catalogue = catalogue;
-        self.name_width.set(None);
+        if !same_catalogue {
+            self.catalogue = messages.cloned();
+        }
+        self.name_width = None;
         before.clone_into(&mut self.prefix);
-        self.scroll_to_selected.set(true);
+        self.selection.reveal = true;
     }
 
     pub fn accept_selected(&mut self, text: &mut String) -> Option<Accepted> {
-        self.accept(text, self.selected)
+        self.accept(text, self.selection.index)
     }
 
     pub fn accept(&mut self, text: &mut String, index: usize) -> Option<Accepted> {
@@ -324,15 +325,15 @@ impl State {
             self.clear();
             return None;
         };
-        let rest_start = text.len() - rest.trim_start().len();
         let accepted = match candidate {
             Candidate::Builtin(info) => {
-                text.drain(..rest_start);
+                text.drain(..text.len() - rest.trim_start().len());
                 Accepted::Builtin(info.command)
             }
-            Candidate::Message { name, .. } => {
+            Candidate::Message(index) => {
+                let name = &self.messages()[*index].name;
                 let caret = name.len() + 1; // message command names are ASCII
-                text.replace_range(..rest_start, &format!("{name} "));
+                super::mentions::replace_completion(text, 0..self.prefix.len(), name);
                 Accepted::Message { caret }
             }
         };
@@ -350,21 +351,30 @@ fn command_prefix(text: &str) -> bool {
 }
 
 /// Draw the command completion above the composer and return the clicked index.
-pub fn draw(ctx: &Context, anchor: Rect, state: &State, palette: Palette) -> Option<usize> {
+pub fn draw(ctx: &Context, anchor: Rect, state: &mut State, palette: Palette) -> Option<usize> {
     if !state.is_active() {
         return None;
     }
     let scale = ctx.pixels_per_point();
-    let preferred_name_width = match state.name_width.get() {
+    let preferred_name_width = match state.name_width {
         Some((cached_scale, width)) if cached_scale == scale => width,
         _ => {
             let font = FontId::new(13.0, fonts::named(fonts::SEMIBOLD));
             let width = state
                 .candidates
                 .iter()
-                .map(|candidate| line(ctx, candidate.name(), font.clone(), egui::Color32::WHITE).size().x)
+                .map(|candidate| {
+                    line(
+                        ctx,
+                        candidate.label(state.messages()).0,
+                        font.clone(),
+                        egui::Color32::WHITE,
+                    )
+                    .size()
+                    .x
+                })
                 .fold(86.0_f32, f32::max);
-            state.name_width.set(Some((scale, width)));
+            state.name_width = Some((scale, width));
             width
         }
     };
@@ -375,19 +385,19 @@ pub fn draw(ctx: &Context, anchor: Rect, state: &State, palette: Palette) -> Opt
         palette,
         super::mentions::CompletionList {
             count: state.candidates.len(),
-            selected: state.selected,
-            scroll_to_selected: state.scroll_to_selected.replace(false),
+            selected: state.selection.index,
+            scroll_to_selected: std::mem::take(&mut state.selection.reveal),
             limits: [280.0, 460.0, 330.0],
         },
         |ui, index, row, emphasis| {
-            let candidate = &state.candidates[index];
+            let (name, detail) = state.candidates[index].label(state.messages());
             super::mentions::completion_label(
                 ui,
                 row.shrink2(egui::vec2(10.0, 0.0)),
                 palette,
                 emphasis,
-                candidate.name(),
-                candidate.detail(),
+                name,
+                detail,
                 Some(preferred_name_width),
             );
         },
@@ -404,12 +414,12 @@ mod tests {
         state.refresh("/", Some(1), true, None);
         state.move_selection(-1);
         let pointer = state.candidates.as_ptr();
-        let selected = state.selected;
+        let selected = state.selection.index;
         state.refresh("/", Some(1), true, None);
         assert_eq!(state.candidates.as_ptr(), pointer);
-        assert_eq!(state.selected, selected);
-        assert!(state.scroll_to_selected.replace(false));
-        assert!(!state.scroll_to_selected.get());
+        assert_eq!(state.selection.index, selected);
+        assert!(std::mem::take(&mut state.selection.reveal));
+        assert!(!state.selection.reveal);
     }
 
     #[test]
@@ -435,7 +445,7 @@ mod tests {
                 names
                     .iter()
                     .map(|&name| UserCommand {
-                        name: name.into(),
+                        name: format!("/{name}"),
                         description: String::new(),
                         body: String::new(),
                     })
@@ -465,13 +475,10 @@ mod tests {
 
     #[test]
     fn completion_matches_command_prefixes() {
-        assert_eq!(matching("/", &[]).len(), COMMANDS.len());
-        let names: Vec<_> = matching("/co", &[])
-            .into_iter()
-            .map(|candidate| candidate.name().to_owned())
-            .collect();
+        assert_eq!(matching("/", &[]).count(), COMMANDS.len());
+        let names: Vec<_> = matching("/CO", &[]).map(|candidate| candidate.label(&[]).0).collect();
         assert_eq!(names, vec!["/context", "/copy"]);
-        assert!(matching("/zzz", &[]).is_empty());
+        assert!(matching("/zzz", &[]).next().is_none());
     }
 
     #[test]
@@ -518,7 +525,7 @@ mod tests {
     #[test]
     fn message_commands_complete_and_keep_arguments_after_the_caret() {
         let messages = vec![UserCommand {
-            name: "init".to_owned(),
+            name: "/init".to_owned(),
             description: "write instructions".to_owned(),
             body: "Ask $ARGUMENTS".to_owned(),
         }];
@@ -528,5 +535,14 @@ mod tests {
         assert!(state.is_active());
         assert_eq!(state.accept_selected(&mut text), Some(Accepted::Message { caret: 6 }));
         assert_eq!(text, "/init hello");
+        let mut text = "/in\n    keep indentation".to_owned();
+        let messages = Arc::new(vec![UserCommand {
+            name: "/init".into(),
+            description: String::new(),
+            body: String::new(),
+        }]);
+        state.refresh(&text, Some(3), true, Some(&messages));
+        assert_eq!(state.accept_selected(&mut text), Some(Accepted::Message { caret: 6 }));
+        assert_eq!(text, "/init \n    keep indentation");
     }
 }

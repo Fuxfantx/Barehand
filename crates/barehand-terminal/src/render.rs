@@ -415,9 +415,8 @@ pub(crate) fn render_measured(
         painter.add(Shape::galley(at, galley, style.fg));
     }
 
-    // The caret: a block, drawn last so it is never under a glyph. Its own glyph is re-drawn in the ground
-    // colour, which is what a real terminal does and what keeps the character under it readable.
-    let cursor_rect = if caret_visible(screen) && (blink_on || !response.has_focus()) {
+    let focused = response.has_focus();
+    let cursor_rect = if caret_visible(screen) && (blink_on || !focused) {
         // A pending wrap parks the cursor on the spacer of a rightmost wide glyph.
         let mut col = cursor.col;
         let mut span = 1;
@@ -429,6 +428,9 @@ pub(crate) fn render_measured(
         }
         let r = grid.rect_of(cursor_row, col, span);
         match cursor.shape {
+            _ if !focused => {
+                painter.rect_stroke(r, 0.0, Stroke::new(1.0, style.cursor), egui::StrokeKind::Inside);
+            }
             CursorShape::Bar | CursorShape::BlinkBar => {
                 let w = (grid.cell.x * 0.14).max(1.0);
                 painter.rect_filled(
@@ -877,13 +879,41 @@ mod tests {
     #[test]
     fn an_empty_screen_builds_no_jobs_at_all() {
         // A blank pane must cost *nothing*: no text means no galley at all, and the caret over an empty cell
-        // has no glyph to redraw, so the frame is one background rect and one caret block. This is the case
+        // has no glyph to redraw, so the frame is one background rect and one caret outline. This is the case
         // the dock is in almost all the time, which is why it is worth an exact number rather than a bound.
         let t = Terminal::new(40, 10);
         let r = one_frame(&t, &styled());
         assert_eq!(r.jobs, 0, "an empty screen must build no text layouts");
         assert!(r.cursor_rect.is_some(), "but the caret is still reported");
         assert!(r.links.is_empty());
+    }
+
+    #[test]
+    fn inactive_cursor_outlines_the_whole_cell_even_in_the_off_phase() {
+        let ctx = egui::Context::default();
+        let style = styled();
+        let mut t = Terminal::new(8, 2);
+        for shape in [1, 3, 5] {
+            t.feed(format!("\x1b[{shape} q\r漢\r").as_bytes());
+            let mut cell = Rect::NOTHING;
+            let out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let frame = render_measured(
+                    ui,
+                    t.screen(),
+                    &style,
+                    ui.available_rect_before_wrap(),
+                    Vec2::new(8.0, 16.0),
+                    false,
+                    false,
+                );
+                cell = frame.grid.rect_of(0, 0, 2);
+                assert_eq!(frame.cursor_rect, Some(cell));
+                assert_eq!(frame.jobs, 1);
+            });
+            let outline = out.shapes.iter().any(|s| matches!(&s.shape, Shape::Rect(r) if r.rect == cell && r.stroke.color == style.cursor && r.fill == Color32::TRANSPARENT));
+            out.drop_without_applying_deltas();
+            assert!(outline);
+        }
     }
 
     #[test]

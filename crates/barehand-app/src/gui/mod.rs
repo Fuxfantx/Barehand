@@ -10,7 +10,7 @@ pub(crate) mod context_menu;
 mod context_view;
 mod conversation;
 mod dropdown;
-mod file_links;
+pub(crate) mod file_links;
 mod find;
 mod git_panel;
 pub(crate) mod i18n;
@@ -19,6 +19,7 @@ mod menubar_history;
 mod pacing;
 mod preview;
 pub(crate) mod reply_images;
+mod review;
 mod search;
 mod selectable;
 mod shell_shared;
@@ -782,7 +783,14 @@ fn update_preview(
             radius: (f32::from(barehand_ui::theme::MENU_RADIUS) * scale).round() as i32,
         });
     current.set_layout([left, top], [right - left, bottom - top], menu, app.preview_menu_open());
-    current.activate(surface.id, url, surface.generation, surface.action, retained);
+    current.activate(
+        surface.id,
+        url,
+        surface.generation,
+        surface.action,
+        retained,
+        app.current_folder().map(std::path::Path::new),
+    );
     *activation = Some(key);
     current.set_visible(true);
 }

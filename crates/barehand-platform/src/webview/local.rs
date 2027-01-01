@@ -137,11 +137,16 @@ pub(super) enum Content {
     Text(Vec<u8>),
 }
 
-pub(super) fn read(uri: &str, markdown: MarkdownRenderer, cancel: &AtomicBool) -> Result<Content, String> {
+pub(super) fn read(
+    uri: &str,
+    workspace: Option<&Path>,
+    markdown: MarkdownRenderer,
+    cancel: &AtomicBool,
+) -> Result<Content, String> {
     let path = system::file_path(uri)?;
     let ext = extension(&path);
     match Document::renderer(ext) {
-        Some(Document::Markdown) => markdown(&path, cancel).map(Content::Html),
+        Some(Document::Markdown) => markdown(&path, workspace, cancel).map(Content::Html),
         Some(Document::Office(kind)) => {
             office::render(&path, kind, cancel)
                 .map(Content::Html)
@@ -199,7 +204,12 @@ mod tests {
         for suffix in ["MD", "markdown", "mdown", "mkd", "mkdn"] {
             let url = put(&format!("report # %.{suffix}"), b"# Title").unwrap();
             assert!(matches!(
-                read(&url, |_, _| Ok("<h1>Title</h1>".into()), &AtomicBool::default()),
+                read(
+                    &url,
+                    None,
+                    |_, _, _| Ok("<h1>Title</h1>".into()),
+                    &AtomicBool::default()
+                ),
                 Ok(Content::Html(_))
             ));
         }
@@ -211,7 +221,7 @@ mod tests {
         for name in ["README", "main.rs", "demo.csv", "demo.ts", "unregistered.abxyz"] {
             let url = put(name, b"<script>test</script>").unwrap();
             assert!(matches!(
-                read(&url, |_, _| unreachable!(), &AtomicBool::default()),
+                read(&url, None, |_, _, _| unreachable!(), &AtomicBool::default()),
                 Ok(Content::Text(_) | Content::Native)
             ));
         }
@@ -234,7 +244,7 @@ mod tests {
             let url = put(name, bytes).unwrap();
             assert!(
                 matches!(
-                    read(&url, |_, _| unreachable!(), &AtomicBool::default()),
+                    read(&url, None, |_, _, _| unreachable!(), &AtomicBool::default()),
                     Ok(Content::Native)
                 ),
                 "{name}"

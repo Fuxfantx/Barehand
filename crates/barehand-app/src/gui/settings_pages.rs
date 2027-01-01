@@ -1694,7 +1694,6 @@ impl App {
         match result {
             Ok(Change::Restored(meta)) => {
                 self.index_session(*meta);
-                self.storage.clear_inventories();
                 self.notify_l("Conversation restored", "对话已恢复", 3.0, Some(ToastMark::Success));
             }
             Ok(Change::Trimmed(report)) => {
@@ -1767,23 +1766,6 @@ impl App {
     }
 }
 
-fn show_folder_progress(app: &App, ui: &mut Ui, width: f32, palette: Palette) -> bool {
-    if !app.storage.busy() {
-        return false;
-    }
-    empty_card(
-        ui,
-        width,
-        palette,
-        t(
-            app.cfg.language,
-            "Working on files… You can close Settings.",
-            "正在处理文件…可关闭设置。",
-        ),
-    );
-    true
-}
-
 pub(super) fn draw_workspaces_page(
     app: &mut App,
     ui: &mut Ui,
@@ -1792,15 +1774,8 @@ pub(super) fn draw_workspaces_page(
     palette: Palette,
 ) {
     let language = app.cfg.language;
-    if show_folder_progress(app, ui, width, palette) {
-        return;
-    }
-    if app.storage.workspaces.needs_load() {
-        let store = app.store.clone();
-        app.storage
-            .workspaces
-            .update(ui.ctx(), move |_, cancel| storage::collect_workspaces(&store, cancel));
-    }
+    app.storage.refresh_workspaces(ui.ctx(), &app.store);
+    let ready = app.transfer.is_none() && !app.storage.workspaces.pending();
     let Some(snapshot) = app.storage.workspaces.value.clone() else {
         inventory_placeholder(ui, width, palette, language, app.storage.workspaces.error.as_deref());
         return;
@@ -1821,13 +1796,13 @@ pub(super) fn draw_workspaces_page(
         .fold(snapshot.snapshot_bytes, |total, item| total.saturating_add(item.bytes));
     let mut desc = t(language, "Workspace files and snapshots", "工作区文件和快照").to_owned();
     if let Some(bytes) = snapshot.free {
-        let size = crate::binary_size_text(bytes);
+        let size = crate::binary_size(bytes);
         desc = match language {
             Language::Chinese => format!("{desc} · 磁盘可用 {size}"),
             Language::English => format!("{desc} · {size} free on disk"),
         };
     }
-    let mut value = crate::binary_size_text(total);
+    let mut value = crate::binary_size(total).to_string();
     if snapshot.partial {
         value.push('+');
     }
@@ -1859,17 +1834,18 @@ pub(super) fn draw_workspaces_page(
     );
     value_rect.set_right(trim_rect.left() - 8.0);
     draw_right_value(ui, value_rect, &value, palette);
-    if button_at(
+    if button_at_enabled(
         ui,
         trim_rect,
         trim_label,
         ButtonKind::Secondary,
         Id::unique("settings-trim"),
         palette,
+        ready,
     ) {
         state.workspace_trim = true;
     }
-    if state.workspace_trim {
+    if ready && state.workspace_trim {
         let ((cancel, trim), close) = confirmation_popup(ui.ctx(), "settings-trim", |ui| {
             let width = super::form_width(ui.ctx().content_rect().width(), CONFIRMATION_WIDTH);
             let (card, _) = confirmation_card(
@@ -1908,7 +1884,6 @@ pub(super) fn draw_workspaces_page(
             }) {
                 app.notice_with("Could not start Trim", "无法开始精简快照", error);
             }
-            return;
         }
     }
 
@@ -1953,13 +1928,12 @@ pub(super) fn draw_workspaces_page(
                         (in_use && item.can_promote).then_some((WorkspaceAction::Promote, promote_w)),
                         (!in_use).then_some((WorkspaceAction::Cleanup, cleanup_w)),
                     ];
-                    let widths: Vec<_> = std::iter::once(60.0)
-                        .chain(actions.iter().flatten().map(|(_, width)| *width))
-                        .collect();
-                    let title = if item.labels.is_empty() {
-                        item.id.clone()
-                    } else {
-                        item.labels.join(", ")
+                    let mut columns = std::iter::once(60.0).chain(actions.iter().flatten().map(|(_, width)| *width));
+                    let widths: [f32; 4] = std::array::from_fn(|_| columns.next().unwrap_or_default());
+                    let title = match &item.labels[..] {
+                        [] => std::borrow::Cow::Borrowed(item.id.as_str()),
+                        [label] => std::borrow::Cow::Borrowed(label.as_str()),
+                        labels => std::borrow::Cow::Owned(labels.join(", ")),
                     };
                     let suffix = if item.partial { "+" } else { "" };
                     let noun = match language {
@@ -1977,18 +1951,26 @@ pub(super) fn draw_workspaces_page(
                 .collect();
             let specs: Vec<_> = group
                 .iter()
-                .map(|(_, title, detail, _, widths)| RowSpec {
+                .map(|(_, title, detail, actions, widths)| RowSpec {
                     title,
                     desc: Some(detail),
-                    control: super::control_size(super::section_actions_width(widths)),
+                    control: super::control_size(super::section_actions_width(
+                        &widths[..=actions.iter().flatten().count()],
+                    )),
                     extra_height: 0.0,
                 })
                 .collect();
             let rows = super::draw_measured_rows(ui, width, &specs, palette, measure_workspace_row);
             for (control, (item, _, _, actions, widths)) in rows.into_iter().zip(&group) {
-                let slots = super::section_action_rects(control, widths, false);
-                draw_right_value(ui, slots[0], &crate::binary_size_text(item.bytes), palette);
-                for ((action, _), &button_rect) in actions.iter().flatten().zip(&slots[1..]) {
+                let mut slots =
+                    super::section_action_rects(control, &widths[..=actions.iter().flatten().count()], false);
+                draw_right_value(
+                    ui,
+                    slots.next().unwrap(),
+                    &crate::binary_size(item.bytes).to_string(),
+                    palette,
+                );
+                for ((action, _), button_rect) in actions.iter().flatten().zip(slots) {
                     let (label, kind, salt) = match action {
                         WorkspaceAction::Open => (open_label, ButtonKind::Secondary, "settings-workspace-open"),
                         WorkspaceAction::Promote => {
@@ -1996,13 +1978,14 @@ pub(super) fn draw_workspaces_page(
                         }
                         WorkspaceAction::Cleanup => (cleanup_label, ButtonKind::Danger, "settings-workspace-cleanup"),
                     };
-                    if button_at(
+                    if button_at_enabled(
                         ui,
                         button_rect,
                         label,
                         kind,
                         Id::unique((salt, item.id.as_str())),
                         palette,
+                        ready,
                     ) {
                         match action {
                             WorkspaceAction::Open => open_request = item.open.clone(),
@@ -2017,26 +2000,16 @@ pub(super) fn draw_workspaces_page(
             }
         }
         if let Some(open) = open_request {
-            let ready = if open.archived {
-                app.unarchive_session(&open.id)
+            state.close_requested = if open.archived {
+                app.unarchive_session(ui.ctx(), open.id, true)
             } else {
-                true
-            };
-            if ready {
                 app.open_session(&open.id);
-                if app.view_session.as_deref() == Some(open.id.as_str()) {
-                    state.close_requested = true;
-                }
-            } else {
-                app.notice(t(
-                    language,
-                    "That conversation is no longer available.",
-                    "该对话已不存在。",
-                ));
-            }
+                app.view_session.as_deref() == Some(open.id.as_str())
+            };
         }
     }
-    if let Some(form) = &state.workspace_cleanup
+    if ready
+        && let Some(form) = &state.workspace_cleanup
         && let Some(item) = items.iter().find(|item| item.id == form.id && item.owners == 0)
         && confirm_removal(
             app,
@@ -2091,7 +2064,8 @@ pub(super) fn draw_workspaces_page(
         }
         return;
     }
-    if let Some(id) = state.workspace_promote.as_deref()
+    if ready
+        && let Some(id) = state.workspace_promote.as_deref()
         && let Some(item) = items.iter().find(|item| item.id == id && item.can_promote)
     {
         let panel_w = super::form_width(ui.ctx().content_rect().width(), CONFIRMATION_WIDTH);
@@ -2212,17 +2186,17 @@ fn confirmation_actions(
         Vec2::new((card.width() - 2.0 * CONFIRMATION_PAD).max(0.0), CONTROL_HEIGHT),
     );
     let widths = [button_width(ui, cancel, None), button_width(ui, action, None)];
-    let slots = super::section_action_rects(row, &widths, false);
+    let [cancel_rect, action_rect] = super::section_action_pair(row, &widths);
     (
         button_at(
             ui,
-            slots[0],
+            cancel_rect,
             cancel,
             ButtonKind::Secondary,
             id.with("cancel"),
             app.palette,
         ),
-        super::button_response(ui, slots[1], action, kind, id.with("confirm"), app.palette, true),
+        super::button_response(ui, action_rect, action, kind, id.with("confirm"), app.palette, true),
     )
 }
 
@@ -2286,7 +2260,7 @@ fn confirm_removal(app: &App, ctx: &Context, state: &mut Option<IdConfirmation>,
         let enter = !form.focus
             && ui.memory(|m| m.has_focus(input_id))
             && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
-        if text_input_at(ui, input_rect, input_id, &mut form.draft, "", false, palette) {
+        if text_input_at(ui, input_rect, input_id, &mut form.draft, "", false, palette).changed() {
             form.rapid_taps = 0;
         }
         if std::mem::take(&mut form.focus) {
@@ -2411,7 +2385,9 @@ fn draw_workspace_promote_confirmation(
         t(language, "Full path to the new folder", "新文件夹的完整路径"),
         false,
         palette,
-    ) {
+    )
+    .changed()
+    {
         state.workspace_promote_error = None;
     }
     y += input_h;
@@ -2694,15 +2670,8 @@ fn move_across_volumes(source: &Path, target: &Path) -> std::io::Result<()> {
 
 pub(super) fn draw_trash_page(app: &mut App, ui: &mut Ui, state: &mut SettingsState, width: f32, palette: Palette) {
     let language = app.cfg.language;
-    if show_folder_progress(app, ui, width, palette) {
-        return;
-    }
-    if app.storage.trash.needs_load() {
-        let store = app.store.clone();
-        app.storage
-            .trash
-            .update(ui.ctx(), move |_, cancel| storage::collect_trash(&store, cancel));
-    }
+    app.storage.refresh_trash(ui.ctx(), &app.store);
+    let ready = app.transfer.is_none() && !app.storage.trash.pending();
     let Some(items) = app.storage.trash.value.clone() else {
         inventory_placeholder(ui, width, palette, language, app.storage.trash.error.as_deref());
         return;
@@ -2739,24 +2708,25 @@ pub(super) fn draw_trash_page(app: &mut App, ui: &mut Ui, state: &mut SettingsSt
         .into_iter()
         .zip(items.iter())
     {
-        let slots = super::section_action_rects(control, &widths, false);
-        let (restore_rect, delete_rect) = (slots[0], slots[1]);
-        if button_at(
+        let [restore_rect, delete_rect] = super::section_action_pair(control, &widths);
+        if button_at_enabled(
             ui,
             restore_rect,
             restore_label,
             ButtonKind::Secondary,
             Id::unique(("settings-trash-restore", item.id.as_str())),
             palette,
+            ready,
         ) {
             restore = Some(item.id.clone());
-        } else if button_at(
+        } else if button_at_enabled(
             ui,
             delete_rect,
             delete_label,
             ButtonKind::Danger,
             Id::unique(("settings-trash-delete", item.id.as_str())),
             palette,
+            ready,
         ) {
             state.trash_confirm = Some(IdConfirmation::new(&item.id));
         }
@@ -2780,7 +2750,8 @@ pub(super) fn draw_trash_page(app: &mut App, ui: &mut Ui, state: &mut SettingsSt
             Err(error) => app.notice_with("The conversation could not be restored", "无法恢复此对话", error),
         }
     }
-    if let Some(form) = &state.trash_confirm
+    if ready
+        && let Some(form) = &state.trash_confirm
         && let Some(item) = items.iter().find(|item| item.id == form.id)
     {
         let description = match language {
@@ -2824,7 +2795,6 @@ pub(super) fn draw_trash_page(app: &mut App, ui: &mut Ui, state: &mut SettingsSt
                 app.notice_with("That conversation could not be deleted", "该对话无法删除", error);
             } else {
                 state.trash_confirm = None;
-                return;
             }
         }
     }
@@ -2933,12 +2903,7 @@ pub(super) fn draw_about_page(app: &mut App, ui: &mut Ui, width: f32, palette: P
         Language::Chinese => format!("{} 个活跃", app.sessions.len()),
         Language::English => format!("{} active", app.sessions.len()),
     };
-    if !app.storage.busy() && app.storage.trash.needs_load() {
-        let store = app.store.clone();
-        app.storage
-            .trash
-            .update(ui.ctx(), move |_, cancel| storage::collect_trash(&store, cancel));
-    }
+    app.storage.refresh_trash(ui.ctx(), &app.store);
     let trash = about_trash_count(app);
     let data_desc = match language {
         Language::Chinese => format!(
@@ -3036,7 +3001,7 @@ pub(super) fn draw_about_page(app: &mut App, ui: &mut Ui, width: f32, palette: P
             palette,
         ) {
             ui.ctx().copy_text(rows_data[index].1.display().to_string());
-            app.notify(t(language, "Path copied", "路径已复制"), 2.0, None);
+            app.notify_l("Path copied", "路径已复制", 2.0, None);
         }
     }
 
@@ -3101,21 +3066,31 @@ pub(super) fn draw_about_page(app: &mut App, ui: &mut Ui, width: f32, palette: P
         extra_height: 0.0,
     }];
     let controls = draw_rows(ui, width, &specs, palette);
-    if button_at(
+    if button_at_enabled(
         ui,
         controls[0],
         diagnostics_label,
         ButtonKind::Secondary,
         Id::unique("settings-about-diagnostics"),
         palette,
+        app.diagnostics.is_none(),
     ) {
-        let report = diagnostics_report(app);
-        ui.ctx().copy_text(report);
-        app.notify(
-            t(language, "Diagnostics copied", "诊断信息已复制"),
-            2.0,
-            Some(ToastMark::Success),
-        );
+        let mut report = diagnostics_report(app);
+        let backup = crate::config_health::backup_file(&app.paths);
+        match Worker::read(ui.ctx(), "barehand-diagnostics", move |_| {
+            use std::fmt::Write;
+            let status = match backup.metadata() {
+                Ok(info) if info.is_file() => "present",
+                Ok(_) => "not a file",
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => "missing",
+                Err(_) => "unavailable",
+            };
+            let _ = write!(report, "\nSettings backup: {} ({status})", backup.display());
+            report
+        }) {
+            Ok(job) => app.diagnostics = Some(job),
+            Err(error) => app.notice(&error.to_string()),
+        }
     }
 }
 
@@ -3255,7 +3230,6 @@ fn diagnostics_report(app: &App) -> String {
     let (settings_status, settings_detail) = settings_file_health(app, Language::English);
     let (shell_status, shell_detail) = shell_health(app, Language::English);
     let (usable, configured, services) = connection_counts(app);
-    let backup = crate::config_health::backup_file(&app.paths);
     let build = if cfg!(debug_assertions) { "debug" } else { "release" };
     [
         format!(
@@ -3266,11 +3240,6 @@ fn diagnostics_report(app: &App) -> String {
         ),
         format!("Settings: {settings_status} — {settings_detail}"),
         format!("Settings file: {}", app.paths.config_file().display()),
-        format!(
-            "Settings backup: {} ({})",
-            backup.display(),
-            if backup.is_file() { "present" } else { "missing" }
-        ),
         format!("Data folder: {}", app.paths.root().display()),
         format!("Commands folder: {}", app.paths.root().join("commands").display()),
         format!(

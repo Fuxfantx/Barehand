@@ -5,10 +5,12 @@ use std::collections::VecDeque;
 use std::io::Cursor;
 use std::net::{IpAddr, Ipv6Addr};
 use std::path::Path;
+use std::sync::Arc;
 
 use barehand_core::config::Language;
 use barehand_platform::webview::{
-    MAX_BROWSER_TABS, MAX_URL_BYTES as MAX_ADDRESS_BYTES, PreviewAction, PreviewShortcut, PreviewSnapshot, browser_uri,
+    MAX_BROWSER_TABS, MAX_FAVICON_BYTES, MAX_URL_BYTES as MAX_ADDRESS_BYTES, PreviewAction, PreviewShortcut,
+    PreviewSnapshot, browser_uri,
 };
 use barehand_ui::icons::IconCache;
 use barehand_ui::theme::Palette;
@@ -16,10 +18,9 @@ use barehand_ui::widgets::ButtonKind;
 use barehand_ui::{fonts, motion, theme, widgets};
 use egui::{Color32, Context, FontId, Id, Pos2, Rect, Sense, Stroke, StrokeKind, TextureHandle, Ui, Vec2};
 
-use super::{PreviewSurface, i18n::t};
+use super::{PreviewSurface, background, i18n::t};
 
 const MAX_SAVED_SESSIONS: usize = 8;
-const MAX_FAVICON_BYTES: usize = 256 * 1024;
 const MAX_FAVICON_EDGE: u32 = 1024;
 const MAX_FAVICON_ALLOC: u64 = 8 * 1024 * 1024;
 
@@ -43,24 +44,35 @@ struct BrowserTab {
     error: Option<String>,
     /// The last favicon input considered, including bytes that failed to decode, so a bad
     /// favicon is not decoded again on every snapshot update.
-    favicon_bytes: Option<Vec<u8>>,
+    favicon_bytes: Option<Arc<[u8]>>,
+    decoding: background::Slot<Option<egui::ColorImage>>,
     favicon: Option<TextureHandle>,
 }
 
 impl BrowserTab {
+    fn clear_favicon(&mut self) {
+        self.decoding = background::Slot::empty();
+        self.favicon_bytes = None;
+        self.favicon = None;
+    }
+
     fn navigate(&mut self, language: Language) {
         let input = if self.address.trim().is_empty() {
-            "localhost:3000".to_owned()
+            "localhost:3000"
         } else {
-            self.address.clone()
+            &self.address
         };
-        self.navigate_to(&input, language);
+        self.apply_address(preview_url(input, language));
     }
 
     /// Navigate to an explicit address, replacing any unsubmitted address draft. The local-server
     /// shortcut must not pick up whatever the person half-typed in the address field.
     fn navigate_to(&mut self, input: &str, language: Language) {
-        match preview_url(input, language) {
+        self.apply_address(preview_url(input, language));
+    }
+
+    fn apply_address(&mut self, address: Result<String, String>) {
+        match address {
             Ok(url) => {
                 self.address.clone_from(&url);
                 self.url = Some(url);
@@ -75,6 +87,7 @@ impl BrowserTab {
         if self.url.is_none() {
             return;
         }
+        self.clear_favicon();
         self.action = action;
         self.generation = self.generation.wrapping_add(1);
         self.error = None;
@@ -147,8 +160,7 @@ impl PreviewState {
         for tab in &mut parked {
             tab.back = false;
             tab.forward = false;
-            tab.favicon_bytes = None;
-            tab.favicon = None;
+            tab.clear_favicon();
         }
         // Switching through an empty unsessioned context repeatedly must not enqueue duplicate
         // `None` entries that push real conversations' parked tabs out of the bounded cache.
@@ -327,7 +339,19 @@ impl PreviewState {
         })
     }
 
-    pub(super) fn update(&mut self, ctx: &Context, mut state: PreviewSnapshot, language: Language) {
+    pub(super) fn collect_favicons(&mut self, ctx: &Context) {
+        for tab in &mut self.tabs {
+            if let Some(Some(pixels)) = tab.decoding.take() {
+                tab.favicon = Some(ctx.load_texture(
+                    format!("preview-favicon-{}", tab.id),
+                    pixels,
+                    egui::TextureOptions::LINEAR,
+                ));
+            }
+        }
+    }
+
+    pub(super) fn update(&mut self, queue: Option<&background::Queue>, mut state: PreviewSnapshot, language: Language) {
         let selected_id = self.selected_id();
         for tab in &mut self.tabs {
             let Some(snapshot) = state.tabs.iter_mut().find(|s| s.id == tab.id) else {
@@ -343,9 +367,11 @@ impl PreviewState {
             tab.title = std::mem::take(&mut snapshot.title);
             let favicon = snapshot.favicon.take().filter(|bytes| bytes.len() <= MAX_FAVICON_BYTES);
             if tab.favicon_bytes != favicon {
-                // Decode at most once per distinct favicon stream, even when the stream is
-                // corrupt or outside the decode budget. A later good favicon replaces both.
-                tab.favicon = favicon.as_deref().and_then(|bytes| favicon_texture(ctx, tab.id, bytes));
+                tab.clear_favicon();
+                if let (Some(queue), Some(bytes)) = (queue, &favicon) {
+                    let bytes = bytes.clone();
+                    tab.decoding.request(queue, move |_| favicon_pixels(&bytes));
+                }
                 tab.favicon_bytes = favicon;
             }
             if let Some(problem) = snapshot.error.take() {
@@ -575,15 +601,11 @@ pub(super) fn page_menu(
     menu
 }
 
-fn favicon_texture(ctx: &Context, tab: u64, bytes: &[u8]) -> Option<TextureHandle> {
-    // The WebView2 host bounds the stream at 256 KiB and always asks for PNG. Decode it once when
-    // it changes, then keep a 32-px texture: the Workbench paints it at 16 px.
-    // Favicons come from web content, so apply the same kind of header/alloc budget as local
-    // images before decoding on the UI thread instead of accepting the default 512 MiB.
+fn favicon_pixels(bytes: &[u8]) -> Option<egui::ColorImage> {
     if bytes.is_empty() || bytes.len() > MAX_FAVICON_BYTES {
         return None;
     }
-    let mut reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format().ok()?;
+    let mut reader = image::ImageReader::with_format(Cursor::new(bytes), image::ImageFormat::Png);
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(MAX_FAVICON_EDGE);
     limits.max_image_height = Some(MAX_FAVICON_EDGE);
@@ -595,8 +617,10 @@ fn favicon_texture(ctx: &Context, tab: u64, bytes: &[u8]) -> Option<TextureHandl
     }
     let image = image.thumbnail(32, 32).into_rgba8();
     let (width, height) = image.dimensions();
-    let pixels = egui::ColorImage::from_rgba_unmultiplied([width as usize, height as usize], image.as_raw());
-    Some(ctx.load_texture(format!("preview-favicon-{tab}"), pixels, egui::TextureOptions::LINEAR))
+    Some(egui::ColorImage::from_rgba_unmultiplied(
+        [width as usize, height as usize],
+        image.as_raw(),
+    ))
 }
 
 pub(super) fn menu_interrupted(ctx: &Context) -> bool {
@@ -1403,7 +1427,7 @@ mod tests {
         let first = state.tabs[0].id;
         state.tabs[0].back = true;
         state.tabs[0].forward = true;
-        state.tabs[0].favicon_bytes = Some(vec![1, 2, 3]);
+        state.tabs[0].favicon_bytes = Some(Arc::from([1, 2, 3]));
         state.add_tab(None);
         state.ensure_context(Some("two"));
         assert!(state.tabs.is_empty(), "a new conversation starts with no browser tabs");
@@ -1462,16 +1486,15 @@ mod tests {
             }],
             ..Default::default()
         };
-        let ctx = Context::default();
-        state.update(&ctx, snapshot(0), Language::English);
+        state.update(None, snapshot(0), Language::English);
         assert_eq!(state.tabs[0].url.as_deref(), Some("https://example.com"));
         state.tabs[0].address = "an unsent draft".into();
         state.tabs[0].dirty_address = true;
-        state.update(&ctx, snapshot(1), Language::English);
+        state.update(None, snapshot(1), Language::English);
         assert_eq!(state.tabs[0].address, "an unsent draft");
         assert_eq!(state.tabs[0].url.as_deref(), Some("https://example.org/redirect"));
         assert!(state.tabs[0].back);
-        state.update(&ctx, PreviewSnapshot::default(), Language::English);
+        state.update(None, PreviewSnapshot::default(), Language::English);
         assert!(!state.tabs[0].back);
         assert_eq!(state.tabs[0].address, "an unsent draft");
     }
@@ -1487,7 +1510,7 @@ mod tests {
         state.select(0);
         assert!(!state.focus_address && !state.address_focused);
         state.update(
-            &Context::default(),
+            None,
             PreviewSnapshot {
                 tabs: vec![PreviewTabSnapshot {
                     id,
@@ -1518,14 +1541,13 @@ mod tests {
             popup: Some((id, "https://example.com/".into())),
             ..Default::default()
         };
-        let ctx = Context::default();
-        state.update(&ctx, popup(42), Language::English);
+        state.update(None, popup(42), Language::English);
         assert_eq!(state.tabs.len(), 1);
         let id = state.tabs[0].id;
-        state.update(&ctx, popup(id), Language::English);
+        state.update(None, popup(id), Language::English);
         assert_eq!(state.tabs.len(), 2);
         while state.add_tab(None) {}
-        state.update(&ctx, popup(id), Language::English);
+        state.update(None, popup(id), Language::English);
         assert!(
             state.tabs[state.selected]
                 .error
@@ -1581,28 +1603,22 @@ mod tests {
     }
 
     #[test]
-    fn webview_favicon_bytes_become_a_small_texture() {
+    fn webview_favicon_decode_is_bounded() {
         let image = image::RgbaImage::from_pixel(64, 64, image::Rgba([220, 40, 60, 255]));
         let mut png = Vec::new();
         image
             .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
             .unwrap();
-        let ctx = Context::default();
-        let mut loaded = None;
-        let mut output = ctx.run_ui(Default::default(), |ui| {
-            loaded = favicon_texture(ui.ctx(), 7, &png);
-        });
-        output.textures_delta.clear();
-        let texture = loaded.expect("a valid PNG favicon");
-        assert_eq!(texture.size_vec2(), Vec2::new(32.0, 32.0));
-        assert!(favicon_texture(&ctx, 8, b"not an image").is_none());
+        let pixels = favicon_pixels(&png).expect("a valid PNG favicon");
+        assert_eq!(pixels.size, [32, 32]);
+        assert!(favicon_pixels(b"not an image").is_none());
         let oversized = image::RgbaImage::from_pixel(MAX_FAVICON_EDGE + 1, 8, image::Rgba([220, 40, 60, 255]));
         let mut oversized_png = Vec::new();
         oversized
             .write_to(&mut std::io::Cursor::new(&mut oversized_png), image::ImageFormat::Png)
             .unwrap();
-        assert!(favicon_texture(&ctx, 9, &oversized_png).is_none());
-        assert!(favicon_texture(&ctx, 10, &vec![0; MAX_FAVICON_BYTES + 1]).is_none());
+        assert!(favicon_pixels(&oversized_png).is_none());
+        assert!(favicon_pixels(&vec![0; MAX_FAVICON_BYTES + 1]).is_none());
     }
 
     #[test]
@@ -1613,22 +1629,31 @@ mod tests {
         let id = state.tabs[0].id;
         let generation = state.tabs[0].generation;
         let bad = b"not a png".to_vec();
-        let snapshot = |favicon| PreviewSnapshot {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let queue = background::Queue::start(Arc::new(move || {
+            let _ = tx.send(());
+        }))
+        .unwrap();
+        let wait = || rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        let snapshot = |favicon: Vec<u8>| PreviewSnapshot {
             tabs: vec![PreviewTabSnapshot {
                 id,
                 generation,
                 url: "https://example.com/".into(),
-                favicon: Some(favicon),
+                favicon: Some(favicon.into()),
                 ..Default::default()
             }],
             ..Default::default()
         };
-        state.update(&ctx, snapshot(bad.clone()), Language::English);
+        state.update(Some(&queue), snapshot(bad.clone()), Language::English);
         assert!(state.tabs[0].favicon.is_none());
+        wait();
+        state.collect_favicons(&ctx);
         assert_eq!(state.tabs[0].favicon_bytes.as_deref(), Some(bad.as_slice()));
         // Repeating the same invalid stream is a no-op, so the UI thread does not decode it again.
-        state.update(&ctx, snapshot(bad), Language::English);
+        state.update(Some(&queue), snapshot(bad), Language::English);
         assert!(state.tabs[0].favicon.is_none());
+        assert!(!state.tabs[0].decoding.pending());
         assert_eq!(state.tabs[0].favicon_bytes.as_deref(), Some(b"not a png".as_slice()));
 
         let image = image::RgbaImage::from_pixel(16, 16, image::Rgba([20, 120, 220, 255]));
@@ -1638,15 +1663,32 @@ mod tests {
             .unwrap();
         let mut output = ctx.run_ui(Default::default(), |_| {});
         output.textures_delta.clear();
-        state.update(&ctx, snapshot(png.clone()), Language::English);
+        state.update(Some(&queue), snapshot(png.clone()), Language::English);
+        wait();
+        assert!(state.tabs[0].favicon.is_none());
+        state.collect_favicons(&ctx);
         assert!(state.tabs[0].favicon.is_some());
         assert_eq!(state.tabs[0].favicon_bytes.as_deref(), Some(png.as_slice()));
         let mut missing = snapshot(Vec::new());
         missing.tabs[0].favicon = None;
-        state.update(&ctx, missing, Language::English);
+        state.update(Some(&queue), missing, Language::English);
         assert!(state.tabs[0].favicon.is_none() && state.tabs[0].favicon_bytes.is_none());
-        state.update(&ctx, snapshot(vec![0; MAX_FAVICON_BYTES + 1]), Language::English);
+        state.update(Some(&queue), snapshot(png.clone()), Language::English);
+        wait();
+        state.update(
+            Some(&queue),
+            snapshot(vec![0; MAX_FAVICON_BYTES + 1]),
+            Language::English,
+        );
         assert!(state.tabs[0].favicon_bytes.is_none());
+        state.update(Some(&queue), snapshot(png), Language::English);
+        wait();
+        state.tabs[0].command(PreviewAction::Reload);
+        state.collect_favicons(&ctx);
+        assert!(
+            state.tabs[0].favicon.is_none(),
+            "a landed old icon must not cross navigation"
+        );
     }
 
     #[test]

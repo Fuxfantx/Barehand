@@ -315,8 +315,9 @@ pub enum JournalEvent {
         cached_tokens: Option<u64>,
         /// Output tokens reported.
         output_tokens: Option<u64>,
-        /// Elapsed decode time for this call. Zero when no interval was observed.
-        #[serde(default)]
+        /// Validated stream coverage. Legacy `decode_s` could be just buffer drain time;
+        /// keep the output count but use the same fallback as an untimed live call.
+        #[serde(default, rename = "stream_decode_s")]
         decode_s: f64,
     },
     /// A turn ended.

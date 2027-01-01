@@ -22,7 +22,7 @@ mod websocket;
 use error::from_stream_error as stream_error;
 pub use websocket::ResponsesTurn;
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use barehand_core::cancel::CancelToken;
 use barehand_core::models::{ApiStyle, InputType};
@@ -48,10 +48,12 @@ pub struct ToolSpec {
 
 impl ToolSpec {
     /// The one shell tool.
-    pub fn shell(description: String) -> Self {
+    pub fn shell(suggestion: u32) -> Self {
         Self {
             name: "shell".into(),
-            description,
+            description: format!(
+                "Run a PS script in cwd and receive its output. Note: In your script, save output to a file, then strip credentials and noise before printing to stdout; keep tool output ≤ {suggestion} tokens unless more is strictly necessary."
+            ),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -167,8 +169,8 @@ pub struct Usage {
     pub output_tokens: u64,
     /// Reasoning tokens, when separately reported.
     pub reasoning_tokens: u64,
-    /// Time between the first and last streamed model output, not the request lifetime.
-    pub decode_time: std::time::Duration,
+    /// Time covered by a representative output stream. Zero for buffered or partially observed calls.
+    pub decode_time: Duration,
 }
 
 impl Usage {
@@ -297,7 +299,10 @@ impl PreparedCompletion {
             return Err(ProviderError::from_http(HttpError::cancelled()));
         }
         let persistent = request.persistent_scope();
-        let (mut http, body) = request_parts(request, false, persistent.as_deref())?;
+        let (mut http, body) = request_parts(request, false, persistent.as_deref(), cancel)?;
+        if cancel.is_cancelled() {
+            return Err(ProviderError::from_http(HttpError::cancelled()));
+        }
         let renewed = persistent.is_some()
             && body["input"]
                 .as_array()
@@ -370,7 +375,7 @@ impl PreparedCompletion {
         };
         result
             .map(|mut completion| {
-                completion.usage.decode_time = tracking.decode.elapsed;
+                completion.usage.decode_time = tracking.decode.duration(&completion);
                 if let Some(scope) = &self.persistent {
                     persistent::finish(&mut completion, scope);
                 }
@@ -395,19 +400,40 @@ impl PreparedCompletion {
     }
 }
 
-/// All events decoded from one network read share an arrival time. Parsing a buffered
-/// response (including a non-streaming JSON fallback) is not model generation.
+/// Reads can split a single buffered response. Require output in the interior of
+/// the interval too, distinct from both the initial burst and the terminal flush.
 #[derive(Default)]
 struct DecodeClock {
     arrival: Option<Instant>,
     first: Option<Instant>,
-    elapsed: std::time::Duration,
+    interior: Option<Duration>,
+    elapsed: Duration,
 }
 
 impl DecodeClock {
+    // Coalesce close arrivals into one observation, independent of model or token count.
+    const RESOLUTION: Duration = Duration::from_millis(50);
+
     fn output(&mut self) {
         if let Some(at) = self.arrival {
             self.elapsed = at.duration_since(*self.first.get_or_insert(at));
+            if self.elapsed >= Self::RESOLUTION {
+                self.interior.get_or_insert(self.elapsed);
+            }
+        }
+    }
+
+    fn duration(&self, completion: &Completion) -> Duration {
+        // A summary is not the reasoning stream. Charging hidden tokens to the
+        // much shorter visible answer would report a fictitious decode speed.
+        if completion.reasoning.is_empty()
+            && (completion.usage.reasoning_tokens > 0 || !completion.reasoning_summary.is_empty())
+        {
+            return Duration::ZERO;
+        }
+        match self.interior {
+            Some(t) if self.elapsed >= t + Self::RESOLUTION => self.elapsed,
+            _ => Duration::ZERO,
         }
     }
 }
@@ -493,7 +519,6 @@ impl StreamSink for OutputTrackingSink<'_> {
 
     fn on_output_tokens(&mut self, tokens: u64) {
         if !self.cancel.is_cancelled() {
-            self.decode.output();
             self.sink.on_output_tokens(tokens);
         }
     }
@@ -610,7 +635,7 @@ impl PreparedKeepalive {
                 "prompt-cache keep-alive is Anthropic-only",
             ));
         }
-        let (mut http, body) = request_parts(request, true, None)?;
+        let (mut http, body) = request_parts(request, true, None, cancel)?;
         http.body = Some(encode(&body)?.into());
         Ok(Self(http))
     }
@@ -710,7 +735,12 @@ fn build_wire(request: &CompletionRequest) -> Result<Wire, ProviderError> {
 
 #[cfg(test)]
 fn build_wire_options(request: &CompletionRequest, keepalive: bool) -> Result<Wire, ProviderError> {
-    let (http, body) = request_parts(request, keepalive, request.persistent_scope().as_deref())?;
+    let (http, body) = request_parts(
+        request,
+        keepalive,
+        request.persistent_scope().as_deref(),
+        &CancelToken::new(),
+    )?;
     Ok(Wire {
         url: http.url,
         headers: http.headers,
@@ -722,6 +752,7 @@ fn request_parts(
     request: &CompletionRequest,
     keepalive: bool,
     scope: Option<&str>,
+    cancel: &CancelToken,
 ) -> Result<(HttpRequest, Value), ProviderError> {
     let url = match request.url.as_deref().map(str::trim).filter(|url| !url.is_empty()) {
         Some(url) => url.to_owned(),
@@ -796,8 +827,8 @@ fn request_parts(
     }
     headers.extend_from_slice(&request.extra_headers);
     let body = match request.style {
-        ApiStyle::Chat => build_chat_body(request, &url),
-        ApiStyle::Responses => build_responses_body(request, scope),
+        ApiStyle::Chat => build_chat_body(request, &url, cancel),
+        ApiStyle::Responses => build_responses_body(request, scope, cancel),
         ApiStyle::Anthropic => build_anthropic_body(request),
     };
     let mut body = merge_extra_body(body, &request.extra_body, scope.is_some());
@@ -905,10 +936,10 @@ fn responses_wire_effort(effort: &str) -> &str {
     }
 }
 
-fn build_chat_body(request: &CompletionRequest, url: &str) -> Value {
+fn build_chat_body(request: &CompletionRequest, url: &str, cancel: &CancelToken) -> Value {
     let mut body = serde_json::Map::new();
     body.insert("model".into(), json!(request.model));
-    let messages = convert::chat_messages_with(&request.items, request.input_type);
+    let messages = convert::chat_messages_with(&request.items, request.input_type, cancel);
     body.insert("messages".into(), Value::Array(messages));
     body.insert("stream".into(), json!(true));
     if request.include_usage {
@@ -960,7 +991,7 @@ fn build_chat_body(request: &CompletionRequest, url: &str) -> Value {
     Value::Object(body)
 }
 
-fn build_responses_body(request: &CompletionRequest, scope: Option<&str>) -> Value {
+fn build_responses_body(request: &CompletionRequest, scope: Option<&str>, cancel: &CancelToken) -> Value {
     let mut body = serde_json::Map::new();
     body.insert("model".into(), json!(request.model));
     let mut prefix = transcript::all_system_text(&request.items);
@@ -969,7 +1000,7 @@ fn build_responses_body(request: &CompletionRequest, scope: Option<&str>) -> Val
     {
         body.insert("instructions".into(), Value::String(system));
     }
-    let mut input = convert::responses_input_with(&request.items, request.input_type, prefix, scope);
+    let mut input = convert::responses_input_with(&request.items, request.input_type, prefix, scope, cancel);
     let mut tools = convert::responses_tools(&request.tools);
     if scope.is_some() {
         persistent::configure(request, &mut body, &mut input, &mut tools);
@@ -1355,7 +1386,11 @@ mod tests {
 
     #[test]
     fn the_shell_tool_schema_requires_a_description_and_has_no_timeout() {
-        let tool = ToolSpec::shell("Run a command.".into());
+        let tool = ToolSpec::shell(2379);
+        assert_eq!(
+            tool.description,
+            "Run a PS script in cwd and receive its output. Note: In your script, save output to a file, then strip credentials and noise before printing to stdout; keep tool output ≤ 2379 tokens unless more is strictly necessary."
+        );
         assert_eq!(tool.parameters["required"], json!(["command", "description"]));
         assert_eq!(tool.parameters["properties"]["description"]["type"], "string");
         assert_eq!(tool.parameters["properties"]["command"]["type"], "string");
@@ -1397,7 +1432,7 @@ mod tests {
             vec![transcript::user_message("hello", &[])],
         );
         request.api_key = Some("secret".into());
-        request.tools = vec![ToolSpec::shell("run".into())];
+        request.tools = vec![ToolSpec::shell(barehand_core::config::DEFAULT_TOOL_OUTPUT_SUGGESTION)];
         let transport = KeepaliveTransport {
             request: std::sync::Mutex::new(None),
         };
@@ -1706,7 +1741,7 @@ mod tests {
             transcript::developer_note("status"),
         ];
         let mut request = CompletionRequest::new(ApiStyle::Responses, "https://api.openai.com/v1", "m", items.clone());
-        let mut expected = build_responses_body(&request, None);
+        let mut expected = build_responses_body(&request, None, &CancelToken::new());
         assert_eq!(expected["instructions"], "be exact");
         assert_eq!(expected["input"].as_array().unwrap().len(), 2);
         assert_eq!(expected["store"], false);
@@ -1728,7 +1763,9 @@ mod tests {
         let mut request = chat_request();
         request.base_url = "https://example.test/openrouter.ai/v1/?target=api.deepseek.com".into();
         request.effort = Some("high".into());
-        request.tools.push(ToolSpec::shell("run".into()));
+        request
+            .tools
+            .push(ToolSpec::shell(barehand_core::config::DEFAULT_TOOL_OUTPUT_SUGGESTION));
         request.parallel_tool_calls = false;
         let wire = build_wire(&request).unwrap();
         assert_eq!(
@@ -1824,12 +1861,11 @@ mod tests {
     }
 
     #[test]
-    fn decode_time_requires_output_in_distinct_reads() {
+    fn splitting_a_buffered_reply_across_reads_does_not_create_a_decode_interval() {
         let first = b"data: {\"choices\":[{\"delta\":{\"content\":\"ab\"}}]}\n\n";
         let last = b"data: {\"choices\":[{\"delta\":{\"content\":\"cd\"},\"finish_reason\":\"stop\"}],\"usage\":{\"completion_tokens\":2}}\n\ndata: [DONE]\n\n";
         let buffered = [first.as_slice(), last.as_slice()].concat();
         for chunks in [vec![buffered.as_slice()], vec![first.as_slice(), last.as_slice()]] {
-            let single = chunks.len() == 1;
             let transport = ChunkTransport {
                 content_type: "text/event-stream",
                 chunks,
@@ -1844,8 +1880,38 @@ mod tests {
             .unwrap();
             assert_eq!(done.text, "abcd");
             assert_eq!(done.usage.output_tokens, 2);
-            assert_eq!(done.usage.decode_time.is_zero(), single);
+            assert!(done.usage.decode_time.is_zero());
         }
+    }
+
+    #[test]
+    fn decode_needs_sustained_output_covering_the_metered_tokens() {
+        let mut done = chat::ChatState::from_json(
+            &json!({"choices":[{"message":{"content":"done"},"finish_reason":"stop"}],
+                "usage":{"completion_tokens":960,"completion_tokens_details":{"reasoning_tokens":950}}}),
+            &mut RecordingSink::default(),
+        )
+        .unwrap();
+        let mut clock = DecodeClock::default();
+        let start = Instant::now();
+        for ms in [0, 1, 2, 500, 501] {
+            clock.arrival = Some(start + Duration::from_millis(ms));
+            clock.output();
+            assert!(
+                clock
+                    .interior
+                    .is_none_or(|t| clock.elapsed - t < DecodeClock::RESOLUTION)
+            );
+        }
+        clock.arrival = Some(start + Duration::from_secs(1));
+        clock.output();
+        assert_eq!(done.usage.reasoning_tokens, 950);
+        assert!(clock.duration(&done).is_zero());
+        done.usage.reasoning_tokens = 0;
+        done.reasoning_summary.push_str("Summary only");
+        assert!(clock.duration(&done).is_zero());
+        done.reasoning_summary.clear();
+        assert_eq!(clock.duration(&done), Duration::from_secs(1));
     }
 
     #[test]
@@ -1910,7 +1976,7 @@ mod tests {
             "claude-opus-5-5",
             vec![],
         );
-        request.tools = vec![ToolSpec::shell("run".into())];
+        request.tools = vec![ToolSpec::shell(barehand_core::config::DEFAULT_TOOL_OUTPUT_SUGGESTION)];
         request.parallel_tool_calls = false;
         let body: Value = serde_json::from_slice(&build_wire(&request).unwrap().body).unwrap();
         assert_eq!(

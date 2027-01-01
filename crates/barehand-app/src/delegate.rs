@@ -7,7 +7,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use barehand_agent::{AgentEvent, Start, TurnConfig, TurnStatus, run_turn, shell_tool};
+use barehand_agent::{AgentEvent, Start, TurnConfig, TurnStatus, run_turn};
 use barehand_core::CancelToken;
 use barehand_core::config::{Config, Language};
 use barehand_core::models::{ModelRef, ServiceAuth};
@@ -232,22 +232,6 @@ pub fn run(args: &DelegateArgs, config: &Config, paths: &Paths, console: &mut Co
     });
     let session_id = session_id_for(&transcript_path);
     let context_journal = session_journal_for_transcript(&transcript_path);
-    let context_project = config
-        .projects
-        .iter()
-        .find(|project| crate::folder_is_inside_or_equal(Path::new(&project.path), &cwd))
-        .map(|project| PathBuf::from(&project.path));
-    let context_cwd = cwd.clone();
-    let first_message_context = Arc::new(move || -> String {
-        let host = barehand_agent::context::Host::default();
-        let mut env = barehand_agent::context::EnvInfo::collect(&context_cwd, &host);
-        env.date = barehand_platform::system::local_today();
-        env.journal = context_journal.clone();
-        let project_instructions = context_project
-            .as_deref()
-            .and_then(barehand_agent::context::load_project_instructions);
-        barehand_agent::context::render_context(&env, project_instructions.as_ref())
-    });
     let transport: Arc<dyn Transport> = Arc::new(WinHttpTransport::default());
     let mut turn = TurnConfig::base(
         transcript_path,
@@ -259,7 +243,7 @@ pub fn run(args: &DelegateArgs, config: &Config, paths: &Paths, console: &mut Co
         transport,
     );
     connection.configure_turn(&mut turn, config, &choice.model);
-    turn.first_message_context = Some(first_message_context);
+    crate::turn_context(config, context_journal)(&mut turn);
     turn.effort = effort;
     turn.extra_body = extra_body_for(connection);
     progress.phase(DelegatePhase::Connecting);
@@ -274,7 +258,6 @@ pub fn run(args: &DelegateArgs, config: &Config, paths: &Paths, console: &mut Co
             ),
         );
     }
-    turn.tools = vec![shell_tool(&turn.cwd)];
     turn.engine = Some(engine);
     turn.resettable_stream = true;
     let hook_runner = turn.attach_hooks(config.hooks.clone());

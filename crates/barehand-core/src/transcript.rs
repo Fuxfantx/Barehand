@@ -557,10 +557,8 @@ pub enum ContextTrim {
     Both,
 }
 
-/// Replace older tool-call details in the model transcript, never in the journal or UI. The
-/// latest `keep_groups` tool-call groups stay verbatim; earlier calls keep only
-/// `[summarized] <description>` as their command and `Exit <code>, see journal.jsonl` as their
-/// output. Returns whether the transcript changed.
+/// Keep the latest `keep_groups` batches verbatim. Older calls retain their description
+/// and terminal receipt in the model transcript; the journal and UI are unchanged.
 fn summarize_old_tool_calls(items: &mut [Value], keep_groups: usize) -> bool {
     // Work backwards over runs of calls to find a single cutoff. Outputs follow
     // their batch. Do not group unrelated turns by provider call id:
@@ -581,21 +579,15 @@ fn summarize_old_tool_calls(items: &mut [Value], keep_groups: usize) -> bool {
     changed
 }
 
-/// The turn number of a developer message that is a per-turn meter note.
-///
-/// `meter_note` writes `<turn> Context ...`; requiring that shape keeps unrelated developer notes
-/// out of the prune even when they happen to start with a bracketed number.
+/// Only generated meter lines participate in turn recovery and destructive pruning.
 fn meter_note_turn(item: &Value) -> Option<u32> {
     if !is_message(item, "developer") {
         return None;
     }
     let text = message_text(item);
-    let rest = text.trim_start().strip_prefix("[Turn ")?;
-    let (number, rest) = rest.split_once(']')?;
-    if number.is_empty() || !number.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
-    }
-    if !rest.starts_with(" Context ") {
+    let (number, fields) = text.trim().strip_prefix("[Turn ")?.split_once("] Context ")?;
+    // Old sessions also used a bare compact count and mm:ss clocks.
+    if !digits(number) || !(meter_fields(fields, true) || token_count(fields, true)) {
         return None;
     }
     number.parse().ok()
@@ -691,33 +683,54 @@ fn summarize_call(object: &mut serde_json::Map<String, Value>) -> bool {
     }
 }
 
+const JOURNAL_HINT: &str = " see journal.jsonl";
+
 fn summarize_output(object: &mut serde_json::Map<String, Value>) -> bool {
     let old = object.get("output").and_then(Value::as_str).unwrap_or_default();
-    let code = exit_code_of(old).unwrap_or(-1);
-    let text = format!("Exit {code}, see journal.jsonl");
-    if text == old {
-        false
+    let output = old.trim_end();
+    let body = output.strip_suffix(JOURNAL_HINT).unwrap_or(output);
+    let text = if let Some(receipt) = exit_receipt(body) {
+        if old.strip_suffix(JOURNAL_HINT) == Some(receipt) {
+            return false;
+        }
+        let mut text = format!("{receipt}{JOURNAL_HINT}");
+        if let Some(space) = receipt.find(" tok,") {
+            text.remove(space);
+        }
+        text
     } else {
-        object.insert("output".into(), Value::String(text));
-        true
-    }
+        let legacy = body.strip_suffix(',').unwrap_or(body);
+        match legacy.strip_prefix("Exit ").and_then(|code| code.parse::<i32>().ok()) {
+            Some(code) => format!("[exit {code}]{JOURNAL_HINT}"),
+            None => format!("[exit unknown]{JOURNAL_HINT}"),
+        }
+    };
+    object.insert("output".into(), Value::String(text));
+    true
 }
 
-/// Only the terminal receipt is authoritative. Shell output may itself begin
-/// with 'Exit ...', or contain old receipts copied from another command.
-fn exit_code_of(output: &str) -> Option<i32> {
-    let output = output.trim_end();
-    let last = output.rsplit('\n').next()?;
-    if let Some(receipt) = last.strip_prefix("[exit ").and_then(|s| s.strip_suffix(']')) {
-        let code = receipt.split_once(',').map_or(receipt, |(code, _)| code);
-        return code.trim().parse().ok();
+/// Only keep a terminal receipt, never arbitrary command output between brackets.
+/// Older shells omitted the count or separated it from `tok`.
+fn exit_receipt(output: &str) -> Option<&str> {
+    // Bound even a malformed, zero-padded number in an edited transcript.
+    let line = output.rsplit('\n').next().filter(|line| line.len() <= 80)?;
+    let fields = line.strip_prefix("[exit ")?.strip_suffix(']')?;
+    let mut parts = fields.split(", ");
+    let code = parts.next()?;
+    if code != "unknown" {
+        code.parse::<i32>().ok()?;
     }
-    let rest = output.strip_prefix("Exit ")?.trim();
-    rest.strip_suffix(", see journal.jsonl")
-        .unwrap_or(rest)
-        .trim()
-        .parse()
-        .ok()
+    let Some(field) = parts.next() else { return Some(line) };
+    let time = if let Some(time) = parts.next() {
+        let count = field.strip_suffix("tok")?;
+        count.strip_suffix(' ').unwrap_or(count).parse::<u64>().ok()?;
+        time
+    } else {
+        field
+    };
+    let (seconds, tenth) = time.strip_suffix('s')?.split_once('.')?;
+    seconds.parse::<u64>().ok()?;
+    (matches!(tenth.as_bytes(), [b'0'..=b'9']) && parts.next().is_none()).then_some(line)
 }
 
 /// Unrounded estimate in quarter tokens. Cached prefixes and appended items must be
@@ -749,10 +762,12 @@ impl std::ops::AddAssign for TokenEstimate {
     }
 }
 
+const TOOL_FRAME: TokenEstimate = TokenEstimate::whole(6);
+
 impl TokenEstimation {
     /// Overlap the first index build with transcript I/O. Counting also works without this hint.
     pub fn prewarm(self) {
-        if self == Self::Precise {
+        if self == Self::Typical {
             crate::o200k::prewarm();
         }
     }
@@ -760,11 +775,11 @@ impl TokenEstimation {
     pub fn text(self, text: &str) -> TokenEstimate {
         match self {
             Self::Fast => TokenEstimate(text.chars().count() as u64),
-            Self::Precise => TokenEstimate::whole(crate::o200k::count(text)),
+            Self::Typical => TokenEstimate::whole(crate::o200k::count(text)),
         }
     }
 
-    /// Append the shell receipt and count its own digits without re-encoding the output.
+    /// Report the complete output item (framing, text and receipt) in one encoding pass.
     pub fn append_exit(self, text: &mut String, code: Option<i32>, elapsed: std::time::Duration) {
         text.reserve(40);
         text.push_str("[exit ");
@@ -776,18 +791,19 @@ impl TokenEstimation {
         text.push_str(", ");
         let at = text.len();
         let seconds = elapsed.as_secs_f64();
-        write!(text, "0 tok, {seconds:.1}s]").unwrap();
-        let base = match self {
-            Self::Fast => self.text(text),
-            Self::Precise => TokenEstimate::whole(crate::o200k::encode_len(text)),
-        };
+        write!(text, "0tok, {seconds:.1}s]").unwrap();
+        let base = TOOL_FRAME
+            + match self {
+                Self::Fast => self.text(text),
+                Self::Typical => TokenEstimate::whole(crate::o200k::encode_len(text)),
+            };
         let mut total = base.tokens();
         loop {
             let extra_digits = u64::from(total.ilog10());
             let extra = match self {
                 Self::Fast => TokenEstimate(extra_digits),
                 // Each group of up to three ASCII digits is a single o200k token.
-                Self::Precise => TokenEstimate::whole(extra_digits / 3),
+                Self::Typical => TokenEstimate::whole(extra_digits / 3),
             };
             let next = (base + extra).tokens();
             if total == next {
@@ -796,38 +812,79 @@ impl TokenEstimation {
             total = next;
         }
         text.replace_range(at..=at, &total.to_string());
-        if self == Self::Precise {
-            crate::o200k::remember(text, total);
+        if self == Self::Typical {
+            crate::o200k::remember(text, total - TOOL_FRAME.tokens());
+        }
+    }
+
+    /// Approximate bytes to encode, not bytes on disk. A large data URI has a
+    /// fixed media allowance and should not spin up an entire pool of counters.
+    pub fn encoding_bytes(self, items: &[Value]) -> usize {
+        if self == Self::Fast {
+            return 0;
+        }
+        items
+            .iter()
+            .map(|item| match item["type"].as_str() {
+                Some("message") => match &item["content"] {
+                    Value::String(text) => text.len(),
+                    Value::Array(parts) => parts.iter().filter_map(text_part).map(str::len).sum(),
+                    _ => 0,
+                },
+                Some("function_call") => ["name", "arguments"]
+                    .into_iter()
+                    .filter_map(|key| item[key].as_str())
+                    .map(str::len)
+                    .sum(),
+                Some("function_call_output") => item["output"].as_str().map_or(0, str::len),
+                _ => value_weight(item),
+            })
+            .sum()
+    }
+
+    fn lanes(self, items: &[Value]) -> usize {
+        if items.len() < 4 {
+            1
+        } else {
+            self.encoding_bytes(items) / crate::o200k::LANE_BYTES
         }
     }
 
     pub fn items(self, items: &[Value]) -> TokenEstimate {
-        self.item_estimates(items, None)
+        let count = |slice: &[Value]| {
+            slice
+                .iter()
+                .fold(TokenEstimate::default(), |sum, item| sum + self.item(item))
+        };
+        let lanes = self.lanes(items);
+        if lanes < 2 {
+            return count(items);
+        }
+        // The runtime needs one subtotal per lane, not an estimate vector per item.
+        crate::o200k::partition(items.len(), lanes, Some, |range| count(&items[range]))
+            .into_iter()
             .fold(TokenEstimate::default(), std::ops::Add::add)
     }
 
-    /// Preserve transcript order and fractional charges. Small appends and Fast
-    /// stay lazy; large histories can count independent ranges concurrently.
+    /// Preserve transcript order and fractional charges. Small appends and Fast stay lazy.
     pub fn item_estimates<'a>(
         self,
         items: &'a [Value],
         cancel: Option<&'a CancelToken>,
     ) -> impl Iterator<Item = TokenEstimate> + 'a {
         let running = move || !cancel.is_some_and(CancelToken::is_cancelled);
-        let mut batches = Vec::new();
-        if self == Self::Precise && items.len() >= 4 && running() {
-            let bytes = items.iter().map(value_weight).sum::<usize>();
-            let lanes = bytes / (128 * 1024);
-            if lanes >= 2 {
-                batches = crate::o200k::partition(items.len(), lanes, Some, |range| {
-                    items[range]
-                        .iter()
-                        .take_while(|_| running())
-                        .map(|item| self.item(item))
-                        .collect::<Vec<_>>()
-                });
-            }
-        }
+        let lanes = if running() { self.lanes(items) } else { 0 };
+        let batches = if lanes >= 2 {
+            crate::o200k::partition(items.len(), lanes, Some, |range| {
+                items[range]
+                    .iter()
+                    .take_while(|_| running())
+                    .map(|item| self.item(item))
+                    .collect::<Vec<_>>()
+            })
+        } else {
+            Vec::new()
+        };
         let mut ready = batches.into_iter().flatten();
         items
             .iter()
@@ -867,14 +924,14 @@ impl TokenEstimation {
                 let name = field("name");
                 let name_cost = match self {
                     Self::Fast => TokenEstimate(name.len() as u64),
-                    Self::Precise => self.text(name),
+                    Self::Typical => self.text(name),
                 };
-                TokenEstimate::whole(6) + name_cost + self.text(field("arguments"))
+                TOOL_FRAME + name_cost + self.text(field("arguments"))
             }
-            "function_call_output" => TokenEstimate::whole(6) + self.text(field("output")),
+            "function_call_output" => TOOL_FRAME + self.text(field("output")),
             _ => match self {
                 Self::Fast => TokenEstimate(json_size(item) as u64),
-                Self::Precise => self.text(&item.to_string()),
+                Self::Typical => self.text(&item.to_string()),
             },
         }
     }
@@ -906,7 +963,7 @@ pub enum MeterKind {
 pub const PROGRESS_REMINDER: &str =
     "If work remains, briefly update the user on your findings and next steps; give the final answer otherwise.";
 
-/// Both kinds report a snapshot of the current user turn, not lifetime usage.
+/// Uncached input spans the last reminder interval or the entire turn; output and time are turn totals.
 pub fn meter_note(
     kind: MeterKind,
     context_tokens: u64,
@@ -959,6 +1016,27 @@ pub fn is_progress_reminder(text: &str) -> bool {
     else {
         return false;
     };
+    meter_fields(fields, false)
+}
+
+fn digits(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+fn decimal(text: &str, places: usize) -> bool {
+    text.split_once('.')
+        .is_some_and(|(n, f)| digits(n) && f.len() == places && digits(f))
+}
+
+fn token_count(text: &str, legacy: bool) -> bool {
+    digits(text)
+        || [('k', 1), ('M', 2)].into_iter().any(|(unit, places)| {
+            text.strip_suffix(unit)
+                .is_some_and(|n| decimal(n, places) || (legacy && digits(n)))
+        })
+}
+
+fn meter_fields(fields: &str, legacy: bool) -> bool {
     let Some((percent, fields)) = fields.split_once("% · Uncached ") else {
         return false;
     };
@@ -968,25 +1046,18 @@ pub fn is_progress_reminder(text: &str) -> bool {
     let Some((output, time)) = fields.split_once(" · Elapsed ") else {
         return false;
     };
-    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-    let decimal = |s: &str, places| {
-        s.split_once('.')
-            .is_some_and(|(n, f)| digits(n) && f.len() == places && digits(f))
-    };
-    let tokens = |s: &str| {
-        digits(s)
-            || s.strip_suffix('k').is_some_and(|s| decimal(s, 1))
-            || s.strip_suffix('M').is_some_and(|s| decimal(s, 2))
-    };
-    let mut parts = time.split(':');
     let minute_or_second = |s: &str| s.len() == 2 && digits(s) && s < "60";
+    let Some((first, rest)) = time.split_once(':') else {
+        return false;
+    };
     (digits(percent) || decimal(percent, 1))
-        && tokens(input)
-        && tokens(output)
-        && parts.next().is_some_and(|s| s.len() >= 2 && digits(s))
-        && parts.next().is_some_and(minute_or_second)
-        && parts.next().is_some_and(minute_or_second)
-        && parts.next().is_none()
+        && token_count(input, legacy)
+        && token_count(output, legacy)
+        && digits(first)
+        && match rest.split_once(':') {
+            Some((minutes, seconds)) => first.len() >= 2 && minute_or_second(minutes) && minute_or_second(seconds),
+            None => legacy && minute_or_second(rest),
+        }
 }
 
 /// A missing run counter must not cause an earlier turn number to be reused.
@@ -1070,7 +1141,7 @@ mod tests {
             opaque,
             function_call_output("id", "x"),
         ];
-        for method in [TokenEstimation::Fast, TokenEstimation::Precise] {
+        for method in [TokenEstimation::Fast, TokenEstimation::Typical] {
             let mut estimate = TokenEstimate::default();
             for (index, item) in items.iter().enumerate() {
                 estimate += method.item(item);
@@ -1078,8 +1149,26 @@ mod tests {
             }
         }
         assert_eq!(TokenEstimation::Fast.items(&items[..2]).tokens(), 9);
-        assert_eq!(TokenEstimation::Precise.items(&items[..2]).tokens(), 10);
+        assert_eq!(TokenEstimation::Typical.items(&items[..2]).tokens(), 10);
         assert!(matches!(message_text(&items[0]), std::borrow::Cow::Borrowed("a")));
+    }
+
+    #[test]
+    fn media_payloads_do_not_schedule_text_encoders() {
+        let items: Vec<_> = (0..4)
+            .map(|_| {
+                user_message_with_parts(
+                    "abc",
+                    [
+                        image_part("a".repeat(128 * 1024), "auto"),
+                        audio_part("b".repeat(128 * 1024), "wav", "voice", None),
+                    ],
+                )
+            })
+            .collect();
+        assert_eq!(TokenEstimation::Typical.encoding_bytes(&items), 12);
+        assert_eq!(TokenEstimation::Fast.encoding_bytes(&items), 0);
+        assert_eq!(TokenEstimation::Typical.items(&items).tokens(), 4 * (4 + 1 + 2 * 1200));
     }
 
     #[test]
@@ -1087,13 +1176,20 @@ mod tests {
         let items: Vec<_> = (1..=25)
             .map(|i| function_call_output("id", &"abc 中 ".repeat(i * 200)))
             .collect();
-        let method = TokenEstimation::Precise;
+        let method = TokenEstimation::Typical;
         let expected: Vec<_> = items.iter().map(|item| method.item(item)).collect();
         let cancel = CancelToken::new();
         assert!(
             method
                 .item_estimates(&items, Some(&cancel))
                 .eq(expected.iter().copied())
+        );
+        assert_eq!(
+            method.items(&items),
+            expected
+                .iter()
+                .copied()
+                .fold(TokenEstimate::default(), std::ops::Add::add)
         );
         let mut rows = method.item_estimates(&items, Some(&cancel));
         assert_eq!(rows.next(), Some(expected[0]));
@@ -1103,43 +1199,50 @@ mod tests {
     }
 
     #[test]
-    fn precise_uses_the_same_encoder_for_each_content_shape() {
-        let precise = TokenEstimation::Precise;
+    fn typical_uses_the_same_encoder_for_each_content_shape() {
+        let typical = TokenEstimation::Typical;
         let text = "你好，世界！";
         let opaque = json!({"type":"reasoning", "summary":text});
-        assert_eq!(precise.item(&opaque), precise.text(&opaque.to_string()));
+        assert_eq!(typical.item(&opaque), typical.text(&opaque.to_string()));
         let items = [
             user_message(text, &[("photo".into(), "auto".into())]),
             json!({"type":"message","content":text}),
             function_call("1", "shell", text),
             function_call_output("1", text),
         ];
-        assert_eq!(precise.items(&items).tokens(), 4 + 4 + 6 + 6 + 1200 + 1 + 4 * 4);
+        assert_eq!(typical.items(&items).tokens(), 4 + 4 + 6 + 6 + 1200 + 1 + 4 * 4);
     }
 
     #[test]
-    fn exit_receipt_counts_the_complete_visible_output_including_its_own_digit_groups() {
+    fn exit_receipt_counts_the_output_item_including_its_own_digit_groups() {
         for (body, code, duration, expected) in [
-            ("", Some(0), 0, "[exit 0, 15 tok, 0.0s]"),
-            ("abc\n", Some(0), 0, "[exit 0, 17 tok, 0.0s]"),
-            ("中文\n", None, 37100, "[exit unknown, 16 tok, 37.1s]"),
-            ("🦀\n", Some(-1), 123200, "[exit -1, 19 tok, 123.2s]"),
+            ("", Some(0), 0, "[exit 0, 21tok, 0.0s]"),
+            ("abc\n", Some(0), 0, "[exit 0, 23tok, 0.0s]"),
+            ("中文\n", None, 37100, "[exit unknown, 22tok, 37.1s]"),
+            ("🦀\n", Some(-1), 123200, "[exit -1, 25tok, 123.2s]"),
         ] {
             let mut text = body.to_owned();
-            TokenEstimation::Precise.append_exit(&mut text, code, std::time::Duration::from_millis(duration));
+            TokenEstimation::Typical.append_exit(&mut text, code, std::time::Duration::from_millis(duration));
             assert_eq!(text, format!("{body}{expected}"));
         }
-        for method in [TokenEstimation::Fast, TokenEstimation::Precise] {
-            for n in (0..50).chain([370, 375, 376, 377, 378, 2946, 2949, 2952, 2955, 3975, 3976, 40000]) {
+        for method in [TokenEstimation::Fast, TokenEstimation::Typical] {
+            for n in (0..50)
+                .chain(345..356)
+                .chain(2925..2940)
+                .chain(3945..3956)
+                .chain([40000])
+            {
                 let mut text = "1".repeat(n);
                 text.push('\n');
                 method.append_exit(&mut text, Some(0), std::time::Duration::ZERO);
-                let total = match method {
+                let visible = match method {
                     TokenEstimation::Fast => text.chars().count().div_ceil(4) as u64,
-                    TokenEstimation::Precise => crate::o200k::encode_len(&text),
+                    TokenEstimation::Typical => crate::o200k::encode_len(&text),
                 };
-                assert_eq!(method.text(&text).tokens(), total);
-                assert!(text.ends_with(&format!("[exit 0, {total} tok, 0.0s]")));
+                assert_eq!(method.text(&text).tokens(), visible);
+                let total = method.item(&function_call_output("id", &text)).tokens();
+                assert_eq!(total, visible + 6);
+                assert!(text.ends_with(&format!("[exit 0, {total}tok, 0.0s]")));
             }
         }
     }
@@ -1200,22 +1303,37 @@ mod tests {
     fn reused_provider_ids_do_not_protect_unrelated_older_calls() {
         let pair = [
             function_call("0", "shell", r#"{"command":"noop"}"#),
-            function_call_output("0", "text\n[exit 1, 17 tok, 0.1s]"),
+            function_call_output("0", "text\n[exit 1, 23tok, 0.1s]"),
         ];
         let mut items = [pair.clone(), pair.clone()].concat();
         assert!(summarize_old_tool_calls(&mut items, 1));
-        assert_eq!(items[1]["output"], "Exit 1, see journal.jsonl");
+        assert_eq!(items[1]["output"], "[exit 1, 23tok, 0.1s] see journal.jsonl");
         assert_eq!(&items[2..], &pair);
         assert!(!summarize_old_tool_calls(&mut items, 1));
     }
 
     #[test]
-    fn trim_only_trusts_complete_numeric_exit_receipts() {
-        assert_eq!(exit_code_of("Exit 0, cited\n[exit -17, 0.1s]\r\n"), Some(-17));
-        assert_eq!(exit_code_of("Exit 7, see journal.jsonl"), Some(7));
-        assert_eq!(exit_code_of("[exit 0, 0.1s]\nmore text"), None);
-        assert_eq!(exit_code_of("Exit success, see journal.jsonl"), None);
-        assert_eq!(exit_code_of("[exit unknown, 0.0s]"), None);
+    fn trim_keeps_only_terminal_receipts_and_preserves_historical_fields() {
+        for (output, expected) in [
+            (
+                "Exit 0, cited\n[exit -17, 1234 tok, 0.1s]\r\n",
+                "[exit -17, 1234tok, 0.1s]",
+            ),
+            (
+                "[exit 0, 0.1s]\n[exit unknown, 52tok, 3.4s]",
+                "[exit unknown, 52tok, 3.4s]",
+            ),
+            ("Exit 7, see journal.jsonl", "[exit 7]"),
+            ("[exit 0, 0.1s]\nmore text", "[exit unknown]"),
+            ("[exit 0, raw data, 0.1s]", "[exit unknown]"),
+            ("[exit unknown, 0.0s]", "[exit unknown, 0.0s]"),
+        ] {
+            let mut item = function_call_output("1", output);
+            let obj = item.as_object_mut().unwrap();
+            assert!(summarize_output(obj));
+            assert_eq!(obj["output"], format!("{expected} see journal.jsonl"));
+            assert!(!summarize_output(obj));
+        }
     }
 
     #[test]
@@ -1275,10 +1393,10 @@ mod tests {
         let first: Value = serde_json::from_str(items[1]["arguments"].as_str().unwrap()).unwrap();
         assert_eq!(first["command"], "[summarized] First command");
         assert_eq!(first["description"], "First command");
-        assert_eq!(items[3]["output"], "Exit 0, see journal.jsonl");
+        assert_eq!(items[3]["output"], "[exit 0, 0.1s] see journal.jsonl");
         let remote: Value = serde_json::from_str(items[2]["arguments"].as_str().unwrap()).unwrap();
         assert_eq!(remote["description"], "[summarized] Remote lookup");
-        assert_eq!(items[4]["output"], "Exit -1, see journal.jsonl");
+        assert_eq!(items[4]["output"], "[exit unknown] see journal.jsonl");
         // The latest three groups (c2, c3, c4+c5) remain exactly as they were.
         assert!(items[5]["arguments"].as_str().unwrap().contains("echo two"));
         assert_eq!(items[6]["output"], "two\n[exit 2, 0.2s]");
@@ -1481,8 +1599,8 @@ mod tests {
 
     #[test]
     fn token_estimate_is_positive_and_monotonic() {
-        let a = TokenEstimation::Precise.items(&[user_message("hello", &[])]).tokens();
-        let b = TokenEstimation::Precise
+        let a = TokenEstimation::Typical.items(&[user_message("hello", &[])]).tokens();
+        let b = TokenEstimation::Typical
             .items(&[user_message("hello", &[]), assistant_message(&"x".repeat(400))])
             .tokens();
         assert!(a > 0);
@@ -1500,6 +1618,21 @@ mod tests {
         ];
         assert_eq!(last_meter_turn(&items), 7);
         assert_eq!(last_meter_turn(&[user_message("hello", &[])]), 0);
+    }
+
+    #[test]
+    fn edited_notes_cannot_advance_the_turn_or_be_pruned() {
+        let mut items = vec![
+            developer_note("[Turn 99] Context for the next maintainer"),
+            developer_note("[Turn 88] Context 40% · Uncached 2.0k · Out 8 · Elapsed 00:00:02\nkeep this"),
+            developer_note("[Turn 1] Context 20k"),
+            developer_note(&meter_note(MeterKind::Turn(2), 20, 100, 1234, 2_000_000, 65.0)),
+        ];
+        assert_eq!(last_meter_turn(&items), 2);
+        let original = items.clone();
+        assert!(prune_meter_notes(&mut items));
+        assert_eq!(items[..2], original[..2]);
+        assert_eq!(items[2], original[3]);
     }
 
     #[test]
@@ -1586,7 +1719,7 @@ mod tests {
     }
 
     #[test]
-    fn summarize_protects_outputs_by_call_id_not_by_position() {
+    fn summarize_preserves_the_order_of_parallel_outputs() {
         let mut items = vec![
             function_call("c1", "shell", r#"{"command":"echo one","description":"First"}"#),
             function_call("c2", "shell", r#"{"command":"echo two","description":"Second"}"#),
@@ -1598,11 +1731,10 @@ mod tests {
             function_call_output("c4", "four\n[exit 4, 0.4s]"),
         ];
         assert!(summarize_old_tool_calls(&mut items, 2));
-        // c1 and c2 are older; their outputs are matched by id even though they are out of order.
         assert_eq!(items[2]["call_id"], "c2");
-        assert_eq!(items[2]["output"], "Exit 2, see journal.jsonl");
+        assert_eq!(items[2]["output"], "[exit 2, 0.2s] see journal.jsonl");
         assert_eq!(items[3]["call_id"], "c1");
-        assert_eq!(items[3]["output"], "Exit 0, see journal.jsonl");
+        assert_eq!(items[3]["output"], "[exit 0, 0.1s] see journal.jsonl");
         // c3 and c4 are the latest two groups and stay verbatim.
         assert_eq!(items[5]["output"], "three\n[exit 3, 0.3s]");
         assert_eq!(items[7]["output"], "four\n[exit 4, 0.4s]");

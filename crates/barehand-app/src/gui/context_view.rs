@@ -59,10 +59,39 @@ struct ContextItem {
     key: Id,
     tokens: u64,
     preview: String,
+    complete: bool,
     images: usize,
+    audio: usize,
 }
 
 impl ContextItem {
+    fn media_label(&self, language: Language) -> Option<String> {
+        use std::fmt::Write as _;
+        let (images, audio) = (self.images, self.audio);
+        if images == 0 && audio == 0 {
+            return None;
+        }
+        let mut label = String::with_capacity(48);
+        if images > 0 {
+            match language {
+                Language::Chinese => write!(label, "[{images} 张图片]"),
+                Language::English => write!(label, "[{images} image{}]", if images == 1 { "" } else { "s" }),
+            }
+            .unwrap();
+        }
+        if audio > 0 {
+            if images > 0 {
+                label.push(' ');
+            }
+            match language {
+                Language::Chinese => write!(label, "[{audio} 段音频]"),
+                Language::English => write!(label, "[{audio} audio clip{}]", if audio == 1 { "" } else { "s" }),
+            }
+            .unwrap();
+        }
+        Some(label)
+    }
+
     /// Distinguish repeated messages of one kind without making unrelated
     /// insertions or removal of an old meter change this row's identity.
     fn identify(&mut self, session_id: Id, occurrences: &mut HashMap<Id, usize>) {
@@ -77,6 +106,7 @@ type FullText = HashMap<usize, Body>;
 
 #[derive(Debug, PartialEq, Eq)]
 enum Body {
+    Preview,
     Loading,
     Text(String),
     Failed,
@@ -89,6 +119,37 @@ enum Reading {
     Replaced,
 }
 
+#[derive(Debug)]
+enum ReadError {
+    Missing,
+    Stopped,
+    Other(String),
+}
+
+impl ReadError {
+    fn message(&self, language: Language) -> Cow<'_, str> {
+        match self {
+            Self::Missing => t(
+                language,
+                "The transcript has not been written yet.",
+                "对话记录尚未写入。",
+            )
+            .into(),
+            Self::Stopped => t(
+                language,
+                "The context reader stopped unexpectedly.",
+                "上下文读取意外中止。",
+            )
+            .into(),
+            Self::Other(error) => match language {
+                Language::Chinese => format!("无法读取对话记录：{error}"),
+                Language::English => format!("The transcript could not be read: {error}"),
+            }
+            .into(),
+        }
+    }
+}
+
 struct Readout {
     items: Vec<ContextItem>,
     chart: TokenChart,
@@ -96,8 +157,7 @@ struct Readout {
     tokens: u64,
     path: PathBuf,
     stamp: Option<barehand_agent::FileStamp>,
-    /// Why nothing could be read, already worded for the panel.
-    error: Option<String>,
+    error: Option<ReadError>,
 }
 
 /// Idle edits confirm the exact reviewed file. Live edits confirm a specific
@@ -125,7 +185,7 @@ pub(crate) struct ContextState {
     full: FullText,
     tokens: u64,
     transcript_path: Option<PathBuf>,
-    error: Option<String>,
+    error: Option<ReadError>,
     stamp: Option<barehand_agent::FileStamp>,
     reader: Option<background::Worker<Reading>>,
     refresh: bool,
@@ -205,7 +265,7 @@ impl ContextState {
         }
     }
 
-    pub(super) fn update(&mut self, ctx: &egui::Context, visible: bool, language: Language) {
+    pub(super) fn update(&mut self, ctx: &egui::Context, visible: bool) {
         if !visible {
             self.watch.stop();
             self.cancel_read();
@@ -217,7 +277,7 @@ impl ContextState {
         }
         match self.watch.changed(ctx, session, "transcript.json") {
             Ok(changed) => self.refresh |= changed,
-            Err(error) => self.error = Some(error.to_string()),
+            Err(error) => self.error = Some(ReadError::Other(error.to_string())),
         }
         if std::mem::take(&mut self.refresh) {
             let method = self.method;
@@ -225,12 +285,10 @@ impl ContextState {
             let open = self.open_keys();
             let slots = self.expanded.clone();
             match background::Worker::read(ctx, "barehand-context", move |cancel| {
-                Reading::Overview(Box::new(read_transcript(
-                    &session, language, method, &open, &slots, cancel,
-                )))
+                Reading::Overview(Box::new(read_transcript(&session, method, &open, &slots, cancel)))
             }) {
                 Ok(reader) => self.reader = Some(reader),
-                Err(error) => self.error = Some(error.to_string()),
+                Err(error) => self.error = Some(ReadError::Other(error.to_string())),
             }
         } else {
             self.request_full(ctx);
@@ -244,7 +302,7 @@ impl ContextState {
             .collect()
     }
 
-    /// One parse for all newly expanded rows. A pending overview already includes open rows.
+    /// Only truncated or whitespace-normalized previews need a detail read.
     pub(crate) fn request_full(&mut self, ctx: &egui::Context) {
         if self.refresh || self.reader.is_some() || self.expanded.is_empty() {
             return;
@@ -252,9 +310,16 @@ impl ContextState {
         let Some(session) = &self.session else { return };
         let mut indices = Vec::new();
         for &index in &self.expanded {
-            if !matches!(self.full.get(&index), Some(Body::Text(_) | Body::Failed)) {
+            let body = self.full.entry(index).or_insert_with(|| {
+                if self.items[index].complete {
+                    Body::Preview
+                } else {
+                    Body::Loading
+                }
+            });
+            // A fold can reopen after its first result was discarded mid-close.
+            if matches!(body, Body::Loading) {
                 indices.push(index);
-                self.full.insert(index, Body::Loading);
             }
         }
         if indices.is_empty() {
@@ -313,7 +378,7 @@ impl ContextState {
             Ok(Reading::Replaced) => self.refresh = true,
             Err(_) => {
                 self.fail_loading();
-                self.error = Some("The context reader stopped unexpectedly.".into());
+                self.error = Some(ReadError::Stopped);
             }
         }
     }
@@ -372,14 +437,13 @@ impl ContextState {
 /// Read and summarize one transcript. Each item is summarized once, here, never per frame.
 fn read_transcript(
     session: &Path,
-    language: Language,
     method: TokenEstimation,
     expanded: &HashSet<Id>,
     slots: &HashSet<usize>,
     cancel: &barehand_core::CancelToken,
 ) -> Readout {
     let path = session.join("transcript.json");
-    let empty = |error: String| Readout {
+    let empty = |error| Readout {
         items: Vec::new(),
         chart: TokenChart::default(),
         full: FullText::new(),
@@ -408,7 +472,12 @@ fn read_transcript(
                 // In-place rewrites are recognized when applying the overview.
                 // Load both candidates here to avoid a second full-file parse.
                 if expanded.contains(&summary.key) || slots.contains(&index) {
-                    full.insert(index, Body::Text(text.into_owned()));
+                    let body = if summary.complete {
+                        Body::Preview
+                    } else {
+                        Body::Text(text.into_owned())
+                    };
+                    full.insert(index, body);
                 }
                 items.push(summary);
             }
@@ -422,18 +491,10 @@ fn read_transcript(
                 error: None,
             }
         }
-        Err(barehand_core::Error::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => empty(
-            t(
-                language,
-                "The transcript has not been written yet.",
-                "对话记录尚未写入。",
-            )
-            .into(),
-        ),
-        Err(error) => empty(match language {
-            Language::Chinese => format!("无法读取对话记录：{error}"),
-            Language::English => format!("The transcript could not be read: {error}"),
-        }),
+        Err(barehand_core::Error::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
+            empty(ReadError::Missing)
+        }
+        Err(error) => empty(ReadError::Other(error.to_string())),
     }
 }
 
@@ -444,13 +505,19 @@ fn item_text(item: &Value) -> Cow<'_, str> {
         Some("function_call") => {
             let name = item.get("name").and_then(Value::as_str).unwrap_or_default();
             let args = item.get("arguments").and_then(Value::as_str).unwrap_or_default();
-            let parsed = serde_json::from_str::<Value>(args).ok();
-            let command = parsed
-                .as_ref()
-                .and_then(|value| value.get("command"))
-                .and_then(Value::as_str)
-                .unwrap_or(args);
-            format!("{name} {command}").into()
+            // Keep the readable command first, but never discard the rest of the call.
+            if let Ok(Value::Object(mut fields)) = serde_json::from_str(args)
+                && let Some(Value::String(command)) = fields.remove("command")
+            {
+                let mut text = format!("{name} {command}");
+                if !fields.is_empty() {
+                    use std::fmt::Write as _;
+                    write!(text, "\n{}", Value::Object(fields)).unwrap();
+                }
+                text.into()
+            } else {
+                format!("{name} {args}").into()
+            }
         }
         Some("function_call_output") => item.get("output").and_then(Value::as_str).unwrap_or_default().into(),
         _ if transcript::is_message(item, "developer") || transcript::is_message(item, "user") => {
@@ -466,40 +533,43 @@ fn summarize(item: &Value) -> ContextItem {
 }
 
 fn summarize_item(item: &Value, text: &str, tokens: u64) -> ContextItem {
-    let object = item.as_object();
-    let typ = object
-        .and_then(|object| object.get("type"))
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let role = object
-        .and_then(|object| object.get("role"))
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let mut kind = if typ == "function_call" {
-        Kind::Call
-    } else if typ == "function_call_output" {
-        Kind::Result
-    } else if role == "user" {
-        Kind::User
-    } else if role == "assistant" {
-        Kind::Assistant
-    } else {
-        Kind::Note
-    };
     let preview: String = crate::compact_chars(text).take(160).collect();
-    if kind == Kind::User && preview.starts_with(transcript::NOTE_PREFIX) {
-        kind = Kind::Note;
+    let kind = match item["type"].as_str() {
+        Some("function_call") => Kind::Call,
+        Some("function_call_output") => Kind::Result,
+        _ => match item["role"].as_str() {
+            Some("user") if !preview.starts_with(transcript::NOTE_PREFIX) => Kind::User,
+            Some("assistant") => Kind::Assistant,
+            _ => Kind::Note,
+        },
+    };
+    let mut images = 0;
+    let mut audio = 0;
+    if let Some(parts) = item["content"].as_array() {
+        for part in parts {
+            match part["type"].as_str() {
+                Some("input_image") => images += 1,
+                Some("input_audio") => audio += 1,
+                _ => {}
+            }
+        }
     }
+    let call_id = item["call_id"].as_str().filter(|id| !id.is_empty());
+    let key = Id::unique((
+        kind as usize,
+        call_id,
+        call_id.is_none().then_some(text),
+        // Two media-only messages can have identical (empty) text.
+        (images + audio > 0).then(|| &item["content"]),
+    ));
     ContextItem {
         kind,
-        key: Id::unique((
-            kind as usize,
-            item.get("call_id").and_then(Value::as_str),
-            item.get("call_id").is_none().then_some(text),
-        )),
+        key,
         tokens,
+        complete: preview == text,
         preview,
-        images: transcript::image_parts(item).count(),
+        images,
+        audio,
     }
 }
 
@@ -546,10 +616,10 @@ pub(crate) fn draw(
         ui.ctx().copy_text(path.display().to_string());
     }
     if let Some(error) = &state.error {
-        paragraph(ui, width, error, palette.muted, 12.5);
+        paragraph(ui, width, &error.message(language), palette.muted, 12.5);
         return;
     }
-    if state.transcript_path.is_none() && state.reader.is_some() {
+    if state.transcript_path.is_none() && (state.watch.running() || state.reader.is_some()) {
         paragraph(
             ui,
             width,
@@ -664,12 +734,12 @@ fn draw_strip(ui: &mut Ui, chart: &TokenChart, width: f32, palette: Palette) {
         Pos2::new(row.left() + workbench_header::LEFT_INSET, row.top()),
         Vec2::new(width, 12.0),
     );
-    let painter = ui.painter().clone();
-    painter.rect_filled(rect, 6.0, palette.side);
-    let Some(&(_, total)) = chart.ends.last() else { return };
     if !ui.is_rect_visible(rect) || width <= 0.0 {
         return;
     }
+    let painter = ui.painter();
+    painter.rect_filled(rect, 6.0, palette.side);
+    let Some(&(_, total)) = chart.ends.last() else { return };
     let scale = f64::from(width) / total as f64;
     let pixel = ui.ctx().pixels_per_point().recip();
     let mut x = 0.0;
@@ -866,7 +936,7 @@ fn draw_table(
             );
             let tokens = widgets::truncated_line(
                 ui.ctx(),
-                &format_tokens(item.tokens),
+                crate::grouped_count(item.tokens, &mut [0; 26]),
                 font.clone(),
                 palette.soft,
                 (token_width - COLUMN_GAP).max(0.0),
@@ -880,18 +950,10 @@ fn draw_table(
                 row.center().y,
                 tokens,
             );
-            let preview = if item.images > 0 {
-                Cow::Owned(match language {
-                    Language::Chinese => format!("{}  [{} 张图片]", item.preview, item.images),
-                    Language::English => format!(
-                        "{}  [{} image{}]",
-                        item.preview,
-                        item.images,
-                        if item.images == 1 { "" } else { "s" }
-                    ),
-                })
-            } else {
-                Cow::Borrowed(item.preview.as_str())
+            let preview = match item.media_label(language) {
+                Some(label) if item.preview.is_empty() => Cow::Owned(label),
+                Some(label) => Cow::Owned(format!("{}  {label}", item.preview)),
+                None => Cow::Borrowed(item.preview.as_str()),
             };
             let preview = widgets::truncated_line(ui.ctx(), &preview, font, palette.muted, preview_width);
             widgets::paint_galley_text_band_centered(
@@ -938,10 +1000,16 @@ fn draw_table(
                         ),
                         true,
                     ),
-                    None => (item.preview.as_str(), false),
+                    Some(Body::Preview) | None => (item.preview.as_str(), false),
                 };
                 let color = if loading_line { palette.faint } else { palette.muted };
-                text_block(ui, width, body, color, 12.0, !loading_line);
+                let media = item.media_label(language);
+                if !body.is_empty() || media.is_none() {
+                    text_block(ui, width, body, color, 12.0, !loading_line);
+                }
+                if let Some(label) = media {
+                    paragraph(ui, width, &label, palette.faint, 12.0);
+                }
                 ui.add_space(8.0);
             },
         );
@@ -1370,6 +1438,24 @@ mod tests {
     }
 
     #[test]
+    fn context_retains_call_options_and_distinguishes_media_only_messages() {
+        let call = transcript::function_call("c", "shell", r#"{"command":"dir","cwd":"D:/work"}"#);
+        assert_eq!(item_text(&call), "shell dir\n{\"cwd\":\"D:/work\"}");
+        let voice = |url: &str| {
+            summarize(&transcript::user_message_with_audio(
+                "",
+                &[],
+                &[transcript::audio_part(url, "wav", "test.wav", None)],
+            ))
+        };
+        let first = voice("data:audio/wav;base64,AAAA");
+        assert_ne!(first.key, voice("data:audio/wav;base64,BBBB").key);
+        assert_eq!(first.media_label(Language::English).as_deref(), Some("[1 audio clip]"));
+        assert_eq!(first.media_label(Language::Chinese).as_deref(), Some("[1 段音频]"));
+        assert!(!first.preview.contains("base64"));
+    }
+
+    #[test]
     fn merged_tool_legend_stays_on_one_row() {
         let ctx = egui::Context::default();
         barehand_ui::fonts::install(&ctx);
@@ -1387,6 +1473,8 @@ mod tests {
                 tokens,
                 preview: String::new(),
                 images: 0,
+                audio: 0,
+                complete: true,
             });
         }
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
@@ -1430,6 +1518,8 @@ mod tests {
             tokens,
             preview: String::new(),
             images: 0,
+            audio: 0,
+            complete: true,
         })
         .collect();
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
@@ -1499,14 +1589,14 @@ mod tests {
         let mut state = ContextState::default();
         let ctx = egui::Context::default();
         for (method, expected) in [
-            (TokenEstimation::Precise, 10),
+            (TokenEstimation::Typical, 10),
             (TokenEstimation::Fast, 9),
-            (TokenEstimation::Precise, 10),
+            (TokenEstimation::Typical, 10),
         ] {
             state.set_context(Some(&root), method);
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
             loop {
-                state.update(&ctx, true, Language::English);
+                state.update(&ctx, true);
                 state.collect();
                 if state.tokens == expected || std::time::Instant::now() > deadline {
                     break;
@@ -1518,7 +1608,7 @@ mod tests {
             assert_eq!(state.chart.ends.last().unwrap().1, expected);
             assert_eq!(state.items.iter().map(|item| item.tokens).sum::<u64>(), expected);
             if !state.expanded.insert(0) {
-                assert!(matches!(state.full.get(&0), Some(Body::Text(_))));
+                assert_eq!(state.full[&0], Body::Preview);
             }
         }
         drop(state);
@@ -1537,7 +1627,6 @@ mod tests {
         let read = |open: &HashSet<_>| {
             read_transcript(
                 &root,
-                Language::English,
                 TokenEstimation::default(),
                 open,
                 &HashSet::new(),
@@ -1550,8 +1639,8 @@ mod tests {
         assert_eq!(readout.items.len(), 3);
         assert_eq!(readout.tokens, TokenEstimation::default().items(&doc.items).tokens());
         assert_eq!(readout.full.len(), 2);
-        assert_eq!(readout.full[&0], Body::Text("instructions".into()));
-        assert_eq!(readout.full[&2], Body::Text("hi".into()));
+        assert_eq!(readout.full[&0], Body::Preview);
+        assert_eq!(readout.full[&2], Body::Preview);
         let [note, user, assistant] = &readout.items[..] else {
             panic!("three items");
         };
@@ -1640,7 +1729,7 @@ mod tests {
         state.set_context(Some(&root), TokenEstimation::default());
         let ctx = egui::Context::default();
         while state.items.is_empty() && std::time::Instant::now() < deadline {
-            state.update(&ctx, true, Language::English);
+            state.update(&ctx, true);
             state.collect();
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
@@ -1653,6 +1742,15 @@ mod tests {
         state.request_full(&egui::Context::default());
         assert_eq!(state.full[&0], Body::Loading);
         while state.full[&0] == Body::Loading && std::time::Instant::now() < deadline {
+            state.collect();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert_eq!(state.full[&0], Body::Text(long.clone()));
+        // Reopen before a closing fold's retained loading line is released.
+        state.full.insert(0, Body::Loading);
+        state.request_full(&ctx);
+        assert!(state.reader.is_some());
+        while state.reader.is_some() && std::time::Instant::now() < deadline {
             state.collect();
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
@@ -1678,7 +1776,7 @@ mod tests {
     }
 
     #[test]
-    fn a_short_row_keeps_the_lazy_full_text_lifecycle() {
+    fn a_verbatim_preview_expands_without_rereading_the_file() {
         let root = crate::test_support::temp_dir("context-short-lazy");
         let message = "hi";
         let document = TranscriptDocument::new(vec![transcript::user_message(message, &[])]);
@@ -1688,7 +1786,7 @@ mod tests {
         state.set_context(Some(&root), TokenEstimation::default());
         let ctx = egui::Context::default();
         while state.items.is_empty() && std::time::Instant::now() < deadline {
-            state.update(&ctx, true, Language::English);
+            state.update(&ctx, true);
             state.collect();
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
@@ -1697,16 +1795,11 @@ mod tests {
         assert!(state.full.is_empty(), "a closed short row keeps only its preview");
         state.expanded.insert(0);
         state.request_full(&egui::Context::default());
-        assert_eq!(
-            state.full[&0],
-            Body::Loading,
-            "an open short row still asks for its full text"
-        );
-        while state.full[&0] == Body::Loading && std::time::Instant::now() < deadline {
-            state.collect();
-            std::thread::sleep(std::time::Duration::from_millis(2));
+        assert!(state.reader.is_none());
+        assert_eq!(state.full[&0], Body::Preview);
+        for text in [" two words", "two  words", "two\nwords", &"中".repeat(161)] {
+            assert!(!summarize(&transcript::user_message(text, &[])).complete);
         }
-        assert_eq!(state.full[&0], Body::Text(message.into()));
         state.set_context(None, TokenEstimation::default());
         assert!(state.full.is_empty() && state.reader.is_none());
         let _ = std::fs::remove_dir_all(root);
@@ -1737,6 +1830,7 @@ mod tests {
                 );
             },
         );
+        output.textures_delta.clear();
         let title = output
             .shapes
             .iter()
@@ -1772,7 +1866,6 @@ mod tests {
             "Context content starts at {lede}, expected {row_bottom} + 4"
         );
         assert!(title.1 >= workbench_header::TOP_INSET);
-        output.textures_delta.clear();
     }
 
     #[test]
@@ -2032,7 +2125,7 @@ mod tests {
         let mut poll = |state: &mut ContextState, expected: &str| {
             loop {
                 let now = std::time::Instant::now();
-                state.update(&ctx, true, Language::English);
+                state.update(&ctx, true);
                 state.collect();
                 worst = worst.max(now.elapsed());
                 if state.items.first().is_some_and(|it| it.preview.starts_with(expected)) {
@@ -2046,7 +2139,7 @@ mod tests {
         assert_eq!(state.items.len(), 8192);
         let read = started.elapsed();
         state.expanded.insert(5000);
-        state.update(&ctx, true, Language::English);
+        state.update(&ctx, true);
         for i in 0..16 {
             doc.items.truncate(1);
             doc.items[0]["content"] = json!(format!("revision-{i:02}"));
@@ -2054,10 +2147,10 @@ mod tests {
         }
         poll(&mut state, "revision-15");
         assert!(state.full.is_empty() && state.expanded.is_empty());
-        state.update(&ctx, false, Language::English);
+        state.update(&ctx, false);
         barehand_core::paths::atomic_write(&path, bytes.as_bytes()).unwrap();
         poll(&mut state, "0 ");
-        state.update(&ctx, false, Language::English);
+        state.update(&ctx, false);
         eprintln!(
             "BH-LARGE: bytes={}, first={read:?}, total={:?}, max_poll={worst:?}",
             bytes.len(),
@@ -2076,7 +2169,7 @@ mod tests {
         let wait = |state: &mut ContextState, expected: Option<&str>| {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
             loop {
-                state.update(&ctx, true, Language::English);
+                state.update(&ctx, true);
                 state.collect();
                 if match expected {
                     Some(text) => state.items.first().is_some_and(|item| item.preview == text),
@@ -2096,18 +2189,24 @@ mod tests {
             .unwrap()
         };
         wait(&mut state, None);
+        let missing = state.error.as_ref().unwrap();
+        assert_eq!(missing.message(Language::Chinese), "对话记录尚未写入。");
+        assert_eq!(
+            missing.message(Language::English),
+            "The transcript has not been written yet."
+        );
         write("first");
         wait(&mut state, Some("first"));
         state.expanded.insert(0);
         state.request_full(&ctx);
         write("other");
         wait(&mut state, Some("other"));
-        assert_eq!(state.full[&0], Body::Text("other".into()));
-        state.update(&ctx, false, Language::English);
+        assert_eq!(state.full[&0], Body::Preview);
+        state.update(&ctx, false);
         assert!(!state.watch.running());
         write("third");
         wait(&mut state, Some("third"));
-        assert_eq!(state.full[&0], Body::Text("third".into()));
+        assert_eq!(state.full[&0], Body::Preview);
         std::fs::remove_file(&path).unwrap();
         wait(&mut state, None);
         assert!(state.full.is_empty());

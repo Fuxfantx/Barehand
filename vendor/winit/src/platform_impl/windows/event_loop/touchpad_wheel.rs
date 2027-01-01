@@ -39,6 +39,7 @@ struct Motion {
     x: f32,
     y: f32,
     zoom: f64,
+    rotation: f32,
     flags: u32,
 }
 
@@ -135,6 +136,7 @@ unsafe extern "system" fn collect(data: *const c_void, output: *const INTERACTIO
         } else {
             0.0
         },
+        rotation: -delta.rotation.to_degrees(),
         flags: event.interactionFlags,
     });
     slot.set(batch);
@@ -173,6 +175,7 @@ impl Driver {
                     | INTERACTION_CONFIGURATION_FLAG_MANIPULATION_RAILS_X
                     | INTERACTION_CONFIGURATION_FLAG_MANIPULATION_RAILS_Y
                     | INTERACTION_CONFIGURATION_FLAG_MANIPULATION_SCALING
+                    | INTERACTION_CONFIGURATION_FLAG_MANIPULATION_ROTATION
                     | INTERACTION_CONFIGURATION_FLAG_MANIPULATION_TRANSLATION_INERTIA,
             };
             let slot = ptr::from_ref(&*driver.output).cast();
@@ -375,6 +378,16 @@ fn dispatch(window: HWND, data: &WindowData, motion: Motion) {
             event: WindowEvent::PinchGesture {
                 device_id: DEVICE_ID,
                 delta: motion.zoom,
+                phase: TouchPhase::Moved,
+            },
+        });
+    }
+    if motion.rotation != 0.0 && motion.rotation.is_finite() {
+        data.send_event(Event::WindowEvent {
+            window_id: RootWindowId(WindowId(window)),
+            event: WindowEvent::RotationGesture {
+                device_id: DEVICE_ID,
+                delta: motion.rotation,
                 phase: TouchPhase::Moved,
             },
         });

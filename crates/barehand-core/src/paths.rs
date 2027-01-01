@@ -81,7 +81,12 @@ pub fn entries(path: &Path) -> io::Result<impl Iterator<Item = io::Result<std::f
 /// True when `name` is one ordinary path component: no separators, drives, wildcards, reserved
 /// device names, trailing dot/space, or over-long text.
 pub fn is_safe_component(name: &str) -> bool {
-    if name.is_empty() || name.starts_with('.') || name.ends_with(['.', ' ']) || name.chars().nth(128).is_some() {
+    !name.starts_with('.') && name.chars().nth(128).is_none() && is_file_name(name)
+}
+
+/// One ordinary Windows filename, independent of the stricter session ID limits.
+pub fn is_file_name(name: &str) -> bool {
+    if name.is_empty() || name.ends_with(['.', ' ']) {
         return false;
     }
     if name
@@ -232,20 +237,30 @@ impl<'a> PendingReplace<'a> {
     }
 
     /// Publish the complete file with a single same-directory rename.
-    pub fn commit(mut self) -> io::Result<()> {
-        // A blocked rename can outlive an external edit. Only retry against the same
-        // destination revision; never publish an old save over a concurrent writer.
-        let mut blocked = None;
-        retry_busy(true, || {
-            if let Some(previous) = blocked
-                && revision(self.path) != previous
-            {
-                return Err(io::Error::other("destination changed while waiting for file access"));
-            }
-            std::fs::rename(&self.temp, self.path).inspect_err(|_| {
-                blocked.get_or_insert_with(|| revision(self.path));
+    pub fn commit(self) -> io::Result<()> {
+        self.publish_with(|temp, path| {
+            // Never retry a blocked rename over a concurrent edit.
+            let mut blocked = None;
+            retry_busy(true, || {
+                if let Some(previous) = blocked
+                    && revision(path) != previous
+                {
+                    return Err(io::Error::other("destination changed while waiting for file access"));
+                }
+                std::fs::rename(temp, path).inspect_err(|_| {
+                    blocked.get_or_insert_with(|| revision(path));
+                })
             })
-        })?;
+        })
+    }
+
+    /// A platform-specific rename may choose a fresh sibling instead of replacing `path`.
+    /// Only a successful move transfers ownership of the staged file.
+    pub fn publish_with<E>(
+        mut self,
+        rename: impl FnOnce(&Path, &Path) -> std::result::Result<(), E>,
+    ) -> std::result::Result<(), E> {
+        rename(&self.temp, self.path)?;
         self.temp.clear();
         Ok(())
     }

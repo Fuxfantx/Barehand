@@ -28,6 +28,14 @@ impl Capture {
         Ok(Self { stdout, stderr })
     }
 
+    /// Feed a bounded child without a pipe writer or Windows command-line length limit.
+    pub fn input(dir: &Path, bytes: &[u8]) -> io::Result<File> {
+        use std::io::Write as _;
+        let (reader, mut writer) = stream(dir)?;
+        writer.write_all(bytes)?;
+        Ok(reader)
+    }
+
     /// Read each stream independently. Truncated structured stdout must never be parsed as complete.
     pub fn read(self, stdout_limit: u64, stderr_limit: u64) -> io::Result<Captured> {
         let (stdout, truncated) = read_bounded(self.stdout, stdout_limit)?;

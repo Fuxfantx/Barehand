@@ -17,7 +17,7 @@ use egui::{Color32, ColorImage, Context, TextureHandle, TextureId, TextureOption
 pub const MAX_IMAGES: usize = 8;
 pub const MAX_AUDIOS: usize = 8;
 pub const MAX_IMAGE_BYTES: usize = 4_000_000;
-pub const MAX_AUDIO_BYTES: usize = 20_000_000;
+pub const MAX_AUDIO_BYTES: usize = barehand_platform::audio::MAX_BYTES;
 pub const MAX_TEXT_BYTES: usize = 200_000;
 pub(super) const PREVIEW_PIXELS: u32 = 384;
 
@@ -65,9 +65,81 @@ pub struct PendingAudio {
     pub path: PathBuf,
 }
 
+#[derive(Default)]
+pub(super) struct Playback {
+    clip: Option<Clip>,
+    first_click: Option<(u64, bool)>,
+}
+
+struct Clip {
+    id: u64,
+    playing: bool,
+    command: mpsc::Sender<bool>,
+    job: Worker<Result<(), String>>,
+}
+
+impl Playback {
+    pub fn playing(&self, id: u64) -> bool {
+        self.clip.as_ref().is_some_and(|clip| clip.id == id && clip.playing)
+    }
+
+    pub fn click(&mut self, ctx: &Context, id: u64, path: &Path, double: bool) -> Result<(), String> {
+        // egui has already delivered the first release. A double click uses the state
+        // *before* that release, not the transient pause/resume it produced.
+        if double
+            && let Some((first, was_playing)) = self.first_click.take()
+            && first == id
+        {
+            self.clip = None;
+            if was_playing {
+                return Ok(());
+            }
+        } else {
+            self.first_click = Some((id, self.playing(id)));
+            if let Some(clip) = &mut self.clip
+                && clip.id == id
+                && clip.command.send(!clip.playing).is_ok()
+            {
+                clip.playing = !clip.playing;
+                return Ok(());
+            }
+            self.clip = None;
+        }
+        let path = path.to_owned();
+        let (command, commands) = mpsc::channel();
+        let job = Worker::read(ctx, "barehand-play", move |cancel| {
+            barehand_platform::audio::play(&path, commands, cancel)
+        })
+        .map_err(|e| e.to_string())?;
+        self.clip = Some(Clip {
+            id,
+            playing: true,
+            command,
+            job,
+        });
+        Ok(())
+    }
+
+    pub fn poll(&mut self, attachments: &[PendingAttachment]) -> Option<String> {
+        let clip = self.clip.as_ref()?;
+        if !attachments.iter().any(|item| item.id == clip.id) {
+            *self = Self::default();
+            return None;
+        }
+        let error = match clip.job.try_recv() {
+            Ok(result) => result.err(),
+            Err(TryRecvError::Empty) => return None,
+            Err(TryRecvError::Disconnected) => Some("Audio player stopped".into()),
+        };
+        self.clip = None;
+        error
+    }
+}
+
 #[derive(Debug)]
 pub enum PendingFileContent {
-    Text(String),
+    // The snapshot is sent even if the original moves. Only preview needs its path.
+    Text(String, Option<PathBuf>),
     Path(PathBuf),
 }
 
@@ -75,7 +147,7 @@ impl PendingFile {
     pub fn append_to(&self, out: &mut String) {
         match &self.content {
             PendingFileContent::Path(path) => append_path(out, path),
-            PendingFileContent::Text(text) => append_file_block(out, &self.name, text),
+            PendingFileContent::Text(text, _) => append_file_block(out, &self.name, text),
         }
     }
 
@@ -83,10 +155,11 @@ impl PendingFile {
         let name = self.name.clone();
         let size = self.size;
         match &self.content {
-            PendingFileContent::Text(content) => crate::drafts::StoredFile::Text {
+            PendingFileContent::Text(content, path) => crate::drafts::StoredFile::Text {
                 name,
                 size,
                 content: content.clone(),
+                path: path.clone(),
             },
             PendingFileContent::Path(path) => crate::drafts::StoredFile::Path {
                 name,
@@ -120,11 +193,11 @@ impl PendingAttachment {
         }
     }
 
-    fn original_path(&self) -> Option<&Path> {
+    pub(super) fn original_path(&self) -> Option<&Path> {
         match &self.kind {
             PendingKind::Audio(audio) => Some(&audio.path),
             PendingKind::File(PendingFile {
-                content: PendingFileContent::Path(path),
+                content: PendingFileContent::Path(path) | PendingFileContent::Text(_, Some(path)),
                 ..
             }) => Some(path),
             _ => None,
@@ -377,17 +450,15 @@ impl Imports {
 const IMAGE_CACHE_ENTRIES: usize = 32; // <= 18 MiB RGBA previews
 const FILE_CACHE_ENTRIES: usize = 48; // <= 11 MiB RGBA previews
 const WORK_QUEUE: usize = 8;
-pub(super) const MAX_DECODE_BYTES: usize = 16 * 1024 * 1024;
-const MAX_DECODE_EDGE: u32 = 8192;
-const MAX_DECODE_PIXELS: u64 = 16_000_000;
-const MAX_DECODE_ALLOC: u64 = 64 * 1024 * 1024;
+pub(super) use crate::media::{MAX_DECODE_BYTES, decode_image, preview_pixels};
+use crate::media::{MAX_DECODE_EDGE, MAX_DECODE_PIXELS};
 
 type Task = Box<dyn FnOnce() + Send>;
 static IMAGE_WORKER: OnceLock<Option<SyncSender<Task>>> = OnceLock::new();
 static SHELL_WORKER: OnceLock<Option<SyncSender<Task>>> = OnceLock::new();
 
-fn submit(worker: &OnceLock<Option<SyncSender<Task>>>, name: &str, task: Task) -> bool {
-    worker
+fn submit(worker: &OnceLock<Option<SyncSender<Task>>>, name: &str, task: Task) -> Result<(), mpsc::TrySendError<Task>> {
+    let Some(sender) = worker
         .get_or_init(|| {
             let (sender, receiver) = mpsc::sync_channel::<Task>(WORK_QUEUE);
             std::thread::Builder::new()
@@ -402,7 +473,10 @@ fn submit(worker: &OnceLock<Option<SyncSender<Task>>>, name: &str, task: Task) -
                 .map(|_| sender)
         })
         .as_ref()
-        .is_some_and(|sender| sender.try_send(task).is_ok())
+    else {
+        return Err(mpsc::TrySendError::Disconnected(task));
+    };
+    sender.try_send(task)
 }
 
 /// Dropping a request cancels queued work before it touches disk/decodes. An already
@@ -426,18 +500,24 @@ fn request<T: Send + 'static>(
         worker,
         name,
         Box::new(move || {
-            if weak.upgrade().is_none() {
+            if weak.strong_count() == 0 {
                 return;
             }
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(load))
                 .unwrap_or_else(|_| Err("Image worker failed".into()));
-            if weak.upgrade().is_some() {
-                let _ = sender.send(result);
+            if sender.send(result).is_ok() {
                 repaint.request_repaint();
             }
         }),
     );
-    submitted.then_some(ImageRequest {
+    match submitted {
+        // Only backpressure is transient. A stopped worker must surface as a disconnected
+        // request instead of keeping the overlay in a 50 ms retry loop forever.
+        Err(mpsc::TrySendError::Full(_)) => return None,
+        Err(mpsc::TrySendError::Disconnected(_)) => ctx.request_repaint(),
+        Ok(()) => {}
+    }
+    Some(ImageRequest {
         receiver,
         _alive: alive,
     })
@@ -453,8 +533,8 @@ impl<T> ImageRequest<T> {
     }
 }
 
-#[derive(Clone)]
-pub(super) enum ImageSource {
+#[derive(Clone, Debug)]
+pub(crate) enum ImageSource {
     Path(PathBuf),
     Bytes(Arc<Vec<u8>>),
     Reply(ReplyImage),
@@ -467,35 +547,6 @@ pub(super) struct LoadedImage {
     /// The original picture's pixel dimensions, before the preview was downscaled to the texture
     /// limit, so the viewer can report a zoom against real pixels.
     pub(super) original: [u32; 2],
-}
-
-/// Header/dimension/output checks precede allocating the decoded pixel buffer. Decoder
-/// max_alloc additionally bounds codec scratch memory on a best-effort basis.
-pub(super) fn decode_image(bytes: &[u8]) -> Result<image::DynamicImage, String> {
-    use image::ImageDecoder;
-    if bytes.len() > MAX_DECODE_BYTES {
-        return Err("Image exceeds the size limit".into());
-    }
-    let mut reader = image::ImageReader::new(Cursor::new(bytes))
-        .with_guessed_format()
-        .map_err(|_| "Could not read this image")?;
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(MAX_DECODE_EDGE);
-    limits.max_image_height = Some(MAX_DECODE_EDGE);
-    limits.max_alloc = Some(MAX_DECODE_ALLOC);
-    reader.limits(limits);
-    let decoder = reader
-        .into_decoder()
-        .map_err(|_| "Could not decode this image within limits")?;
-    let (width, height) = decoder.dimensions();
-    if width == 0
-        || height == 0
-        || u64::from(width) * u64::from(height) > MAX_DECODE_PIXELS
-        || decoder.total_bytes() > MAX_DECODE_ALLOC
-    {
-        return Err("Image dimensions exceed the limit".into());
-    }
-    image::DynamicImage::from_decoder(decoder).map_err(|_| "Could not decode this image".into())
 }
 
 pub(super) fn load_image(ctx: &Context, source: ImageSource, max: u32) -> Option<ImageRequest<LoadedImage>> {
@@ -538,7 +589,9 @@ enum PreviewState {
 }
 
 enum Preview<'a> {
-    Attachment,
+    Attachment {
+        visible: bool,
+    },
     Shell,
     Reply {
         source: &'a Path,
@@ -550,15 +603,18 @@ enum Preview<'a> {
 impl PreviewCache {
     /// Whether any visible or recently requested preview still needs its worker result. A timeline
     /// jump stays on its target while this is true, because the arriving image can move the row.
-    fn has_pending(&self) -> bool {
+    fn has_pending(&self, frame: u64) -> bool {
         self.entries
             .values()
-            .any(|entry| matches!(entry.state, PreviewState::Loading(_)))
+            .any(|entry| frame.saturating_sub(entry.frame) <= 1 && matches!(entry.state, PreviewState::Loading(_)))
     }
 
     fn preview(&mut self, ctx: &Context, path: &Path, source: Preview<'_>) -> Option<(TextureId, Vec2)> {
         let frame = ctx.cumulative_frame_nr();
-        let visible = !matches!(source, Preview::Reply { visible: false, .. });
+        let visible = !matches!(
+            source,
+            Preview::Reply { visible: false, .. } | Preview::Attachment { visible: false }
+        );
         let entry = if let Some(entry) = self.entries.get_mut(path) {
             entry
         } else {
@@ -661,7 +717,11 @@ pub struct AttachmentImages {
 }
 impl AttachmentImages {
     pub fn texture(&mut self, ctx: &Context, path: &Path) -> Option<(TextureId, Vec2)> {
-        self.cache.preview(ctx, path, Preview::Attachment)
+        self.attachment(ctx, path, true)
+    }
+
+    pub(super) fn attachment(&mut self, ctx: &Context, path: &Path, visible: bool) -> Option<(TextureId, Vec2)> {
+        self.cache.preview(ctx, path, Preview::Attachment { visible })
     }
 
     pub(super) fn reply_texture(
@@ -679,9 +739,10 @@ impl AttachmentImages {
             .preview(ctx, thumbnail, Preview::Reply { source, cwd, visible })
     }
 
-    /// True while an image preview is still being decoded/uploaded.
-    pub fn has_pending(&self) -> bool {
-        self.cache.has_pending()
+    /// A virtualized row can leave an unpolled result in the cache indefinitely.
+    /// Only images drawn this frame or last can shift a pending scroll target.
+    pub fn has_pending(&self, ctx: &Context) -> bool {
+        self.cache.has_pending(ctx.cumulative_frame_nr())
     }
 
     /// Drop previews when the conversation surface changes. Cached textures can be large and are
@@ -827,7 +888,7 @@ pub fn read_file_attachment(path: &Path) -> Result<PendingFile, String> {
         return Ok(PendingFile {
             name,
             size,
-            content: PendingFileContent::Text(text),
+            content: PendingFileContent::Text(text, Some(path.to_owned())),
         });
     }
     let metadata = std::fs::metadata(path).map_err(|_| "Could not read this file".to_owned())?;
@@ -897,9 +958,11 @@ pub fn is_audio_path(path: &Path) -> bool {
 /// The lower-case extension of an audio format the native path accepts.
 pub fn audio_extension(path: &Path) -> Option<&'static str> {
     let extension = path.extension()?.to_str()?;
-    ["wav", "mp3", "m4a", "webm", "ogg", "pcm"]
-        .into_iter()
-        .find(|known| extension.eq_ignore_ascii_case(known))
+    [
+        "wav", "mp3", "m4a", "webm", "ogg", "pcm", "aac", "flac", "wma", "opus", "oga",
+    ]
+    .into_iter()
+    .find(|known| extension.eq_ignore_ascii_case(known))
 }
 
 pub fn audio_mime(extension: &str) -> &'static str {
@@ -907,7 +970,10 @@ pub fn audio_mime(extension: &str) -> &'static str {
         "mp3" => "audio/mpeg",
         "m4a" => "audio/mp4",
         "webm" => "audio/webm",
-        "ogg" => "audio/ogg",
+        "ogg" | "oga" | "opus" => "audio/ogg",
+        "flac" => "audio/flac",
+        "aac" => "audio/aac",
+        "wma" => "audio/x-ms-wma",
         "pcm" => "audio/pcm",
         _ => "audio/wav",
     }
@@ -1092,14 +1158,6 @@ impl std::io::Write for LimitedPng {
 impl std::io::Seek for LimitedPng {
     fn seek(&mut self, position: std::io::SeekFrom) -> std::io::Result<u64> {
         std::io::Seek::seek(&mut self.0, position)
-    }
-}
-
-pub(super) fn preview_pixels(image: &image::DynamicImage, max: u32) -> image::RgbaImage {
-    if image.width() > max || image.height() > max {
-        image.thumbnail(max, max).into_rgba8()
-    } else {
-        image.to_rgba8()
     }
 }
 
@@ -1322,6 +1380,10 @@ mod tests {
             ("clip.m4a", "audio/mp4"),
             ("clip.webm", "audio/webm"),
             ("clip.ogg", "audio/ogg"),
+            ("clip.opus", "audio/ogg"),
+            ("clip.FLAC", "audio/flac"),
+            ("clip.aac", "audio/aac"),
+            ("clip.wma", "audio/x-ms-wma"),
             ("clip.pcm", "audio/pcm"),
         ] {
             let path = Path::new(name);
@@ -1329,7 +1391,14 @@ mod tests {
             assert!(is_audio_path(path));
             assert_eq!(audio_mime(extension), media);
         }
-        assert!(!is_audio_path(Path::new("clip.flac")));
+        assert!(!is_audio_path(Path::new("clip.zip")));
+    }
+
+    #[test]
+    fn unavailable_image_worker_is_not_reported_as_a_full_queue() {
+        let worker = OnceLock::from(None);
+        let failed = request(&worker, "unavailable", &Context::default(), || Ok(())).unwrap();
+        assert!(matches!(failed.poll(), Some(Err(_))));
     }
 
     #[test]
@@ -1338,14 +1407,17 @@ mod tests {
         let worker = OnceLock::new();
         let (started_tx, started_rx) = mpsc::channel();
         let (finish_tx, finish_rx) = mpsc::channel();
-        assert!(submit(
-            &worker,
-            "test-image-worker",
-            Box::new(move || {
-                started_tx.send(()).unwrap();
-                let _ = finish_rx.recv();
-            })
-        ));
+        assert!(
+            submit(
+                &worker,
+                "test-image-worker",
+                Box::new(move || {
+                    started_tx.send(()).unwrap();
+                    let _ = finish_rx.recv();
+                })
+            )
+            .is_ok()
+        );
         started_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
         let calls = Arc::new(AtomicUsize::new(0));
         for _ in 0..WORK_QUEUE {
@@ -1357,25 +1429,50 @@ mod tests {
             .unwrap();
             drop(pending);
         }
-        assert!(!submit(
-            &worker,
-            "test-image-worker",
-            Box::new(|| panic!("overflow ran"))
-        ));
+        assert!(
+            request(
+                &worker,
+                "test-image-worker",
+                &Context::default(),
+                || -> Result<(), String> { panic!("overflow ran") }
+            )
+            .is_none()
+        );
         finish_tx.send(()).unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let (done_tx, done_rx) = mpsc::channel();
-        while !submit(&worker, "test-image-worker", {
+        while submit(&worker, "test-image-worker", {
             let done_tx = done_tx.clone();
             Box::new(move || {
                 let _ = done_tx.send(());
             })
-        }) {
+        })
+        .is_err()
+        {
             assert!(std::time::Instant::now() < deadline);
             std::thread::yield_now();
         }
         done_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn an_offscreen_result_does_not_hold_a_timeline_jump_open() {
+        let mut cache = PreviewCache::default();
+        let (_sender, receiver) = std::sync::mpsc::channel();
+        cache.entries.insert(
+            "old".into(),
+            PreviewEntry {
+                frame: 5,
+                state: PreviewState::Loading(ImageRequest {
+                    receiver,
+                    _alive: Arc::new(()),
+                }),
+            },
+        );
+        assert!(cache.has_pending(5));
+        assert!(cache.has_pending(6));
+        assert!(!cache.has_pending(7));
     }
 
     #[test]

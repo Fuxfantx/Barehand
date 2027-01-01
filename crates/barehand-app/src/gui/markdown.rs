@@ -30,6 +30,9 @@ use super::attachments::AttachmentImages;
 use super::reply_images::{ReplyImage, thumbnail_path};
 use super::selectable::{LayoutBands, WrappedLine, line_cell, line_top, measure_lines};
 use super::syntax::{Highlighter, LexState, SyntaxKind};
+#[cfg(test)]
+use crate::media::is_local_link_syntax;
+use crate::media::{collect_image_alt, local_link_source};
 
 #[path = "math.rs"]
 mod math;
@@ -723,16 +726,20 @@ struct ParseCache {
     bytes: usize,
     clock: u64,
 }
+#[derive(Clone, Copy, Default)]
+struct BlockMeasure {
+    advance: f32,
+    code_blocks: u32,
+}
+
 struct BlockMetrics {
     style: (f32, FontChoice, f32, f32, Vec2, bool),
-    advances: Vec<f32>,
+    measured: Vec<BlockMeasure>,
 }
 
 struct ParsedEntry {
     source: String,
     blocks: Arc<[Block]>,
-    // Image dimensions can change between frames. Check the source once per revision.
-    may_have_images: bool,
     metrics: Option<BlockMetrics>,
     bytes: usize,
     used: u64,
@@ -753,7 +760,7 @@ impl ParseCache {
         let bytes = text.len()
             + blocks_bytes(&blocks)
             + std::mem::size_of::<ParsedEntry>()
-            + blocks.len() * std::mem::size_of::<f32>();
+            + blocks.len() * std::mem::size_of::<BlockMeasure>();
         if bytes > PARSE_CACHE_BYTES {
             return blocks;
         }
@@ -775,7 +782,6 @@ impl ParseCache {
             ParsedEntry {
                 source: text.to_owned(),
                 blocks: blocks.clone(),
-                may_have_images: text.contains("!["),
                 metrics: None,
                 bytes,
                 used: self.clock,
@@ -787,23 +793,6 @@ impl ParseCache {
 }
 
 // Include node/vector overhead: source bytes alone badly undercount tables and tiny spans.
-fn count_code_blocks(blocks: &[Block]) -> u32 {
-    let mut n = 0u32;
-    for block in blocks {
-        match block {
-            Block::Code { .. } => n += 1,
-            Block::Quote(inner) => n += count_code_blocks(inner),
-            Block::List { items, .. } => {
-                for item in items {
-                    n += count_code_blocks(&item.blocks);
-                }
-            }
-            _ => {}
-        }
-    }
-    n
-}
-
 fn spans_bytes(spans: &Vec<Span>) -> usize {
     spans.capacity() * std::mem::size_of::<Span>()
         + spans
@@ -991,7 +980,7 @@ where
                     push_paragraph_blocks(&mut blocks, spans);
                 }
                 Tag::Heading { level, .. } => {
-                    let spans = images_as_text(parse_inlines(events));
+                    let spans = parse_inlines(events);
                     consume_end(events, |end| matches!(end, TagEnd::Heading(_)));
                     if !spans.is_empty() {
                         blocks.push(Block::Heading {
@@ -1157,7 +1146,7 @@ where
         match events.peek() {
             Some(Event::Start(Tag::TableCell)) => {
                 events.next();
-                let spans = images_as_text(parse_inlines(events));
+                let spans = parse_inlines(events);
                 consume_end(events, |end| matches!(end, TagEnd::TableCell));
                 cells.push(spans);
             }
@@ -1361,50 +1350,12 @@ fn web_link(url: &str) -> Option<&str> {
     (!host.is_empty() && url.len() <= 2048 && !url.chars().any(|c| c.is_control() || c.is_whitespace())).then_some(url)
 }
 
-fn is_local_link_syntax(url: &str) -> bool {
-    let raw = url.trim();
-    if raw.is_empty() || raw.starts_with('#') || raw.starts_with("//") {
-        return false;
-    }
-    if raw.get(..5).is_some_and(|prefix| prefix.eq_ignore_ascii_case("file:")) {
-        return true;
-    }
-    let raw = raw.split(['#', '?']).next().unwrap_or(raw);
-    !raw.is_empty() && !has_non_drive_scheme(raw)
-}
-
-/// Decode just the link, never the filesystem directory it is relative to.
-fn local_link_source(url: &str) -> Option<PathBuf> {
-    let raw = url.trim();
-    if !is_local_link_syntax(raw) {
-        return None;
-    }
-    barehand_platform::system::decode_link_path(raw)
-}
-
 /// Resolve a Markdown link against `base` and report whether it explicitly named an absolute
 /// location. Pure lexical work: never touches the filesystem.
 fn local_link_target(url: &str, base: &Path) -> Option<(PathBuf, bool)> {
     let path = local_link_source(url)?;
     let explicit = path.is_absolute();
     Some((base.join(path), explicit))
-}
-
-fn has_non_drive_scheme(url: &str) -> bool {
-    let bytes = url.as_bytes();
-    if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && matches!(bytes[2], b'/' | b'\\') {
-        return false;
-    }
-    let Some(colon) = url.find(':') else {
-        return false;
-    };
-    if colon == 0 {
-        return false;
-    }
-    let scheme = &url[..colon];
-    let mut chars = scheme.chars();
-    chars.next().is_some_and(|c| c.is_ascii_alphabetic())
-        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
 }
 
 const REPLY_IMAGE_HEIGHT: f32 = 200.0;
@@ -1437,30 +1388,6 @@ fn link_at_char<'a>(spans: &'a [Span], math: Option<&PreparedMath>, index: usize
         start = end;
     }
     None
-}
-
-fn collect_image_alt<'a, I>(events: &mut Peekable<I>) -> String
-where
-    I: Iterator<Item = Event<'a>>,
-{
-    let mut alt = String::new();
-    let mut depth = 1usize;
-    for event in events.by_ref() {
-        match event {
-            Event::Start(_) => depth += 1,
-            Event::End(_) => {
-                depth -= 1;
-                if depth == 0 {
-                    break;
-                }
-            }
-            Event::Text(text) => alt.push_str(&text),
-            Event::Code(text) => alt.push_str(&restore_code_dollars(&text)),
-            Event::SoftBreak | Event::HardBreak => alt.push(' '),
-            _ => {}
-        }
-    }
-    alt
 }
 
 fn push_paragraph_blocks(blocks: &mut Vec<Block>, spans: Vec<Span>) {
@@ -1502,22 +1429,6 @@ fn push_paragraph_blocks(blocks: &mut Vec<Block>, spans: Vec<Span>) {
     if run.iter().any(|span| !span.text.trim().is_empty()) {
         blocks.push(Block::Paragraph(run));
     }
-}
-
-fn images_as_text(spans: Vec<Span>) -> Vec<Span> {
-    spans
-        .into_iter()
-        .map(|mut span| {
-            if let Some(image) = span.image.take() {
-                span.text = if image.alt.trim().is_empty() {
-                    image.src
-                } else {
-                    image.alt
-                };
-            }
-            span
-        })
-        .collect()
 }
 
 fn consume_end<'a, I>(events: &mut Peekable<I>, accepts: impl FnOnce(&TagEnd) -> bool)
@@ -1828,17 +1739,24 @@ pub(super) struct ReplyImages<'a> {
     pub cache: &'a mut AttachmentImages,
 }
 
+pub(super) enum ImageEvent {
+    Open(ReplyImage),
+    Menu(ReplyImage, Pos2),
+}
+
 pub(super) struct Renderer<'a> {
     palette: Palette,
     font: FontChoice,
     size: f32,
     base_id: Id,
     code_blocks: u32,
+    dynamic_height: bool,
     icons: &'a mut IconCache,
     link_base: Option<&'a Path>,
     images: Option<ReplyImages<'a>>,
     text_override: Option<Color32>,
-    local_open: Option<ReplyImage>,
+    menu_anchor: Option<Pos2>,
+    local_open: Option<ImageEvent>,
 }
 
 impl<'resources> Renderer<'resources> {
@@ -1855,12 +1773,23 @@ impl<'resources> Renderer<'resources> {
             size,
             base_id,
             code_blocks: 0,
+            dynamic_height: false,
             icons,
             link_base: None,
             images: None,
             text_override: None,
+            menu_anchor: None,
             local_open: None,
         }
+    }
+
+    pub(super) fn in_log(mut self, menu_anchor: Option<Pos2>, reasoning: bool) -> Self {
+        self.menu_anchor = menu_anchor;
+        if reasoning {
+            self.text_override = Some(self.palette.muted);
+            self.size = 13.5;
+        }
+        self
     }
 
     /// Paint one reply at the cursor. The host owns the media cache and opens any clicked path.
@@ -1871,7 +1800,7 @@ impl<'resources> Renderer<'resources> {
         width: f32,
         link_base: Option<&'resources Path>,
         images: Option<ReplyImages<'resources>>,
-    ) -> Option<ReplyImage> {
+    ) -> Option<ImageEvent> {
         self.link_base = link_base;
         self.images = images;
         self.top_blocks(ui, text, width);
@@ -1910,9 +1839,6 @@ impl<'resources> Renderer<'resources> {
         let mut metrics = PARSED_MARKDOWN.with(|cache| {
             let mut cache = cache.borrow_mut();
             let entry = cache.entries.get_mut(&self.base_id)?;
-            if entry.may_have_images {
-                return None;
-            }
             Some(
                 entry
                     .metrics
@@ -1920,31 +1846,34 @@ impl<'resources> Renderer<'resources> {
                     .filter(|m| m.style == style)
                     .unwrap_or_else(|| BlockMetrics {
                         style,
-                        advances: vec![0.0; blocks.len()],
+                        measured: vec![BlockMeasure::default(); blocks.len()],
                     }),
             )
         });
         let bands = LayoutBands::new(ui);
         for (index, block) in blocks.iter().enumerate() {
-            let advance = metrics.as_mut().and_then(|m| m.advances.get_mut(index));
+            let measure = metrics.as_mut().and_then(|m| m.measured.get_mut(index));
             let start = ui.cursor().top();
-            if let Some(&height) = advance.as_deref()
-                && height > 0.0
-                && !bands.overlaps(start, height)
+            if let Some(&BlockMeasure { advance, code_blocks }) = measure.as_deref()
+                && advance > 0.0
+                && !bands.overlaps(start, advance)
             {
                 // Preserve the distinction between the last widget's bottom and the cursor
                 // (which includes trailing spacing). add_space alone inflates a fold's min_rect.
-                ui.allocate_space(Vec2::new(width, (height - ui.spacing().item_spacing.y).max(0.0)));
+                ui.allocate_space(Vec2::new(width, (advance - ui.spacing().item_spacing.y).max(0.0)));
                 first = false;
-                self.code_blocks += count_code_blocks(std::slice::from_ref(block));
+                self.code_blocks += code_blocks;
             } else {
-                // A skipped block once consumed one ID while its expanded
-                // counterpart consumed many. Keep the following labels stable.
+                let before = self.code_blocks;
+                self.dynamic_height = false;
                 ui.with_auto_id_scope(self.base_id.with(("block", index)), |ui| {
                     self.blocks(ui, std::slice::from_ref(block), width, &mut first);
                 });
-                if let Some(advance) = advance {
-                    *advance = ui.cursor().top() - start;
+                if let Some(measure) = measure
+                    && !self.dynamic_height
+                {
+                    measure.advance = ui.cursor().top() - start;
+                    measure.code_blocks = self.code_blocks - before;
                 }
             }
         }
@@ -1994,7 +1923,7 @@ impl<'resources> Renderer<'resources> {
                         color: self.text_color(),
                         line_height: size * 1.35,
                     };
-                    self.paragraph(ui, spans, width, style);
+                    self.rich_cell(ui, spans, width, style);
                 }
                 Block::Code { lang, code } => self.code(ui, lang, code, width),
                 Block::List { ordered, start, items } => self.list(ui, *ordered, *start, items, width),
@@ -2021,12 +1950,17 @@ impl<'resources> Renderer<'resources> {
             self.image_text(ui, alt, src, width, link.or(Some(url)));
             return;
         }
-        let Some(base) = self.link_base else {
+        // Even a nested image can resize its top-level container, but not its siblings.
+        self.dynamic_height = true;
+        let Some(base) = self
+            .link_base
+            .or_else(|| self.images.as_ref().map(|media| media.session))
+        else {
             self.image_text(ui, alt, src, width, link);
             return;
         };
         let Some(path) = local_link_source(src) else {
-            self.image_error(ui, src, width, link);
+            self.image_text(ui, alt, src, width, link);
             return;
         };
         // The bounded attachment worker validates file type, byte size and decoded dimensions.
@@ -2048,7 +1982,7 @@ impl<'resources> Renderer<'resources> {
             .reply_texture(ui.ctx(), &thumbnail, &path, base, visible)
             .filter(|(_, size)| size.x > 0.0 && size.y > 0.0)
         else {
-            self.image_error(ui, src, width, link);
+            self.image_text(ui, alt, src, width, link);
             return;
         };
         let draw_size = fit_image(size, width);
@@ -2067,6 +2001,13 @@ impl<'resources> Renderer<'resources> {
         // Scrolling/resizing between press and release must not replace its click identity.
         let id = allocation.id.with("md-image");
         let response = ui.interact(image_rect, id, Sense::click());
+        if let Some(pos) = self
+            .menu_anchor
+            .filter(|&p| image_rect.intersect(ui.clip_rect()).contains(p))
+        {
+            self.local_open = Some(ImageEvent::Menu(ReplyImage::new(thumbnail, path, base), pos));
+            return;
+        }
         // The current Markdown revision owns the action, not the cached thumbnail. A
         // streaming reply can finish an enclosing link after the picture is already visible.
         if let Some(url) = link {
@@ -2078,7 +2019,7 @@ impl<'resources> Renderer<'resources> {
             response.clone().on_hover_text(src);
         }
         if response.clicked() {
-            self.local_open = Some(ReplyImage::new(thumbnail, path, base));
+            self.local_open = Some(ImageEvent::Open(ReplyImage::new(thumbnail, path, base)));
         }
     }
 
@@ -2086,13 +2027,6 @@ impl<'resources> Renderer<'resources> {
         let mut span = Span::plain(if alt.trim().is_empty() { src } else { alt });
         span.link_url = url.map(str::to_owned);
         self.chrome_paragraph(ui, span, width, ParagraphStyle::body(self.size, self.palette.ink));
-    }
-
-    fn image_error(&self, ui: &mut Ui, src: &str, width: f32, link: Option<&str>) {
-        let mut span = Span::plain(src);
-        span.code = true;
-        span.link_url = link.map(str::to_owned);
-        self.chrome_paragraph(ui, span, width, ParagraphStyle::body(self.size, self.palette.muted));
     }
 
     fn math(&self, ui: &mut Ui, source: &str, width: f32) {
@@ -2670,14 +2604,30 @@ impl<'resources> Renderer<'resources> {
         );
     }
 
-    fn table(&self, ui: &mut Ui, header: &[Vec<Span>], rows: &[Vec<Vec<Span>>], width: f32) {
+    // Headings and cells retain their text style on both sides of an image.
+    fn rich_cell(&mut self, ui: &mut Ui, spans: &[Span], width: f32, style: ParagraphStyle) {
+        let mut start = 0;
+        for (i, span) in spans.iter().enumerate() {
+            if let Some(image) = &span.image {
+                self.paragraph(ui, &spans[start..i], width, style);
+                self.image(ui, &image.alt, &image.src, span.link_url.as_deref(), width);
+                start = i + 1;
+            }
+        }
+        self.paragraph(ui, &spans[start..], width, style);
+    }
+
+    fn table(&mut self, ui: &mut Ui, header: &[Vec<Span>], rows: &[Vec<Vec<Span>>], width: f32) {
         const PAD_X: f32 = 8.0;
         const PAD_Y: f32 = 6.0;
 
+        enum Cell<'a> {
+            Text(LaidOutText<'a>),
+            Media(&'a [Span]),
+        }
         struct Row<'a> {
             style: ParagraphStyle,
-            cells: Vec<Option<LaidOutText<'a>>>,
-            height: f32,
+            cells: Vec<Option<Cell<'a>>>,
         }
 
         let columns = header.len().max(rows.iter().map(Vec::len).max().unwrap_or(0));
@@ -2701,16 +2651,16 @@ impl<'resources> Renderer<'resources> {
                     if spans.is_empty() {
                         return None;
                     }
+                    if spans.iter().any(|span| span.image.is_some()) {
+                        *width = width.max(REPLY_IMAGE_HEIGHT + 2.0 * PAD_X);
+                        return Some(Cell::Media(spans));
+                    }
                     let text = self.layout_text(ui, spans, f32::INFINITY, style);
                     *width = width.max(text.layout.galley.size().x + 2.0 * PAD_X);
-                    Some(text)
+                    Some(Cell::Text(text))
                 })
                 .collect();
-            table.push(Row {
-                style,
-                cells,
-                height: 0.0,
-            });
+            table.push(Row { style, cells });
         }
         let total: f32 = widths.iter().sum();
         if total > width {
@@ -2723,45 +2673,52 @@ impl<'resources> Renderer<'resources> {
 
         // Use the measured galley directly wherever it still fits. Only a narrowed
         // column can require reflow, and the formula images survive that reflow.
-        let mut total_height = 0.0;
-        for row in &mut table {
-            for (cell, &column_width) in row.cells.iter_mut().zip(&widths) {
-                let Some(text) = cell else { continue };
-                if text.layout.galley.size().x + 2.0 * PAD_X > column_width {
-                    let available = (column_width - 2.0 * PAD_X).max(1.0);
-                    let job = self.inline_job(text.spans, text.math.as_ref(), row.style, available);
-                    text.layout = layout_inline(ui, job);
-                }
-                row.height = row.height.max(text.layout.galley.size().y);
-            }
-            row.height += 2.0 * PAD_Y;
-            total_height += row.height;
-        }
-
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(total_width, total_height), Sense::hover());
-        let mut y = rect.top();
+        let origin = ui.cursor().min;
+        let mut y = origin.y;
         for row in table {
-            let mut x = rect.left();
-            for (cell, &column_width) in row.cells.iter().zip(&widths) {
-                if let Some(text) = cell {
-                    // The table already allocated its measured rectangle. An indivisible
-                    // glyph may exceed a tiny cell: keep its paint, hit area and minimum
-                    // width from leaking into the neighbouring column or the parent UI.
-                    let column = Rect::from_min_size(Pos2::new(x, y), Vec2::new(column_width, row.height));
-                    let mut cell_ui = ui.new_child(egui::UiBuilder::new().max_rect(column));
-                    cell_ui.set_clip_rect(ui.clip_rect().intersect(column));
+            let mut x = origin.x;
+            let mut height = 0.0_f32;
+            for (cell, &column_width) in row.cells.into_iter().zip(&widths) {
+                if let Some(cell) = cell {
                     let pad = PAD_X.min(((column_width - 1.0) * 0.5).max(0.0));
-                    self.paint_text(&mut cell_ui, column, Pos2::new(x + pad, y + PAD_Y), text);
+                    let available = (column_width - 2.0 * pad).max(1.0);
+                    let pos = Pos2::new(x + pad, y + PAD_Y);
+                    // Keep indivisible glyphs and their hits inside the column. Measure and
+                    // paint each cell once: an async image can change the next row's top.
+                    let mut column = Rect::from_min_max(Pos2::new(x, y), Pos2::new(x + column_width, f32::INFINITY));
+                    let mut child = ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(Rect::from_min_max(pos, Pos2::new(pos.x + available, column.bottom()))),
+                    );
+                    match cell {
+                        Cell::Text(mut text) => {
+                            if text.layout.galley.size().x > available {
+                                let job = self.inline_job(text.spans, text.math.as_ref(), row.style, available);
+                                text.layout = layout_inline(ui, job);
+                            }
+                            let h = text.layout.galley.size().y;
+                            column.max.y = y + h + 2.0 * PAD_Y;
+                            child.set_clip_rect(ui.clip_rect().intersect(column));
+                            self.paint_text(&mut child, column, pos, &text);
+                            height = height.max(h);
+                        }
+                        Cell::Media(spans) => {
+                            child.set_clip_rect(ui.clip_rect().intersect(column));
+                            self.rich_cell(&mut child, spans, available, row.style);
+                            height = height.max(child.min_rect().height());
+                        }
+                    }
                 }
                 x += column_width;
             }
-            y += row.height;
+            y += height + 2.0 * PAD_Y;
             ui.painter().rect_filled(
-                Rect::from_min_size(Pos2::new(rect.left(), y - 1.0), Vec2::new(total_width, 1.0)),
+                Rect::from_min_size(Pos2::new(origin.x, y - 1.0), Vec2::new(total_width, 1.0)),
                 0.0,
                 self.palette.hair,
             );
         }
+        ui.allocate_space(Vec2::new(total_width, y - origin.y));
     }
 }
 
@@ -2907,6 +2864,29 @@ mod tests {
         }
         assert_eq!(cache.entries.len(), 1);
         assert!(cache.bytes < 1024);
+    }
+
+    #[test]
+    fn only_blocks_with_local_media_need_remeasurement() {
+        let ctx = Context::default();
+        fonts::install(&ctx);
+        let mut icons = IconCache::default();
+        let text =
+            "```txt\n![literal](x.png)\n```\n\n> ![nested](x.png)\n\n# ![remote](https://example.org/x)\n\nafter";
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            test_renderer("mixed-measure", &mut icons).reply(ui, text, 400.0, None, None);
+        })
+        .drop_without_applying_deltas();
+        PARSED_MARKDOWN.with(|cache| {
+            let cache = cache.borrow();
+            let metrics = cache.entries[&Id::unique("mixed-measure")].metrics.as_ref().unwrap();
+            let [literal, nested, remote, after] = &metrics.measured[..] else {
+                panic!("expected four blocks")
+            };
+            assert_eq!(literal.code_blocks, 1);
+            assert_eq!(nested.advance, 0.0);
+            assert!(literal.advance > 0.0 && remote.advance > 0.0 && after.advance > 0.0);
+        });
     }
 
     #[test]
@@ -3309,7 +3289,7 @@ mod tests {
             assert!(spans.iter().any(|s| s.code && s.text == "**code**"));
             let heading = parse(&format!("# [![Logo](logo.png)]({dest})"));
             assert!(matches!(&heading[0], Block::Heading { spans, .. }
-                if spans[0].text == "Logo" && link_at_char(spans, None, 0) == Some(dest)));
+                if spans[0].image.as_ref().is_some_and(|img| img.alt == "Logo") && spans[0].link_url.as_deref() == Some(dest)));
         }
     }
 
@@ -3711,7 +3691,7 @@ mod tests {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         let thumbnail = thumbnail_path(root, 1, 0, "fixture.png");
         assert!(images.reply_texture(ctx, &thumbnail, &path, root, false).is_none());
-        assert!(!images.has_pending());
+        assert!(!images.has_pending(ctx));
         while images.reply_texture(ctx, &thumbnail, &path, root, true).is_none() {
             assert!(std::time::Instant::now() < deadline);
             std::thread::sleep(std::time::Duration::from_millis(5));
@@ -3776,8 +3756,75 @@ mod tests {
                 expected,
                 "{text}"
             );
-            assert!(!images.has_pending());
+            assert!(!images.has_pending(&ctx));
         }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn unicode_file_uri_paints_a_session_image_after_async_decode() {
+        let root = temp_root("file-uri-image");
+        let path = root.join("屏幕截图 2027-01-01 221114.png");
+        image::RgbaImage::new(40, 20).save(&path).unwrap();
+        let uri = format!(
+            "file:///{}",
+            path.to_str().unwrap().replace('\\', "/").replace(' ', "%20")
+        );
+        let text = format!(" ![屏幕截图 2027-01-01 221114]({uri}) ");
+        let ctx = Context::default();
+        fonts::install(&ctx);
+        let mut images = AttachmentImages::default();
+        let mut icons = IconCache::default();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let frame = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let media = ReplyImages {
+                    session: &root,
+                    number: 1,
+                    user_stamp: 0,
+                    cache: &mut images,
+                };
+                test_renderer("file-uri-image", &mut icons).reply(ui, &text, 420.0, Some(&root), Some(media));
+            });
+            let painted = frame
+                .shapes
+                .iter()
+                .any(|s| matches!(&s.shape, egui::Shape::Mesh(m) if m.calc_bounds().size() == Vec2::new(40.0,20.0)));
+            frame.drop_without_applying_deltas();
+            if painted {
+                break;
+            }
+            assert!(images.has_pending(&ctx) && std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(thumbnail_path(&root, 1, 0, &uri).is_file());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn headings_and_mixed_table_cells_paint_real_images() {
+        let root = temp_root("rich-image");
+        let ctx = Context::default();
+        fonts::install(&ctx);
+        let mut images = ready_reply_image(&ctx, &root);
+        let mut icons = IconCache::default();
+        let mut frame = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let media = ReplyImages {
+                session: &root,
+                number: 1,
+                user_stamp: 0,
+                cache: &mut images,
+            };
+            test_renderer("rich-image", &mut icons).reply(
+                ui,
+                "# ![logo](fixture.png) Title\n\n| A | B |\n|---|---|\n| before ![logo](fixture.png) after | x |",
+                420.0,
+                Some(&root),
+                Some(media),
+            );
+        });
+        frame.textures_delta.clear();
+        assert_eq!(frame.shapes.iter().filter(|shape| matches!(&shape.shape, egui::Shape::Mesh(mesh) if mesh.calc_bounds().size()==Vec2::new(40.0, 20.0))).count(),2);
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -4151,7 +4198,7 @@ mod tests {
         let ctx = egui::Context::default();
         fonts::install(&ctx);
         let mut icons = IconCache::default();
-        let renderer = test_renderer("table-reflow", &mut icons);
+        let mut renderer = test_renderer("table-reflow", &mut icons);
         let long = "alpha beta gamma delta epsilon zeta eta theta";
         let blocks = parse(&format!("| Title |\n|---|\n| {long} |\n| `ok` |"));
         let Block::Table { header, rows } = &blocks[0] else {
@@ -4185,7 +4232,7 @@ mod tests {
         let ctx = egui::Context::default();
         fonts::install(&ctx);
         let mut icons = IconCache::default();
-        let renderer = test_renderer("table-clip", &mut icons);
+        let mut renderer = test_renderer("table-clip", &mut icons);
         let blocks = parse("| A | B | C | D |\n|---|---|---|---|\n| `MMMM` | `MMMM` | `MMMM` | `MMMM` |");
         let Block::Table { header, rows } = &blocks[0] else {
             panic!("table");

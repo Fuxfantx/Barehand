@@ -357,13 +357,13 @@ fn external_link(url: &str) -> bool {
 /// their text, math becomes light/dark images and fenced code is highlighted by the GUI lexer.
 fn markdown_html(text: &str) -> String {
     let mut html = HtmlOut::default();
-    html.render(text, |_| false);
+    html.render(text, None, |_| false);
     html.out
 }
 
 /// Render a local document on the WebView reader. Bound both the input and the
 /// expanded page: a few lines of math can produce many embedded PNGs.
-pub(crate) fn markdown_preview(path: &Path, cancel: &AtomicBool) -> Result<String, String> {
+pub(crate) fn markdown_preview(path: &Path, workspace: Option<&Path>, cancel: &AtomicBool) -> Result<String, String> {
     const MAX_PAGE: usize = 8 * 1024 * 1024;
     let bytes = crate::read_bounded(path, barehand_platform::webview::MAX_MARKDOWN_SOURCE)?;
     let text = std::str::from_utf8(&bytes).map_err(|_| "Markdown preview requires UTF-8 text.")?;
@@ -373,14 +373,109 @@ pub(crate) fn markdown_preview(path: &Path, cancel: &AtomicBool) -> Result<Strin
         ..Default::default()
     };
     html.raw("<article class=\"reply\">\n");
-    html.render(text.trim_start_matches('\u{feff}'), |size| {
+    let mut images = DocumentImages::new(path, workspace);
+    html.render(text.trim_start_matches('\u{feff}'), Some(&mut images), |size| {
         size > MAX_PAGE || cancel.load(Ordering::Relaxed)
     });
     html.raw("</article></main></body></html>");
-    if html.out.len() > MAX_PAGE {
+    if html.out.len() - images.written > MAX_PAGE {
         return Err("This Markdown document is too large for an in-browser preview.".into());
     }
     Ok(html.out)
+}
+
+/// Preview-only. Exporting a transcript must never cause reads of Markdown destinations.
+struct DocumentImages<'a> {
+    folder: &'a Path,
+    root: &'a Path,
+    attempts: usize,
+    written: usize,
+    pixels_left: u64,
+}
+
+impl<'a> DocumentImages<'a> {
+    fn new(path: &'a Path, workspace: Option<&'a Path>) -> Self {
+        let folder = path.parent().unwrap_or(path);
+        let root = workspace
+            .filter(|root| root.is_absolute() && folder.starts_with(root))
+            .unwrap_or(folder);
+        Self {
+            folder,
+            root,
+            attempts: 0,
+            written: 0,
+            pixels_left: 32_000_000,
+        }
+    }
+
+    fn push(&mut self, out: &mut String, src: &str, alt: &str, linked: bool) -> Option<()> {
+        use crate::{gui::file_links, media};
+        // Reserve the text/math budget even if an image is missing or too large.
+        let available = (8 * 1024 * 1024usize).checked_sub(self.written)?;
+        if available < 1024 || self.attempts >= 48 || self.pixels_left == 0 {
+            return None;
+        }
+        let name = media::local_link_source(src)?;
+        let path = self.folder.join(name);
+        self.attempts += 1;
+        let path = file_links::document_image(&path, self.root)?;
+        let data = crate::read_bounded(&path, media::MAX_DECODE_BYTES).ok()?;
+        let format = image::guess_format(&data).ok()?;
+        let decoded = media::decode_image(&data).ok()?;
+        let pixels = u64::from(decoded.width()) * u64::from(decoded.height());
+        if pixels > self.pixels_left {
+            self.pixels_left = 0;
+            return None;
+        }
+        self.pixels_left -= pixels;
+        let id = self.attempts;
+        let start = out.len();
+        let tag = |out: &mut String, mime: &str, bytes: &[u8]| {
+            out.push_str("<img loading=\"lazy\" decoding=\"async\" alt=\"");
+            esc_into(out, alt);
+            let _ = write!(out, "\" src=\"data:{mime};base64,");
+            barehand_core::base64::encode_into(out, bytes);
+            out.push_str("\">");
+        };
+        let encoded = data.len().div_ceil(3) * 4;
+        let copies = if linked { 1 } else { 2 };
+        // Prefer the original (also the target of Copy/Save). Only resample to fit
+        // the page budget; encode once and reuse the exact URI inside the popover.
+        let thumb;
+        let (mime, bytes) = if (encoded + alt.len() + 256) * copies <= available {
+            (format.to_mime_type(), data.as_slice())
+        } else {
+            thumb = media::encode_png(&media::preview_pixels(&decoded, 768))?;
+            ("image/png", thumb.as_slice())
+        };
+        // A native popover supports keyboard activation, light dismiss and Escape under
+        // the same script-free sandbox as Office previews. Keep real img menu targets.
+        if linked {
+            out.push_str("<span class=\"md-picture\">");
+        } else {
+            let _ = write!(out, "<button class=\"md-picture\" popovertarget=\"pic-{id}\">");
+        }
+        let img = out.len();
+        tag(out, mime, bytes);
+        let end = out.len();
+        if linked {
+            out.push_str("</span>");
+        } else {
+            let _ = write!(
+                out,
+                "</button><button class=\"md-zoom\" popover id=\"pic-{id}\" popovertarget=\"pic-{id}\" popovertargetaction=\"hide\">"
+            );
+            out.extend_from_within(img..end);
+            out.push_str("</button>");
+        }
+        let used = out.len() - start;
+        if used > available {
+            out.truncate(start);
+            return None;
+        }
+        self.written += used;
+        Some(())
+    }
 }
 
 /// The Markdown renderer: a small event writer instead of `pulldown_cmark::html::push_html`, so
@@ -397,26 +492,25 @@ struct HtmlOut {
 }
 
 impl HtmlOut {
-    fn render(&mut self, text: &str, stop: impl Fn(usize) -> bool) {
+    fn render(&mut self, text: &str, mut images: Option<&mut DocumentImages>, stop: impl Fn(usize) -> bool) {
         let source = prepare_markdown(text);
         let mut events = Parser::new_ext(&source, markdown_options());
-        let mut images = 0usize;
         while let Some(event) = events.next() {
-            if stop(self.out.len()) {
+            let image_bytes = images.as_ref().map_or(0, |images| images.written);
+            if stop(self.out.len() - image_bytes) {
                 return;
             }
-            // An image description can itself contain images, links or formatting.
-            match event {
-                Event::Start(Tag::Image { .. }) => {
-                    images += 1;
-                    continue;
+            if let Event::Start(Tag::Image { dest_url, .. }) = event {
+                let alt = crate::media::collect_image_alt(&mut events);
+                if let Some(images) = &mut images {
+                    let linked = self.links.last().copied().unwrap_or(false);
+                    if images.push(&mut self.out, &dest_url, &alt, linked).is_some() {
+                        self.newline = false;
+                    } else {
+                        self.text(&alt);
+                    }
                 }
-                Event::End(TagEnd::Image) => {
-                    images -= 1;
-                    continue;
-                }
-                _ if images != 0 => continue,
-                _ => {}
+                continue;
             }
             if let Event::Start(Tag::CodeBlock(kind)) = &event {
                 let lang = match kind {
@@ -431,7 +525,7 @@ impl HtmlOut {
                         _ => {}
                     }
                 }
-                self.code_block(lang, &code, &stop);
+                self.code_block(lang, &code, &|size| stop(size - image_bytes));
                 continue;
             }
             match event {
@@ -525,7 +619,7 @@ impl HtmlOut {
         self.newline = html.ends_with('\n');
     }
 
-    /// Inline text: escaped, and dropped inside an image description.
+    /// Escaped inline text.
     fn text(&mut self, text: &str) {
         if text.is_empty() {
             return;
@@ -1536,6 +1630,17 @@ pre.out {{ margin:8px 0 0; white-space:pre-wrap; overflow-wrap:anywhere; }}
 .entry.steer .label {{ color:var(--amber); }}
 .steer-body {{ white-space:pre-wrap; overflow-wrap:anywhere; }}
 .att-list {{ margin:8px 0 0; padding-left:18px; font-size:13px; color:var(--dim); }}
+.md-picture,.md-zoom {{ border:0; padding:0; background:none; color:inherit; }}
+.md-picture {{ display:inline-block; max-width:100%; margin:4px 0; vertical-align:middle; border-radius:8px; }}
+button.md-picture {{ cursor:zoom-in; }}
+.md-picture img {{ display:block; max-width:100%; max-height:280px; border-radius:inherit; outline:1px solid var(--line); }}
+.md-zoom {{ margin:auto; overflow:visible; cursor:zoom-out; }}
+.md-zoom img {{ display:block; max-width:94vw; max-height:92vh; object-fit:contain; border-radius:8px; }}
+.md-zoom::backdrop {{ background:rgb(0 0 0 / 65%); }}
+@media (prefers-reduced-motion:no-preference) {{
+  .md-zoom:popover-open {{ animation:zoom-in .18s cubic-bezier(.2,.8,.2,1); }}
+  @keyframes zoom-in {{ from {{ opacity:0; transform:scale(.96); }} }}
+}}
 img.att {{ max-width:100%; border-radius:8px; border:1px solid var(--line); margin-top:8px; display:block; }}
 footer {{ color:var(--dim); font-size:12px; margin-top:48px; text-align:center; }}
 "#,
@@ -1557,15 +1662,40 @@ mod tests {
         let path = session.files.dir.join("A & B # 中文.md");
         let source = "# 标题\n\n**strong**\n\n```rust\nfn main() {}\n```\n\n|A|B|\n|---|---|\n|1|2|\n\n<script>bad()</script>\n\n![x](https://example.org/pixel)";
         std::fs::write(&path, format!("\u{feff}{source}")).unwrap();
-        let html = markdown_preview(&path, &AtomicBool::new(false)).unwrap();
+        let html = markdown_preview(&path, None, &AtomicBool::new(false)).unwrap();
         assert!(html.contains("<title>A &amp; B # 中文.md · Barehand</title>"));
         assert!(html.contains("<article class=\"reply\">"));
-        assert!(html.contains(&markdown_html(source)));
+        assert!(html.contains(&markdown_html(source.split("![").next().unwrap())));
+        assert!(html.contains("<p>x</p>"));
         assert!(html.contains("<h1>标题</h1>") && html.contains("<table>"));
         assert!(html.contains("class=\"t-k\"") && html.contains("prefers-color-scheme: dark"));
         assert!(!html.contains("<script>") && !html.contains("example.org"));
         std::fs::write(&path, [0xff]).unwrap();
-        assert!(markdown_preview(&path, &AtomicBool::new(false)).is_err());
+        assert!(markdown_preview(&path, None, &AtomicBool::new(false)).is_err());
+    }
+
+    #[test]
+    fn document_images_resolve_only_the_destination_and_keep_the_page_sandboxed() {
+        let session = TempSession::new();
+        let root = &session.files.dir;
+        let folder = root.join("literal%20 #目录");
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("doc.md");
+        let image = image::RgbaImage::from_pixel(20, 10, image::Rgba([20, 30, 40, 255]));
+        image.save(folder.join("a b#1.png")).unwrap();
+        image.save(root.join("parent.png")).unwrap();
+        std::fs::write(folder.join("bad.png"), "<svg onload='run()'>").unwrap();
+        let source = r#"![*local* & "label"](a%20b%231.png?rev=3#x) ![up](../parent.png) ![bad](bad.png) ![network](https://invalid.example/a) `![example](a%20b%231.png)`"#;
+        std::fs::write(&path, source).unwrap();
+        let render = |root| markdown_preview(&path, root, &AtomicBool::default()).unwrap();
+        let html = render(Some(root));
+        assert_eq!(html.matches("<button class=\"md-picture\"").count(), 2);
+        assert_eq!(html.matches("src=\"data:image/png;base64,").count(), 4);
+        assert!(html.contains("popover id=\"pic-1\"") && html.contains("popovertargetaction=\"hide\""));
+        assert!(html.contains("local &amp; &quot;label&quot;"));
+        assert!(html.contains("bad network") && !html.contains("invalid.example") && !html.contains("<svg"));
+        assert_eq!(render(None).matches("<button class=\"md-picture\"").count(), 1);
+        assert!(!markdown_html(source).contains("<img"));
     }
 
     #[test]

@@ -76,6 +76,8 @@ impl ResolvedConnection {
             config.unbounded_connection_retries,
         );
         (turn.cache_keepalive_s, turn.cache_keepalive_max) = self.cache_keepalive(config);
+        turn.tools
+            .push(barehand_provider::ToolSpec::shell(config.tool_output_suggestion));
         turn.shell_env_policy = config.shell_environment_policy.clone();
         turn.token_estimation = config.token_estimation;
     }
@@ -900,7 +902,6 @@ mod tests {
         assert_eq!(service.default_base, "https://api.aimlapi.com/v1");
         assert_eq!(service.auth, ServiceAuth::ApiKey);
         assert_eq!(service.key_env, Some("AIMLAPI_KEY"));
-        assert!(!service.custom_base);
     }
 
     #[test]
