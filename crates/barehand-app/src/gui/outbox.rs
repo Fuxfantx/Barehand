@@ -17,13 +17,13 @@ use super::attachments::{AttachmentImages, PendingAudio, PendingFile};
 use crate::gui::i18n::t;
 use crate::gui::selectable;
 
-const SUMMARY_HEIGHT: f32 = 22.0;
+const SUMMARY_HEIGHT: f32 = 28.0;
+const STATUS_HEIGHT: f32 = 20.0;
 const BODY_GAP: f32 = 2.0;
 const ROW_GAP: f32 = 2.0;
 const DISCLOSURE_CENTER: f32 = SUMMARY_HEIGHT * 0.5;
-const BODY_LEFT: f32 = DISCLOSURE_CENTER + 11.0;
+const BODY_LEFT: f32 = SUMMARY_HEIGHT;
 const SCROLL_GUTTER: f32 = 10.0;
-const PREVIEW_SIZE: f32 = 13.0;
 const BODY_SIZE: f32 = 13.0;
 const LINE_HEIGHT: f32 = 20.0;
 const IMAGE_SIZE: f32 = 64.0;
@@ -124,10 +124,17 @@ pub fn height(
     let width = (width - SCROLL_GUTTER).max(0.0);
     let widths = action_widths(ctx, language);
     let mut total = 0.0;
-    for message in messages {
-        total += row_height(ctx, width, message, expanded.contains(&message.id), widths);
+    for group in groups(messages) {
+        total += STATUS_HEIGHT;
+        for message in group {
+            total += row_height(ctx, width, message, expanded.contains(&message.id), widths);
+        }
     }
     total + ROW_GAP * messages.len().saturating_sub(1) as f32
+}
+
+fn groups(messages: &[WaitingMessage]) -> impl Iterator<Item = &[WaitingMessage]> {
+    messages.chunk_by(|a, b| a.mode == b.mode)
 }
 
 struct SummaryLayout {
@@ -147,10 +154,9 @@ fn action_widths(ctx: &Context, language: Language) -> [f32; 2] {
 }
 
 fn summary_layout(row: Rect, message: &WaitingMessage, widths: [f32; 2]) -> SummaryLayout {
-    // A queued row offers both "Take back" and "Send now"; a steering row offers neither.
     let queued = message.mode == WaitingMode::Queue;
     let actions_width = if queued { widths[0] + widths[1] + 6.0 } else { 0.0 };
-    let stacked = queued && row.width() < BODY_LEFT + 80.0 + 6.0 + actions_width;
+    let stacked = queued && row.width() < BODY_LEFT + 2.0 * SUMMARY_HEIGHT + 6.0 + actions_width;
     let summary_right = if stacked || !queued {
         row.right()
     } else {
@@ -360,6 +366,7 @@ pub fn draw(
             ui.spacing_mut().scroll.floating_allocated_width = 0.0;
             let scroll = egui::ScrollArea::vertical()
                 .id_salt(("outbox", session_id))
+                .stick_to_bottom(!messages.iter().any(|message| expanded.contains(&message.id)))
                 .max_height(rect.height())
                 .min_scrolled_height(0.0)
                 .content_margin(egui::Margin::ZERO)
@@ -369,270 +376,291 @@ pub fn draw(
                     let ctx = &ui.ctx().clone();
                     ui.spacing_mut().item_spacing.y = 0.0;
                     let width = (rect.width() - SCROLL_GUTTER).max(0.0);
-                    for (index, message) in messages.iter().enumerate() {
-                        if index > 0 {
-                            ui.add_space(ROW_GAP);
-                        }
-                        let expanded = expanded.contains(&message.id);
-                        let (height, opened) = row_layout(ctx, width, message, expanded, widths);
-                        let (row, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
-                        if !ui.is_rect_visible(row) && !ui.selection_rect().intersects(row) {
-                            continue;
-                        }
-                        let painter = ui.painter().with_clip_rect(row.intersect(ui.clip_rect()));
-                        let layout = summary_layout(row, message, widths);
-                        let summary_id = Id::unique(("outbox-toggle", session_id, message.id));
-                        let summary = ui.interact(layout.summary, summary_id, Sense::click());
-                        let description = message.mode.description(language);
-                        widgets::disclosure_info(&summary, description, expanded);
-                        if summary.gained_focus() {
-                            summary.scroll_to_me(None);
-                        }
-                        let tint = motion::row_hover(
-                            ctx,
-                            summary_id.with("tint"),
-                            summary.contains_pointer() || summary.has_focus(),
-                        );
-                        widgets::focus_ring(ui, summary_id, layout.summary, 4.0, summary.has_focus(), palette);
-                        widgets::disclosure_at(
-                            &painter,
-                            Pos2::new(row.left() + DISCLOSURE_CENTER, layout.summary.center().y),
-                            opened,
-                            palette.faint.lerp_to_gamma(palette.ink, tint),
-                        );
-                        if summary.clicked() {
-                            action = OutboxAction::Toggle(message.id);
-                        }
-                        summary
-                            .on_hover_cursor(CursorIcon::PointingHand)
-                            .on_hover_text(description);
-                        let preview_left = row.left() + BODY_LEFT;
-                        let title = widgets::truncated_line(
-                            ctx,
-                            message.mode.title(language),
-                            fonts::font_named(12.5, fonts::READING_HEADING),
-                            palette.amber,
-                            (layout.summary.right() - preview_left).max(0.0),
-                        );
-                        let advance = title.size().x + 8.0;
-                        widgets::paint_label(
-                            &painter.with_clip_rect(layout.summary),
-                            preview_left,
-                            layout.summary.center().y,
-                            title,
-                        );
-                        let preview_left = preview_left + advance;
-                        let preview_alpha = 1.0 - opened;
-                        if preview_alpha > 0.0 && preview_left + 4.0 < layout.summary.right() {
-                            let text = widgets::truncated_line(
+                    let mut first = true;
+                    for group in groups(messages) {
+                        for message in group {
+                            if !first {
+                                ui.add_space(ROW_GAP);
+                            }
+                            first = false;
+                            let expanded = expanded.contains(&message.id);
+                            let (height, opened) = row_layout(ctx, width, message, expanded, widths);
+                            let (row, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+                            if !ui.is_rect_visible(row) && !ui.selection_rect().intersects(row) {
+                                continue;
+                            }
+                            let painter = ui.painter().with_clip_rect(row.intersect(ui.clip_rect()));
+                            crate::gui::conversation::user_bubble(&painter, row, palette, true);
+                            let layout = summary_layout(row, message, widths);
+                            let summary_id = Id::unique(("outbox-toggle", session_id, message.id));
+                            let summary = ui.interact(layout.summary, summary_id, Sense::click());
+                            let description = message.mode.description(language);
+                            widgets::disclosure_info(&summary, description, expanded);
+                            if summary.gained_focus() {
+                                summary.scroll_to_me(None);
+                            }
+                            let tint = motion::row_hover(
                                 ctx,
-                                &preview(message, language),
-                                fonts::font_named(PREVIEW_SIZE, fonts::READING),
-                                Color32::PLACEHOLDER,
-                                layout.summary.right() - preview_left - 4.0,
+                                summary_id.with("tint"),
+                                summary.contains_pointer() || summary.has_focus(),
                             );
-                            let position = widgets::label_body_top(&text, preview_left, layout.summary.center().y);
-                            // Let the label own drags, forwarding only a plain click to disclosure.
-                            let response = ui
-                                .push_id(summary_id.with("preview"), |ui| {
-                                    ui.shrink_clip_rect(layout.summary);
-                                    ui.multiply_opacity(preview_alpha);
-                                    ui.visuals_mut().override_text_color =
-                                        Some(palette.muted.lerp_to_gamma(palette.ink, tint));
-                                    selectable::galley_at(ui, position, text)
-                                })
-                                .inner;
-                            if response.clicked() {
+                            widgets::focus_ring(ui, summary_id, layout.summary, 4.0, summary.has_focus(), palette);
+                            widgets::disclosure_at(
+                                &painter,
+                                Pos2::new(row.left() + DISCLOSURE_CENTER, layout.summary.center().y),
+                                opened,
+                                palette.faint.lerp_to_gamma(palette.ink, tint),
+                            );
+                            if summary.clicked() {
                                 action = OutboxAction::Toggle(message.id);
                             }
-                        }
-                        if opened > 0.0 {
-                            let body_top = row.top() + layout.height + BODY_GAP;
-                            let body_clip = Rect::from_min_max(row.min, Pos2::new(row.right(), row.top() + height))
-                                .intersect(ui.clip_rect());
-                            let mut body_painter = painter.with_clip_rect(body_clip);
-                            body_painter.set_opacity(opened);
-                            let inner_left = row.left() + BODY_LEFT;
-                            let inner_width = (row.width() - BODY_LEFT).max(0.0);
-                            let mut y = body_top;
-                            if !message.text.is_empty() {
-                                let galley = layout_text(
+                            summary
+                                .on_hover_cursor(CursorIcon::PointingHand)
+                                .on_hover_text(description);
+                            let preview_left = row.left() + BODY_LEFT;
+                            if opened > 0.0 {
+                                let title = widgets::truncated_line(
                                     ctx,
-                                    &message.text,
-                                    fonts::font_named(BODY_SIZE, fonts::READING),
-                                    palette.ink,
-                                    inner_width,
-                                    Some(LINE_HEIGHT),
+                                    message.mode.title(language),
+                                    fonts::font_named(12.5, fonts::READING_HEADING),
+                                    palette.amber.gamma_multiply(opened),
+                                    (layout.summary.right() - preview_left).max(0.0),
                                 );
-                                y += galley.size().y;
-                                let position = Pos2::new(inner_left, body_top);
-                                ui.push_id(summary_id.with("body"), |ui| {
-                                    ui.shrink_clip_rect(body_clip);
-                                    ui.multiply_opacity(opened);
-                                    selectable::galley_at(ui, position, galley);
-                                });
+                                widgets::paint_label(
+                                    &painter.with_clip_rect(layout.summary),
+                                    preview_left,
+                                    layout.summary.center().y,
+                                    title,
+                                );
                             }
-                            let images_count = image_count(message);
-                            if images_count > 0 {
-                                if y > body_top {
-                                    y += ATTACHMENT_GAP;
-                                }
-                                let per_row = images_per_row(inner_width);
-                                let size = IMAGE_SIZE.min(inner_width);
-                                for (index, stored) in message
-                                    .attachments
-                                    .iter()
-                                    .filter_map(|attachment| {
-                                        if let WaitingAttachment::Image { stored, .. } = attachment {
-                                            Some(stored)
-                                        } else {
-                                            None
-                                        }
+                            let preview_alpha = 1.0 - opened;
+                            if preview_alpha > 0.0 && preview_left + 4.0 < layout.summary.right() {
+                                let text = widgets::truncated_line(
+                                    ctx,
+                                    &preview(message, language),
+                                    fonts::font_named(BODY_SIZE, fonts::READING),
+                                    Color32::PLACEHOLDER,
+                                    layout.summary.right() - preview_left - 4.0,
+                                );
+                                let position = widgets::label_body_top(&text, preview_left, layout.summary.center().y);
+                                // Let the label own drags, forwarding only a plain click to disclosure.
+                                let response = ui
+                                    .push_id(summary_id.with("preview"), |ui| {
+                                        ui.shrink_clip_rect(layout.summary);
+                                        ui.multiply_opacity(preview_alpha);
+                                        ui.visuals_mut().override_text_color = Some(palette.ink);
+                                        selectable::galley_at(ui, position, text)
                                     })
-                                    .enumerate()
-                                {
-                                    let tile = Rect::from_min_size(
-                                        Pos2::new(
-                                            inner_left + (index % per_row) as f32 * (size + IMAGE_GAP),
-                                            y + (index / per_row) as f32 * (size + IMAGE_GAP),
-                                        ),
-                                        Vec2::splat(size),
-                                    );
-                                    if body_painter.clip_rect().intersects(tile) {
-                                        draw_queued_image(
-                                            &body_painter,
-                                            ctx,
-                                            QueuedImage {
-                                                images: &mut *images,
-                                                images_dir,
-                                                stored: stored.as_str(),
-                                            },
-                                            tile,
-                                            palette,
-                                            language,
-                                        );
-                                    }
+                                    .inner;
+                                if response.clicked() {
+                                    action = OutboxAction::Toggle(message.id);
                                 }
-                                y += image_rows_height(images_count, inner_width);
                             }
-                            if message.attachments.len() > images_count {
-                                if y > body_top {
-                                    y += ATTACHMENT_GAP;
-                                }
-                                for attachment in &message.attachments {
-                                    let (name, icon) = match attachment {
-                                        WaitingAttachment::File(file) => (file.name.as_str(), "file"),
-                                        WaitingAttachment::Audio(audio) => (audio.name.as_str(), "microphone"),
-                                        WaitingAttachment::Image { .. } => continue,
-                                    };
-                                    let tile = Rect::from_min_size(
-                                        Pos2::new(inner_left, y),
-                                        Vec2::new(inner_width, FILE_HEIGHT),
+                            if opened > 0.0 {
+                                let body_top = row.top() + layout.height + BODY_GAP;
+                                let body_clip = Rect::from_min_max(row.min, Pos2::new(row.right(), row.top() + height))
+                                    .intersect(ui.clip_rect());
+                                let mut body_painter = painter.with_clip_rect(body_clip);
+                                body_painter.set_opacity(opened);
+                                let inner_left = row.left() + BODY_LEFT;
+                                let inner_width = (row.width() - BODY_LEFT).max(0.0);
+                                let mut y = body_top;
+                                if !message.text.is_empty() {
+                                    let galley = layout_text(
+                                        ctx,
+                                        &message.text,
+                                        fonts::font_named(BODY_SIZE, fonts::READING),
+                                        palette.ink,
+                                        inner_width,
+                                        Some(LINE_HEIGHT),
                                     );
-                                    if body_painter.clip_rect().intersects(tile) {
-                                        widgets::card(
-                                            &body_painter,
-                                            tile,
-                                            barehand_ui::theme::control_radius(FILE_HEIGHT),
-                                            palette.side,
-                                            palette.hair,
-                                        );
-                                        icons.paint_optical(
-                                            ctx,
-                                            &body_painter,
-                                            icon,
-                                            Rect::from_center_size(
-                                                Pos2::new(tile.left() + 15.0, tile.center().y),
-                                                Vec2::splat(14.0),
-                                            ),
-                                            palette.muted,
-                                        );
-                                        let name = widgets::truncated_line(
-                                            ctx,
-                                            name,
-                                            fonts::font_named(12.5, fonts::READING),
-                                            palette.soft,
-                                            (inner_width - 36.0).max(0.0),
-                                        );
-                                        widgets::paint_label(
-                                            &body_painter.with_clip_rect(tile.intersect(ui.clip_rect())),
-                                            tile.left() + 28.0,
-                                            tile.center().y,
-                                            name,
-                                        );
+                                    y += galley.size().y;
+                                    let position = Pos2::new(inner_left, body_top);
+                                    ui.push_id(summary_id.with("body"), |ui| {
+                                        ui.shrink_clip_rect(body_clip);
+                                        ui.multiply_opacity(opened);
+                                        selectable::galley_at(ui, position, galley);
+                                    });
+                                }
+                                let images_count = image_count(message);
+                                if images_count > 0 {
+                                    if y > body_top {
+                                        y += ATTACHMENT_GAP;
                                     }
-                                    y += FILE_HEIGHT + FILE_GAP;
+                                    let per_row = images_per_row(inner_width);
+                                    let size = IMAGE_SIZE.min(inner_width);
+                                    for (index, stored) in message
+                                        .attachments
+                                        .iter()
+                                        .filter_map(|attachment| {
+                                            if let WaitingAttachment::Image { stored, .. } = attachment {
+                                                Some(stored)
+                                            } else {
+                                                None
+                                            }
+                                        })
+                                        .enumerate()
+                                    {
+                                        let tile = Rect::from_min_size(
+                                            Pos2::new(
+                                                inner_left + (index % per_row) as f32 * (size + IMAGE_GAP),
+                                                y + (index / per_row) as f32 * (size + IMAGE_GAP),
+                                            ),
+                                            Vec2::splat(size),
+                                        );
+                                        if body_painter.clip_rect().intersects(tile) {
+                                            draw_queued_image(
+                                                &body_painter,
+                                                ctx,
+                                                QueuedImage {
+                                                    images: &mut *images,
+                                                    images_dir,
+                                                    stored: stored.as_str(),
+                                                },
+                                                tile,
+                                                palette,
+                                                language,
+                                            );
+                                        }
+                                    }
+                                    y += image_rows_height(images_count, inner_width);
+                                }
+                                if message.attachments.len() > images_count {
+                                    if y > body_top {
+                                        y += ATTACHMENT_GAP;
+                                    }
+                                    for attachment in &message.attachments {
+                                        let (name, icon) = match attachment {
+                                            WaitingAttachment::File(file) => (file.name.as_str(), "file"),
+                                            WaitingAttachment::Audio(audio) => (audio.name.as_str(), "microphone"),
+                                            WaitingAttachment::Image { .. } => continue,
+                                        };
+                                        let tile = Rect::from_min_size(
+                                            Pos2::new(inner_left, y),
+                                            Vec2::new(inner_width, FILE_HEIGHT),
+                                        );
+                                        if body_painter.clip_rect().intersects(tile) {
+                                            widgets::card(
+                                                &body_painter,
+                                                tile,
+                                                barehand_ui::theme::control_radius(FILE_HEIGHT),
+                                                palette.side,
+                                                palette.hair,
+                                            );
+                                            icons.paint_optical(
+                                                ctx,
+                                                &body_painter,
+                                                icon,
+                                                Rect::from_center_size(
+                                                    Pos2::new(tile.left() + 15.0, tile.center().y),
+                                                    Vec2::splat(14.0),
+                                                ),
+                                                palette.muted,
+                                            );
+                                            let name = widgets::truncated_line(
+                                                ctx,
+                                                name,
+                                                fonts::font_named(12.5, fonts::READING),
+                                                palette.soft,
+                                                (inner_width - 36.0).max(0.0),
+                                            );
+                                            widgets::paint_label(
+                                                &body_painter.with_clip_rect(tile.intersect(ui.clip_rect())),
+                                                tile.left() + 28.0,
+                                                tile.center().y,
+                                                name,
+                                            );
+                                        }
+                                        y += FILE_HEIGHT + FILE_GAP;
+                                    }
+                                }
+                            }
+                            for (target, verb, label, hint, requested) in [
+                                (
+                                    layout.send,
+                                    "send",
+                                    t(language, "Send now", "立即发送"),
+                                    t(language, "Insert before the next model call", "在下一次模型调用前插入"),
+                                    OutboxAction::SendNow(message.id),
+                                ),
+                                (
+                                    layout.take,
+                                    "take",
+                                    t(language, "Take back", "取回"),
+                                    t(language, "Edit this message", "编辑此消息"),
+                                    OutboxAction::TakeBack(message.id),
+                                ),
+                            ] {
+                                let Some(target) = target else {
+                                    continue;
+                                };
+                                let enabled = can_steer || matches!(requested, OutboxAction::TakeBack(_));
+                                let response =
+                                    ui.interact_enabled(target, summary_id.with(verb), Sense::click(), enabled);
+                                response.widget_info(|| {
+                                    egui::WidgetInfo::labeled(egui::Role::Button, response.enabled(), label)
+                                });
+                                if response.gained_focus() {
+                                    response.scroll_to_me(None);
+                                }
+                                let ink = widgets::paint_button(
+                                    ui,
+                                    target,
+                                    &response,
+                                    widgets::ButtonKind::Quiet,
+                                    Palette {
+                                        muted: palette.amber,
+                                        ..palette
+                                    },
+                                );
+                                let text = widgets::truncated_line(
+                                    ctx,
+                                    label,
+                                    fonts::font_named(12.5, fonts::READING),
+                                    Color32::WHITE,
+                                    (target.width() - 4.0).max(0.0),
+                                );
+                                let position = widgets::label_body_top(
+                                    &text,
+                                    target.center().x - text.size().x * 0.5,
+                                    target.center().y,
+                                );
+                                painter
+                                    .with_clip_rect(target.intersect(ui.clip_rect()))
+                                    .galley_with_override_text_color(
+                                        position,
+                                        text,
+                                        if response.enabled() { ink } else { palette.faint },
+                                    );
+                                if response.clicked() {
+                                    action = requested;
+                                }
+                                if response.enabled() {
+                                    response.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(hint);
+                                } else {
+                                    response.on_disabled_hover_text(t(
+                                        language,
+                                        "Waiting for the current turn to be ready",
+                                        "等待本轮准备就绪",
+                                    ));
                                 }
                             }
                         }
-                        for (target, verb, label, hint, requested) in [
-                            (
-                                layout.send,
-                                "send",
-                                t(language, "Send now", "立即发送"),
-                                t(language, "Insert before the next model call", "在下一次模型调用前插入"),
-                                OutboxAction::SendNow(message.id),
-                            ),
-                            (
-                                layout.take,
-                                "take",
-                                t(language, "Take back", "取回"),
-                                t(language, "Edit this message", "编辑此消息"),
-                                OutboxAction::TakeBack(message.id),
-                            ),
-                        ] {
-                            let Some(target) = target else {
-                                continue;
-                            };
-                            let enabled = can_steer || matches!(requested, OutboxAction::TakeBack(_));
-                            let response = ui.interact_enabled(target, summary_id.with(verb), Sense::click(), enabled);
-                            response.widget_info(|| {
-                                egui::WidgetInfo::labeled(egui::Role::Button, response.enabled(), label)
-                            });
-                            if response.gained_focus() {
-                                response.scroll_to_me(None);
-                            }
-                            let ink = widgets::paint_button(
-                                ui,
-                                target,
-                                &response,
-                                widgets::ButtonKind::Quiet,
-                                Palette {
-                                    muted: palette.amber,
-                                    ..palette
-                                },
-                            );
+                        let (status, _) = ui.allocate_exact_size(Vec2::new(width, STATUS_HEIGHT), Sense::hover());
+                        if ui.is_rect_visible(status) {
                             let text = widgets::truncated_line(
                                 ctx,
-                                label,
+                                group[0].mode.description(language),
                                 fonts::font_named(12.5, fonts::READING),
-                                Color32::WHITE,
-                                (target.width() - 4.0).max(0.0),
+                                palette.muted,
+                                (width - BODY_LEFT).max(0.0),
                             );
-                            let position = widgets::label_body_top(
-                                &text,
-                                target.center().x - text.size().x * 0.5,
-                                target.center().y,
+                            widgets::paint_label(
+                                &ui.painter().with_clip_rect(status),
+                                status.left() + BODY_LEFT,
+                                status.center().y,
+                                text,
                             );
-                            painter
-                                .with_clip_rect(target.intersect(ui.clip_rect()))
-                                .galley_with_override_text_color(
-                                    position,
-                                    text,
-                                    if response.enabled() { ink } else { palette.faint },
-                                );
-                            if response.clicked() {
-                                action = requested;
-                            }
-                            if response.enabled() {
-                                response.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(hint);
-                            } else {
-                                response.on_disabled_hover_text(t(
-                                    language,
-                                    "Waiting for the current turn to be ready",
-                                    "等待本轮准备就绪",
-                                ));
-                            }
                         }
                     }
                 });
@@ -695,6 +723,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn each_contiguous_delivery_mode_has_one_caption_in_fifo_order() {
+        use WaitingMode::*;
+        let messages = [Queue, Queue, Steer, Storing, Storing, Queue].map(|mode| WaitingMessage {
+            id: 1,
+            text: String::new(),
+            mode,
+            attachments: vec![],
+        });
+        assert_eq!(
+            groups(&messages)
+                .map(|chunk| (chunk[0].mode, chunk.len()))
+                .collect::<Vec<_>>(),
+            [(Queue, 2), (Steer, 1), (Storing, 2), (Queue, 1)]
+        );
+    }
+
+    #[test]
     fn queue_actions_stack_without_overlapping_summary_or_leaving_the_row() {
         for mode in [WaitingMode::Queue, WaitingMode::Steer] {
             let message = WaitingMessage {
@@ -716,8 +761,8 @@ mod tests {
                     assert!(send.right() <= take.left());
                     assert_eq!(send.center().y, take.center().y);
                 }
-                if width < 265.0 && mode == WaitingMode::Queue {
-                    assert_eq!(layout.height, 46.0);
+                if width <= 240.0 && mode == WaitingMode::Queue {
+                    assert_eq!(layout.height, 2.0 * SUMMARY_HEIGHT + BODY_GAP);
                 }
             }
         }
@@ -742,13 +787,14 @@ mod tests {
                             let measured = height(&ctx, width, &messages, &expanded, language);
                             assert_eq!(
                                 measured,
-                                row_height(
-                                    &ctx,
-                                    (width - SCROLL_GUTTER).max(0.0),
-                                    &messages[0],
-                                    expanded.contains(&7),
-                                    action_widths(&ctx, language)
-                                )
+                                STATUS_HEIGHT
+                                    + row_height(
+                                        &ctx,
+                                        (width - SCROLL_GUTTER).max(0.0),
+                                        &messages[0],
+                                        expanded.contains(&7),
+                                        action_widths(&ctx, language)
+                                    )
                             );
                             let rect = Rect::from_min_size(Pos2::new(12.0, 12.0), Vec2::new(width, measured));
                             assert_eq!(
@@ -784,7 +830,16 @@ mod tests {
                                         Vec2::new(width - SCROLL_GUTTER, SUMMARY_HEIGHT),
                                     );
                                     let layout = summary_layout(row, &messages[0], action_widths(&ctx, language));
-                                    let expected = if action { layout.take.unwrap() } else { layout.summary };
+                                    let expected = if action {
+                                        layout.take.unwrap()
+                                    } else if text.galley.text() == mode.description(language) {
+                                        Rect::from_min_size(
+                                            row.min + Vec2::new(0., layout.height),
+                                            Vec2::new(row.width(), STATUS_HEIGHT),
+                                        )
+                                    } else {
+                                        layout.summary
+                                    };
                                     axes.push((axis, expected.center().y));
                                 }
                             }
@@ -795,14 +850,11 @@ mod tests {
                                 "{language:?} {width}: {axes:?}"
                             );
                         }
-                        let title = match mode {
-                            WaitingMode::Queue => t(language, "Queued", "已排队"),
-                            WaitingMode::Steer => t(language, "Steer", "插话"),
-                            WaitingMode::Storing => t(language, "Preparing", "准备中"),
-                        };
                         assert!(output.shapes.iter().any(|s| matches!(&s.shape,
-                        egui::Shape::Text(label) if label.galley.text() == title)));
+                            egui::Shape::Rect(panel) if panel.fill == Palette::dark().side)));
                         if width >= 240.0 {
+                            assert!(output.shapes.iter().any(|s| matches!(&s.shape,
+                                egui::Shape::Text(label) if label.galley.text() == mode.description(language))));
                             assert!(output.shapes.iter().any(|s| matches!(&s.shape,
                             egui::Shape::Text(label) if label.galley.text().starts_with('地') &&
                             label.galley.job.sections[0].format.font_id.family == fonts::named(fonts::READING))));

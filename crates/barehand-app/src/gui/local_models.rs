@@ -10,9 +10,10 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
+pub(super) use crate::local::Attention;
+use crate::local::{self, Preferences};
 use egui::Context;
 use fiatlux::catalog::{self, Catalog, Model};
-use serde::{Deserialize, Serialize};
 
 use super::{
     App, ChipInfo, PendingPickerModel,
@@ -24,30 +25,12 @@ use crate::gui::background::Worker;
 // picker and its UI favourites. It never becomes a connection or a session provider.
 pub(super) const LOCAL: &str = "/fiatlux";
 
-#[derive(Default, Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) enum Attention {
-    #[default]
-    Q4_0,
-    Q8_0,
-    Full,
-}
-
-#[derive(Default, Serialize, Deserialize)]
-#[serde(default)]
-pub(super) struct Preferences {
-    pub model_path: String,
-    pub skel_path: String,
-    pub npu: bool,
-    pub default_model: PathBuf,
-    pub effort: Option<String>,
-    pub attention: Attention,
-    pub side_chat: bool,
-    pub auto_titles: bool,
-}
-
 #[derive(Default)]
 pub(super) struct LocalModels {
     pub prefs: Preferences,
+    pub dirty: bool,
+    pub unconfirmed: bool,
+    names: std::cell::OnceCell<Vec<String>>,
     pub path_edit: String,
     pub models: Vec<Model>,
     pub skel_edit: String,
@@ -89,11 +72,17 @@ impl LoadState {
 }
 
 impl LocalModels {
+    pub fn names(&self) -> &[String] {
+        self.names.get_or_init(|| {
+            self.models
+                .iter()
+                .map(|m| format!("{} · {}", m.name, m.quantization))
+                .collect()
+        })
+    }
+
     pub fn default_model(&self) -> Option<&Model> {
-        self.models
-            .iter()
-            .find(|m| m.path == self.prefs.default_model)
-            .or_else(|| self.models.first())
+        self.prefs.default_in(&self.models)
     }
 
     fn find(&self, id: &str) -> Option<&Model> {
@@ -101,12 +90,7 @@ impl LocalModels {
     }
 
     pub fn effort(&self, model: &Model) -> &'static str {
-        model
-            .efforts
-            .iter()
-            .copied()
-            .find(|e| Some(*e) == self.prefs.effort.as_deref())
-            .unwrap_or(model.default_effort)
+        self.prefs.effort_for(model)
     }
 
     pub fn reading(&self) -> bool {
@@ -137,32 +121,14 @@ impl LocalModels {
 }
 
 impl App {
-    fn local_settings_path(&self) -> PathBuf {
-        self.paths.root().join("fiatlux.json")
-    }
-
-    fn local_path(&self, value: &str, subdir: &str) -> String {
-        let value = value.trim().trim_matches('"');
-        if value.is_empty() {
-            self.paths.root().join(subdir).to_string_lossy().into_owned()
-        } else {
-            value.to_owned()
-        }
-    }
-
     pub(super) fn restore_local_models(&mut self, ctx: &Context) {
-        let prefs = match std::fs::read(self.local_settings_path()) {
-            Ok(bytes) => serde_json::from_slice::<Preferences>(&bytes).map_err(io::Error::other),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Preferences::default()),
-            Err(e) => Err(e),
-        };
-        match prefs {
+        match Preferences::read(&self.paths) {
             Ok(prefs) => self.local.prefs = prefs,
             Err(error) => self.notice_with("Could not read Fiatlux preferences", "无法读取 Fiatlux 设置", error),
         }
         self.local.snapdragon = super::fiatlux_usage::snapdragon();
-        self.local.prefs.model_path = self.local_path(&self.local.prefs.model_path, "models");
-        self.local.prefs.skel_path = self.local_path(&self.local.prefs.skel_path, "skels");
+        self.local.prefs.model_path = local::folder(&self.paths, &self.local.prefs.model_path, "models");
+        self.local.prefs.skel_path = local::folder(&self.paths, &self.local.prefs.skel_path, "skels");
         self.local.path_edit.clone_from(&self.local.prefs.model_path);
         self.local.skel_edit.clone_from(&self.local.prefs.skel_path);
         self.scan_local_models(ctx);
@@ -170,7 +136,7 @@ impl App {
 
     pub(super) fn save_skel_path(&mut self) {
         self.local.skel_due = None;
-        let path = self.local_path(&self.local.skel_edit, "skels");
+        let path = local::folder(&self.paths, &self.local.skel_edit, "skels");
         self.local.skel_edit.clone_from(&path);
         if path != self.local.prefs.skel_path {
             self.local.prefs.skel_path = path;
@@ -180,12 +146,7 @@ impl App {
 
     pub(super) fn save_local_models(&mut self) {
         self.local.revision = self.local.revision.wrapping_add(1);
-        let result = serde_json::to_vec_pretty(&self.local.prefs)
-            .map_err(io::Error::other)
-            .and_then(|bytes| barehand_core::paths::atomic_write(&self.local_settings_path(), &bytes));
-        if let Err(e) = result {
-            self.notice_with("Could not save Fiatlux preferences", "无法保存 Fiatlux 设置", e);
-        }
+        self.local.dirty = true;
     }
 
     pub(super) fn finish_local_edits(&mut self) {
@@ -197,7 +158,7 @@ impl App {
     fn finish_model_path(&mut self) {
         self.local.edits_due = None;
         self.local.scan = None; // drop cancels and disconnects the previous generation
-        let path = self.local_path(&self.local.path_edit, "models");
+        let path = local::folder(&self.paths, &self.local.path_edit, "models");
         self.local.path_edit.clone_from(&path);
         if path != self.local.prefs.model_path {
             self.local.prefs.model_path.clone_from(&path);
@@ -209,30 +170,20 @@ impl App {
         self.finish_model_path();
         self.local.loading = LoadState::Idle;
         self.local.models.clear();
+        self.local.names.take();
         self.local.revision = self.local.revision.wrapping_add(1);
         self.picker_catalogue = None;
         let folder = PathBuf::from(&self.local.prefs.model_path);
-        let builtin = folder == self.paths.root().join("models");
         if !folder.is_absolute() {
             self.notice_l("Choose an absolute model folder.", "请选择模型目录的绝对路径。");
             return;
         }
-        // An unpopulated built-in directory is the normal first-run state. Avoid
-        // starting a scan or producing a toast on every launch in that case.
-        if builtin && !folder.exists() {
-            return;
-        }
+        let builtin = folder == self.paths.root().join("models");
         match Worker::read(ctx, "fiatlux-catalog", move |cancel| {
-            // Resolve aliases and Windows drive casing off the UI thread. Use that
-            // identity for favourites; never use a display name as a file key.
-            let resolved = folder.canonicalize()?;
-            let root = resolved
-                .to_str()
-                .and_then(|s| s.strip_prefix(r"\\?\"))
-                .map(Path::new)
-                .filter(|p| p.is_absolute())
-                .unwrap_or(&resolved);
-            catalog::scan(root, || cancel.is_cancelled())
+            match local::scan(&folder, || cancel.is_cancelled()) {
+                Err(e) if builtin && e.kind() == io::ErrorKind::NotFound => Ok(Catalog::default()),
+                result => result,
+            }
         }) {
             Ok(job) => {
                 self.local.scan = Some(job);

@@ -19,9 +19,12 @@ Rules enforced by the parser (`crates/barehand-app/src/cli.rs`):
 - No arguments opens the desktop window. `-m` and `-e` apply only to `-d` and `--acp`.
 - `-d` requires a non-empty transcript path; passing `-d` alone is a usage error. `--acp` accepts only
   `-m` and `-e`. `-u` must be the first argument and does not accept its own `-h` — run `barehand -h`.
-- `--model` must be `<CONNECTION>/<MODEL>` (for example `ollama/llama3.2` or `chatgpt/<model-id>`). Use
+- `--model` must be `<CONNECTION>/<MODEL>` (for example `my-server/local-model` or `chatgpt/<model-id>`). Use
   `barehand -h` to print the connections and models Barehand currently resolves, including saved and
   fetched catalogues, excluding models with **Delegate Allowed** turned off. A connected provider with no local catalogue is listed separately with a hint to pass an explicit model ID.
+  Local servers are not preconfigured. Add a **Custom API** connection with its own ID and base URL.
+  Leave the key blank for an unauthenticated server. To read a key from the environment, set
+  `api_key_env` on that connection; custom URLs do not inherit a global API key.
 
 ## Headless delegate: `barehand -d`
 
@@ -36,6 +39,8 @@ model remains available for interactive use.
 
 `barehand -d <TRANSCRIPT>` runs **one headless turn** with the same agent runtime as the GUI, but without
 a window or a session in the menu. It is intended for orchestrators (including another Barehand conversation).
+
+In builds with the optional `fiatlux` feature, `barehand -d task.json -m fiatlux/default` is an **experimental loader**, not a working inference backend. It scans the configured Model path, uses the same default as Settings → Fiatlux, and opens the selected GGUF (including all shards). No other local model ID or file path is accepted. Missing or invalid models fail with exit `4`; successful loading currently stops with exit `5` because generation is not implemented. The transcript is unchanged and no request is forwarded to a network service. The normal build does not include Fiatlux.
 
 ### Try a task
 

@@ -541,9 +541,17 @@ impl ImageViewer {
                 let side = theme::CONTROL_HEIGHT;
                 let mut icon = |center: Pos2, glyph: &str, tip: &str| {
                     let rect = Rect::from_center_size(center, Vec2::splat(side));
-                    widgets::quiet_icon_button(ui, icons, rect, id.with(glyph), glyph, 19.0, palette)
-                        .on_hover_text(tip)
-                        .clicked()
+                    widgets::icon_button(
+                        ui,
+                        icons,
+                        rect,
+                        id.with(glyph),
+                        (glyph, 19.0),
+                        widgets::ButtonKind::Quiet,
+                        palette,
+                    )
+                    .on_hover_text(tip)
+                    .clicked()
                 };
                 let top = viewport.top() + 31.0;
                 let end = viewport.right() - 31.0;

@@ -11,6 +11,8 @@ pub mod delegate;
 mod drafts;
 pub mod export;
 mod gui;
+#[cfg(feature = "fiatlux")]
+mod local;
 mod math_render;
 pub mod mcp;
 mod media;

@@ -441,6 +441,11 @@ impl SessionFiles {
         self.state().join("meta.json")
     }
 
+    /// Shared pre-message prefixes displaced by non-append context changes.
+    pub fn rewind_contexts(&self) -> PathBuf {
+        self.state().join("rewind.jsonl")
+    }
+
     /// Last API-accepted transcript. Unlike the live transcript this is never edited in place.
     pub fn accepted_transcript(&self) -> PathBuf {
         self.state().join("transcript.accepted.json")
@@ -1010,6 +1015,13 @@ pub struct RunState {
     /// Output tokens.
     #[serde(default)]
     pub output_tokens: u64,
+    /// (Journal timestamp, transcript cut) since the last non-append edit.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rewind: Vec<(f64, usize)>,
+    /// Identifies a still-provisional edit left by a stopped turn. An earlier
+    /// accepted baseline is not evidence that this edit was made between turns.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provisional: Option<[u8; 32]>,
     /// Valid only after completing a turn. A mid-turn save has no checkpoint.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkpoint: Option<RunCheckpoint>,
@@ -1238,9 +1250,9 @@ mod tests {
     #[test]
     fn session_connections_round_trip_and_stay_optional() {
         let mut snapshot = SessionConnection {
-            id: "ollama-work".into(),
-            service: "ollama".into(),
-            label: "Ollama work".into(),
+            id: "local-work".into(),
+            service: "custom".into(),
+            label: "Local work".into(),
             base_url: "http://127.0.0.1:11434/v1".into(),
             style: ApiStyle::Anthropic,
             ..SessionConnection::default()
@@ -1256,9 +1268,9 @@ mod tests {
         assert!(text.contains("\"connection\""));
         let back: SessionMeta = serde_json::from_str(&text).unwrap();
         assert_eq!(back.connection, Some(snapshot.clone()));
-        assert!(snapshot.matches("ollama-work", "ollama"));
-        assert!(!snapshot.matches("ollama-work", "openai"));
-        assert!(!snapshot.matches("ollama", "ollama"));
+        assert!(snapshot.matches("local-work", "custom"));
+        assert!(!snapshot.matches("local-work", "openai"));
+        assert!(!snapshot.matches("custom", "custom"));
 
         // A session without a snapshot reads as following the live profile.
         let legacy: SessionMeta = serde_json::from_str("{\"id\":\"old\",\"cwd\":\"/tmp\"}").unwrap();

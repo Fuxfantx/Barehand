@@ -10,7 +10,7 @@ use std::time::Duration;
 use barehand_agent::{AgentEvent, Start, TurnConfig, TurnStatus, run_turn};
 use barehand_core::CancelToken;
 use barehand_core::config::{Config, Language};
-use barehand_core::models::{ModelRef, ServiceAuth};
+use barehand_core::models::ModelRef;
 use barehand_core::paths::Paths;
 use barehand_core::transcript;
 use barehand_http::{Transport, WinHttpTransport};
@@ -160,19 +160,34 @@ pub fn run(args: &DelegateArgs, config: &Config, paths: &Paths, console: &mut Co
         return fail(console, code, message);
     }
 
+    let report = |model| {
+        ProgressReporter::new(
+            lease,
+            DelegateProgress {
+                transcript: transcript_path.to_string_lossy().into_owned(),
+                session_id: managed_session_id(paths, &transcript_path),
+                parent_id: args.parent_id.clone(),
+                model,
+                ..DelegateProgress::default()
+            },
+        )
+    };
+    // The local alias is never a provider, custom base URL or implicit fallback.
+    #[cfg(feature = "fiatlux")]
+    if args.model.as_deref().is_some_and(|id| id.trim() == "fiatlux/default") {
+        let _progress = match report("fiatlux/default".into()) {
+            Ok(progress) => progress,
+            Err(error) => return fail(console, EXIT_LIMIT, format!("delegate activity worker: {error}")),
+        };
+        let (code, message) = local_delegate(paths, args.effort.as_deref(), cancel, language);
+        return fail(console, code, message);
+    }
     let connections = resolve_connections(config);
     let choice = match resolve_choice(config, &connections, args.model.as_deref(), language) {
         Ok(choice) => choice,
         Err((code, message)) => return fail(console, code, message),
     };
-    let initial = DelegateProgress {
-        transcript: transcript_path.to_string_lossy().into_owned(),
-        session_id: managed_session_id(paths, &transcript_path),
-        parent_id: args.parent_id.clone(),
-        model: choice.reference.to_string(),
-        ..DelegateProgress::default()
-    };
-    let progress = match ProgressReporter::new(lease, initial) {
+    let progress = match report(choice.reference.to_string()) {
         Ok(progress) => progress,
         Err(error) => return fail(console, EXIT_LIMIT, format!("delegate activity worker: {error}")),
     };
@@ -196,22 +211,6 @@ pub fn run(args: &DelegateArgs, config: &Config, paths: &Paths, console: &mut Co
             ),
         );
     };
-    if connection.service.auth == ServiceAuth::ApiKey && connection.api_key.is_none() {
-        return fail(
-            console,
-            EXIT_CONFIG,
-            format!(
-                "{} `{}` {}",
-                t(language, "connection", "连接"),
-                connection.id,
-                t(
-                    language,
-                    "needs an API key (or an environment variable named by its settings)",
-                    "需要 API 密钥（或由其设置指定的环境变量）",
-                )
-            ),
-        );
-    }
     if connection.base_url.trim().is_empty() {
         return fail(
             console,
@@ -243,6 +242,7 @@ pub fn run(args: &DelegateArgs, config: &Config, paths: &Paths, console: &mut Co
         transport,
     );
     connection.configure_turn(&mut turn, config, &choice.model);
+    turn.tools = crate::connections::shell_tools(config);
     crate::turn_context(config, context_journal)(&mut turn);
     turn.effort = effort;
     turn.extra_body = extra_body_for(connection);
@@ -290,6 +290,61 @@ pub fn run(args: &DelegateArgs, config: &Config, paths: &Paths, console: &mut Co
             };
             fail(console, EXIT_RUN, message)
         }
+    }
+}
+
+#[cfg(feature = "fiatlux")]
+fn local_delegate(paths: &Paths, effort: Option<&str>, cancel: &CancelToken, language: Language) -> (i32, String) {
+    use crate::local::{self, Preferences};
+    let prefs = match Preferences::read(paths) {
+        Ok(prefs) => prefs,
+        Err(error) => return (EXIT_CONFIG, format!("Fiatlux: {error}")),
+    };
+    let folder = local::folder(paths, &prefs.model_path, "models");
+    let cancelled = || cancel.is_cancelled();
+    let failure = |error: std::io::Error| {
+        if cancelled() {
+            (
+                EXIT_INTERRUPTED,
+                t(language, "Fiatlux cancelled", "Fiatlux 已取消").into(),
+            )
+        } else {
+            (EXIT_CONFIG, format!("Fiatlux: {error}"))
+        }
+    };
+    let catalog = match local::scan(Path::new(&folder), cancelled) {
+        Ok(catalog) => catalog,
+        Err(error) => return failure(error),
+    };
+    let Some(model) = prefs.default_in(&catalog.models) else {
+        return (
+            EXIT_CONFIG,
+            t(
+                language,
+                "Fiatlux: no supported GGUF in Model path",
+                "Fiatlux：模型目录中没有支持的 GGUF",
+            )
+            .into(),
+        );
+    };
+    let effort = effort.map(str::trim).unwrap_or_else(|| prefs.effort_for(model));
+    if !model.efforts.contains(&effort) {
+        return (EXIT_USAGE, format!("Fiatlux --effort: {}", model.efforts.join(", ")));
+    }
+    match fiatlux::catalog::load(model, cancelled, |_| {}) {
+        Err(error) => failure(error),
+        Ok(loaded) => (
+            EXIT_RUN,
+            format!(
+                "Fiatlux ({}): {}",
+                loaded.model().name,
+                t(
+                    language,
+                    "model loaded, but inference is not implemented; transcript unchanged",
+                    "模型已加载，但推理尚未实现；transcript 未更改"
+                )
+            ),
+        ),
     }
 }
 
@@ -468,7 +523,17 @@ fn resolve_choice(
 ) -> Result<ModelChoice, (i32, String)> {
     // Do not filter the catalogue before resolving: unknown provider ids are legal.
     let allowed = |choice: ModelChoice| {
-        if choice.model.delegate_allowed {
+        if choice.reference.provider == "fiatlux" {
+            Err((
+                EXIT_CONFIG,
+                t(
+                    language,
+                    "Fiatlux requires an enabled build and explicit -m fiatlux/default",
+                    "Fiatlux 需要启用此功能的构建并显式传入 -m fiatlux/default",
+                )
+                .into(),
+            ))
+        } else if choice.model.delegate_allowed {
             Ok(choice)
         } else {
             Err((
@@ -701,20 +766,53 @@ mod tests {
     #[test]
     fn disabled_models_cannot_be_selected_explicitly_or_by_default() {
         let mut cfg = Config::default();
-        let mut connection = barehand_core::models::ConnectionConfig::default();
+        let mut connection = barehand_core::models::ConnectionConfig {
+            api_base: Some("http://127.0.0.1:9000/v1".into()),
+            ..Default::default()
+        };
         let mut model: barehand_core::models::ModelEntry = serde_json::from_str(r#"{"id":"mine"}"#).unwrap();
         assert!(model.delegate_allowed);
         model.delegate_allowed = false;
         connection.models.push(model);
-        cfg.connections.insert("ollama".into(), connection);
-        cfg.default_model = Some("ollama/mine".into());
+        cfg.connections.insert("custom".into(), connection);
+        cfg.default_model = Some("custom/mine".into());
         let connections = resolve_connections(&cfg);
-        for explicit in [Some("ollama/mine"), None] {
+        for explicit in [Some("custom/mine"), None] {
             let (code, reason) = resolve_choice(&cfg, &connections, explicit, Language::English).unwrap_err();
             assert_eq!(code, EXIT_CONFIG);
             assert!(reason.contains("delegation is disabled"));
         }
         assert!(resolve_model(&connections, &cfg.default_model().unwrap()).is_ok());
+    }
+
+    #[test]
+    fn local_file_names_never_resolve_via_a_custom_connection() {
+        let mut cfg = Config::default();
+        cfg.connections.insert(
+            "fiatlux".into(),
+            barehand_core::models::ConnectionConfig {
+                api_base: Some("http://127.0.0.1:9000/v1".into()),
+                service: Some("custom".into()),
+                ..Default::default()
+            },
+        );
+        let connections = resolve_connections(&cfg);
+        for id in ["fiatlux/model.gguf", "fiatlux/default", "fiatlux/subdir/name"] {
+            assert!(resolve_choice(&cfg, &connections, Some(id), Language::English).is_err());
+        }
+    }
+
+    #[cfg(feature = "fiatlux")]
+    #[test]
+    fn local_delegate_rejects_missing_or_invalid_gguf() {
+        let root = crate::test_support::temp_dir("local-delegate");
+        let paths = Paths::rooted(root.clone());
+        let load = || local_delegate(&paths, None, &CancelToken::new(), Language::English).0;
+        assert_eq!(load(), EXIT_CONFIG);
+        std::fs::create_dir_all(root.join("models")).unwrap();
+        std::fs::write(root.join("models/bad.gguf"), b"GGUF").unwrap();
+        assert_eq!(load(), EXIT_CONFIG);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

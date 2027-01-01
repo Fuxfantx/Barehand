@@ -133,9 +133,16 @@ pub fn place_search(
     response
 }
 
-pub fn picker_search(ui: &mut Ui, value: &mut String, id: Id, hint: &'static str, palette: Palette) -> Response {
+pub fn picker_search(
+    ui: &mut Ui,
+    value: &mut String,
+    id: Id,
+    hint: &'static str,
+    palette: Palette,
+    trailing: f32,
+) -> Response {
     ui.add_sized(
-        [ui.available_width(), SEARCH_HEIGHT],
+        [(ui.available_width() - trailing).max(0.0), SEARCH_HEIGHT],
         search_edit(value, id, hint, palette, egui::Margin::symmetric(10, 0)),
     )
 }
@@ -332,6 +339,7 @@ fn paint_weights(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ButtonKind {
     Secondary,
+    Highlight,
     Quiet,
     Primary,
     /// Destructive action with a short-lived, reversible confirmation state.
@@ -349,6 +357,7 @@ pub fn button_colors(palette: Palette, kind: ButtonKind, emphasis: f32) -> (Colo
             palette.ink,
             true,
         ),
+        ButtonKind::Highlight => (palette.hover.lerp_to_gamma(palette.press, emphasis), palette.ink, false),
         ButtonKind::Quiet => (
             Color32::TRANSPARENT.lerp_to_gamma(palette.hover, emphasis),
             palette.muted.lerp_to_gamma(palette.ink, emphasis),
@@ -826,20 +835,18 @@ pub fn paint_button(ui: &Ui, rect: Rect, response: &Response, kind: ButtonKind, 
     ink
 }
 
-/// Quiet toolbar action with a fixed hit target, independent of the glyph's ink bounds.
-pub fn quiet_icon_button(
+/// Icon-only actions share the standard button target, surface and optical centering.
+pub fn icon_button(
     ui: &Ui,
     icons: &mut IconCache,
     rect: Rect,
     id: Id,
-    glyph: &str,
-    size: f32,
+    (glyph, size): (&str, f32),
+    kind: ButtonKind,
     palette: Palette,
 ) -> Response {
-    let response = ui
-        .interact(rect, id, egui::Sense::click())
-        .on_hover_cursor(egui::CursorIcon::PointingHand);
-    let ink = paint_button(ui, rect, &response, ButtonKind::Quiet, palette);
+    let response = button_target(ui, rect, id, true);
+    let ink = paint_button(ui, rect, &response, kind, palette);
     let icon = Rect::from_center_size(rect.center(), Vec2::splat(size));
     icons.paint_optical(ui.ctx(), ui.painter(), glyph, icon, ink);
     response
@@ -888,6 +895,15 @@ pub fn button_at_enabled(
     enabled && response.clicked()
 }
 
+pub fn button_target(ui: &Ui, rect: Rect, id: Id, enabled: bool) -> Response {
+    let response = ui.interact_enabled(rect, id, egui::Sense::click(), enabled);
+    if response.enabled() {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        response
+    }
+}
+
 pub fn button_response(
     ui: &Ui,
     rect: Rect,
@@ -897,12 +913,7 @@ pub fn button_response(
     palette: Palette,
     enabled: bool,
 ) -> egui::Response {
-    let response = ui.interact_enabled(rect, id, egui::Sense::click(), enabled);
-    let response = if response.enabled() {
-        response.on_hover_cursor(egui::CursorIcon::PointingHand)
-    } else {
-        response
-    };
+    let response = button_target(ui, rect, id, enabled);
     paint_button_label(ui, rect, &response, label, button_font(), kind, palette);
     response
 }

@@ -337,6 +337,7 @@ pub enum PickerChoice {
     Effort(String),
     /// Add or remove one listed model from its connection's favourites.
     ToggleFavorite(usize),
+    ToggleTools,
 }
 
 /// Effective selection and provider catalogue for one open menu.
@@ -348,7 +349,82 @@ pub(super) struct Menu<'a> {
     pub filter: &'a mut Filter,
     pub current: Option<(&'a str, &'a str)>,
     pub offered_efforts: &'a [String],
+    pub tools_disabled: bool,
     pub current_effort: Option<&'a str>,
+}
+
+const TOOL_TOGGLE: &str = "model-picker-tools";
+
+struct SearchRow {
+    language: Language,
+    disabled: bool,
+    persistent: bool,
+}
+
+impl SearchRow {
+    fn show(
+        self,
+        ui: &mut Ui,
+        icons: &mut IconCache,
+        palette: Palette,
+        search: &mut String,
+        search_id: Id,
+    ) -> (egui::Response, bool) {
+        let Self {
+            language,
+            disabled,
+            persistent,
+        } = self;
+        let id = Id::unique(TOOL_TOGGLE);
+        let reveal = motion::toggle(ui.ctx(), id.with("visible"), !persistent);
+        let row = ui.available_rect_before_wrap();
+        let side = widgets::SEARCH_HEIGHT;
+        let trailing = (side + 8.0) * reveal;
+        let search = widgets::picker_search(
+            ui,
+            search,
+            search_id,
+            t(language, "Search models", "搜索模型"),
+            palette,
+            trailing,
+        );
+        if reveal == 0.0 {
+            return (search, false);
+        }
+        let rect = Rect::from_min_size(row.right_top() - Vec2::new(side * reveal, 0.0), Vec2::splat(side));
+        let mut button = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+        button.shrink_clip_rect(row.expand(2.0));
+        button.multiply_opacity(reveal);
+        let response = widgets::button_target(&button, rect, id, !persistent);
+        let ink = widgets::paint_button(&button, rect, &response, widgets::ButtonKind::Highlight, palette);
+        let slash = motion::toggle(ui.ctx(), id.with("slash"), disabled);
+        let tint = ink.lerp_to_gamma(palette.red, slash);
+        let icon = Rect::from_center_size(rect.center(), Vec2::splat(widgets::BUTTON_ICON));
+        // A pixel-aligned wipe keeps shared strokes opaque and both glyphs at a fixed cache size.
+        let painter = button.painter();
+        let scale = ui.ctx().pixels_per_point();
+        let seam = if slash == 0.0 {
+            icon.right()
+        } else if slash == 1.0 {
+            icon.left()
+        } else {
+            ((icon.right() - icon.width() * slash) * scale).round() / scale
+        };
+        for (glyph, left, right) in [("terminal", icon.left(), seam), ("terminalOff", seam, icon.right())] {
+            if left < right {
+                let clip = Rect::from_min_max(Pos2::new(left, icon.top()), Pos2::new(right, icon.bottom()));
+                icons.paint(ui.ctx(), &painter.with_clip_rect(clip), glyph, icon, tint);
+            }
+        }
+        let label = t(language, "Tool calling", "工具调用");
+        response.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, response.enabled(), !disabled, label));
+        let tip = if disabled {
+            t(language, "Tool calling disabled", "工具调用已关闭")
+        } else {
+            t(language, "Tool calling enabled", "工具调用已开启")
+        };
+        (search, !persistent && response.on_hover_text(tip).clicked())
+    }
 }
 
 pub(super) fn show(
@@ -372,6 +448,7 @@ pub(super) fn show(
         current,
         offered_efforts,
         current_effort,
+        tools_disabled,
     } = menu;
     // Fresh child: parent minimum width cannot be shrunk in place.
     ui.scope_builder(
@@ -403,7 +480,9 @@ pub(super) fn show(
             if *focus_search && ui.is_enabled() {
                 ui.memory_mut(|memory| memory.request_focus(search_id));
             }
-            let search_response = widgets::picker_search(ui, search, search_id, t(language, "Search models", "搜索模型"), palette);
+            let persistent = current_effort.is_some_and(barehand_core::models::is_persistent_effort);
+            let (search_response, toggle) = SearchRow { language, disabled: tools_disabled, persistent }
+                .show(ui, icons, palette, search, search_id);
             if *focus_search && ui.is_enabled() {
                 search_response.request_focus();
             }
@@ -461,7 +540,7 @@ pub(super) fn show(
             }
             let scroll_selection = first_frame || up || down || search_response.changed();
             let pointer_moved = ui.input(|input| input.pointer.delta() != Vec2::ZERO);
-            let mut chosen = if enter && count > 0 {
+            let mut chosen = if toggle { Some(PickerChoice::ToggleTools) } else if enter && count > 0 {
                 Some(PickerChoice::Model(visible[selected].index))
             } else {
                 None
@@ -917,6 +996,7 @@ mod tests {
                                 filter: &mut Filter::default(),
                                 current: None,
                                 offered_efforts: efforts,
+                                tools_disabled: false,
                                 current_effort: Some(selected),
                             },
                             &mut String::new(),
@@ -1055,6 +1135,7 @@ mod tests {
                                     filter: &mut filter,
                                     current: Some(("p", "two")),
                                     offered_efforts: &efforts,
+                                    tools_disabled: false,
                                     current_effort: Some("medium"),
                                 },
                                 &mut String::new(),
@@ -1158,6 +1239,7 @@ mod tests {
                             filter,
                             current: None,
                             offered_efforts: &[],
+                            tools_disabled: false,
                             current_effort: None,
                         },
                         &mut String::new(),
@@ -1229,6 +1311,7 @@ mod tests {
                             filter: &mut Filter::default(),
                             current: None,
                             offered_efforts: &[],
+                            tools_disabled: false,
                             current_effort: None,
                         },
                         &mut search,
@@ -1320,6 +1403,7 @@ mod tests {
                             filter: &mut Filter::default(),
                             current: None,
                             offered_efforts: &efforts,
+                            tools_disabled: false,
                             current_effort: Some("max"),
                         },
                         &mut search,
@@ -1371,6 +1455,101 @@ mod tests {
             Some(PickerChoice::ToggleFavorite(0))
         ));
         assert!(matches!(frame(0.4, Some(effort_id)), Some(PickerChoice::Effort(id)) if id == "max"));
+        assert!(matches!(
+            frame(0.5, Some(Id::unique(TOOL_TOGGLE))),
+            Some(PickerChoice::ToggleTools)
+        ));
+    }
+
+    #[test]
+    fn tools_switch_has_one_highlighted_plate_and_red_only_when_disabled() {
+        let ctx = egui::Context::default();
+        barehand_ui::install(&ctx, false);
+        motion::set_enabled(&ctx, false);
+        let mut icons = IconCache::new();
+        for palette in [Palette::light(), Palette::dark()] {
+            for disabled in [false, true, false] {
+                let mut output = ctx.run_ui(Default::default(), |ui| {
+                    ui.set_width(320.);
+                    let _ = SearchRow {
+                        language: Language::English,
+                        disabled,
+                        persistent: false,
+                    }
+                    .show(ui, &mut icons, palette, &mut String::new(), Id::unique("search"));
+                });
+                output.textures_delta.clear();
+                let rect = ctx.read_response(Id::unique(TOOL_TOGGLE)).unwrap().rect;
+                let expected = if disabled { palette.red } else { palette.ink };
+                assert!(output.shapes.iter().any(|s| matches!(&s.shape,
+                    egui::Shape::Rect(plate) if plate.rect == rect && plate.fill == palette.hover && plate.corner_radius.nw > 0)));
+                let glyphs = output.shapes.iter().filter_map(|s| match &s.shape {
+                    egui::Shape::Mesh(mesh) if s.clip_rect.contains(rect.center()) && !mesh.vertices.is_empty() => {
+                        Some(mesh)
+                    }
+                    _ => None,
+                });
+                assert_eq!(
+                    glyphs
+                        .filter(|glyph| glyph.vertices.iter().all(|v| v.color == expected))
+                        .count(),
+                    1
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn tools_and_search_share_one_reversible_transition() {
+        let ctx = egui::Context::default();
+        barehand_ui::install(&ctx, false);
+        let mut icons = IconCache::new();
+        let mut frame = |step: u32, persistent: bool| {
+            let mut width = 0.;
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    time: Some(f64::from(step) / 60.),
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.set_width(320.);
+                    let (r, clicked) = SearchRow {
+                        language: Language::English,
+                        disabled: true,
+                        persistent,
+                    }
+                    .show(
+                        ui,
+                        &mut icons,
+                        Palette::dark(),
+                        &mut String::new(),
+                        Id::unique("search"),
+                    );
+                    assert!(!clicked);
+                    if !persistent && let Some(button) = ctx.read_response(Id::unique(TOOL_TOGGLE)) {
+                        assert!(r.rect.right() <= button.rect.left() + 0.5);
+                    }
+                    width = r.rect.width();
+                },
+            );
+            output.textures_delta.clear();
+            width
+        };
+        motion::set_enabled(&ctx, true);
+        let narrow = frame(0, false);
+        frame(1, true);
+        let middle = frame(2, true);
+        for step in 3..12 {
+            frame(step, true);
+        }
+        let wide = frame(12, true);
+        assert!(narrow < middle && middle < wide, "{narrow} {middle} {wide}");
+        assert!(ctx.read_response(Id::unique(TOOL_TOGGLE)).is_none());
+        frame(13, false);
+        assert!(frame(14, false) < wide);
+        motion::set_enabled(&ctx, false);
+        assert_eq!(frame(15, true), wide);
+        assert_eq!(frame(16, false), narrow);
     }
 
     #[test]
@@ -1398,6 +1577,7 @@ mod tests {
                             filter: &mut Filter::default(),
                             current: Some(("openai", "gpt")),
                             offered_efforts: &[],
+                            tools_disabled: false,
                             current_effort: None,
                         },
                         &mut String::new(),
@@ -1467,6 +1647,7 @@ mod tests {
                             filter: &mut Filter::default(),
                             current: None,
                             offered_efforts: &efforts,
+                            tools_disabled: false,
                             current_effort: Some("max"),
                         },
                         &mut search,

@@ -2,7 +2,7 @@
 
 use crate::models::InputType;
 
-pub const SYSTEM_PROMPT_TEMPLATE: &str = "You are an agent inside Barehand - minimal loop sends you the conversation, executes your tool calls, and appends their results, with no prescribing your approach - just endeavor to complete the task as efficiently and accurately as possible.\n\nTool: shell with `barehand -h`.\n\nContext {ctx_size}, transcript: {transcript_path} - keep it compact and relevant; edit it when useful without breaking prefix-cache; also, Barehand appends turn-number, context-used, cost-so-far & time-elapsed timely. Edits are merged into the context sent next.{modality}\n\nTo finalize, reply with the deliverable and where, without calling a tool.";
+pub const SYSTEM_PROMPT_TEMPLATE: &str = "You are an agent inside Barehand - minimal loop sends you the conversation, executes your tool calls, and appends their results, with no prescribing your approach - just endeavor to complete the task as efficiently and accurately as possible.\n\nTool: shell with `barehand -h`, when available.\n\nContext {ctx_size}, transcript: {transcript_path} - keep it compact and relevant; edit it when useful without breaking prefix-cache; also, Barehand appends turn-number, context-used, cost-so-far & time-elapsed timely. Edits are merged into the context sent next.{modality}\n\nTo finalize, reply with the deliverable and where, without calling a tool.";
 
 /// The sentence after "Edits are merged into the context sent next." for one input tier. A
 /// text-only model gets nothing; the other tiers carry the exact JSON inline, so there is no
@@ -46,7 +46,7 @@ mod tests {
         let text = expand_prompt_for(r"C:\work\transcript.json", "128K", InputType::TextImages);
         assert!(text.contains(r"C:\work\transcript.json"));
         assert!(text.contains("Context 128K, transcript:"));
-        assert!(text.contains("Tool: shell with `barehand -h`."));
+        assert!(text.contains("Tool: shell with `barehand -h`, when available."));
         assert!(!text.contains("{transcript_path}"));
         assert!(!text.contains("{image_part}"));
         assert!(!text.contains("{ctx_size}"));
@@ -78,7 +78,7 @@ mod tests {
     #[test]
     fn the_prompt_is_the_ratified_wording() {
         assert!(SYSTEM_PROMPT_TEMPLATE.starts_with("You are an agent inside Barehand - minimal loop"));
-        assert!(SYSTEM_PROMPT_TEMPLATE.contains("Tool: shell with `barehand -h`."));
+        assert!(SYSTEM_PROMPT_TEMPLATE.contains("Tool: shell with `barehand -h`, when available."));
         assert!(SYSTEM_PROMPT_TEMPLATE.contains("Context {ctx_size}, transcript: {transcript_path}"));
         assert!(SYSTEM_PROMPT_TEMPLATE.contains("without breaking prefix-cache"));
         assert!(
@@ -94,7 +94,7 @@ mod tests {
     fn the_prompt_is_exactly_the_owner_wording_without_a_trailing_newline() {
         let expected = concat!(
             "You are an agent inside Barehand - minimal loop sends you the conversation, executes your tool calls, and appends their results, with no prescribing your approach - just endeavor to complete the task as efficiently and accurately as possible.\n\n",
-            "Tool: shell with `barehand -h`.\n\n",
+            "Tool: shell with `barehand -h`, when available.\n\n",
             "Context {ctx_size}, transcript: {transcript_path} - keep it compact and relevant; edit it when useful without breaking prefix-cache; also, Barehand appends turn-number, context-used, cost-so-far & time-elapsed timely. Edits are merged into the context sent next.{modality}\n\n",
             "To finalize, reply with the deliverable and where, without calling a tool."
         );

@@ -223,6 +223,15 @@ impl<'a> PendingReplace<'a> {
         Self::encode(path, false, |file| file.write_all(bytes))
     }
 
+    /// Stream a large replacement without materializing a second full copy in memory.
+    pub fn stage_stream(path: &'a Path, write: impl FnOnce(&mut dyn io::Write) -> io::Result<()>) -> io::Result<Self> {
+        Self::encode(path, false, |file| {
+            let mut output = io::BufWriter::new(file);
+            write(&mut output)?;
+            output.flush()
+        })
+    }
+
     /// Inspect the exact revision about to be published, without racing a second
     /// replacement of the destination after commit.
     pub fn open_staged(&self) -> io::Result<std::fs::File> {

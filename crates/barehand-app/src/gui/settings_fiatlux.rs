@@ -127,19 +127,14 @@ fn configuration(app: &mut App, ui: &mut Ui, width: f32, palette: Palette) {
     let Some(default) = app.local.default_model() else {
         return;
     };
-    let names: Vec<_> = app
-        .local
-        .models
-        .iter()
-        .map(|m| format!("{} · {}", m.name, m.quantization))
-        .collect();
+    let names = app.local.names();
     let selected = app
         .local
         .models
         .iter()
         .position(|m| m.path == default.path)
         .unwrap_or(0);
-    if let Some(i) = select_at(ui, slots[2], "fiatlux-default", &names[selected], &names, palette)
+    if let Some(i) = select_at(ui, slots[2], "fiatlux-default", &names[selected], names, palette)
         && i != selected
     {
         app.local.prefs.default_model.clone_from(&app.local.models[i].path);
@@ -315,7 +310,18 @@ fn path_control(app: &mut App, ui: &mut Ui, slot: Rect, skel: bool, palette: Pal
         app.local.path_edit != app.local.prefs.model_path
     };
     let mut apply = entry.lost_focus() && (changed || ui.input(|i| i.key_pressed(egui::Key::Enter)));
-    if caption_icon_button(app, ui, pick, "folderOpen", Id::unique(browse), palette, title) {
+    if widgets::icon_button(
+        ui,
+        &mut app.icons,
+        pick,
+        Id::unique(browse),
+        ("folderOpen", BUTTON_ICON),
+        ButtonKind::Secondary,
+        palette,
+    )
+    .on_hover_text(title)
+    .clicked()
+    {
         match barehand_platform::dialog::pick_folder(title) {
             Ok(Some(folder)) => {
                 let edit = if skel {

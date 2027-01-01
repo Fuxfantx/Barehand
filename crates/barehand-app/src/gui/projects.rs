@@ -259,6 +259,7 @@ impl App {
             transfer.follow = false;
         }
         self.project_navigation = None;
+        self.session_navigation = Default::default();
         if let Some(check) = &mut self.project_check
             && check.action == ProjectAction::Open
         {

@@ -1032,6 +1032,23 @@ impl FilesState {
         if self.context == Some(key) {
             return;
         }
+        // A project draft is already a working tree. Publishing its first message
+        // adds one root, not a new project. Never reuse a listing from another view.
+        if let Some(path) = session
+            && let [root] = self.roots.as_slice()
+            && root.kind == RootKind::Working
+            && Some(root.path.as_path()) == cwd
+        {
+            self.cancel_listing();
+            self.roots.push(TreeRoot {
+                kind: RootKind::Session,
+                path: path.to_path_buf(),
+            });
+            self.context = Some(key);
+            self.rows_recent = None;
+            self.requested = true;
+            return;
+        }
         self.reset();
         self.context = Some(key);
         for (kind, path) in [(RootKind::Working, cwd), (RootKind::Session, session)] {
@@ -3293,6 +3310,31 @@ mod tests {
             );
             output.textures_delta.clear();
         }
+    }
+
+    #[test]
+    fn publishing_a_project_draft_only_adds_the_session_root() {
+        let mut files = FilesState::default();
+        let project = Path::new("draft");
+        let selected = project.join("src").join("lib.rs");
+        files.set_context(Some(project), None);
+        assert_eq!(files.roots.len(), 1);
+        files.tree.insert(project.to_owned(), vec![]);
+        files.refresh = false;
+        files.requested = false;
+        files.filter = "lib".into();
+        files.expanded.insert(project.join("src"));
+        files.selected = Some(selected.clone());
+        files.set_context(Some(project), None);
+        assert!(!files.requested);
+        files.set_context(Some(project), Some(Path::new("session")));
+        assert_eq!(files.roots.len(), 2);
+        assert!(files.requested && !files.refresh && files.tree.folders.contains_key(project));
+        assert_eq!(files.filter, "lib");
+        assert!(files.expanded.contains(&project.join("src")));
+        assert_eq!(files.selected, Some(selected));
+        files.set_context(Some(Path::new("elsewhere")), None);
+        assert!(files.filter.is_empty() && files.selected.is_none() && files.tree.folders.is_empty());
     }
 
     #[test]

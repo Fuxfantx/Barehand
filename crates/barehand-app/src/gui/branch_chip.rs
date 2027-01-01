@@ -16,7 +16,18 @@ use crate::gui::dropdown;
 use crate::gui::git_panel::{self, git};
 use crate::gui::i18n::t;
 
-pub(super) const CHIP_WIDTH: f32 = 132.0;
+pub(super) const CHIP_HEIGHT: f32 = 28.0;
+const LABEL_MIN: f32 = 72.0;
+const LABEL_MAX: f32 = 132.0;
+
+/// Give up the label before shrinking the hit target or overlapping the title.
+pub(super) fn width(budget: f32) -> f32 {
+    if budget < LABEL_MIN {
+        CHIP_HEIGHT
+    } else {
+        budget.min(LABEL_MAX)
+    }
+}
 
 struct BranchList {
     root: Option<PathBuf>,
@@ -125,7 +136,7 @@ impl BranchChip {
             egui::Stroke::new(1.0, palette.hair),
             egui::StrokeKind::Inside,
         );
-        let compact = rect.width() < 72.0;
+        let compact = rect.width() < LABEL_MIN;
         icons.paint(
             ctx,
             painter,
@@ -417,6 +428,15 @@ mod tests {
         git(&root, &["config", "user.name", "Test User"]).ok()?;
         git(&root, &["commit", "--allow-empty", "-m", "first"]).ok()?;
         Some(root)
+    }
+
+    #[test]
+    fn branch_width_fits_each_available_label_budget() {
+        for n in 0..400 {
+            let w = width(n as f32);
+            assert!((CHIP_HEIGHT..=LABEL_MAX).contains(&w));
+            assert!(w == CHIP_HEIGHT || (LABEL_MIN..=n as f32).contains(&w));
+        }
     }
 
     #[test]

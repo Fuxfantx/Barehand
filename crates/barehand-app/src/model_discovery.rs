@@ -34,8 +34,7 @@ pub(crate) struct DiscoveryTarget {
 /// addresses a deployment rather than listing the models a deployment can call.
 pub(crate) fn supports(service: &ServiceDef) -> bool {
     service.supported
-        && (matches!(service.auth, ServiceAuth::ApiKey | ServiceAuth::None)
-            || matches!(service.id, "copilot" | "chatgpt"))
+        && (service.auth == ServiceAuth::ApiKey || matches!(service.id, "copilot" | "chatgpt"))
         && !matches!(
             service.id,
             "bedrock" | "bedrock-openai" | "azure-openai" | "azure-claude"
@@ -872,7 +871,7 @@ mod tests {
         let service = |id: &str| barehand_core::models::service(id).unwrap();
         assert!(supports(service("anthropic")));
         assert!(supports(service("xai")));
-        assert!(supports(service("ollama")));
+        assert!(supports(service("custom")));
         assert!(supports(service("custom")));
         assert!(!supports(service("azure-openai")));
         assert!(!supports(service("azure-claude")));

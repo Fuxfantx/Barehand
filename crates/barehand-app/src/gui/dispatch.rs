@@ -204,7 +204,7 @@ impl App {
         let mut turn = self.gui_turn(
             Some(meta),
             &current,
-            effort,
+            |_| effort,
             files.transcript(),
             PathBuf::from(&meta.cwd),
             meta.id.clone(),
@@ -214,7 +214,7 @@ impl App {
         let managed = self.paths.root().join("conversations").join(&meta.id) == turn.cwd;
         turn.new_user_audio = std::mem::take(&mut prepared.audio);
         turn.progress_updates = self.cfg.progress_updates;
-        if turn.shell_env_policy.is_none() {
+        if !turn.tools.is_empty() && turn.shell_env_policy.is_none() {
             let context = format!("{:?}|{:?}", Some(&turn.cwd), Some(&meta.id));
             turn.shared_shell = self
                 .workbench
@@ -1011,20 +1011,21 @@ impl App {
         // Only the session model uses its pinned connection. Default uses the live profile,
         // even when the two models belong to the same provider.
         let session = self.cfg.side_chat_model == SideChatModel::Session;
-        let mut turn = self.gui_turn(
+        let turn = self.gui_turn(
             meta.filter(|_| session),
             choice,
-            None,
+            |style| {
+                let fit = |level| fit_side_chat_effort(level, &efforts_for_model(style, &choice.model.efforts));
+                match self.cfg.side_chat_effort {
+                    SideChatEffort::Medium => fit("medium"),
+                    SideChatEffort::Current if session => self.effort_options(choice).1,
+                    SideChatEffort::Current => self.current_effort().as_deref().and_then(fit),
+                }
+            },
             temp_dir.join("transcript.json"),
             self.current_folder().map(PathBuf::from).unwrap_or_default(),
             format!("side-chat-{name}"),
         )?;
-        let fit = |level| fit_side_chat_effort(level, &efforts_for_model(turn.style, &choice.model.efforts));
-        turn.effort = match self.cfg.side_chat_effort {
-            SideChatEffort::Medium => fit("medium"),
-            SideChatEffort::Current if session => self.effort_options(choice).1,
-            SideChatEffort::Current => self.current_effort().as_deref().and_then(fit),
-        };
         Ok((turn, source))
     }
 
@@ -1752,7 +1753,12 @@ impl App {
             );
             return false;
         };
-        let prepared = match prepare_next_waiting(meta, &self.connections, &self.cfg, self.engine.is_some()) {
+        let prepared = match prepare_next_waiting(
+            meta,
+            &self.connections,
+            &self.cfg,
+            self.engine.is_some() || self.ui_state.tools_disabled,
+        ) {
             Ok(prepared) => prepared,
             Err(error) => {
                 self.abandon_waiting(session_id);

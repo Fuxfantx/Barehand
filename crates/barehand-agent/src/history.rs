@@ -1,5 +1,8 @@
 //! Guarded edits shared by idle and running sessions and conversation rewind.
 
+mod prefixes;
+pub use prefixes::Prefixes;
+
 use std::fs::File;
 use std::path::Path;
 

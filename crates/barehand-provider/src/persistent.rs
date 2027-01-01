@@ -14,7 +14,7 @@ const SCOPE: &str = "_barehand_scope";
 
 impl CompletionRequest {
     pub(super) fn persistent_scope(&self) -> Option<String> {
-        if self.style != ApiStyle::Responses || !effort_text(self)?.eq_ignore_ascii_case("persistent") {
+        if self.style != ApiStyle::Responses || !barehand_core::models::is_persistent_effort(effort_text(self)?) {
             return None;
         }
         // Session connections can be edited in place. Do not forward opaque output to a

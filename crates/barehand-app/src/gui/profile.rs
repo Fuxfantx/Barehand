@@ -364,6 +364,13 @@ impl App {
                     self.notice_l("The profile writer stopped.", "用户数据保存线程已停止。")
                 }
                 Ok(result) => {
+                    #[cfg(feature = "fiatlux")]
+                    if let Some(saved) = result.local {
+                        self.local.unconfirmed = saved.is_err();
+                        if let Err(error) = saved {
+                            self.notice_with("Could not save Fiatlux settings", "无法保存 Fiatlux 设置", error);
+                        }
+                    }
                     if let Some(failed) = result.failed_edits {
                         self.profile_writes.unconfirmed = failed;
                     }
@@ -399,12 +406,22 @@ impl App {
             }
             self.profile_writes.pending = None;
         }
+        #[cfg(feature = "fiatlux")]
+        let local = std::mem::take(&mut self.local.dirty).then(|| {
+            self.local.unconfirmed = true;
+            (self.paths.clone(), self.local.prefs.clone())
+        });
         if !self.profile_writes.ui
             && !self.profile_writes.drafts
             && !self.profile_writes.config
             && !self.profile_writes.open
             && self.profile_writes.edits.is_empty()
         {
+            #[cfg(feature = "fiatlux")]
+            if local.is_none() {
+                return;
+            }
+            #[cfg(not(feature = "fiatlux"))]
             return;
         }
         self.profile_writes.writing_config = self.profile_writes.config;
@@ -441,6 +458,8 @@ impl App {
                 |(store, mut edits)| (session_index::save_edits(&store, &mut edits), Some(edits)),
             );
             let _ = sender.send(ProfileResult {
+                #[cfg(feature = "fiatlux")]
+                local: local.map(|(paths, prefs)| prefs.save(&paths)),
                 version,
                 config,
                 state: ui.and(drafts).and(metadata),

@@ -483,6 +483,16 @@ impl RewindRecovery {
         [&self.accepted, &self.tail]
     }
 
+    /// A saved context replaces, rather than truncates, a provisional edit. Do not
+    /// append the abandoned tool/input tail if the next model call rejects it.
+    pub fn stage_restored(&self, replacement: &[u8]) -> std::io::Result<Vec<PendingReplace<'_>>> {
+        let mut writes = vec![PendingReplace::stage(&self.accepted, replacement)?];
+        if self.tail.try_exists()? {
+            writes.push(PendingReplace::stage(&self.tail, b"[]")?);
+        }
+        Ok(writes)
+    }
+
     /// Prepare recovery from the same bytes as the main transcript. Never treat an
     /// unreadable pending tail as empty and silently discard provisional input.
     pub fn stage(
@@ -854,6 +864,22 @@ fn run_turn_inner(
     let context_size = prompt_window(context_window);
     let injected = transcript::sync_system_prompt(&mut doc.items, transcript_path, &context_size, cfg.input_type);
     let mut state = load_run_state(&files).unwrap_or_default();
+    let provisional = state
+        .provisional
+        .take()
+        .is_some_and(|digest| digest == barehand_core::digest::sha256(&last_saved));
+    if edited_pending
+        && !accepted_current
+        && !provisional
+        && let Err(error) = crate::history::Prefixes::edited(&files, &mut state, &accepted_items, Some(&doc.items))
+    {
+        return end_now(
+            emit,
+            TurnStatus::Error,
+            format!("Could not apply the manual edit to rewind history: {error}"),
+            0,
+        );
+    }
     // A missing or stale counter file must not overwrite earlier command output or repeat turn
     // numbers. Recover what the journal, outputs and meter notes prove; a state saved against the
     // journal's current end already includes every record that recovery could find.
@@ -988,6 +1014,7 @@ fn run_turn_inner(
         if let Some((text, images, audio)) = pending_user {
             let ts = now_unix();
             user_ts = Some(ts);
+            runtime.state.rewind.push((ts, runtime.doc.items.len() - 1));
             runtime.journal(JournalEvent::User {
                 text,
                 images,
@@ -1005,6 +1032,9 @@ fn run_turn_inner(
     // protected writer can attest to the counters for this journal.
     if runtime.journal_file.take().is_some() {
         runtime.state.checkpoint = run_checkpoint(&runtime.files);
+    }
+    if runtime.edited_pending {
+        runtime.state.provisional = Some(barehand_core::digest::sha256(&runtime.saved_file.bytes));
     }
     runtime.save_state();
     outcome
@@ -1350,6 +1380,12 @@ impl Runtime<'_> {
         (self.emit)(AgentEvent::ContextTrimmed(result));
     }
 
+    fn remember_prefix(&mut self, manual: Option<&[Value]>) {
+        if let Err(e) = crate::history::Prefixes::edited(&self.files, &mut self.state, &self.doc.items, manual) {
+            self.notice(format!("Could not save the rewind context: {e}"));
+        }
+    }
+
     fn manual_trim(&mut self) -> Result<bool, String> {
         // A failed save can leave an unsaved tail, which must not be committed
         // incidentally by a user action on the context viewer.
@@ -1374,6 +1410,7 @@ impl Runtime<'_> {
         };
         let bytes = transcript::encode(&doc).into_bytes();
         let stamp = crate::history::replace_revision(&self.cfg.transcript_path, self.saved_file.stamp, &bytes)?;
+        self.remember_prefix(manual.then_some(doc.items.as_slice()));
         if manual && !self.edited_pending {
             self.accepted_items = std::mem::take(&mut self.doc.items);
             self.edited_pending = true;
@@ -1438,6 +1475,7 @@ impl Runtime<'_> {
                 let bytes_before = self.saved_file.bytes.len();
                 let tokens_before = self.context_estimate().tokens();
                 let before = self.saved_len.min(self.doc.items.len());
+                self.remember_prefix(None);
                 let mut tail = self.doc.items.split_off(before);
                 // An editor can start from the live checkpoint or from an older snapshot.
                 // The batch belongs to this turn in both cases, exactly once. Anything
@@ -1529,6 +1567,7 @@ impl Runtime<'_> {
         self.cfg.max_output_tokens = update.max_output_tokens;
         self.cfg.input_type = update.input_type;
         self.cfg.effort = update.effort;
+        self.cfg.tools = update.tools;
         self.cfg.extra_body = update.extra_body;
         self.cfg.extra_headers = update.extra_headers;
         self.cfg.url = update.url;
@@ -2389,7 +2428,7 @@ impl Runtime<'_> {
                 .cfg
                 .effort
                 .as_deref()
-                .is_some_and(|effort| effort.trim().eq_ignore_ascii_case("persistent"))
+                .is_some_and(barehand_core::models::is_persistent_effort)
         {
             self.run_sleep(&args_value, started_at)
         } else if self.cancel.is_cancelled() {
@@ -4702,7 +4741,7 @@ mod tests {
         let items = transcript::load(&cfg.transcript_path).unwrap().items;
         let prompt = items[0]["content"][0]["text"].as_str().unwrap_or_default();
         assert!(
-            prompt.contains("Tool: shell with `barehand -h`."),
+            prompt.contains("Tool: shell with `barehand -h`, when available."),
             "the prompt names the shell tool and the help suggestion: {prompt}"
         );
         let call = items.iter().find(|i| i["type"] == "function_call").expect("call item");
@@ -6360,6 +6399,7 @@ mod tests {
                 base_url: "https://example.invalid/v2".into(),
                 api_key: Some("switched-key".into()),
                 model: "switched-model".into(),
+                tools: Vec::new(),
                 context_window: window,
                 max_output_tokens: Some(4096.min(window)),
                 input_type: barehand_core::models::InputType::Full,
@@ -8809,6 +8849,54 @@ mod tests {
         assert_eq!(recovered_tail, unsaved_tail, "rejection restores each tail item once");
         drop(runtime);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_running_edit_spills_the_shared_pre_message_context_only_once() {
+        let (dir, files) = temporary_session();
+        let (transport, _) = scripted(vec![
+            plain_reply(),
+            chat_tool_call("call_edit", "edit", json!({})),
+            plain_reply(),
+        ]);
+        let mut cfg = config(&dir, transport);
+        cfg.cwd = dir.clone();
+        offer_mock(&mut cfg, "edit");
+        let path = cfg.transcript_path.clone();
+        cfg.custom_tool = Some(Arc::new(move |_, _| {
+            let mut doc = transcript::load(&path).unwrap();
+            doc.items.retain(|v| !transcript::is_message(v, "user"));
+            transcript::save(&path, &doc).unwrap();
+            "ok".into()
+        }));
+        let send = |text: &str| {
+            crate::run_turn(
+                &cfg,
+                Start::NewUser {
+                    text: text.into(),
+                    images: vec![],
+                },
+                &CancelToken::new(),
+                &mut |_| {},
+            )
+        };
+        assert_eq!(send("first").status, TurnStatus::Replied);
+        assert!(!files.rewind_contexts().exists());
+        let before = transcript::load(&cfg.transcript_path).unwrap();
+        assert_eq!(send("second").status, TurnStatus::Replied);
+        let mut state = load_run_state(&files).unwrap();
+        assert!(state.rewind.is_empty());
+        let live = transcript::load(&cfg.transcript_path).unwrap();
+        let saved = crate::history::Prefixes::open(&files, &mut state, &live).unwrap();
+        let ts = session::read_journal(&files)
+            .into_iter()
+            .find_map(|event| match event {
+                JournalEvent::User { text, ts, .. } if text == "second" => Some(ts),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(saved.before(ts), Some(before.items.as_slice()));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

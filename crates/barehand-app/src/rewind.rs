@@ -1,7 +1,7 @@
 //! Conversation rewind: truncate the journal and transcript at one user message and optionally
 //! restore the file checkpoint from the turn that message started.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::sync::OnceLock;
@@ -159,7 +159,10 @@ struct Prefix {
     bytes: Vec<u8>,
     ordinal: usize,
     replies: usize,
-    cut: usize,
+    cut: Option<usize>,
+    ambiguous: bool,
+    ts: f64,
+    kept_users: HashSet<u64>,
 }
 
 fn journal_prefix(
@@ -171,6 +174,7 @@ fn journal_prefix(
     let mut pairs = transcript::MessagePairs::users(items);
     let mut kept = Vec::new();
     let mut users = 0u32;
+    let mut kept_users = HashSet::new();
     let mut replies = 0;
     let mut target = None;
     let mut line = Vec::new();
@@ -185,7 +189,9 @@ fn journal_prefix(
             match event {
                 JournalEvent::User { text, ts, .. } => {
                     let ordinal = pairs.push(&text);
-                    if users == index {
+                    if users < index {
+                        kept_users.insert(ts.to_bits());
+                    } else if users == index {
                         selected = Some((ordinal, position, text, ts));
                     }
                     users += 1;
@@ -213,16 +219,18 @@ fn journal_prefix(
                 serde_json::to_writer(&mut kept, &batch).map_err(|e| e.to_string())?;
                 kept.push(b'\n');
             }
-            target = Some(ordinal);
+            target = Some((ordinal, ts));
         } else if target.is_none() {
             kept.extend_from_slice(&line);
         }
     }
-    let ordinal = target.ok_or("That message is no longer in the journal.")?;
-    let cut = pairs
-        .locate(ordinal)
-        .ok_or("The transcript no longer matches this journal message; nothing was rewound.")?;
+    let (ordinal, ts) = target.ok_or("That message is no longer in the journal.")?;
+    let ambiguous = pairs.missing_copy(ordinal);
+    let cut = pairs.locate(ordinal);
     Ok(Prefix {
+        ambiguous,
+        ts,
+        kept_users,
         bytes: kept,
         ordinal,
         replies,
@@ -250,13 +258,20 @@ pub(crate) fn rewind_checked(
         ordinal,
         replies,
         cut,
+        ambiguous,
+        ts,
+        kept_users,
     } = journal_prefix(BufReader::new(&journal_guard), user_index, expected, &doc.items)?;
-    let removed = doc.items.split_off(cut);
-    let replacement = transcript::encode(&doc);
     let recovery = barehand_agent::RewindRecovery::new(files);
     let last_good = files.last_good_transcript();
+    let archive = files.rewind_contexts();
+    let state_path = files.state_meta();
     let mut sidecars = Vec::new();
-    for path in recovery.paths().into_iter().chain([last_good.as_path()]) {
+    for path in recovery
+        .paths()
+        .into_iter()
+        .chain([last_good.as_path(), archive.as_path(), state_path.as_path()])
+    {
         match guard_history(path) {
             Ok(file) => sidecars.push((path, file)),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -264,12 +279,39 @@ pub(crate) fn rewind_checked(
         }
     }
     std::fs::create_dir_all(files.state()).map_err(|e| e.to_string())?;
-    let recovery_writes = recovery
-        .stage(ordinal, &removed, replacement.as_bytes())
-        .map_err(|e| e.to_string())?;
-    let checkpoint = PendingReplace::stage(&last_good, replacement.as_bytes()).map_err(|e| e.to_string())?;
-    drop(removed);
+    let mut state = barehand_core::session::load_run_state(files).map_err(|e| e.to_string())?;
+    let had_cuts = !state.rewind.is_empty() || state.provisional.is_some();
+    let mut saved = barehand_agent::history::Prefixes::open(files, &mut state, &doc).map_err(|e| e.to_string())?;
+    let restored = if ambiguous || cut.is_none() {
+        saved.before(ts)
+    } else {
+        None
+    };
+    let (replacement, mut recovery_writes) = if let Some(items) = restored {
+        items.clone_into(&mut doc.items);
+        let text = transcript::encode(&doc);
+        let writes = recovery.stage_restored(text.as_bytes()).map_err(|e| e.to_string())?;
+        (text, writes)
+    } else {
+        let cut = cut.ok_or("The transcript no longer matches this journal message; nothing was rewound.")?;
+        let removed = doc.items.split_off(cut);
+        let text = transcript::encode(&doc);
+        let writes = recovery
+            .stage(ordinal, &removed, text.as_bytes())
+            .map_err(|e| e.to_string())?;
+        (text, writes)
+    };
+    saved.retain(&mut state, &kept_users);
     drop(doc);
+    if !saved.is_empty() || archive.try_exists().map_err(|e| e.to_string())? {
+        recovery_writes.push(saved.stage(&archive).map_err(|e| e.to_string())?);
+    }
+    drop(saved);
+    if had_cuts {
+        let meta = serde_json::to_vec(&state).map_err(|e| e.to_string())?;
+        recovery_writes.push(PendingReplace::stage(&state_path, &meta).map_err(|e| e.to_string())?);
+    }
+    let checkpoint = PendingReplace::stage(&last_good, replacement.as_bytes()).map_err(|e| e.to_string())?;
     let new_journal = PendingReplace::stage(&journal, &kept).map_err(|e| e.to_string())?;
     drop(kept);
     let new_transcript = PendingReplace::stage(&transcript_path, replacement.as_bytes()).map_err(|e| e.to_string())?;
@@ -475,6 +517,122 @@ mod tests {
         rewind_checked(&files, 2, Some(("go", 2.0)), || Ok(())).unwrap();
         assert_eq!(read_journal(&files), events[..2]);
         assert_eq!(transcript::load(&files.transcript()).unwrap().items, doc.items[..1]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn displaced_repeated_message_preserves_later_manual_redactions_and_rebases_recovery() {
+        let (dir, files) = session();
+        let first = user_message("go", &[]);
+        let answer = assistant_message("private");
+        let accepted = TranscriptDocument::new(vec![first.clone(), answer.clone()]);
+        transcript::save(&files.accepted_transcript(), &accepted).unwrap();
+        let edited = TranscriptDocument::new(vec![first.clone(), assistant_message("edited")]);
+        transcript::save(&files.transcript(), &edited).unwrap();
+        let archive = serde_json::json!({ "cuts": [[1.0,0],[2.0,2]], "items": accepted.items });
+        atomic_write(&files.rewind_contexts(), format!("{archive}\n{{bad").as_bytes()).unwrap();
+        for ts in [1.0, 2.0] {
+            append_journal(
+                &files,
+                &JournalEvent::User {
+                    text: "go".into(),
+                    images: vec![],
+                    audio: vec![],
+                    queued: false,
+                    ts,
+                },
+            )
+            .unwrap();
+        }
+        rewind_checked(&files, 1, Some(("go", 2.0)), || Ok(())).unwrap();
+        assert_eq!(transcript::load(&files.transcript()).unwrap(), edited);
+        assert_eq!(transcript::load(&files.accepted_transcript()).unwrap(), edited);
+        assert_eq!(transcript::load(&files.last_good_transcript()).unwrap(), edited);
+        assert_eq!(read_journal(&files).len(), 1);
+        let kept = std::fs::read_to_string(files.rewind_contexts()).unwrap();
+        assert!(!kept.contains("private") && !kept.contains("2.0"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn adjacent_manual_image_removals_restore_only_surviving_parts() {
+        let (dir, files) = session();
+        let private = ("data:image/png;base64,AAAA".into(), "auto".into());
+        let shared = ("data:image/png;base64,BBBB".into(), "auto".into());
+        let original = TranscriptDocument::new(vec![
+            user_message("one", std::slice::from_ref(&private)),
+            user_message("two", &[private, shared.clone()]),
+            user_message("three", &[]),
+        ]);
+        transcript::save(&files.accepted_transcript(), &original).unwrap();
+        let edited = TranscriptDocument::new(vec![user_message("one", &[]), user_message("two", &[shared])]);
+        transcript::save(&files.transcript(), &edited).unwrap();
+        let archive = serde_json::json!({"cuts": [[1.0, 0], [2.0, 1], [3.0, 2]], "items": &original.items[..2]});
+        atomic_write(&files.rewind_contexts(), archive.to_string().as_bytes()).unwrap();
+        for (ts, text) in [(1.0, "one"), (2.0, "two"), (3.0, "three")] {
+            append_journal(
+                &files,
+                &JournalEvent::User {
+                    text: text.into(),
+                    images: vec![],
+                    audio: vec![],
+                    queued: false,
+                    ts,
+                },
+            )
+            .unwrap();
+        }
+        truncate_conversation(&files, 2).unwrap();
+        for path in [
+            files.transcript(),
+            files.accepted_transcript(),
+            files.last_good_transcript(),
+        ] {
+            assert_eq!(transcript::load(&path).unwrap(), edited);
+        }
+        assert!(
+            !std::fs::read_to_string(files.rewind_contexts())
+                .unwrap()
+                .contains("AAAA")
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn manual_removal_before_rewind_is_not_undone_even_without_another_turn() {
+        let (dir, files) = session();
+        let original = TranscriptDocument::new(vec![
+            user_message("one", &[]),
+            assistant_message("private"),
+            user_message("two", &[]),
+        ]);
+        transcript::save(&files.accepted_transcript(), &original).unwrap();
+        let edited = TranscriptDocument::new(vec![original.items[0].clone()]);
+        transcript::save(&files.transcript(), &edited).unwrap();
+        barehand_core::session::save_run_state(
+            &files,
+            &barehand_core::session::RunState {
+                rewind: vec![(1.0, 0), (2.0, 2)],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        for (ts, text) in [(1.0, "one"), (2.0, "two")] {
+            append_journal(
+                &files,
+                &JournalEvent::User {
+                    text: text.into(),
+                    images: vec![],
+                    audio: vec![],
+                    queued: false,
+                    ts,
+                },
+            )
+            .unwrap();
+        }
+        truncate_conversation(&files, 1).unwrap();
+        assert_eq!(transcript::load(&files.transcript()).unwrap(), edited);
+        assert_eq!(read_journal(&files).len(), 1);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

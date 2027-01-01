@@ -710,6 +710,9 @@ pub struct Config {
     pub projects: Vec<Project>,
     /// Project-scoped file suggestions only. Not workspace or snapshot roots.
     pub completion_folders: BTreeMap<String, Vec<String>>,
+    /// Explicit local reply-link previews only. Never implicit @, workspace or shell roots.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub preview_folders: BTreeMap<String, Vec<String>>,
     /// How many recent rows each menubar list previews before "View all" (`1..=60`).
     pub menubar_limits: MenubarLimits,
     /// Window geometry and pane sizes.
@@ -765,6 +768,7 @@ impl Default for Config {
             default_effort: None,
             projects: Vec::new(),
             completion_folders: BTreeMap::new(),
+            preview_folders: BTreeMap::new(),
             menubar_limits: MenubarLimits::default(),
             window: WindowState::default(),
             side_chat_context: SideChatContext::default(),

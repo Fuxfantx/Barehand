@@ -190,6 +190,7 @@ impl App {
     }
 
     fn finish_retirement(&mut self, ids: HashSet<String>, trash: bool) {
+        self.session_navigation = Default::default();
         let current = self.view_session.as_ref().is_some_and(|id| ids.contains(id));
         if current {
             if trash {

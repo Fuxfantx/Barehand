@@ -60,6 +60,8 @@ mod dispatch;
 #[cfg(feature = "fiatlux")]
 #[path = "fiatlux_usage.rs"]
 mod fiatlux_usage;
+#[path = "folders.rs"]
+mod folders;
 #[path = "image_viewer.rs"]
 mod image_viewer;
 #[cfg(feature = "fiatlux")]
@@ -1105,6 +1107,8 @@ struct ProfileWrites {
 }
 
 struct ProfileResult {
+    #[cfg(feature = "fiatlux")]
+    local: Option<std::io::Result<()>>,
     version: Option<crate::config_health::Version>,
     config: Option<barehand_core::Result<()>>,
     state: std::io::Result<()>,
@@ -1558,12 +1562,14 @@ pub struct App {
     project_availability_key: Vec<Project>,
     project_check: Option<ProjectCheck>,
     project_navigation: Option<super::background::Worker<projects::NewDraft>>,
+    session_navigation: super::background::Slot<(barehand_core::Result<SessionMeta>, bool)>,
     store: SessionStore,
     focused: bool,
     file_drag_active: bool,
     composer: String,
     mention: mentions::State,
-    completion_folder: Option<super::background::Worker<Option<(String, String)>>>,
+    folder_check: Option<folders::Check>,
+    preview_prompt: Option<folders::Consent>,
     slash: slash::State,
     /// Personal Markdown commands, independent of the current project.
     user_commands: super::background::Snapshot<Vec<user_commands::Command>>,
@@ -1816,12 +1822,14 @@ impl App {
             project_availability_key: Vec::new(),
             project_check: None,
             project_navigation: None,
+            session_navigation: Default::default(),
             store,
             focused: true,
             file_drag_active: false,
             composer: String::new(),
             mention: mentions::State::default(),
-            completion_folder: None,
+            folder_check: None,
+            preview_prompt: None,
             slash: slash::State::default(),
             user_commands: super::background::Snapshot::default(),
             side_chats: HashMap::new(),
@@ -2313,11 +2321,15 @@ impl App {
         }
     }
 
-    fn refresh_runtime(&mut self) {
+    fn refresh_runtime(&mut self, changed: Option<&str>) {
         self.picker_catalogue = None;
         self.model_chip = None;
-        let previous = std::mem::replace(&mut self.connections, resolve_connections(&self.cfg));
-        self.engine = shells::default_engine();
+        let next = crate::connections::refresh_catalogue(&self.cfg, &self.connections, changed);
+        let previous = std::mem::replace(&mut self.connections, next);
+        self.refresh_running_models(Some(&previous));
+    }
+
+    fn refresh_running_models(&mut self, previous: Option<&[ResolvedConnection]>) {
         // The editor and model discovery both replace the catalogue. Rebind live turns
         // by their saved reference, never by an index or the new default model.
         if self.workers.is_empty() {
@@ -2330,12 +2342,13 @@ impl App {
             let Ok(next) = resolve_model(&self.connections, &reference) else {
                 continue;
             };
-            let old = resolve_model(&previous, &reference).ok();
-            let inputs_changed = old
-                .as_ref()
-                .is_none_or(|old| old.model.input_type() != next.model.input_type());
+            let old = previous.and_then(|catalogue| resolve_model(catalogue, &reference).ok());
+            let inputs_changed = previous.is_some()
+                && old
+                    .as_ref()
+                    .is_none_or(|old| old.model.input_type() != next.model.input_type());
             if inputs_changed
-                || old.is_none_or(|old| {
+                || previous.zip(old).is_none_or(|(previous, old)| {
                     old.model.context_window != next.model.context_window
                         || old.model.max_output != next.model.max_output
                         || fitted_session_effort(meta, &previous[old.connection_index], &old, &self.cfg)
@@ -2361,7 +2374,7 @@ impl App {
     /// Retire only the changed profile's request; another account can still finish normally.
     fn refresh_connection(&mut self, id: &str) {
         self.auth_catalogues.invalidate(id);
-        self.refresh_runtime();
+        self.refresh_runtime(Some(id));
     }
 
     fn refresh_auth_models(&mut self, only: Option<&str>) {
@@ -2421,7 +2434,7 @@ impl App {
             .apply(&mut self.cfg, connection_id, connection.service.id, cancel, result)
         {
             self.save_config();
-            self.refresh_runtime();
+            self.refresh_runtime(None);
         }
     }
 
@@ -2551,6 +2564,10 @@ impl App {
                 if let Some(failed) = result.failed_edits {
                     self.profile_writes.unconfirmed = failed;
                 }
+                #[cfg(feature = "fiatlux")]
+                if let Some(saved) = result.local {
+                    self.local.unconfirmed = saved.is_err();
+                }
                 self.profile_writes.retry_ui_on_exit |= result.state.is_err();
                 if let Some(version) = result.version {
                     self.config_version = version;
@@ -2562,6 +2579,10 @@ impl App {
                 self.profile_writes.config |= self.profile_writes.writing_config;
                 self.profile_writes.retry_ui_on_exit = true;
             }
+        }
+        #[cfg(feature = "fiatlux")]
+        if self.local.dirty || self.local.unconfirmed {
+            let _ = self.local.prefs.save(&self.paths);
         }
         if self.profile_writes.config || self.config_error.is_some() {
             let _ = self.config_version.save(&self.cfg, &self.paths);
@@ -2868,6 +2889,7 @@ impl App {
         overlays::draw(self, &ctx, rect);
         rewind_dialog::draw(self, &ctx, rect);
         workbench::confirm(self, &ctx);
+        self.confirm_preview(&ctx);
         if let Some(job) = &self.diagnostics {
             match job.try_recv() {
                 Ok(report) => {
@@ -2975,10 +2997,11 @@ impl App {
         self.poll_rewind();
         self.poll_project_check(ui.ctx());
         self.poll_project_navigation();
+        self.poll_session_navigation();
         self.poll_git_write(ui.ctx());
         self.poll_project_detach();
         self.poll_shell_actions();
-        self.poll_completion_folder();
+        self.poll_folder_check();
         if let Some((session, result)) = self.workbench.poll_trim() {
             self.report_trim(&session, &result);
         }
@@ -3408,8 +3431,29 @@ impl App {
         }
     }
 
-    /// Build the model-facing fields the worker needs to switch to `choice` at its next step.
-    /// This mirrors the connection/auth half of `spawn_session_turn` without starting a new turn.
+    fn gui_tools(
+        &self,
+        effort: Option<&str>,
+        extra: &mut Vec<(String, serde_json::Value)>,
+    ) -> Vec<barehand_provider::ToolSpec> {
+        if !self.ui_state.tools_disabled || effort.is_some_and(barehand_core::models::is_persistent_effort) {
+            // Persistent still offers the provider clock and sleep on a shell-less host.
+            return if self.engine.is_some() {
+                crate::connections::shell_tools(&self.cfg)
+            } else {
+                Vec::new()
+            };
+        }
+        // A custom connection can otherwise reintroduce a catalogue after dialect conversion.
+        extra.retain(|(key, _)| {
+            !matches!(
+                key.trim(),
+                "tools" | "tool_choice" | "parallel_tool_calls" | "functions" | "function_call"
+            )
+        });
+        Vec::new()
+    }
+
     fn model_update_for(
         &self,
         meta: &SessionMeta,
@@ -3427,7 +3471,7 @@ impl App {
                 connection.service.name
             ));
         };
-        let (style, base_url, extra_body) = turn_wire(meta.connection.as_ref(), connection);
+        let (style, base_url, mut extra_body) = turn_wire(meta.connection.as_ref(), connection);
         let (cache_keepalive_s, cache_keepalive_max) = connection.cache_keepalive(&self.cfg);
         Ok(ModelUpdate {
             supports_websockets: connection.websockets(style, &base_url),
@@ -3440,6 +3484,7 @@ impl App {
             context_window,
             max_output_tokens: choice.model.max_output,
             input_type: choice.model.input_type(),
+            tools: self.gui_tools(effort.as_deref(), &mut extra_body),
             effort,
             extra_body,
             extra_headers: Vec::new(),
@@ -3461,8 +3506,7 @@ impl App {
         let Some(worker) = self.workers.get(&meta.id) else {
             return Ok(());
         };
-        self.validate_turnable(choice)?;
-        let connection = &self.connections[choice.connection_index];
+        let connection = self.validate_turnable(choice)?;
         let effort = fitted_session_effort(meta, connection, choice, &self.cfg);
         let mut update = self.model_update_for(meta, choice, effort, notice)?;
         let mut slot = worker
@@ -3632,11 +3676,9 @@ impl App {
     }
 
     fn picker_models(&self) -> Vec<model_picker::PickerModel> {
-        let mut models = Vec::new();
-        for connection in &self.connections {
-            if !connection.connected || !connection.service.supported || connection.models.is_empty() {
-                continue;
-            }
+        let available = self.connections.iter().filter(|c| c.connected && c.service.supported);
+        let mut models = Vec::with_capacity(available.clone().map(|c| c.models.len()).sum());
+        for connection in available {
             for model in &connection.models {
                 models.push(model_picker::PickerModel {
                     provider: connection.id.clone(),
@@ -3727,6 +3769,12 @@ impl App {
                         effort: Some(effort),
                     });
                 }
+            }
+            model_picker::PickerChoice::ToggleTools => {
+                self.ui_state.tools_disabled = !self.ui_state.tools_disabled;
+                self.save_ui_state();
+                self.refresh_running_models(None);
+                return;
             }
             model_picker::PickerChoice::ToggleFavorite(index) => {
                 if let Some(model) = models.get(index) {
@@ -3829,9 +3877,21 @@ impl App {
         self.view_items_revision = self.view_items_revision.wrapping_add(1);
     }
 
-    fn reload_session(&mut self, id: &str) {
-        if let Ok(meta) = self.store.load(id) {
-            self.index_session(meta);
+    fn poll_session_navigation(&mut self) {
+        if !self.session_navigation.pending() || self.any_modal() {
+            return;
+        }
+        match self.session_navigation.take() {
+            Some((Ok(meta), context)) if !meta.archived => {
+                let id = meta.id.clone();
+                // A startup scan or a local edit may have got here first.
+                if !self.sessions.iter().any(|session| session.id == id) {
+                    self.index_session(meta);
+                }
+                self.open_session_view(&id, context);
+            }
+            None if self.session_navigation.pending() => {}
+            _ => self.notice_l("That conversation is no longer available.", "该对话已不存在。"),
         }
     }
 
@@ -4189,6 +4249,10 @@ impl App {
     fn clear_reading_state(&mut self) {
         self.attachment_preview = Default::default();
         self.reply_link = Default::default();
+        self.preview_prompt = None;
+        if let Some(check) = &mut self.folder_check {
+            check.open_preview = false;
+        }
         self.reading_jump = None;
         self.finish_anchor = None;
         self.conversation_scroll_override = None;
@@ -4450,14 +4514,22 @@ impl App {
     }
 
     fn open_session(&mut self, id: &str) {
+        self.open_session_view(id, false);
+    }
+
+    fn open_session_view(&mut self, id: &str, context: bool) {
         self.cancel_navigation();
         let already_open = self.view_session.as_deref() == Some(id);
         if !already_open && !self.sessions.iter().any(|session| session.id == id) {
-            self.reload_session(id);
-            if !self.sessions.iter().any(|session| session.id == id) {
-                self.notice_l("That conversation is no longer available.", "该对话已不存在。");
-                return;
-            }
+            // Notifications and search hits can arrive before the background index.
+            let Some(queue) = self.workbench.queue_mut() else {
+                return self.notice_l("Could not load the conversation.", "无法加载对话。");
+            };
+            let store = self.store.clone();
+            let id = id.to_owned();
+            self.session_navigation
+                .request(queue, move |_| (store.load(&id), context));
+            return;
         }
         self.dismiss_model_picker();
         self.context_menu = None;
@@ -4466,6 +4538,9 @@ impl App {
         self.clear_session_unread(id);
         self.focus_composer = true;
         self.nav_open = false;
+        if context {
+            self.workbench.show(workbench::Tab::Context);
+        }
         if already_open {
             return;
         }
@@ -4643,6 +4718,7 @@ impl App {
             || self.delete_dialog.is_some()
             || self.branch_chip.new_branch_open
             || self.git_quick.is_some()
+            || self.preview_prompt.is_some()
             || self.image_viewer.is_some()
             || self.rewinding.is_some()
             || self.rewind_dialog.is_some()
@@ -5006,7 +5082,8 @@ impl App {
                 let session = self.paths.session_dir(self.view_session.as_deref()?).ok()?;
                 Some((relative.to_owned(), session))
             });
-        if fallback.is_none() && super::file_links::link_outside_roots(path, &roots) {
+        let external = fallback.is_none() && super::file_links::link_outside_roots(path, &roots);
+        if external && !(*explicit && self.allows_preview(path)) {
             return self.open_link_menu(ctx, request, None);
         }
         let Some(queue) = self.workbench.queue_mut() else {
@@ -5018,11 +5095,15 @@ impl App {
                 let fallback = fallback
                     .as_ref()
                     .map(|(relative, session)| (relative.as_path(), session.as_path()));
-                super::file_links::resolve_reply_file(path, &roots, fallback)
-                    .ok()
-                    .filter(|_| !cancel.load(Ordering::Relaxed))
-                    .as_deref()
-                    .and_then(barehand_platform::webview::preview_file_url)
+                if external {
+                    super::file_links::direct_file(path)
+                } else {
+                    super::file_links::resolve_reply_file(path, &roots, fallback)
+                }
+                .ok()
+                .filter(|_| !cancel.load(Ordering::Relaxed))
+                .as_deref()
+                .and_then(barehand_platform::webview::preview_file_url)
             } else {
                 None
             };
@@ -5050,6 +5131,21 @@ impl App {
                 if outside {
                     if let Some(name) = path.file_name() {
                         menu.heading = Some(name.to_string_lossy().into_owned());
+                    }
+                    if explicit && self.current_folder().is_some() && super::file_links::preview_parent(&path).is_some()
+                    {
+                        if self.allows_preview(&path) {
+                            if let Some(url) = preview {
+                                menu.open_in_workbench(language, url);
+                            }
+                        } else {
+                            menu.item(
+                                t(language, "Allow folder and preview…", "允许文件夹并预览…"),
+                                Some("folder"),
+                                None,
+                                ContextAction::AllowPreview(path.clone()),
+                            );
+                        }
                     }
                 } else {
                     menu.item(
@@ -5217,6 +5313,7 @@ impl App {
                 self.workbench.show_file(path);
                 ctx.request_repaint();
             }
+            ContextAction::AllowPreview(file) => self.ask_preview(file),
             ContextAction::OpenInWorkbench(url) => self.open_in_workbench(url),
             ContextAction::OpenLinkExternal(LinkTarget::Local { path, .. }) => {
                 self.start_link_action(ctx, path, false, barehand_platform::system::open_path);
@@ -5582,6 +5679,11 @@ impl App {
         if self.cfg.projects.len() == before {
             return;
         }
+        let key = mentions::folder_key(path);
+        self.cfg.preview_folders.remove(&key);
+        if self.folder_check.as_ref().is_some_and(|check| check.project == key) {
+            self.folder_check = None;
+        }
         if let Some(index) = &mut self.initial_index {
             index.detached.extend(removed.iter().cloned());
         }
@@ -5763,11 +5865,10 @@ impl App {
     }
 
     fn show_context_view(&mut self, id: &str) {
-        if self.view_session.as_deref() != Some(id) {
-            self.open_session(id);
-        }
         if self.view_session.as_deref() == Some(id) {
             self.workbench.show(workbench::Tab::Context);
+        } else {
+            self.open_session_view(id, true);
         }
     }
 
@@ -5889,8 +5990,12 @@ impl App {
         self.pending_folder.as_deref().filter(|_| self.view_new)
     }
 
-    fn validate_turnable(&self, choice: &ModelChoice) -> Result<(), String> {
-        validate_turnable_choice(&self.connections, choice, self.engine.is_some())
+    fn validate_turnable(&self, choice: &ModelChoice) -> Result<&ResolvedConnection, String> {
+        validate_turnable_choice(
+            &self.connections,
+            choice,
+            self.engine.is_some() || self.ui_state.tools_disabled,
+        )
     }
 
     fn attach_paths(&mut self, ctx: &Context, paths: Vec<PathBuf>) {
@@ -6006,17 +6111,13 @@ impl App {
         &self,
         meta: Option<&SessionMeta>,
         choice: &ModelChoice,
-        effort: Option<String>,
+        effort: impl FnOnce(barehand_core::models::ApiStyle) -> Option<String>,
         transcript: PathBuf,
         cwd: PathBuf,
         session_id: String,
     ) -> Result<TurnConfig, String> {
-        self.validate_turnable(choice)?;
-        let connection = self
-            .connections
-            .get(choice.connection_index)
-            .ok_or_else(|| "The selected model is no longer available.".to_owned())?;
-        let (style, base_url, extra_body) = turn_wire(meta.and_then(|m| m.connection.as_ref()), connection);
+        let connection = self.validate_turnable(choice)?;
+        let (style, base_url, mut extra_body) = turn_wire(meta.and_then(|m| m.connection.as_ref()), connection);
         let mut turn = TurnConfig::base(
             transcript,
             cwd,
@@ -6027,7 +6128,8 @@ impl App {
             Arc::new(WinHttpTransport::default()),
         );
         connection.configure_turn(&mut turn, &self.cfg, &choice.model);
-        turn.effort = effort;
+        turn.effort = effort(style);
+        turn.tools = self.gui_tools(turn.effort.as_deref(), &mut extra_body);
         turn.extra_body = extra_body;
         turn.setup = connection.setup();
         turn.engine = self.engine.clone();
@@ -6082,91 +6184,10 @@ impl App {
         ctx.request_repaint();
     }
 
-    fn edit_completion_folders(&mut self, ctx: &Context, add: bool, argument: &str) {
-        if self.completion_folder.is_some() {
-            self.notice_l("Still checking the previous folder.", "仍在检查上一个文件夹。");
-            return;
-        }
-        let Some(cwd) = self.current_folder() else {
-            self.notice_l("Choose a project first.", "请先选择项目。");
-            return;
-        };
-        let folder = if argument.is_empty() {
-            let title = if add {
-                "Add a folder to @ suggestions"
-            } else {
-                "Remove a folder from @ suggestions"
-            };
-            match barehand_platform::dialog::pick_folder(title) {
-                Ok(Some(path)) => path,
-                Ok(None) => return,
-                Err(error) => return self.notice(&error),
-            }
-        } else {
-            Path::new(cwd).join(argument.trim_matches('"'))
-        };
-        let Ok(folder) = std::path::absolute(folder) else {
-            return self.notice_l("Invalid folder path.", "文件夹路径无效。");
-        };
-        let key = mentions::folder_key(cwd);
-        if !add {
-            // A disconnected root must still be removable without probing it.
-            self.apply_completion_folder(key, folder.to_string_lossy().into_owned(), false);
-            return;
-        }
-        match super::background::Worker::read(ctx, "barehand-check-folder", move |_| {
-            folder.is_dir().then(|| (key, folder.to_string_lossy().into_owned()))
-        }) {
-            Ok(worker) => self.completion_folder = Some(worker),
-            Err(error) => self.notice(&error.to_string()),
-        }
-    }
-
-    fn poll_completion_folder(&mut self) {
-        let Some(worker) = &self.completion_folder else { return };
-        match worker.try_recv() {
-            Err(mpsc::TryRecvError::Empty) => return,
-            Err(mpsc::TryRecvError::Disconnected) => self.notice_l("Folder check failed.", "无法检查文件夹。"),
-            Ok(None) => self.notice_l("Folder not found.", "未找到该文件夹。"),
-            Ok(Some((key, path))) => self.apply_completion_folder(key, path, true),
-        }
-        self.completion_folder = None;
-    }
-
-    fn apply_completion_folder(&mut self, key: String, path: String, add: bool) {
-        let target = mentions::folder_key(&path);
-        let folders = self.cfg.completion_folders.entry(key.clone()).or_default();
-        let existing = folders.iter().position(|entry| mentions::folder_key(entry) == target);
-        let changed = match (add, existing) {
-            (true, None) if target != key => {
-                folders.push(path);
-                true
-            }
-            (false, Some(index)) => {
-                folders.remove(index);
-                true
-            }
-            _ => false,
-        };
-        if folders.is_empty() {
-            self.cfg.completion_folders.remove(&key);
-        }
-        if changed {
-            self.save_config();
-            self.notice_l("Updated @ suggestions.", "已更新 @ 文件补全范围。");
-        } else if add {
-            self.notice_l("Folder already included.", "已包含该文件夹。");
-        } else {
-            self.notice_l("Not an additional folder.", "该路径不是附加文件夹。");
-        }
-    }
-
     fn execute_slash(&mut self, ctx: &Context, command: slash::Command, argument: &str) {
         use slash::Command;
         match command {
-            Command::AddDir | Command::RemoveDir => {
-                self.edit_completion_folders(ctx, command == Command::AddDir, argument)
-            }
+            Command::Folder(edit) => self.edit_folders(ctx, edit, argument),
             Command::New => self.new_conversation_like_current(ctx),
             Command::Model => self.open_model_chooser(ctx, true),
             Command::Effort => self.open_model_chooser(ctx, false),
@@ -6618,26 +6639,27 @@ impl App {
             }
         }
         self.branch_chip.ensure(self.workbench.queue_mut());
-        // Follow the moving seam without ever crossing the fixed window controls.
-        let branch_visible = self.branch_chip.visible() && tools_reveal > 0.0;
+        let tools = [
+            ("header-more", "moreVertical"),
+            ("header-workspace", "overview"),
+            ("header-workbench", "panel"),
+        ];
+        let tools = &tools[usize::from(self.view_new)..];
         let tools_right = main_rect.right().min(controls_left) - 8.0;
-        let branch_width = if branch_visible {
-            if tools_right - title_x >= 80.0 + 18.0 + branch_chip::CHIP_WIDTH + 8.0 + 98.0 {
-                branch_chip::CHIP_WIDTH
-            } else {
-                28.0
-            }
+        let buttons_left = tools_right - control_width - control_step * (tools.len() - 1) as f32;
+        let branch_visible = self.branch_chip.visible() && tools_reveal > 0.0;
+        let title_gap = 18.0;
+        let (branch_x, branch_width) = if branch_visible {
+            let right = buttons_left - 8.0;
+            let width = branch_chip::width(right - title_x - title_gap - 80.0);
+            (right - width, width)
         } else {
-            0.0
+            (buttons_left, 0.0)
         };
-        let branch_gap = if branch_visible { 8.0 } else { 0.0 };
-        let tools_total = branch_width + branch_gap + 98.0;
-        let tools_left = tools_right - tools_total;
-        let available_title = (tools_left - title_x - 18.0).max(20.0);
+        let available_title = branch_x - title_x - title_gap;
         let mut title_hit: Option<Rect> = None;
-        if tools_reveal <= 0.0 {
-            // The selector occupies the former title and menu hit regions.
-        } else if self.view_new {
+        let show_title = tools_reveal > 0.0 && available_title >= 24.0;
+        if show_title && self.view_new {
             // The new-conversation composer belongs to the Conversations group until a project is
             // selected; keep its crumb visible there rather than showing only the draft title.
             let project = self
@@ -6655,7 +6677,7 @@ impl App {
             title_painter.set_opacity(tools_reveal);
             paint_galley(&title_painter, crumb_pos, crumb);
             paint_galley(&title_painter, title_pos, title);
-        } else {
+        } else if show_title {
             let (crumb, title) = match self.current_meta() {
                 Some(meta) => {
                     // A reused project name must not redirect the crumb to a different folder.
@@ -6710,16 +6732,10 @@ impl App {
             }
         }
 
-        let tools: [(&str, &str, bool); 3] = [
-            ("header-more", "moreVertical", !self.view_new),
-            ("header-workspace", "overview", true),
-            ("header-workbench", "panel", true),
-        ];
-        let branch_x = tools_left;
         if branch_visible {
             let chip_rect = Rect::from_min_size(
-                Pos2::new(branch_x, (header_height - 28.0) * 0.5),
-                Vec2::new(branch_width, 28.0),
+                Pos2::new(branch_x, (header_height - branch_chip::CHIP_HEIGHT) * 0.5),
+                Vec2::new(branch_width, branch_chip::CHIP_HEIGHT),
             );
             let response = {
                 let mut child = ui.new_child(
@@ -6745,28 +6761,17 @@ impl App {
                 self.notify(error, 5.0, None);
             }
         }
-        let mut x = tools_left + branch_width + branch_gap;
-        for (id, icon, enabled) in tools {
+        for (i, &(id, icon)) in tools.iter().enumerate() {
             // The selector always reserves a slot for the collapse button, even mid-slide.
             let reveal = if id == "header-workbench" { 1.0 } else { tools_reveal };
             if reveal <= 0.0 {
-                x += 34.0;
                 continue;
             }
-            let rect = Rect::from_min_size(Pos2::new(x, (header_height - 30.0) * 0.5), Vec2::new(30.0, 30.0));
-            let response = ui.interact(
-                rect,
-                Id::unique(id),
-                if enabled { Sense::click() } else { Sense::hover() },
-            );
-            if enabled {
-                self.titlebar_exclusions.push(rect);
-            }
-            let color = if enabled {
-                widgets::paint_button(ui, rect, &response, widgets::ButtonKind::Quiet, palette)
-            } else {
-                palette.faint
-            };
+            let x = buttons_left + i as f32 * control_step;
+            let rect = Rect::from_min_size(Pos2::new(x, controls_top), Vec2::splat(control_width));
+            let response = ui.interact(rect, Id::unique(id), Sense::click());
+            self.titlebar_exclusions.push(rect);
+            let color = widgets::paint_button(ui, rect, &response, widgets::ButtonKind::Quiet, palette);
             let glyph_rect = centered_square(rect, 20.0);
             if id == "header-workbench" {
                 // The workbench glyph cross-fades between its expanded and collapsed marks on the
@@ -6792,7 +6797,7 @@ impl App {
                 self.icons
                     .paint_icon_faded(&ctx, &painter, icon, glyph_rect, color, reveal);
             }
-            if response.clicked() && enabled {
+            if response.clicked() {
                 match id {
                     "header-more" => {
                         if let Some(session) = self.view_session.clone() {
@@ -6815,7 +6820,6 @@ impl App {
                 _ => t(self.cfg.language, "Expand workbench", "展开工作台"),
             };
             response.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(hint);
-            x += 34.0;
         }
 
         // `finish_titlebar` subtracts every control from the native drag region.
@@ -8846,6 +8850,7 @@ impl App {
                                 current: Some((current_provider, current_model)),
                                 offered_efforts,
                                 current_effort,
+                                tools_disabled: self.ui_state.tools_disabled,
                             },
                             &mut search,
                             &mut focus_search,
@@ -9115,15 +9120,31 @@ impl App {
                     ("play", tr("Play · Double-click to restart", "播放 · 双击从头播放"))
                 };
                 let rect = remove.translate(Vec2::new(-CHIP_BUTTON, 0.0));
-                let play = widgets::quiet_icon_button(ui, icons, rect, id.with("play"), glyph, 16.0, palette)
-                    .on_hover_text(tip);
+                let play = widgets::icon_button(
+                    ui,
+                    icons,
+                    rect,
+                    id.with("play"),
+                    (glyph, 16.0),
+                    widgets::ButtonKind::Quiet,
+                    palette,
+                )
+                .on_hover_text(tip);
                 if play.clicked() {
                     action = Some(TrayAction::Play(item.id, play.double_clicked()));
                 }
             }
-            if widgets::quiet_icon_button(ui, icons, remove, id.with("remove"), "close", 14.0, palette)
-                .on_hover_text(remove_tip)
-                .clicked()
+            if widgets::icon_button(
+                ui,
+                icons,
+                remove,
+                id.with("remove"),
+                ("close", 14.0),
+                widgets::ButtonKind::Quiet,
+                palette,
+            )
+            .on_hover_text(remove_tip)
+            .clicked()
             {
                 action = Some(TrayAction::Remove(item.id));
             }
@@ -9917,7 +9938,6 @@ fn service_mark(service_id: &str) -> Option<&'static str> {
         "bedrock" | "bedrock-openai" => "bedrock",
         "azure-openai" => "azure",
         "vertex" => "vertexai",
-        "ollama" => "ollama",
         _ => return None,
     })
 }
@@ -10428,11 +10448,11 @@ fn session_choice(
 }
 
 /// Why a model choice cannot run a turn on this machine, if it cannot.
-fn validate_turnable_choice(
-    connections: &[ResolvedConnection],
+fn validate_turnable_choice<'a>(
+    connections: &'a [ResolvedConnection],
     choice: &ModelChoice,
     engine_available: bool,
-) -> Result<(), String> {
+) -> Result<&'a ResolvedConnection, String> {
     // A profile can be deleted or reordered while media is being prepared. Never dispatch
     // the saved choice through the unrelated connection that now occupies its old slot.
     let Some(connection) = connections
@@ -10459,7 +10479,7 @@ fn validate_turnable_choice(
             connection.service.name
         ));
     }
-    if connection.service.auth == ServiceAuth::ApiKey && connection.api_key.is_none() {
+    if connection.missing_api_key() {
         return Err(format!(
             "{} needs an API key. Add one in Settings.",
             connection.service.name
@@ -10468,7 +10488,7 @@ fn validate_turnable_choice(
     if !engine_available {
         return Err("PowerShell 7 or Windows PowerShell 5.1 was not found.".into());
     }
-    Ok(())
+    Ok(connection)
 }
 
 /// The session metadata, model choice and effort a queued follow-up will run with.
@@ -10507,10 +10527,8 @@ fn prepare_next_waiting(
     engine_available: bool,
 ) -> Result<PreparedNextTurn, PrepareNextError> {
     let choice = session_choice(connections, config, &meta)?;
-    validate_turnable_choice(connections, &choice, engine_available).map_err(PrepareNextError::Unusable)?;
-    let connection = connections
-        .get(choice.connection_index)
-        .ok_or_else(|| PrepareNextError::Unusable("The selected model is no longer available.".to_owned()))?;
+    let connection =
+        validate_turnable_choice(connections, &choice, engine_available).map_err(PrepareNextError::Unusable)?;
     let effort = fitted_session_effort(&meta, connection, &choice, config);
     meta.provider = Some(choice.reference.provider.clone());
     meta.model = Some(choice.reference.model.clone());
@@ -10855,14 +10873,38 @@ fn branch_session(store: &SessionStore, meta: &SessionMeta, request: &BranchRequ
     let mut doc = transcript::load(&source_files.transcript()).map_err(|error| error.to_string())?;
     store
         .create_with(&meta.cwd, |new_files, branch| {
-            let cut = barehand_core::journal::copy_reply_prefix(
+            let boundary = barehand_core::journal::copy_reply_prefix(
                 &source_files.journal(),
                 &new_files.journal(),
                 request.assistant,
                 &request.text,
                 &doc.items,
             )?;
-            doc.items.truncate(cut);
+            let mut state = barehand_core::session::load_run_state(&source_files)?;
+            let has_live = !state.rewind.is_empty() || state.provisional.is_some();
+            let mut saved = barehand_agent::history::Prefixes::open(&source_files, &mut state, &doc)
+                .map_err(|e| barehand_core::Error::io(source_files.rewind_contexts(), e))?;
+            if (boundary.live.is_err() || boundary.ambiguous)
+                && let Some(items) = boundary.next.and_then(|ts| saved.before(ts))
+            {
+                items.clone_into(&mut doc.items);
+            } else {
+                doc.items.truncate(boundary.live?);
+            }
+            saved.retain(&mut state, &boundary.users);
+            if has_live {
+                barehand_core::session::save_run_state(new_files, &state)?;
+            } else {
+                copy_session_files(&source_files.state_meta(), &new_files.state_meta())?;
+            }
+            if !saved.is_empty() {
+                let archive = new_files.rewind_contexts();
+                saved
+                    .stage(&archive)
+                    .and_then(|pending| pending.commit())
+                    .map_err(|e| barehand_core::Error::io(archive, e))?;
+            }
+            drop(saved);
             transcript::save(&new_files.transcript(), &doc)?;
             super::reply_images::copy_prefix(&source_files.dir, &new_files.dir, request.assistant);
             for (from, to) in [
@@ -10873,7 +10915,6 @@ fn branch_session(store: &SessionStore, meta: &SessionMeta, request: &BranchRequ
                     source_files.dir.join("snapshots.json"),
                     new_files.dir.join("snapshots.json"),
                 ),
-                (source_files.state_meta(), new_files.state_meta()),
             ] {
                 copy_session_files(&from, &to)?;
             }

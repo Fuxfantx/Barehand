@@ -86,8 +86,6 @@ impl ApiStyle {
 pub enum ServiceAuth {
     /// An API key, read from the named environment variable or the credential store.
     ApiKey,
-    /// No credential at all (local runtime).
-    None,
     /// A browser sign-in flow.
     OAuth,
     /// A cloud SDK/CLI sign-in.
@@ -349,6 +347,11 @@ impl fmt::Display for ModelRef {
 }
 
 impl ServiceDef {
+    /// Custom API also covers servers that do not authenticate requests.
+    pub fn key_optional(&self) -> bool {
+        self.id == "custom"
+    }
+
     /// The base URL in effect for a connection.
     pub fn base<'a>(&'a self, connection: Option<&'a ConnectionConfig>) -> &'a str {
         connection
@@ -925,30 +928,6 @@ pub const SERVICES: &[ServiceDef] = &[
         supported: true,
     },
     ServiceDef {
-        id: "ollama",
-        name: "Ollama",
-        subtitle: "Runs on this computer",
-        api_style: ApiStyle::Chat,
-        default_base: "http://127.0.0.1:11434/v1",
-        auth: ServiceAuth::None,
-        key_env: None,
-        models: NO_MODELS,
-        default_model: None,
-        supported: true,
-    },
-    ServiceDef {
-        id: "lmstudio",
-        name: "LM Studio",
-        subtitle: "Runs on this computer",
-        api_style: ApiStyle::Chat,
-        default_base: "http://127.0.0.1:1234/v1",
-        auth: ServiceAuth::None,
-        key_env: None,
-        models: NO_MODELS,
-        default_model: None,
-        supported: true,
-    },
-    ServiceDef {
         id: "aimlapi",
         name: "AI/ML API",
         subtitle: "Many models through one key",
@@ -967,7 +946,8 @@ pub const SERVICES: &[ServiceDef] = &[
         api_style: ApiStyle::Chat,
         default_base: "",
         auth: ServiceAuth::ApiKey,
-        key_env: Some("BAREHAND_API_KEY"),
+        // A user-chosen endpoint must opt into an environment credential.
+        key_env: None,
         models: NO_MODELS,
         default_model: None,
         supported: true,
@@ -984,6 +964,10 @@ pub fn service(id: &str) -> Option<&'static ServiceDef> {
 /// whether it is offered.
 pub const EFFORT_PERSISTENT: &str = "persistent";
 
+pub fn is_persistent_effort(effort: &str) -> bool {
+    effort.trim().eq_ignore_ascii_case(EFFORT_PERSISTENT)
+}
+
 /// The levels a fixed (non-persistent) choice is fitted against. `persistent` and `none` are
 /// deliberately absent: neither is a level to "step down" to when a model stops accepting it.
 const FIXED_EFFORTS: [&str; 8] = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
@@ -992,9 +976,7 @@ const FIXED_EFFORTS: [&str; 8] = ["none", "minimal", "low", "medium", "high", "x
 /// `persistent`. Nothing is inferred from the model name, connection id or host — a provider
 /// (or the person in a model's settings) enables it by listing `persistent` in `efforts`.
 pub fn model_offers_persistent(listed_efforts: &[String]) -> bool {
-    listed_efforts
-        .iter()
-        .any(|effort| effort.trim().eq_ignore_ascii_case(EFFORT_PERSISTENT))
+    listed_efforts.iter().any(|effort| is_persistent_effort(effort))
 }
 
 /// The effort levels offered for a model, normalized for pickers: the fixed levels in their
@@ -1005,7 +987,7 @@ pub fn efforts_for_model(style: ApiStyle, listed: &[String]) -> Vec<String> {
     let has_persistent = style == ApiStyle::Responses && model_offers_persistent(listed);
     let mut efforts: Vec<String> = listed
         .iter()
-        .filter(|effort| !effort.trim().eq_ignore_ascii_case(EFFORT_PERSISTENT))
+        .filter(|effort| !is_persistent_effort(effort))
         .cloned()
         .collect();
     if has_persistent {
@@ -1024,9 +1006,14 @@ pub fn efforts_for_model(style: ApiStyle, listed: &[String]) -> Vec<String> {
 /// * any other choice maps to the closest offered fixed level, preferring the higher level on
 ///   a tie; `none` is avoided unless it is the only offered level.
 pub fn fit_effort_choice(current: Option<&str>, offered: &[String]) -> Option<String> {
-    let current = current?;
+    let current = current?.trim();
+    let current = if is_persistent_effort(current) {
+        EFFORT_PERSISTENT
+    } else {
+        current
+    };
     if offered.is_empty() {
-        return (!current.trim().eq_ignore_ascii_case(EFFORT_PERSISTENT)).then(|| current.to_owned());
+        return (current != EFFORT_PERSISTENT).then(|| current.to_owned());
     }
     if offered.iter().any(|effort| effort == current) {
         return Some(current.to_owned());
@@ -1043,7 +1030,7 @@ pub fn fit_effort_choice(current: Option<&str>, offered: &[String]) -> Option<St
     // A fallback can never opt the user into a long-running task.
     offered
         .iter()
-        .filter(|effort| !effort.trim().eq_ignore_ascii_case(EFFORT_PERSISTENT))
+        .filter(|effort| !is_persistent_effort(effort))
         .min_by_key(|effort| {
             let level = rank(effort);
             (
@@ -1164,6 +1151,10 @@ mod tests {
 
     #[test]
     fn side_chat_prefers_the_next_higher_level_even_across_gaps() {
+        assert_eq!(
+            fit_effort_choice(Some(" Persistent "), &["persistent".into()]).as_deref(),
+            Some("persistent")
+        );
         let fit = |level, offered: &[&str]| {
             fit_side_chat_effort(level, &offered.iter().map(|s| s.to_string()).collect::<Vec<_>>())
         };

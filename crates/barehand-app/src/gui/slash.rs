@@ -8,14 +8,14 @@ use barehand_ui::widgets::line;
 use egui::{Context, FontId, Id, Rect};
 
 use super::char_to_byte;
+use super::folders::Edit;
 use super::mentions::{Selection, completion_parts};
 use super::user_commands::Command as UserCommand;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Command {
     New,
-    AddDir,
-    RemoveDir,
+    Folder(Edit),
     Model,
     Effort,
     Diff,
@@ -66,14 +66,24 @@ pub const COMMANDS: &[Info] = &[
         detail: "start a new session in this folder",
     },
     Info {
-        command: Command::AddDir,
+        command: Command::Folder(Edit::Add),
         name: "/add-dir",
         detail: "include a folder in this project's @ suggestions",
     },
     Info {
-        command: Command::RemoveDir,
+        command: Command::Folder(Edit::Remove),
         name: "/remove-dir",
-        detail: "remove a folder from this project's @ suggestions",
+        detail: "remove a folder from @ suggestions and revoke its link previews",
+    },
+    Info {
+        command: Command::Folder(Edit::Allow),
+        name: "/allow-dir",
+        detail: "allow local file previews from a folder for this project",
+    },
+    Info {
+        command: Command::Folder(Edit::Revoke),
+        name: "/revoke-dir",
+        detail: "revoke folder previews without changing @ suggestions",
     },
     Info {
         command: Command::Model,
@@ -303,6 +313,12 @@ impl State {
         let entries = messages.map_or(&[][..], |entries| entries.as_slice());
         self.candidates.clear();
         self.candidates.extend(matching(before, entries));
+        // A typed command must beat a longer prefix match, even across registries.
+        // Keep the curated order for `/` and for equally short completions.
+        if before != "/" {
+            self.candidates
+                .sort_by_key(|candidate| candidate.label(entries).0.len());
+        }
         self.selection.index = selected
             .and_then(|name| self.candidates.iter().position(|c| c.label(entries).0 == name))
             .unwrap_or(0);

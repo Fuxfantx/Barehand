@@ -714,6 +714,7 @@ impl Runtime {
             self.transport.clone(),
         );
         connection.configure_turn(&mut turn, &self.config, &choice.model);
+        turn.tools = crate::connections::shell_tools(&self.config);
         turn.effort = effort;
         turn.extra_body = extra_body;
         if let Err(error) = connection.authenticate(&mut turn, &cancel) {
@@ -2499,18 +2500,17 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
 
     // ---- ACP model/effort persistence, replay and startup-failure tests ----
 
-    /// A test connection on the keyless Ollama service, with an explicit model catalogue.
     fn test_connection(id: &str, models: Vec<barehand_core::models::ModelEntry>) -> ResolvedConnection {
         let service = barehand_core::models::SERVICES
             .iter()
-            .find(|service| service.id == "ollama")
-            .expect("the ollama service");
+            .find(|service| service.id == "custom")
+            .expect("the custom service");
         ResolvedConnection {
             id: id.to_owned(),
             label: id.to_owned(),
             service,
             config: None,
-            base_url: service.default_base.to_owned(),
+            base_url: "http://127.0.0.1:9000/v1".into(),
             style: service.api_style,
             api_key: None,
             key_error: None,
@@ -2612,10 +2612,10 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
         let root = test_root("new-session");
         let work = test_root("new-session-cwd");
         let connections = vec![test_connection(
-            "ollama",
+            "custom",
             vec![test_model("m1", Some(128_000), &["low", "high", "max"])],
         )];
-        let choice = test_choice(0, "ollama", "m1", 128_000, &["low", "high", "max"]);
+        let choice = test_choice(0, "custom", "m1", 128_000, &["low", "high", "max"]);
         let mut runtime = test_runtime(&root, connections, Some(choice));
         let (writer, buffer) = buffer_writer();
         runtime.link.writer = writer;
@@ -2632,11 +2632,11 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
         let meta = runtime.store.load(session_id).unwrap();
         assert_eq!(meta.title, "ACP session");
         assert_eq!(meta.title_source, TitleSource::Fallback);
-        assert_eq!(meta.provider.as_deref(), Some("ollama"));
+        assert_eq!(meta.provider.as_deref(), Some("custom"));
         assert_eq!(meta.model.as_deref(), Some("m1"));
         assert_eq!(meta.effort.as_deref(), Some("max"), "the requested effort is stored");
         assert!(meta.connection.is_some(), "the connection snapshot is captured");
-        assert_eq!(state["configOptions"][0]["currentValue"], json!("ollama/m1"));
+        assert_eq!(state["configOptions"][0]["currentValue"], json!("custom/m1"));
         assert_eq!(state["configOptions"][1]["currentValue"], json!("max"));
         let _ = std::fs::remove_dir_all(root);
         let _ = std::fs::remove_dir_all(work);
@@ -2647,10 +2647,10 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
         let root = test_root("new-reject");
         let work = test_root("new-reject-cwd");
         let connections = vec![test_connection(
-            "ollama",
+            "custom",
             vec![test_model("m1", Some(128_000), &["low", "high"])],
         )];
-        let choice = test_choice(0, "ollama", "m1", 128_000, &["low", "high"]);
+        let choice = test_choice(0, "custom", "m1", 128_000, &["low", "high"]);
         let mut runtime = test_runtime(&root, connections, Some(choice));
         // An effort the model does not offer is refused.
         let (code, message) = runtime
@@ -2695,8 +2695,8 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
     #[test]
     fn rejected_prompt_does_not_store_images_or_replace_the_title() {
         let root = test_root("rejected-prompt");
-        let connections = vec![test_connection("ollama", vec![test_model("m1", Some(128_000), &[])])];
-        let choice = test_choice(0, "ollama", "m1", 128_000, &[]);
+        let connections = vec![test_connection("custom", vec![test_model("m1", Some(128_000), &[])])];
+        let choice = test_choice(0, "custom", "m1", 128_000, &[]);
         let mut runtime = test_runtime(&root, connections, Some(choice));
         let id = runtime.new_session(&json!({"cwd": root})).unwrap();
         let files = runtime.store.files(&id).unwrap();
@@ -2738,15 +2738,15 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
         let root = test_root("load");
         let work = test_root("load-cwd");
         let connections = vec![test_connection(
-            "ollama",
+            "custom",
             vec![
                 test_model("m1", Some(128_000), &["low", "high", "max"]),
                 test_model("m2", Some(256_000), &["low", "medium", "high"]),
             ],
         )];
-        let default_choice = test_choice(0, "ollama", "m1", 128_000, &["low", "high", "max"]);
+        let default_choice = test_choice(0, "custom", "m1", 128_000, &["low", "high", "max"]);
         // Write a stored session whose metadata names m2 at `medium`, as the picker would.
-        let meta = stored_session(&root, &work, "ollama", "m2", "medium");
+        let meta = stored_session(&root, &work, "custom", "m2", "medium");
 
         let mut runtime = test_runtime(&root, connections, Some(default_choice));
         let params = json!({"sessionId": meta.id, "cwd": work.to_string_lossy()});
@@ -2756,7 +2756,7 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
         let state = runtime.session_state(&session_id);
         assert_eq!(
             state["configOptions"][0]["currentValue"],
-            json!("ollama/m2"),
+            json!("custom/m2"),
             "the session runs the stored model, not the process default"
         );
         assert_eq!(state["configOptions"][1]["currentValue"], json!("medium"));
@@ -2772,16 +2772,16 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
         let root = test_root("load-gone");
         let work = test_root("load-gone-cwd");
         let connections = vec![test_connection(
-            "ollama",
+            "custom",
             vec![test_model("m1", Some(128_000), &["low", "high"])],
         )];
-        let default_choice = test_choice(0, "ollama", "m1", 128_000, &["low", "high"]);
+        let default_choice = test_choice(0, "custom", "m1", 128_000, &["low", "high"]);
         let meta = stored_session(&root, &work, "removed-connection", "gone-model", "high");
         let mut runtime = test_runtime(&root, connections, Some(default_choice));
         let params = json!({"sessionId": meta.id, "cwd": work.to_string_lossy()});
         let (session_id, _) = runtime.load_session(&params, false).expect("the session loads");
         let state = runtime.session_state(&session_id);
-        assert_eq!(state["configOptions"][0]["currentValue"], json!("ollama/m1"));
+        assert_eq!(state["configOptions"][0]["currentValue"], json!("custom/m1"));
         assert_eq!(state["configOptions"][1]["currentValue"], json!("high"));
         let _ = std::fs::remove_dir_all(root);
         let _ = std::fs::remove_dir_all(work);
@@ -2792,13 +2792,13 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
         let root = test_root("load-stale-effort");
         let work = test_root("load-stale-effort-cwd");
         let connections = vec![test_connection(
-            "ollama",
+            "custom",
             vec![test_model("m1", Some(128_000), &["low", "high"])],
         )];
-        let default_choice = test_choice(0, "ollama", "m1", 128_000, &["low", "high"]);
+        let default_choice = test_choice(0, "custom", "m1", 128_000, &["low", "high"]);
         // A session stored with a level the model no longer offers, as an earlier catalogue or
         // another client could have left it.
-        let meta = stored_session(&root, &work, "ollama", "m1", "xhigh");
+        let meta = stored_session(&root, &work, "custom", "m1", "xhigh");
 
         let mut runtime = test_runtime(&root, connections, Some(default_choice));
         let params = json!({"sessionId": meta.id, "cwd": work.to_string_lossy()});
@@ -2823,14 +2823,14 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
         let root = test_root("switch");
         let work = test_root("switch-cwd");
         let connections = vec![test_connection(
-            "ollama",
+            "custom",
             vec![
                 test_model("m1", Some(128_000), &["low", "medium", "high", "xhigh", "max"]),
                 test_model("m2", Some(256_000), &["low", "medium"]),
                 test_model("m3", Some(64_000), &[]),
             ],
         )];
-        let default_choice = test_choice(0, "ollama", "m1", 128_000, &["low", "medium", "high", "xhigh", "max"]);
+        let default_choice = test_choice(0, "custom", "m1", 128_000, &["low", "medium", "high", "xhigh", "max"]);
         let mut runtime = test_runtime(&root, connections, Some(default_choice));
         let session_id = runtime
             .new_session(&json!({"cwd": work.to_string_lossy(), "effort": "high"}))
@@ -2838,10 +2838,10 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
 
         // Switch to a model that does not offer `high`: the effort is fitted to `medium`.
         runtime
-            .set_config_option(&json!({"sessionId": session_id, "configId": "model", "value": "ollama/m2"}))
+            .set_config_option(&json!({"sessionId": session_id, "configId": "model", "value": "custom/m2"}))
             .expect("the model switches");
         let meta = runtime.store.load(&session_id).unwrap();
-        assert_eq!(meta.provider.as_deref(), Some("ollama"));
+        assert_eq!(meta.provider.as_deref(), Some("custom"));
         assert_eq!(meta.model.as_deref(), Some("m2"));
         assert_eq!(meta.effort.as_deref(), Some("medium"), "the effort was fitted on disk");
         assert_eq!(
@@ -2851,7 +2851,7 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
 
         // Back to the original model: `medium` is offered by m1 and stays.
         runtime
-            .set_config_option(&json!({"sessionId": session_id, "configId": "model", "value": "ollama/m1"}))
+            .set_config_option(&json!({"sessionId": session_id, "configId": "model", "value": "custom/m1"}))
             .expect("the model switches back");
         let meta = runtime.store.load(&session_id).unwrap();
         assert_eq!(meta.model.as_deref(), Some("m1"));
@@ -2868,7 +2868,7 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
             Some("xhigh")
         );
         runtime
-            .set_config_option(&json!({"sessionId": session_id, "configId": "model", "value": "ollama/m3"}))
+            .set_config_option(&json!({"sessionId": session_id, "configId": "model", "value": "custom/m3"}))
             .expect("the model switches to one without effort levels");
         let meta = runtime.store.load(&session_id).unwrap();
         assert_eq!(
@@ -2886,7 +2886,7 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
             .models
             .push(test_model("no-window", None, &["low"]));
         let error = runtime
-            .set_config_option(&json!({"sessionId": session_id, "configId": "model", "value": "ollama/no-window"}))
+            .set_config_option(&json!({"sessionId": session_id, "configId": "model", "value": "custom/no-window"}))
             .unwrap_err();
         assert_eq!(error.0, INVALID_PARAMS);
         assert!(error.1.contains("context window"), "{}", error.1);
@@ -2901,10 +2901,10 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
         let root = test_root("effort-valid");
         let work = test_root("effort-valid-cwd");
         let connections = vec![test_connection(
-            "ollama",
+            "custom",
             vec![test_model("m1", Some(128_000), &["low", "high"])],
         )];
-        let default_choice = test_choice(0, "ollama", "m1", 128_000, &["low", "high"]);
+        let default_choice = test_choice(0, "custom", "m1", 128_000, &["low", "high"]);
         let mut runtime = test_runtime(&root, connections, Some(default_choice));
         let session_id = runtime.new_session(&json!({"cwd": work.to_string_lossy()})).unwrap();
         let error = runtime
@@ -2930,13 +2930,13 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
 
         let root = test_root("config-save-failed");
         let connections = vec![test_connection(
-            "ollama",
+            "custom",
             vec![
                 test_model("m1", Some(128_000), &["low", "high"]),
                 test_model("m2", Some(128_000), &["low"]),
             ],
         )];
-        let choice = test_choice(0, "ollama", "m1", 128_000, &["low", "high"]);
+        let choice = test_choice(0, "custom", "m1", 128_000, &["low", "high"]);
         let mut runtime = test_runtime(&root, connections, Some(choice));
         let id = runtime.new_session(&json!({"cwd": root, "effort": "high"})).unwrap();
         let before = runtime.session_state(&id);
@@ -2948,7 +2948,7 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
             .share_mode(1)
             .open(runtime.store.files(&id).unwrap().meta())
             .unwrap();
-        for (option, value) in [("model", "ollama/m2"), ("effort", "low")] {
+        for (option, value) in [("model", "custom/m2"), ("effort", "low")] {
             let error = runtime
                 .set_config_option(&json!({"sessionId": id, "configId": option, "value": value}))
                 .unwrap_err();
@@ -2958,7 +2958,7 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
         }
         drop(lock);
         let result = runtime
-            .set_config_option(&json!({"sessionId": id, "configId": "model", "value": "ollama/m2"}))
+            .set_config_option(&json!({"sessionId": id, "configId": "model", "value": "custom/m2"}))
             .unwrap();
         let notification: Value = serde_json::from_slice(&buffer.lock().unwrap()).unwrap();
         assert_eq!(
@@ -3039,10 +3039,10 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
         let root = test_root("mcp-load");
         let work = test_root("mcp-load-cwd");
         let connections = vec![test_connection(
-            "ollama",
+            "custom",
             vec![test_model("m1", Some(128_000), &["low", "high"])],
         )];
-        let default_choice = test_choice(0, "ollama", "m1", 128_000, &["low", "high"]);
+        let default_choice = test_choice(0, "custom", "m1", 128_000, &["low", "high"]);
         let mut runtime = test_runtime(&root, connections, Some(default_choice));
         // A session already open in this process with MCP tools cached by its `session/new`.
         let id = runtime.new_session(&json!({"cwd": work})).unwrap();
@@ -3243,8 +3243,8 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
     fn closing_a_session_request_cancels_its_running_turn() {
         let root = test_root("close-cancels");
         let work = test_root("close-cancels-cwd");
-        let connections = vec![test_connection("ollama", vec![test_model("m1", Some(128_000), &[])])];
-        let choice = test_choice(0, "ollama", "m1", 128_000, &[]);
+        let connections = vec![test_connection("custom", vec![test_model("m1", Some(128_000), &[])])];
+        let choice = test_choice(0, "custom", "m1", 128_000, &[]);
         let mut runtime = test_runtime(&root, connections, Some(choice));
         let id = runtime.new_session(&json!({"cwd": work})).unwrap();
         let running = runtime.cancels.lock().unwrap()[&id].clone();
@@ -3270,17 +3270,17 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
         let root = test_root("load-no-default");
         let work = test_root("load-no-default-cwd");
         let connections = vec![test_connection(
-            "ollama",
+            "custom",
             vec![test_model("m1", Some(128_000), &["low", "high"])],
         )];
-        let meta = stored_session(&root, &work, "ollama", "m1", "high");
+        let meta = stored_session(&root, &work, "custom", "m1", "high");
         let params = json!({"sessionId": meta.id, "cwd": work.to_string_lossy()});
 
         let mut runtime = test_runtime(&root, connections, None);
         let (session_id, _) = runtime.load_session(&params, false).expect("stored model is usable");
         assert_eq!(
             runtime.session_state(&session_id)["configOptions"][0]["currentValue"],
-            "ollama/m1"
+            "custom/m1"
         );
         assert_eq!(
             runtime.session_state(&session_id)["configOptions"][1]["currentValue"],

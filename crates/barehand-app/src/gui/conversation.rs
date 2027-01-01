@@ -3791,8 +3791,12 @@ fn work_context_menu(run: &WorkGroup, items: &[ConvItem], open: bool, anchor: Po
     menu
 }
 
-/// Borrow a user message's bubble text without `split_message_files`'s full-text allocation
-/// unless the text can actually contain a file path (`/` or `\`).
+pub(super) fn user_bubble(painter: &egui::Painter, rect: Rect, palette: Palette, queued: bool) {
+    painter.rect_filled(rect, 12.0, palette.side);
+    let border = if queued { palette.muted } else { palette.hair };
+    painter.rect_stroke(rect, 12.0, Stroke::new(1.0, border), StrokeKind::Inside);
+}
+
 fn user_display_text(text: &str) -> (Cow<'_, str>, Vec<SentFile>) {
     if !text.contains(['/', '\\']) {
         return (Cow::Borrowed(text), Vec::new());
@@ -3893,9 +3897,7 @@ fn draw_user(
         bubble_rect = rect;
         bubble_hovered = ui.rect_contains_pointer(rect);
         let painter = ui.painter().clone();
-        painter.rect_filled(rect, 12.0, palette.side);
-        let border = if *queued { palette.muted } else { palette.hair };
-        painter.rect_stroke(rect, 12.0, Stroke::new(1.0, border), StrokeKind::Inside);
+        user_bubble(&painter, rect, palette, *queued);
         let mut y = rect.top() + 10.0;
         if let Some(galley) = galley {
             let _ = super::selectable::galley(

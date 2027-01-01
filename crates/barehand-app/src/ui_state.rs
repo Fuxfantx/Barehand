@@ -23,6 +23,8 @@ pub struct UiState {
     /// Relative order in compact menubar groups, never a change to session metadata.
     #[serde(rename = "sidebar_order")]
     pub menubar_order: BTreeMap<String, Vec<String>>,
+    /// Desktop preference. Persistent temporarily requires tools without changing it.
+    pub tools_disabled: bool,
     /// Favourite model ids in star order. The reserved `/fiatlux` group contains
     /// local file identities, never a provider or a source of model availability.
     pub favorite_models: BTreeMap<String, Vec<String>>,
@@ -59,6 +61,7 @@ mod tests {
             unread: vec!["session-2".to_owned()],
             manual_unread: vec!["session-3".to_owned()],
             folded_conversations: true,
+            tools_disabled: true,
             menubar_order: BTreeMap::from([("pinned".into(), vec!["b".into(), "a".into()])]),
             favorite_models: BTreeMap::from([("openai".to_owned(), vec!["gpt-1".to_owned()])]),
             recent_models: BTreeMap::from([("openai".to_owned(), vec!["gpt-2".to_owned(), "gpt-1".to_owned()])]),
@@ -77,6 +80,7 @@ mod tests {
         assert!(older.project_names.is_empty());
         assert!(older.manual_unread.is_empty());
         assert!(!older.folded_conversations);
+        assert!(!older.tools_disabled);
         assert!(older.favorite_models.is_empty());
         assert!(older.recent_models.is_empty());
         save(&path, &older).unwrap();

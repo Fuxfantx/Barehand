@@ -129,22 +129,53 @@ pub(super) fn resolve_reply_image(
     if !link_outside_roots(source, roots) {
         return resolve_file(source, roots, false);
     }
-    let mut parts = source.components();
-    let Some(Component::Prefix(prefix)) = parts.next() else {
-        return Err(RevealError::Outside);
+    direct_file(source)
+}
+
+/// Lexical part of the external-file policy. No mapped-drive queries while building a menu.
+fn disk_path(path: &Path) -> Option<u8> {
+    let mut parts = path.components();
+    let Component::Prefix(prefix) = parts.next()? else {
+        return None;
     };
     let Prefix::Disk(drive) = prefix.kind() else {
-        return Err(RevealError::Outside);
+        return None;
     };
-    if !parts.all(|part| match part {
-        Component::RootDir => true,
-        Component::Normal(name) => name.to_str().is_some_and(barehand_core::paths::is_file_name),
-        _ => false,
-    }) || !barehand_platform::system::is_local_drive(drive)
-    {
+    (parts.next() == Some(Component::RootDir) && path.file_name().is_some() && parts.all(|part| {
+        matches!(part, Component::Normal(name) if name.to_str().is_some_and(barehand_core::paths::is_file_name))
+    })).then_some(drive)
+}
+
+pub(super) fn preview_parent(path: &Path) -> Option<&Path> {
+    disk_path(path)?;
+    path.parent().filter(|folder| folder.file_name().is_some())
+}
+
+pub(super) fn preview_allowed(path: &Path, folders: &[String]) -> bool {
+    let Some(parent) = preview_parent(path) else {
+        return false;
+    };
+    folders
+        .iter()
+        .map(Path::new)
+        .any(|root| disk_path(root).is_some() && parent.starts_with(root))
+}
+
+/// A grant never follows a redirected folder or authorizes a share, even if a drive
+/// was remapped after consent. Recheck the full target, not just the stored parent.
+fn direct_path(path: &Path) -> Result<PathBuf, RevealError> {
+    if !disk_path(path).is_some_and(barehand_platform::system::is_local_drive) {
         return Err(RevealError::Outside);
     }
-    resolve_file(source, &[], true)
+    resolve(path, &[], true)
+}
+
+pub(super) fn direct_folder(path: &Path) -> bool {
+    direct_path(path).is_ok_and(|resolved| resolved.is_dir())
+}
+
+pub(super) fn direct_file(path: &Path) -> Result<PathBuf, RevealError> {
+    regular_file(direct_path(path)?)
 }
 
 /// Resolve the same destination for the link menu and inline images. Only a missing
@@ -173,7 +204,10 @@ pub(super) fn resolve_reply_file(
 }
 
 fn resolve_file(path: &Path, roots: &[PathBuf], allow_external: bool) -> Result<PathBuf, RevealError> {
-    let resolved = resolve(path, roots, allow_external)?;
+    regular_file(resolve(path, roots, allow_external)?)
+}
+
+fn regular_file(resolved: PathBuf) -> Result<PathBuf, RevealError> {
     if !resolved.is_file() {
         return Err(RevealError::NotFound);
     }
@@ -201,6 +235,26 @@ pub(super) fn resolve(path: &Path, roots: &[PathBuf], allow_external: bool) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grants_never_cover_roots_devices_or_paths_with_traversal() {
+        let folders = [r"C:\docs".to_owned()];
+        assert!(preview_allowed(Path::new(r"C:\docs\guide\intro.md"), &folders));
+        for raw in [
+            r"C:\readme",
+            r"C:docs\file",
+            r"C:\docs\..\docs\file",
+            r"C:\docs\NUL.md",
+            r"C:\docs\a:alt",
+            r"\\server\share\docs\file",
+            r"\\?\C:\docs\file",
+            r"C:\docs\file.",
+        ] {
+            assert!(preview_parent(Path::new(raw)).is_none(), "{raw}");
+            assert!(!preview_allowed(Path::new(raw), &folders));
+        }
+        assert!(!preview_allowed(Path::new(r"C:\docs\file"), &[r"C:\".into()]));
+    }
 
     #[test]
     fn only_direct_disk_images_can_be_previewed_outside_session_roots() {

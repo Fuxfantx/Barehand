@@ -311,6 +311,8 @@ pub struct ModelUpdate {
     /// The new model's input type; drives the transcript's system prompt.
     pub input_type: InputType,
     pub effort: Option<String>,
+    /// Replace the catalogue at the same request boundary as the effort.
+    pub tools: Vec<ToolSpec>,
     pub extra_body: Vec<(String, Value)>,
     /// Try a turn-local WebSocket on Responses endpoints.
     pub supports_websockets: bool,

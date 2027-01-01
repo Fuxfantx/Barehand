@@ -64,6 +64,7 @@ pub enum ContextAction {
     CiteInComposer(String),
     ClearTextSelection,
     OpenInWorkbench(String),
+    AllowPreview(std::path::PathBuf),
     ShowInFiles(std::path::PathBuf),
     OpenLinkExternal(LinkTarget),
     RevealFileLocation { path: std::path::PathBuf, explicit: bool },

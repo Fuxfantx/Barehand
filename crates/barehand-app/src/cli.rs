@@ -363,7 +363,7 @@ pub fn help_text(connections: &[ResolvedConnection], config_path: &Path, languag
     }
     out.push_str(t(language, "\nExamples:\n", "\n示例：\n"));
     out.push_str("  barehand\n");
-    out.push_str("  barehand -d task.json -m ollama/local-model\n");
+    out.push_str("  barehand -d task.json -m custom/local-model\n");
     out.push_str("  barehand -u files\n");
     out.push_str("  barehand -u files read_file '{\"path\":\"README.md\"}' -t 30\n");
     out.push_str("  barehand -u docs bu-login '{\"port\":8484,\"no_browser\":false}'\n");
@@ -373,6 +373,12 @@ pub fn help_text(connections: &[ResolvedConnection], config_path: &Path, languag
     out.push_str(t(language,
         "  Delegate: the shell starts in the current directory and stdout stays empty.\n    Put instructions in a user message. Barehand manages the system prompt.\n\n",
         "  Delegate：shell 从当前目录启动，stdout 保持为空。请将任务写在用户消息里，\n    系统提示由 Barehand 管理。\n\n"));
+    #[cfg(feature = "fiatlux")]
+    out.push_str(t(
+        language,
+        "  Experimental: -d task.json -m fiatlux/default loads the local GGUF.\n    Inference is not implemented.\n\n",
+        "  实验功能：-d task.json -m fiatlux/default 加载本地 GGUF。\n    尚未实现推理。\n\n",
+    ));
     out.push_str(t(language,
         "  MCP: -u <SERVER> lists tools; add <TOOL> [JSON] to call (`-` reads stdin).\n    bu-login / bu-logout are built-in tools for OAuth sign-in / sign-out.\n    -u must come first; the only help entry is barehand -h.\n\n",
         "  MCP：-u <SERVER> 列出工具；加 <TOOL> [JSON] 调用（`-` 从 stdin 读取）。\n    bu-login / bu-logout 是登录与退出远程 OAuth 的内置工具。\n    -u 须为首个参数；唯一帮助入口是 barehand -h。\n\n"));
@@ -389,7 +395,7 @@ pub fn help_text(connections: &[ResolvedConnection], config_path: &Path, languag
     // A connected connection with no catalogue at all needs an explicit model id.
     let mut unlisted = connections
         .iter()
-        .filter(|connection| connection.connected && connection.models.is_empty())
+        .filter(|connection| connection.connected && connection.id != "fiatlux" && connection.models.is_empty())
         .peekable();
     if unlisted.peek().is_some() {
         out.push_str(t(
@@ -466,7 +472,7 @@ fn append_models(out: &mut String, connections: &[ResolvedConnection], language:
     // Imported ids are data, not terminal instructions, and one long id cannot widen every row.
     let rows: Vec<(String, Option<u32>, &[String])> = connections
         .iter()
-        .filter(|connection| connection.connected)
+        .filter(|connection| connection.connected && connection.id != "fiatlux")
         .flat_map(|connection| {
             let provider = plain_text(&connection.id).into_owned();
             connection
@@ -638,9 +644,9 @@ mod tests {
             }
         );
         assert_eq!(
-            parse(&strings(&["--acp", "-m", "ollama/seed-model", "-e", "high"])),
+            parse(&strings(&["--acp", "-m", "custom/seed-model", "-e", "high"])),
             CliAction::Acp {
-                model: Some("ollama/seed-model".into()),
+                model: Some("custom/seed-model".into()),
                 effort: Some("high".into())
             }
         );
@@ -745,11 +751,11 @@ mod tests {
     fn delegate_policy_applies_to_both_help_languages() {
         let mut blocked = model("blocked", Some(200_000), &[]);
         blocked.delegate_allowed = false;
-        let connections = [connection("ollama", vec![blocked, model("ok", None, &[])])];
+        let connections = [connection("custom", vec![blocked, model("ok", None, &[])])];
         for lang in [Language::English, Language::Chinese] {
             let text = help_text(&connections, Path::new("config.json"), lang);
             assert!(!text.contains("blocked"));
-            assert!(text.contains("ollama/ok"));
+            assert!(text.contains("custom/ok"));
         }
     }
 
@@ -934,7 +940,7 @@ mod tests {
                     model("mini", None, &[]),
                 ],
             ),
-            connection("ollama", vec![model("local-model", Some(8_192), &["high"])]),
+            connection("custom", vec![model("local-model", Some(8_192), &["high"])]),
         ];
         for language in [Language::English, Language::Chinese] {
             let text = help_text(&connections, Path::new("config.json"), language);

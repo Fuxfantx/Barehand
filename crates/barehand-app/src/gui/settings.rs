@@ -2501,31 +2501,6 @@ fn action_button_at(
 }
 
 /// A 30 x 30 caption-style icon button: rounded hover plate, brighter icon and tooltip.
-fn caption_icon_button(
-    app: &mut App,
-    ui: &mut Ui,
-    rect: Rect,
-    icon: &str,
-    id: Id,
-    palette: Palette,
-    hover: &str,
-) -> bool {
-    let response = ui
-        .interact(rect, id, Sense::click())
-        .on_hover_cursor(CursorIcon::PointingHand)
-        .on_hover_text(hover);
-    let painter = ui.painter().clone();
-    let color = widgets::paint_button(ui, rect, &response, widgets::ButtonKind::Quiet, palette);
-    app.icons.paint(
-        ui.ctx(),
-        &painter,
-        icon,
-        Rect::from_center_size(rect.center(), Vec2::splat(18.0)),
-        color,
-    );
-    response.clicked()
-}
-
 fn toggle_at(ui: &Ui, rect: Rect, on: bool, id: Id, palette: Palette) -> bool {
     // One shared progress drives both track colour and knob position so the knob never arrives
     // before or after its track changes state; a switch answers on the control clock like every
@@ -3968,13 +3943,12 @@ fn connection_status(connection: &crate::connections::ResolvedConnection, langua
     } else {
         match connection.service.auth {
             ServiceAuth::ApiKey => {
-                if connection.api_key.is_none() {
+                if connection.missing_api_key() {
                     t(language, "Needs an API key", "需要 API 密钥")
                 } else {
                     t(language, "Not ready", "未就绪")
                 }
             }
-            ServiceAuth::None => t(language, "Not ready", "未就绪"),
             ServiceAuth::OAuth => t(language, "Needs you to sign in", "需要登录"),
             ServiceAuth::Cloud => t(language, "Needs a Google sign-in", "需要 Google 登录"),
         }
@@ -4995,7 +4969,11 @@ fn draw_connection_form(
             controls[key_row],
             Id::unique("settings-key"),
             &mut state.key_draft,
-            "Paste your API key",
+            if service.key_optional() {
+                t(app.cfg.language, "Optional", "可选")
+            } else {
+                "Paste your API key"
+            },
             true,
             palette,
         )
@@ -5568,7 +5546,7 @@ fn draw_vertex_sign_in(
         ui.ctx().request_repaint();
         match accept_sign_in(&flow.connection, connection_id, result) {
             Ok(()) => {
-                app.refresh_runtime();
+                app.refresh_connection(connection_id);
                 state.remember_unsaved_sign_in(app, connection_id);
                 state.status = Some(
                     t(
@@ -5731,20 +5709,16 @@ fn discovery_target(
             }
             Some(typed.to_owned())
         } else {
-            let connection = app
-                .connections
-                .iter()
-                .find(|connection| connection.id == connection_id)
-                .ok_or("Enter an API key before fetching models.")?;
-            if let Some(error) = &connection.key_error {
+            let connection = app.connections.iter().find(|c| c.id == connection_id);
+            if let Some(error) = connection.and_then(|c| c.key_error.as_ref()) {
                 return Err(error.clone());
             }
-            connection.api_key.clone()
+            connection.and_then(|c| c.api_key.clone())
         }
     } else {
         None
     };
-    if service.auth == ServiceAuth::ApiKey && api_key.is_none() {
+    if service.auth == ServiceAuth::ApiKey && !service.key_optional() && api_key.is_none() {
         return Err("Enter an API key before fetching models.".to_owned());
     }
     let target = DiscoveryTarget {
@@ -5902,15 +5876,18 @@ fn draw_saved_models_section(
             Pos2::new(row.right() - 44.0, row.center().y - 15.0),
             Vec2::new(30.0, 30.0),
         );
-        if caption_icon_button(
-            app,
+        if widgets::icon_button(
             ui,
+            &mut app.icons,
             edit_rect,
-            "pencil",
             Id::unique(("settings-saved-model-edit", entry.id.as_str())),
+            ("pencil", BUTTON_ICON),
+            ButtonKind::Quiet,
             palette,
-            t(language, "Edit saved model", "编辑已保存模型"),
-        ) {
+        )
+        .on_hover_text(t(language, "Edit saved model", "编辑已保存模型"))
+        .clicked()
+        {
             edit = Some(index);
         }
     }
@@ -6194,7 +6171,7 @@ fn save_connection(app: &mut App, state: &mut SettingsState, form: &ConnectionFo
         state.status = Some(invalid_api_key_message(service, app.cfg.connections.get(connection_id)));
         return;
     }
-    if (service.auth == ServiceAuth::ApiKey || matches!(service.id, "copilot" | "chatgpt" | "vertex" | "vertex-claude"))
+    if !service.key_optional()
         && key.is_empty()
         && existing.and_then(|connection| connection.api_key.as_ref()).is_none()
         && stored_secret(connection_id).is_none()
@@ -6482,7 +6459,7 @@ fn make_default(app: &mut App, state: &mut SettingsState, service: &ServiceDef, 
     set_default_model(app, &choice);
     let label = choice.model.display_name();
     app.save_config();
-    app.refresh_runtime();
+    app.refresh_runtime(None);
     state.status = None;
     state.confirm_remove = false;
     app.notify(
@@ -7479,6 +7456,22 @@ mod tests {
     }
 
     #[cfg(feature = "fiatlux")]
+    fn settle_fiatlux(app: &mut App, ctx: &egui::Context) {
+        // Drain the real catalogue before installing fixtures, or the last queued save
+        // before re-reading preferences. Neither completion runs in an isolated Sheet.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while app.local.reading() || app.local.dirty || app.local.unconfirmed {
+            app.poll_local_models(ctx);
+            app.flush_profile(ctx);
+            assert!(
+                std::time::Instant::now() < deadline,
+                "Fiatlux background work did not finish"
+            );
+            std::thread::yield_now();
+        }
+    }
+
+    #[cfg(feature = "fiatlux")]
     #[test]
     fn fiatlux_page_scopes_controls_to_available_models_and_saves_choices() {
         use super::super::local_models::Attention;
@@ -7503,6 +7496,7 @@ mod tests {
         ] {
             assert!(sheet.ctx.read_response(id).is_none());
         }
+        settle_fiatlux(&mut app, &sheet.ctx);
         app.local.models = crate::gui::app::tests::fiatlux_samples();
         // A delayed completion is polled by App, not by this isolated sheet. Even
         // if opening the sample has already failed, cancellation must discard it.
@@ -7532,6 +7526,7 @@ mod tests {
         assert_eq!(app.local.prefs.effort.as_deref(), Some("medium"));
         assert_eq!(app.local.prefs.attention, Attention::Q8_0);
         let expected = app.local.prefs.default_model.clone();
+        settle_fiatlux(&mut app, &sheet.ctx);
         app.local.prefs = Default::default();
         app.restore_local_models(&sheet.ctx);
         assert_eq!(app.local.prefs.default_model, expected);
@@ -7565,6 +7560,7 @@ mod tests {
             assert!(sheet.ctx.read_response(skel).is_some());
             app.local.skel_edit = root.join("my-skels").to_string_lossy().into_owned();
             app.save_skel_path();
+            settle_fiatlux(&mut app, &sheet.ctx);
             app.restore_local_models(&sheet.ctx);
             assert!(app.local.prefs.npu);
             assert!(app.local.skel_edit.ends_with("my-skels"));

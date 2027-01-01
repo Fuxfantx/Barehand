@@ -3534,6 +3534,50 @@ fn branching_copies_the_prefix_meta_files_and_snapshot_history() {
 }
 
 #[test]
+fn a_branch_can_recover_a_removed_reply_and_rewind_again() {
+    let root = test_app_root("branch-edited");
+    let store = SessionStore::new(Paths::rooted(&root));
+    let meta = store.create("C:\\work").unwrap();
+    let files = store.files(&meta.id).unwrap();
+    let mut journal = barehand_core::journal::Journal::open(&files.journal()).unwrap();
+    for (index, text) in ["one", "two"].into_iter().enumerate() {
+        let mut user = event_user(text);
+        if let barehand_core::session::JournalEvent::User { ts, .. } = &mut user {
+            *ts = index as f64 + 1.0;
+        }
+        journal.append(&user).unwrap();
+        journal.append(&event_assistant(text)).unwrap();
+    }
+    drop(journal);
+    let items = vec![
+        transcript::user_message("one", &[]),
+        transcript::assistant_message("one"),
+    ];
+    let saved = serde_json::json!({ "cuts": [[1.0,0],[2.0,2]], "items": items });
+    barehand_core::paths::atomic_write(&files.rewind_contexts(), saved.to_string().as_bytes()).unwrap();
+    let branch = branch_session(
+        &store,
+        &meta,
+        &BranchRequest {
+            assistant: 1,
+            text: "one".into(),
+        },
+    )
+    .unwrap();
+    let new_files = store.files(&branch.id).unwrap();
+    assert_eq!(transcript::load(&new_files.transcript()).unwrap().items, items);
+    assert!(
+        !std::fs::read_to_string(new_files.rewind_contexts())
+            .unwrap()
+            .contains("2.0")
+    );
+    crate::rewind::truncate_conversation(&new_files, 0).unwrap();
+    assert!(transcript::load(&new_files.transcript()).unwrap().items.is_empty());
+    assert_eq!(read_journal(&files).len(), 4);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
 fn a_stale_reply_does_not_create_a_branch() {
     let root = test_app_root("branch-stale");
     let store = SessionStore::new(Paths::rooted(&root));
@@ -4323,6 +4367,15 @@ pub(super) fn finish_transfer(app: &mut App) {
     }
 }
 
+fn finish_navigation(app: &mut App) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while app.session_navigation.pending() {
+        app.poll_session_navigation();
+        assert!(Instant::now() < deadline);
+        thread::yield_now();
+    }
+}
+
 #[test]
 fn startup_index_preserves_live_edits_archive_delete_and_unread_without_reopening_the_view() {
     let root = test_app_root("initial-index");
@@ -4352,9 +4405,11 @@ fn startup_index_preserves_live_edits_archive_delete_and_unread_without_reopenin
         "new title"
     );
     app.open_session(&archived.id);
+    finish_navigation(&mut app);
     assert!(app.start_batch(&Context::default(), vec![archived.id.clone()], SessionAction::Archive));
     finish_transfer(&mut app);
     app.open_session(&deleted.id);
+    finish_navigation(&mut app);
     assert!(app.start_batch(&ctx, vec![deleted.id.clone()], SessionAction::Trash));
     finish_transfer(&mut app);
     app.composer = "new draft".into();
@@ -4469,6 +4524,24 @@ fn a_failed_profile_row_can_retry_on_exit_without_replaying_successful_edits() {
     assert!(saved.pinned);
     assert_eq!(saved.title, "after failure");
     assert_eq!(app.store.load(&ok.id).unwrap().title, "outside");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn unindexed_navigation_never_blocks_or_overtakes_a_newer_choice() {
+    let (mut app, root) = test_app("session-navigation");
+    let pending = app.store.create("work").unwrap();
+    let other = app.store.create("other").unwrap();
+    app.index_session(other.clone());
+    app.open_session(&pending.id);
+    assert!(app.session_navigation.pending());
+    app.open_session(&other.id);
+    assert!(!app.session_navigation.pending());
+    assert_eq!(app.current_meta().unwrap().id, other.id);
+    app.open_session(&pending.id);
+    finish_navigation(&mut app);
+    assert_eq!(app.current_meta().unwrap().id, pending.id);
+    app.shutdown();
     let _ = std::fs::remove_dir_all(root);
 }
 
@@ -8251,6 +8324,9 @@ fn side_chat_configures_history_model_and_effort_independently_of_the_main_turn(
     assert_eq!(turn.model, "old-model");
     assert_eq!(turn.effort.as_deref(), Some("low"));
 
+    assert_eq!(turn.tools[0].name, "shell");
+    app.apply_picker_choice(model_picker::PickerChoice::ToggleTools, &[]);
+    assert!(prepare(&mut app).0.tools.is_empty());
     app.cfg.side_chat_context = SideChatContext::Fresh;
     app.cfg.side_chat_effort = SideChatEffort::Medium;
     let (turn, source) = prepare(&mut app);
@@ -8358,6 +8434,101 @@ pub(super) fn test_app(name: &str) -> (App, PathBuf) {
 }
 
 #[test]
+fn blocked_links_need_consent_and_never_gain_external_launch_actions() {
+    use crate::gui::context_menu::ContextRow;
+    let (mut app, root) = test_app("blocked-preview");
+    let ctx = Context::default();
+    app.pending_folder = Some(root.display().to_string());
+    app.view_session = None;
+    app.view_new = true;
+    let path = PathBuf::from(r"Q:\external\report.md");
+    let menu = |app: &mut App, explicit| {
+        let target = LinkTarget::Local {
+            path: path.clone(),
+            explicit,
+        };
+        app.open_link_menu(
+            &ctx,
+            LinkMenuRequest {
+                target,
+                anchor: Pos2::ZERO,
+            },
+            Some("preview".into()),
+        );
+        let mut grant = None;
+        let mut preview = false;
+        for row in app.context_menu.take().unwrap().rows {
+            if let ContextRow::Item(item) = row {
+                match item.action {
+                    Some(action @ ContextAction::AllowPreview(_)) => grant = Some(action),
+                    Some(ContextAction::OpenInWorkbench(_)) => preview = true,
+                    Some(ContextAction::OpenLinkExternal(_) | ContextAction::ShowInFiles(_)) => panic!("preview only"),
+                    _ => {}
+                }
+            }
+        }
+        (grant, preview)
+    };
+    assert!(matches!(menu(&mut app, false), (None, false)));
+    let (grant, preview) = menu(&mut app, true);
+    assert!(!preview);
+    app.handle_context_action(&ctx, grant.unwrap());
+    assert!(app.preview_prompt.is_some() && app.cfg.preview_folders.is_empty());
+    app.clear_reading_state();
+    assert!(app.preview_prompt.is_none() && app.folder_check.is_none());
+    app.cfg.preview_folders.insert(
+        mentions::folder_key(app.current_folder().unwrap()),
+        vec![r"Q:\external".into()],
+    );
+    assert!(matches!(menu(&mut app, true), (None, true)));
+    assert!(matches!(menu(&mut app, false), (None, false)));
+    app.shutdown();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn preview_grants_are_explicit_project_scoped_and_revocable_offline() {
+    let (mut app, root) = test_app("preview-grant");
+    let ctx = Context::default();
+    let project = root.join("work").display().to_string();
+    app.pending_folder = Some(project.clone());
+    app.view_session = None;
+    app.view_new = true;
+    let folder = root.join("extras");
+    let file = folder.join("docs").join("notes.md");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, "# note").unwrap();
+    let edit = |app: &mut App, action| {
+        app.edit_folders(&ctx, action, folder.to_str().unwrap());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.folder_check.is_some() {
+            app.poll_folder_check();
+            assert!(Instant::now() < deadline);
+            thread::yield_now();
+        }
+    };
+    edit(&mut app, folders::Edit::Add);
+    assert!(!app.allows_preview(&file));
+    edit(&mut app, folders::Edit::Allow);
+    assert!(app.allows_preview(&file));
+    assert!(!app.allows_preview(&root.join("extras2/notes.md")));
+    let config: Config = serde_json::from_value(serde_json::to_value(&app.cfg).unwrap()).unwrap();
+    assert_eq!(config.preview_folders, app.cfg.preview_folders);
+    app.pending_folder = Some(root.display().to_string());
+    assert!(!app.allows_preview(&file));
+    app.pending_folder = Some(project);
+    edit(&mut app, folders::Edit::Revoke);
+    assert!(!app.allows_preview(&file));
+    assert!(!app.cfg.completion_folders.is_empty());
+    edit(&mut app, folders::Edit::Allow);
+    std::fs::remove_dir_all(&folder).unwrap();
+    edit(&mut app, folders::Edit::Remove);
+    assert!(app.cfg.completion_folders.is_empty() && app.cfg.preview_folders.is_empty());
+    app.shutdown();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
 fn additional_folder_check_is_bound_to_the_original_project_and_removal_needs_no_disk() {
     let (mut app, root) = test_app("check-completion-folder");
     let ctx = Context::default();
@@ -8367,19 +8538,19 @@ fn additional_folder_check_is_bound_to_the_original_project_and_removal_needs_no
     app.view_session = None;
     app.view_new = true;
     let key = mentions::folder_key(&root.to_string_lossy());
-    app.edit_completion_folders(&ctx, true, "library");
-    assert!(app.completion_folder.is_some());
+    app.edit_folders(&ctx, folders::Edit::Add, "library");
+    assert!(app.folder_check.is_some());
     app.pending_folder = Some(folder.to_string_lossy().into_owned());
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while app.completion_folder.is_some() {
-        app.poll_completion_folder();
+    while app.folder_check.is_some() {
+        app.poll_folder_check();
         assert!(std::time::Instant::now() < deadline);
         std::thread::yield_now();
     }
     assert_eq!(app.cfg.completion_folders[&key], [folder.to_string_lossy()]);
     std::fs::remove_dir_all(folder).unwrap();
     app.pending_folder = Some(root.to_string_lossy().into_owned());
-    app.edit_completion_folders(&ctx, false, "library");
+    app.edit_folders(&ctx, folders::Edit::Remove, "library");
     assert!(!app.cfg.completion_folders.contains_key(&key));
     drop(app);
     let _ = std::fs::remove_dir_all(root);
@@ -8729,9 +8900,11 @@ fn archive_refuses_while_a_worker_runs_or_an_import_is_pending() {
 fn catalogue_edits_reach_background_turns_without_losing_a_pending_switch() {
     use barehand_core::models::InputType;
     let (mut app, root) = test_app("running-editor");
-    let meta = test_meta("ollama", "local", None);
-    app.cfg.connections.entry("ollama".into()).or_default().models = vec![test_model("local", Some(128_000), &[])];
-    app.refresh_runtime();
+    let meta = test_meta("custom", "local", None);
+    let profile = app.cfg.connections.entry("custom".into()).or_default();
+    profile.api_base = Some("http://127.0.0.1:9000/v1".into());
+    profile.models = vec![test_model("local", Some(128_000), &[])];
+    app.refresh_runtime(None);
     app.index_session(meta.clone());
     let slot = Arc::new(Mutex::new(None));
     app.workers.insert(
@@ -8744,20 +8917,32 @@ fn catalogue_edits_reach_background_turns_without_losing_a_pending_switch() {
             unconfirmed: None,
         },
     );
-    app.cfg.connections.get_mut("ollama").unwrap().models[0].delegate_allowed = false;
-    app.refresh_connection("ollama");
+    app.cfg.connections.get_mut("custom").unwrap().models[0].delegate_allowed = false;
+    app.refresh_connection("custom");
     assert!(slot.lock().unwrap().is_none());
     app.deliver_running_model_change(&meta, None);
     app.toasts.clear();
-    let model = &mut app.cfg.connections.get_mut("ollama").unwrap().models[0];
+    let model = &mut app.cfg.connections.get_mut("custom").unwrap().models[0];
     model.context_window = Some(64_000);
     model.set_input_type(InputType::Full);
     model.max_output = Some(2048);
-    app.refresh_connection("ollama");
-    app.cfg.connections.get_mut("ollama").unwrap().models[0].context_window = Some(8192);
-    app.refresh_connection("ollama");
+    app.refresh_connection("custom");
+    app.cfg.connections.get_mut("custom").unwrap().models[0].context_window = Some(8192);
+    app.refresh_connection("custom");
     let pending = slot.lock().unwrap().take().unwrap();
     assert_eq!(pending.context_window, 8192);
+    assert_eq!(pending.tools[0].name, "shell");
+    app.apply_picker_choice(model_picker::PickerChoice::ToggleTools, &[]);
+    assert!(slot.lock().unwrap().take().unwrap().tools.is_empty());
+    let mut extra = vec![
+        ("tools".into(), serde_json::json!([{}])),
+        ("tool_choice".into(), "required".into()),
+        ("keep".into(), true.into()),
+    ];
+    assert!(app.gui_tools(Some("low"), &mut extra).is_empty());
+    assert_eq!(extra, [("keep".to_string(), true.into())]);
+    assert_eq!(app.gui_tools(Some("persistent"), &mut extra)[0].name, "shell");
+    assert!(app.ui_state.tools_disabled);
     assert_eq!(pending.input_type, InputType::Full);
     assert_eq!(pending.max_output_tokens, Some(2048));
     assert!(
@@ -8766,8 +8951,8 @@ fn catalogue_edits_reach_background_turns_without_losing_a_pending_switch() {
             .as_deref()
             .is_some_and(|note| note.starts_with("New Model · "))
     );
-    app.cfg.connections.get_mut("ollama").unwrap().models[0].context_window = None;
-    app.refresh_connection("ollama");
+    app.cfg.connections.get_mut("custom").unwrap().models[0].context_window = None;
+    app.refresh_connection("custom");
     assert!(slot.lock().unwrap().is_none());
     assert!(!app.toasts.is_empty());
     let _ = std::fs::remove_dir_all(root);

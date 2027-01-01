@@ -1,15 +1,23 @@
 //! Read-only discovery for the model picker. Catalogue eligibility is not load validation.
 //! Do not execute templates or read/dequantize weight tensors here.
 
-use std::collections::BTreeMap;
+use crate::format::gguf::{self, FIXED_BYTES, MAX_TENSORS};
+use crate::format::kv::{self, Array, Kind};
+use crate::format::source::{BUFFER_BYTES, FileSource, Source, Window};
+use crate::format::tensor::{DEFAULT_ALIGNMENT, MAX_PARTS};
+pub use crate::format::tensor::{FileId, FileInfo, SplitSet, TensorInfo};
+use std::collections::BTreeSet;
 use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader, Read};
+use std::io::{self, BufReader};
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 #[path = "catalog_load.rs"]
 mod loader;
-pub use loader::{LoadedModel, load};
+#[path = "catalog_split.rs"]
+mod split;
+pub use loader::{LoadedModel, TokenizerArray, load};
+pub use split::inspect;
 
 const MAX_HEADER: u64 = 64 << 20;
 const MAX_ENTRIES: usize = 16_384;
@@ -41,13 +49,18 @@ pub struct Catalog {
 /// Scan an explicitly chosen tree, skipping junctions and links. Invalid/unsupported GGUFs
 /// are not candidates. A cancelled walk never publishes a partially selected model.
 pub fn scan(root: &Path, cancelled: impl Fn() -> bool) -> io::Result<Catalog> {
-    let mut pending = vec![(root.to_owned(), 0)];
-    let mut files = BTreeMap::new();
+    let mut pending = vec![(std::path::absolute(root)?, 0)];
+    let mut files = BTreeSet::new();
     let mut entries = 0;
     let mut candidates = 0;
     let mut result = Catalog::default();
     'walk: while let Some((folder, depth)) = pending.pop() {
-        let dir = match fs::read_dir(folder) {
+        if cancelled() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        // The root is user-selected. A queued child may have been replaced
+        // with a junction since enumeration; don't walk the new destination.
+        let (_guards, dir) = match split::pin(&folder).and_then(|g| Ok((g, fs::read_dir(&folder)?))) {
             Ok(dir) => dir,
             Err(e) if depth == 0 => return Err(e),
             Err(_) => {
@@ -79,24 +92,33 @@ pub fn scan(root: &Path, cancelled: impl Fn() -> bool) -> io::Result<Catalog> {
                 }
             } else if meta.is_file() && path.extension().is_some_and(|s| s.eq_ignore_ascii_case("gguf")) {
                 candidates += 1;
-                let Ok(file) = File::open(&path) else {
-                    result.partial = true;
-                    continue;
-                };
-                let mut reader = BufReader::with_capacity(64 * 1024, file).take(MAX_HEADER.min(meta.len()));
-                if let Ok(info) = header(&mut reader, meta.len(), &cancelled, None) {
-                    files.insert(path, info);
+                files.insert(path);
+            }
+        }
+    }
+    // The walk bounds the authorised candidates, even if cut short. Index only
+    // one complete set at a time; don't keep every file's tensor names alive.
+    for path in &files {
+        if cancelled() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        let Ok(paths) = split::paths(path) else { continue };
+        if paths[0] != *path || !paths.iter().all(|p| files.contains(p)) {
+            continue;
+        }
+        match split::index(&paths, None, &cancelled, |_| {}) {
+            Ok(index) => {
+                if let Some(model) = index.first.model(path, &index.directory) {
+                    result.models.push(model);
                 }
             }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => return Err(e),
+            Err(e) if matches!(e.kind(), io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof) => (),
+            Err(_) => result.partial = true,
         }
     }
     if cancelled() {
         return Err(io::ErrorKind::Interrupted.into());
-    }
-    for (path, info) in &files {
-        if let Some(model) = info.model(path, &files) {
-            result.models.push(model);
-        }
     }
     result
         .models
@@ -104,63 +126,28 @@ pub fn scan(root: &Path, cancelled: impl Fn() -> bool) -> io::Result<Catalog> {
     Ok(result)
 }
 
-#[derive(Default)]
 struct Header {
     name: String,
     arch: String,
     kind: Option<String>,
     file_type: Option<u32>,
     context: Option<u32>,
-    split: Option<u32>,
-    count: Option<u32>,
-    total: Option<u32>,
-    tensors: u64,
-    has_first_layer: bool,
     medium_profile: bool,
-    alignment: Option<u32>,
-    index_bytes: u64,
-}
-
-fn shard_path(first: &Path, i: u32, count: u32) -> Option<PathBuf> {
-    if !(2..=128).contains(&count) || i >= count {
-        return None;
-    }
-    let stem = first.file_stem()?.to_str()?;
-    let base = stem.strip_suffix(&format!("-00001-of-{count:05}"))?;
-    let ext = first.extension()?.to_str()?;
-    Some(first.with_file_name(format!("{base}-{:05}-of-{count:05}.{ext}", i + 1)))
+    tokenizer: TokenizerIndex,
 }
 
 impl Header {
-    fn index_size(&self, path: &Path, files: &BTreeMap<PathBuf, Header>) -> Option<u64> {
-        let count = self.count.unwrap_or(1);
-        if !(1..=128).contains(&count)
-            || self.split.unwrap_or(0) != 0
-            || (count > 1 && (self.split.is_none() || self.total.is_none()))
-        {
-            return None;
-        }
-        let mut tensors = self.tensors;
-        let mut bytes = self.index_bytes;
-        for i in 1..count {
-            let part = files.get(&shard_path(path, i, count)?)?;
-            if part.split != Some(i)
-                || part.count != Some(count)
-                || part.total != self.total
-                || (!part.arch.is_empty() && part.arch != self.arch)
-                || (!part.name.is_empty() && part.name != self.name)
-                || (part.file_type.is_some() && part.file_type != self.file_type)
-            {
+    fn model(&self, path: &Path, directory: &SplitSet) -> Option<Model> {
+        // Raw type IDs aren't file recipes. Keep unknowns inspectable without
+        // advertising them or a standalone MTP (no layer zero) in the picker.
+        let mut has_trunk = false;
+        for (name, tensor) in directory.tensors() {
+            if !matches!(tensor.raw_type, 0..=2 | 8 | 11..=14 | 20 | 23 | 30 | 42) {
                 return None;
             }
-            tensors = tensors.checked_add(part.tensors)?;
-            bytes = bytes.checked_add(part.index_bytes)?;
+            has_trunk |= name.starts_with("blk.0.");
         }
-        (tensors <= 100_000 && self.total.is_none_or(|total| u64::from(total) == tensors)).then_some(bytes)
-    }
-
-    fn model(&self, path: &Path, files: &BTreeMap<PathBuf, Header>) -> Option<Model> {
-        if !self.has_first_layer
+        if !has_trunk
             || self.kind.as_deref().is_some_and(|kind| kind != "model")
             || self.name.trim().is_empty()
             || self.name.chars().any(char::is_control)
@@ -194,7 +181,7 @@ impl Header {
         };
         Some(Model {
             path: path.to_owned(),
-            index_bytes: self.index_size(path, files)?,
+            index_bytes: directory.index_bytes(),
             name: self.name.trim().to_owned(),
             quantization,
             context: self.context,
@@ -208,163 +195,49 @@ fn invalid() -> io::Error {
     io::ErrorKind::InvalidData.into()
 }
 
-fn bytes<const N: usize>(r: &mut impl Read) -> io::Result<[u8; N]> {
-    let mut b = [0; N];
-    r.read_exact(&mut b)?;
-    Ok(b)
-}
-fn u32le(r: &mut impl Read) -> io::Result<u32> {
-    Ok(u32::from_le_bytes(bytes(r)?))
-}
-fn u64le(r: &mut impl Read) -> io::Result<u64> {
-    Ok(u64::from_le_bytes(bytes(r)?))
-}
-fn string(r: &mut impl Read, max: u64) -> io::Result<String> {
-    let len = u64le(r)?;
-    if len > max {
-        return Err(invalid());
-    }
-    let mut data = vec![0; len as usize];
-    r.read_exact(&mut data)?;
-    String::from_utf8(data).map_err(|_| invalid())
-}
-fn integer(r: &mut impl Read, ty: u32) -> io::Result<u32> {
-    match ty {
-        0 => Ok(bytes::<1>(r)?[0].into()),
-        2 => Ok(u16::from_le_bytes(bytes(r)?).into()),
-        4 | 5 => u32le(r),
-        _ => Err(invalid()),
-    }
-}
-fn skip(r: &mut impl BufRead, mut len: u64) -> io::Result<()> {
-    while len > 0 {
-        let n = len.min(r.fill_buf()?.len() as u64) as usize;
-        if n == 0 {
-            return Err(invalid());
-        }
-        r.consume(n);
-        len -= n as u64;
-    }
-    Ok(())
-}
-fn skip_value(r: &mut impl BufRead, ty: u32, cancelled: &impl Fn() -> bool) -> io::Result<()> {
-    let (ty, count) = if ty == 9 { (u32le(r)?, u64le(r)?) } else { (ty, 1) };
-    if count > 2_000_000 {
-        return Err(invalid());
-    }
-    let size = match ty {
-        0 | 1 | 7 => 1,
-        2 | 3 => 2,
-        4..=6 => 4,
-        10..=12 => 8,
-        8 => {
-            for i in 0..count {
-                if i % 4096 == 0 && cancelled() {
-                    return Err(io::ErrorKind::Interrupted.into());
-                }
-                let n = u64le(r)?;
-                skip(r, n)?;
-            }
-            return Ok(());
-        }
-        _ => return Err(invalid()),
-    };
-    skip(r, count * size)
+/// First-shard identifiers, not a constructed tokenizer or an executable template.
+#[derive(Default, Debug)]
+pub struct TokenizerIndex {
+    pub model: Option<String>,
+    pub pre: Option<String>,
+    pub template_bytes: Option<u64>,
+    tokens: Option<Array>,
+    merges: Option<Array>,
+    token_type: Option<Array>,
+    scores: Option<Array>,
 }
 
-fn header(
-    r: &mut std::io::Take<impl BufRead>,
-    file_len: u64,
-    cancelled: &impl Fn() -> bool,
-    mut directory: Option<&mut Vec<(String, u64)>>,
-) -> io::Result<Header> {
-    if &bytes::<4>(r)? != b"GGUF" || u32le(r)? != 3 {
-        return Err(invalid());
-    }
-    let tensors = u64le(r)?;
-    let kv = u64le(r)?;
-    if !(1..=100_000).contains(&tensors) || kv > 16_384 {
-        return Err(invalid());
-    }
-    let mut h = Header {
-        tensors,
-        ..Default::default()
+fn metadata(mut fields: kv::Metadata) -> io::Result<Header> {
+    let arch = fields.take_text("general.architecture")?.unwrap_or_default();
+    let context = match arch.as_str() {
+        "qwen35" => fields.number("qwen35.context_length")?,
+        "qwen4exp" => fields.number("qwen4exp.context_length")?,
+        _ => None,
     };
-    for _ in 0..kv {
-        if cancelled() {
-            return Err(io::ErrorKind::Interrupted.into());
-        }
-        let key = string(r, 1024)?;
-        let ty = u32le(r)?;
-        match key.as_str() {
-            "general.architecture" if ty == 8 => h.arch = string(r, 64)?,
-            "general.name" if ty == 8 => h.name = string(r, 512)?,
-            "general.type" if ty == 8 => h.kind = Some(string(r, 64)?),
-            "tokenizer.chat_template" if ty == 8 => {
-                // qwen4exp also ships with the medium/xhigh profile. Inspect only its
-                // effort declaration: do not infer options from arbitrary prompt words.
-                let template = string(r, 1 << 20)?;
-                h.medium_profile = template.lines().any(|line| {
-                    line.contains("reasoning_effort not in")
-                        && (line.contains("'medium'") || line.contains("\"medium\""))
-                });
-            }
-            "general.alignment" => h.alignment = Some(integer(r, ty)?),
-            "general.file_type" => h.file_type = Some(integer(r, ty)?),
-            "qwen35.context_length" | "qwen4exp.context_length" => h.context = Some(integer(r, ty)?),
-            "split.no" => h.split = Some(integer(r, ty)?),
-            "split.count" => h.count = Some(integer(r, ty)?),
-            "split.tensors.count" => h.total = Some(integer(r, ty)?),
-            _ => skip_value(r, ty, cancelled)?,
-        }
-    }
-    // A standalone MTP sidecar can claim both `general.type=model` and a supported
-    // architecture. Inspect the directory for a real trunk, not just output/nextn.
-    let mut last_offset = 0u64;
-    for i in 0..tensors {
-        if i % 32 == 0 && cancelled() {
-            return Err(io::ErrorKind::Interrupted.into());
-        }
-        let name = string(r, 512)?;
-        h.has_first_layer |= name.starts_with("blk.0.");
-        let rank = u32le(r)?;
-        if !(1..=4).contains(&rank) {
-            return Err(invalid());
-        }
-        for _ in 0..rank {
-            if u64le(r)? == 0 {
-                return Err(invalid());
-            }
-        }
-        // GGML tensor types, not file recipes. Never advertise PTQ or an unknown layout.
-        if !matches!(u32le(r)?, 0..=2 | 8 | 11..=14 | 20 | 23 | 30 | 42) {
-            return Err(invalid());
-        }
-        let offset = u64le(r)?;
-        last_offset = last_offset.max(offset);
-        if let Some(ref mut entries) = directory {
-            entries.push((name, offset));
-        }
-    }
-    let consumed = MAX_HEADER.min(file_len) - r.limit();
-    h.index_bytes = consumed;
-    let align = u64::from(h.alignment.unwrap_or(32));
-    if !align.is_power_of_two() {
-        return Err(invalid());
-    }
-    let start = consumed.checked_next_multiple_of(align).ok_or_else(invalid)?;
-    if start >= file_len || last_offset >= file_len - start {
-        return Err(invalid());
-    }
-    if let Some(entries) = directory {
-        for (_, offset) in entries {
-            if !offset.is_multiple_of(align) {
-                return Err(invalid());
-            }
-            *offset += start;
-        }
-    }
-    Ok(h)
+    // Only inspect the effort declaration. Never retain, print or execute the template.
+    let template = fields.take_text("tokenizer.chat_template")?;
+    let medium_profile = template.as_ref().is_some_and(|s| {
+        s.lines().any(|line| {
+            line.contains("reasoning_effort not in") && (line.contains("'medium'") || line.contains("\"medium\""))
+        })
+    });
+    Ok(Header {
+        arch,
+        context,
+        medium_profile,
+        name: fields.take_text("general.name")?.unwrap_or_default(),
+        kind: fields.take_text("general.type")?,
+        file_type: fields.number("general.file_type")?,
+        tokenizer: TokenizerIndex {
+            model: fields.take_text("tokenizer.ggml.model")?,
+            pre: fields.take_text("tokenizer.ggml.pre")?,
+            template_bytes: template.map(|s| s.len() as u64),
+            tokens: fields.take_array("tokenizer.ggml.tokens", Kind::String)?,
+            merges: fields.take_array("tokenizer.ggml.merges", Kind::String)?,
+            token_type: fields.take_array("tokenizer.ggml.token_type", Kind::I32)?,
+            scores: fields.take_array("tokenizer.ggml.scores", Kind::F32)?,
+        },
+    })
 }
 
 #[cfg(test)]

@@ -78,6 +78,15 @@ impl<'a> MessagePairs<'a> {
         ordinal
     }
 
+    /// A repeated message that lost one occurrence is not a unique live cut.
+    pub fn missing_copy(&self, target: usize) -> bool {
+        let Some(Some(key)) = self.sent.get(target) else {
+            return true;
+        };
+        self.places.iter().filter(|(_, k)| k == key).count()
+            < self.sent.iter().filter(|k| k.as_ref() == Some(key)).count()
+    }
+
     /// Find one selected journal event. At equal keys the newest pair wins. Most
     /// histories (including prefix deletions) resolve in the linear suffix pass.
     pub fn locate(mut self, target: usize) -> Option<usize> {

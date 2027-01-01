@@ -191,6 +191,7 @@ pub fn show(
                         search_id,
                         t(language, "Search projects", "搜索项目"),
                         palette,
+                        0.0,
                     );
                     // Text input and Enter may arrive in the same frame. Confirm the freshly
                     // filtered result, never a project from the preceding keystroke.

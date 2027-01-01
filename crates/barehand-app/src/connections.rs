@@ -58,6 +58,10 @@ pub struct ResolvedConnection {
     pub default_model: Option<String>,
 }
 
+pub(crate) fn shell_tools(config: &Config) -> Vec<barehand_provider::ToolSpec> {
+    vec![barehand_provider::ToolSpec::shell(config.tool_output_suggestion)]
+}
+
 impl ResolvedConnection {
     /// Snapshot the same model and local policies for GUI, ACP and delegate turns.
     pub fn configure_turn(&self, turn: &mut TurnConfig, config: &Config, model: &ModelEntry) {
@@ -76,8 +80,6 @@ impl ResolvedConnection {
             config.unbounded_connection_retries,
         );
         (turn.cache_keepalive_s, turn.cache_keepalive_max) = self.cache_keepalive(config);
-        turn.tools
-            .push(barehand_provider::ToolSpec::shell(config.tool_output_suggestion));
         turn.shell_env_policy = config.shell_environment_policy.clone();
         turn.token_estimation = config.token_estimation;
     }
@@ -124,6 +126,10 @@ impl ResolvedConnection {
         }
     }
 
+    pub(crate) fn missing_api_key(&self) -> bool {
+        self.service.auth == ServiceAuth::ApiKey && !self.service.key_optional() && self.api_key.is_none()
+    }
+
     /// Why the connection is not usable, for a tooltip.
     pub fn unavailable_reason(&self) -> Option<String> {
         if let Some(problem) = &self.key_error {
@@ -135,7 +141,7 @@ impl ResolvedConnection {
             Some("this connection is disabled".to_owned())
         } else if self.base_url.trim().is_empty() {
             Some("this connection has no API base URL".to_owned())
-        } else if self.service.auth == ServiceAuth::ApiKey && self.api_key.is_none() {
+        } else if self.missing_api_key() {
             Some("this connection needs an API key".to_owned())
         } else if self.connected {
             None
@@ -275,42 +281,56 @@ pub fn delete_api_key(connection: &str) -> Result<(), String> {
 /// the CLI can list what could be connected. Extra profiles are configs whose `service` names the
 /// service under a different key, which is how one service can hold several named connections.
 pub fn resolve_connections(config: &Config) -> Vec<ResolvedConnection> {
+    refresh_catalogue(config, &[], None)
+}
+
+/// A model-list refresh must not synchronously query Credential Manager for every
+/// account on the UI thread. Re-read only new or explicitly changed credentials.
+pub(crate) fn refresh_catalogue(
+    config: &Config,
+    previous: &[ResolvedConnection],
+    changed: Option<&str>,
+) -> Vec<ResolvedConnection> {
     let wanted_default = config.default_model();
-    let mut profiles: Vec<(&str, &'static ServiceDef, Option<&ConnectionConfig>)> = Vec::with_capacity(SERVICES.len());
-    for service in SERVICES {
-        profiles.push((service.id, service, config.connections.get(service.id)));
-        for (key, connection) in &config.connections {
-            if key == service.id || connection.service_id(key) != service.id {
-                continue;
-            }
-            profiles.push((key.as_str(), service, Some(connection)));
-        }
-    }
-    let mut out = Vec::with_capacity(profiles.len());
+    let profiles = SERVICES.iter().flat_map(|service| {
+        // Credential Manager indexes by profile id. Never hand a built-in
+        // connection's credential to an endpoint claiming the same name.
+        let base = config
+            .connections
+            .get(service.id)
+            .filter(|c| c.service_id(service.id) == service.id);
+        let named = config.connections.iter().filter_map(move |(id, profile)| {
+            (id != service.id
+                && profile.service_id(id) == service.id
+                && !SERVICES.iter().any(|reserved| reserved.id == id))
+            .then_some((id.as_str(), service, Some(profile)))
+        });
+        std::iter::once((service.id, service, base)).chain(named)
+    });
+    let mut out = Vec::with_capacity(SERVICES.len() + config.connections.len());
     for (connection_id, service, connection) in profiles {
         let base_url = service.base(connection).trim().to_owned();
         let style = service.style(connection);
         let key_env = service.key_env(connection).map(str::to_owned);
-        let (api_key, key_error) = if service.supported
-            && (service.auth == ServiceAuth::ApiKey
-                || matches!(service.id, "copilot" | "chatgpt" | "vertex" | "vertex-claude"))
+        let cached = previous
+            .iter()
+            .find(|old| old.id == connection_id && old.service.id == service.id && old.key_env == key_env);
+        let (api_key, key_error) = if changed != Some(connection_id)
+            && let Some(old) = cached
         {
+            (old.api_key.clone(), old.key_error.clone())
+        } else {
             match api_key_for(connection_id, service, connection) {
                 Ok(key) => (key, None),
                 Err(error) => (None, Some(error)),
             }
-        } else {
-            (None, None)
         };
         let disabled = connection.is_some_and(|c| !c.enabled);
         let connected = service.supported
             && !disabled
             && !base_url.is_empty()
-            && match service.auth {
-                ServiceAuth::ApiKey => api_key.is_some(),
-                ServiceAuth::None => true,
-                ServiceAuth::OAuth | ServiceAuth::Cloud => api_key.is_some(),
-            };
+            && key_error.is_none()
+            && (api_key.is_some() || service.key_optional());
         let mut models = service.all_models(connection);
         // A model named as a default must be selectable even when it is newer than this build's
         // catalogue; otherwise changing the config could strand the user.
@@ -1239,11 +1259,41 @@ mod tests {
     }
 
     #[test]
+    fn catalogue_updates_keep_other_accounts_and_cannot_alias_a_service() {
+        let mut config = Config::default();
+        let mut old = resolve_connections(&config);
+        let custom = old.iter_mut().find(|c| c.id == "custom").unwrap();
+        custom.key_error = Some("invalid stored key".into());
+        config.connections.insert(
+            "custom".into(),
+            ConnectionConfig {
+                api_base: Some("http://127.0.0.1/v1".into()),
+                ..Default::default()
+            },
+        );
+        config.connections.insert(
+            "anthropic".into(),
+            ConnectionConfig {
+                service: Some("custom".into()),
+                ..Default::default()
+            },
+        );
+        let refreshed = refresh_catalogue(&config, &old, Some("anthropic"));
+        let custom = refreshed.iter().find(|c| c.id == "custom").unwrap();
+        assert_eq!(custom.key_error.as_deref(), Some("invalid stored key"));
+        assert!(!custom.connected);
+        let mut reserved = refreshed.iter().filter(|c| c.id == "anthropic");
+        assert_eq!(reserved.next().unwrap().service.id, "anthropic");
+        assert!(reserved.next().is_none());
+    }
+
+    #[test]
     fn a_service_can_hold_several_named_connections() {
         let mut config = Config::default();
         let mut work = ConnectionConfig {
-            service: Some("ollama".into()),
-            label: Some("Ollama work".into()),
+            service: Some("custom".into()),
+            api_base: Some("http://127.0.0.1:9000/v1".into()),
+            label: Some("Local work".into()),
             default_model: Some("work-model".into()),
             ..Default::default()
         };
@@ -1252,8 +1302,9 @@ mod tests {
             ..ModelEntry::default()
         });
         let mut play = ConnectionConfig {
-            service: Some("ollama".into()),
-            label: Some("Ollama home".into()),
+            service: Some("custom".into()),
+            api_base: Some("http://127.0.0.1:9000/v1".into()),
+            label: Some("Local home".into()),
             default_model: Some("home-model".into()),
             ..Default::default()
         };
@@ -1261,43 +1312,49 @@ mod tests {
             id: "home-model".into(),
             ..ModelEntry::default()
         });
-        config.connections.insert("ollama-work".into(), work);
-        config.connections.insert("ollama-home".into(), play);
+        config.connections.insert("local-work".into(), work);
+        config.connections.insert("local-home".into(), play);
 
         let connections = resolve_connections(&config);
         let work = connections
             .iter()
-            .find(|connection| connection.id == "ollama-work")
+            .find(|connection| connection.id == "local-work")
             .expect("the named profile is resolved");
-        assert_eq!(work.service.id, "ollama");
-        assert_eq!(work.label, "Ollama work");
+        assert_eq!(work.service.id, "custom");
+        assert_eq!(work.label, "Local work");
         assert!(work.connected, "a keyless profile is usable");
         assert_eq!(work.default_model.as_deref(), Some("work-model"));
         let home = connections
             .iter()
-            .find(|connection| connection.id == "ollama-home")
+            .find(|connection| connection.id == "local-home")
             .expect("the second profile is resolved");
-        assert_eq!(home.label, "Ollama home");
+        assert_eq!(home.label, "Local home");
         assert!(home.models.iter().any(|model| model.id == "home-model"));
         // The base profile still exists under the service id and keeps its own settings.
-        let base = connections.iter().find(|connection| connection.id == "ollama").unwrap();
-        assert_eq!(base.label, "Ollama");
+        let base = connections.iter().find(|connection| connection.id == "custom").unwrap();
+        assert_eq!(base.label, "Custom API");
+        assert!(!base.connected);
+        assert!(
+            !connections
+                .iter()
+                .any(|c| matches!(c.id.as_str(), "ollama" | "lmstudio"))
+        );
 
         // Model references name the profile, not the service.
         let choice = resolve_model(
             &connections,
             &ModelRef {
-                provider: "ollama-work".into(),
+                provider: "local-work".into(),
                 model: "work-model".into(),
             },
         )
         .expect("the profile resolves its own model");
-        assert_eq!(choice.reference.provider, "ollama-work");
+        assert_eq!(choice.reference.provider, "local-work");
         assert_eq!(
             resolve_model(
                 &connections,
                 &ModelRef {
-                    provider: "ollama-home".into(),
+                    provider: "local-home".into(),
                     model: "work-model".into(),
                 },
             )
@@ -1312,22 +1369,22 @@ mod tests {
     fn a_conversation_keeps_the_connection_settings_it_started_with() {
         let mut config = Config::default();
         let mut profile = ConnectionConfig {
-            label: Some("Ollama work".into()),
+            label: Some("Local work".into()),
             api_base: Some("http://127.0.0.1:19999/v1".into()),
             ..Default::default()
         };
         profile
             .extra_request
             .insert("temperature".into(), serde_json::json!(0.4));
-        config.connections.insert("ollama".into(), profile);
+        config.connections.insert("custom".into(), profile);
         let connections = resolve_connections(&config);
-        let live = connections.iter().find(|connection| connection.id == "ollama").unwrap();
+        let live = connections.iter().find(|connection| connection.id == "custom").unwrap();
 
         // A matching snapshot pins the old address, wire API and extra fields.
         let mut snapshot = SessionConnection {
-            id: "ollama".into(),
-            service: "ollama".into(),
-            label: "Ollama work".into(),
+            id: "custom".into(),
+            service: "custom".into(),
+            label: "Local work".into(),
             base_url: "http://127.0.0.1:18888/v1".into(),
             style: ApiStyle::Chat,
             ..SessionConnection::default()
@@ -1347,7 +1404,7 @@ mod tests {
         assert_eq!(base_url, "http://127.0.0.1:19999/v1");
         assert_eq!(extra[0].1, serde_json::json!(0.4));
         // A snapshot for another service is stale even when the id matches.
-        snapshot.id = "ollama".into();
+        snapshot.id = "custom".into();
         snapshot.service = "anthropic".into();
         assert_eq!(turn_wire(Some(&snapshot), live).1, "http://127.0.0.1:19999/v1");
         // A conversation without a snapshot follows the live profile.
@@ -1363,9 +1420,9 @@ mod tests {
         // Switching connections replaces the snapshot.
         let other = connections
             .iter()
-            .find(|connection| connection.id == "lmstudio")
+            .find(|connection| connection.id == "anthropic")
             .unwrap();
         assert!(capture_connection(&mut meta, other));
-        assert_eq!(meta.connection.as_ref().unwrap().id, "lmstudio");
+        assert_eq!(meta.connection.as_ref().unwrap().id, "anthropic");
     }
 }
