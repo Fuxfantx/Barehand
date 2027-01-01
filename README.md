@@ -51,7 +51,7 @@ A connection can have its own endpoint, model list and reasoning effort. A model
 | I want to… | Use |
 | --- | --- |
 | See what the model can still read | **Context** shows the editable transcript. **Session Log** shows the recorded history. |
-| Ask a separate question | Type it and press `Ctrl+Enter` for **Side Chat**. An empty composer can run a configurable note-taking prompt that writes to `AGENTS.md`. |
+| Ask a separate question | Type it and press `Ctrl+Enter` for **Side Chat**. [FreeHand’s `/btw` is out of scope](docs/limitations-and-differences.md#moving-to-barehand). An empty composer can run a configurable note-taking prompt that writes to `AGENTS.md`. |
 | Review a command or switch to manual work | Open **Shell** (`Ctrl+J`). By default the model and the visible terminal share a PowerShell session. |
 | Try another approach | **Branch** at a reply. History forks, but both conversations work in the **same folder**. |
 | Go back | **Changes** undoes file edits. **Rewind** takes the conversation back to a user message and can also restore files. |
@@ -82,6 +82,8 @@ cargo build --locked --release -p barehand-app
 ```
 
 The repository pins the Rust toolchain. Cargo builds for the host architecture by default. The [development guide](docs/development.md) covers cross-compilation and local tests. See [architecture](docs/architecture.md) for a code overview.
+
+Add `--features fiatlux` to preview local GGUF discovery and model preferences under Settings → Fiatlux. Inference is not available yet.
 
 ## Feedback
 

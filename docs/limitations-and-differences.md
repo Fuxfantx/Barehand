@@ -10,6 +10,7 @@
 | An interactive terminal or browser front end | Launch the native desktop app. There is no interactive TUI or `web` server. For scripts use `-d` with a transcript; for editors use `--acp`. [CLI reference](cli-and-integrations.md) |
 | An OpenAI-compatible gateway | Add **Custom API** and choose the matching wire protocol. Use a separate connection for each endpoint. A model must have a known context window. |
 | Repository instructions or tools | The first user message reports whether a configured project root contains `AGENTS.md`; it does not include the file contents. Ask the model to read it. Barehand does not scan project Skills, MCP configurations or slash-command directories. |
+| [FreeHand’s `/btw` command](https://github.com/microsoft/FreeHand/commit/3d81132c25c8ca6cb282017b1e36f5fb9ad62c50) | **Out of scope by design.** Barehand uses [Side Chat](user-guide.md#side-chat-ctrlenter) (`Ctrl+Enter`) instead. Unlike `/btw`, which answers without tools, Side Chat can run commands and change files in the shared working folder. Its conversation history is separate. |
 | Several branches of a task | Branches have separate history, not separate working trees. Use a Git worktree if you need independent files. |
 | Multiple desktop profiles | A Windows login session has one normal GUI instance. A different `BAREHAND_HOME` does not create a second window or credential store. |
 

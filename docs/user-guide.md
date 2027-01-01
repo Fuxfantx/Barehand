@@ -27,6 +27,8 @@ can run. You can connect in several ways:
 | **Google Vertex AI** | Uses Google Cloud Application Default Credentials (`authorized_user` ADC or `gcloud auth print-access-token`). | Enter the full OpenAI-compatible Vertex endpoint URL and type model IDs. `vertex-claude` posts Anthropic Messages to `:streamRawPredict`. Service-account ADC files fall back to `gcloud`. |
 | **Custom API** | Enter the base URL, the service's protocol (OpenAI Chat Completions, OpenAI Responses or Anthropic Messages) and the API key if required. | Use this for an API key, an API gateway or a local server such as Ollama or LM Studio. The `Provider ID` you choose becomes part of the command-line model reference. |
 
+For manual addresses, use an HTTP(S) base URL without embedded credentials, a query or a fragment. When fetching models or saving the form, Barehand requires HTTPS for public hosts. HTTP is allowed for loopback, private and link-local addresses, single-label names and `.localhost`, `.local` or `.internal` names. **HTTP sends messages and keys in clear text.** Use it only on a trusted network; a local-looking name does not guarantee a local destination.
+
 Tips that prevent common surprises:
 
 - **Context window is required.** If a fetched model reports none, open the model editor and enter its context window (and max output, if known). A turn refuses a model whose context window is missing instead of guessing.
@@ -95,7 +97,7 @@ Barehand's agent contract differs from traditional tool-calling harnesses:
 
 ### Side Chat (`Ctrl+Enter`)
 
-Side Chat uses a temporary transcript separate from the main conversation. It creates no menubar entry and does not append its messages to the main journal. It can still run commands in the same working folder and change real files. A blank conversation with no project uses a temporary working folder instead.
+Side Chat uses a temporary transcript separate from the main conversation. It creates no menubar entry and does not append its messages to the main journal. Unlike [FreeHand’s tool-free `/btw`](limitations-and-differences.md#moving-to-barehand), Side Chat can run commands in the same working folder and change real files. A blank conversation with no project uses a temporary working folder instead.
 
 - Press **Ctrl+Enter** with text in the composer to ask a side question. Side Chat is text-only.
 - **Settings → General → Side Chat** lets you use the session model or the default provider’s default model, start fresh or inherit the main conversation, and choose **Medium** or the model selector’s **Current** effort. The defaults are **Session**, **Inherit current**, and **Current**. If the chosen level is unavailable, Side Chat prefers the next higher supported level.
@@ -106,7 +108,7 @@ Side Chat uses a temporary transcript separate from the main conversation. It cr
 
 ### Attachments, slash commands and find
 
-- **Attachments:** paste with `Ctrl+V` (or the right-click Paste menu), drag files onto the composer, or attach files through the picker. Pasting checks the clipboard in priority order: files copied in Explorer (`CF_HDROP`, native audio/image files attach directly as media and other files attach as ordinary file attachments), then a native clipboard image or audio clip (`CF_WAVE`), then plain text insertion.
+- **Attachments:** paste with `Ctrl+V` (or the right-click Paste menu), drag files onto the composer, or attach files through the picker. Pasting checks the clipboard in priority order: files copied in Explorer (`CF_HDROP`, native audio/image files attach directly as media and other files attach as ordinary file attachments), then a native clipboard image or audio clip (`CF_WAVE`), then plain text insertion. Large clipboard images and audio load in the background. If the clipboard changes before the import starts, paste again; Barehand will not silently attach the replacement.
   - `Shift+Insert` also pastes. Use `Ctrl+Shift+V` for **text only**. Files and images are prepared in the background; the Send button shows progress. You can switch conversations while they load. They stay with the draft that requested them.
   - For Text-only models, attached images/audio are omitted from native media parts on the wire and given as local file paths where applicable. Text+Images models receive image data; Full-modality models can also receive audio inline on protocols that support audio (`wav`/`mp3`). Switching to a narrower-modality model omits unsupported image/audio parts only from outgoing model requests — they stay in `transcript.json` and are automatically included again when you switch back to a model that supports them.
   - Typing `@` at the start of a word suggests files in the current working folder (bounded listing; hidden and build folders skipped). Use either `/` or `\` in a path. The list shows up to 30 suggestions, with filename matches first.
@@ -134,7 +136,7 @@ Barehand separates **conversation history** from **file changes**.
   - **Overwrite**: replaces files with the checkpoint state, after first committing the current state as a backup inside the private snapshot repository.
   - Undo can remove files created during the turn. Files over 1 MiB, generated folders such as `node_modules/` and `.venv/`, and nested Git repositories are excluded from checkpoints. Keep separate backups of important files. If a file was removed in the turn and a path now holds an excluded, unbacked-up file (or a link/junction) that snapshots could not back up, undo is blocked rather than overwriting it without a recovery copy.
   - Changes undo is for files only. It does not rewind the conversation transcript.
-  - If another program has locked a file against replacement, close that file and try again. A restore checks the whole plan before writing. If a write still fails partway through, keep the backup id in the error message and inspect the working folder before retrying.
+  - If another program has locked a file against replacement, close that file and try again. A restore checks the whole plan before writing. If a write still fails partway through, Barehand attempts to roll back just the files it tried to change. It skips unexpected replacements, including concurrent edits. Keep the recovery ID in the error and inspect the working folder before retrying, especially if rollback was incomplete.
 
 ### Rewind, Try again and Branch
 
@@ -142,6 +144,7 @@ Barehand separates **conversation history** from **file changes**.
   - By default, Rewind changes only the conversation. It does not wait for a file preview or discard file checkpoints. Select **Revert file changes** to check the affected paths. You can clear it while the check runs. Review the file list before confirming: **the marked conflicts** will be overwritten or removed. Other files keep compatible later edits. If a target changes after the preview, reopen Rewind to review it again.
 - **Try again** (on the latest failed turn): continues from the saved transcript, including completed tool results. It does not rewind, duplicate the input, or replace your draft. If the request fails again, both the existing journal and the context are preserved.
 - **Branch in a new conversation** starts a new history through the selected reply. It keeps the connection settings and copies stored images, audio, command outputs, run state and checkpoint list. It does **not** create a separate working folder or restore project files to their state at that reply.
+- After a transcript edit, Rewind and Branch match whole messages in order. If identical copies were removed and no other message distinguishes them, the latest matching copies take priority. A removed selection may no longer be available.
 
 ## Workbench tabs
 

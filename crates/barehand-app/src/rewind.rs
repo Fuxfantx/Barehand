@@ -155,50 +155,79 @@ pub(crate) fn preview_message(session_dir: &Path, work_dir: &Path, ts: f64) -> R
 /// Preserve every complete prefix line verbatim, including future fields. Only the one
 /// batch straddling the cut needs re-encoding. Steer is a user message in the transcript
 /// but not a numbered user bubble in the journal.
-fn journal_prefix(reader: impl BufRead, index: u32) -> Result<(Vec<u8>, usize, usize, String, f64), String> {
+struct Prefix {
+    bytes: Vec<u8>,
+    ordinal: usize,
+    replies: usize,
+    cut: usize,
+}
+
+fn journal_prefix(
+    mut reader: impl BufRead,
+    index: u32,
+    expected: Option<(&str, f64)>,
+    items: &[serde_json::Value],
+) -> Result<Prefix, String> {
+    let mut pairs = transcript::MessagePairs::users(items);
     let mut kept = Vec::new();
     let mut users = 0u32;
     let mut replies = 0;
-    let mut transcript_index = 0usize;
-    let mut reader = reader;
+    let mut target = None;
+    let mut line = Vec::new();
     loop {
-        let start = kept.len();
-        if reader.read_until(b'\n', &mut kept).map_err(|error| error.to_string())? == 0 {
-            return Err("That message is no longer in the journal.".into());
+        line.clear();
+        if reader.read_until(b'\n', &mut line).map_err(|error| error.to_string())? == 0 {
+            break;
         }
         let mut position = 0usize;
         let mut selected = None;
-        barehand_core::journal::visit_line(&kept[start..], &mut |event| {
+        barehand_core::journal::visit_line(&line, &mut |event| {
             match event {
-                JournalEvent::User { text, ts, .. } if users == index => {
-                    selected = Some((text, ts));
-                    return false;
-                }
-                JournalEvent::User { .. } => {
+                JournalEvent::User { text, ts, .. } => {
+                    let ordinal = pairs.push(&text);
+                    if users == index {
+                        selected = Some((ordinal, position, text, ts));
+                    }
                     users += 1;
-                    transcript_index += 1;
                 }
-                JournalEvent::Steer { .. } => transcript_index += 1,
-                JournalEvent::Assistant { text, .. } if !text.trim().is_empty() => replies += 1,
+                JournalEvent::Steer { text, .. } => {
+                    pairs.push(&text);
+                }
+                JournalEvent::Assistant { text, .. }
+                    if target.is_none() && selected.is_none() && !text.trim().is_empty() =>
+                {
+                    replies += 1
+                }
                 _ => {}
             }
             position += 1;
             true
         });
-        if let Some((text, ts)) = selected {
-            if position == 0 {
-                kept.truncate(start);
-            } else {
-                let mut batch: Vec<serde_json::Value> =
-                    serde_json::from_slice(&kept[start..]).map_err(|e| e.to_string())?;
+        if let Some((ordinal, position, text, ts)) = selected {
+            if expected.is_some_and(|(visible, stamp)| visible != text || stamp != ts) {
+                return Err("The selected message changed. Reopen the conversation before rewinding.".into());
+            }
+            if position != 0 {
+                let mut batch: Vec<serde_json::Value> = serde_json::from_slice(&line).map_err(|e| e.to_string())?;
                 batch.truncate(position);
-                kept.truncate(start);
                 serde_json::to_writer(&mut kept, &batch).map_err(|e| e.to_string())?;
                 kept.push(b'\n');
             }
-            return Ok((kept, transcript_index, replies, text, ts));
+            target = Some(ordinal);
+        } else if target.is_none() {
+            kept.extend_from_slice(&line);
         }
     }
+    let ordinal = target.ok_or("That message is no longer in the journal.")?;
+    let cut = pairs
+        .locate(ordinal)
+        .ok_or("The transcript no longer matches this journal message; nothing was rewound.")?;
+    Ok(Prefix {
+        bytes: kept,
+        ordinal,
+        replies,
+        cut,
+    })
 }
 
 /// Validate and stage both histories before the optional file restore. Keep the journal
@@ -214,29 +243,14 @@ pub(crate) fn rewind_checked(
     let journal_guard = guard_history(&journal).map_err(|e| format!("{}: {e}", journal.display()))?;
     let transcript_guard =
         guard_history(&transcript_path).map_err(|e| format!("{}: {e}", transcript_path.display()))?;
-    let (kept, ordinal, replies, text, ts) = journal_prefix(BufReader::new(&journal_guard), user_index)?;
-    if expected.is_some_and(|(visible, stamp)| visible != text || stamp != ts) {
-        return Err("The selected message changed. Reopen the conversation before rewinding.".into());
-    }
     let original = std::io::read_to_string(&transcript_guard).map_err(|e| e.to_string())?;
     let mut doc = transcript::parse_str(&original).map_err(|e| e.to_string())?;
-    let (cut, item) = doc
-        .items
-        .iter()
-        .enumerate()
-        .filter(|(_, item)| transcript::is_message(item, "user"))
-        .nth(ordinal)
-        .ok_or("That message is no longer in the transcript.")?;
-    let actual = transcript::message_text(item);
-    if actual != text
-        && !(ordinal == 0
-            && actual.starts_with("<context>")
-            && actual.split_once("</context>").is_some_and(|(_, tail)| {
-                tail.trim_start_matches(['\r', '\n']) == text.trim_start_matches(['\r', '\n'])
-            }))
-    {
-        return Err("The transcript no longer matches this journal message; nothing was rewound.".into());
-    }
+    let Prefix {
+        bytes: kept,
+        ordinal,
+        replies,
+        cut,
+    } = journal_prefix(BufReader::new(&journal_guard), user_index, expected, &doc.items)?;
     let removed = doc.items.split_off(cut);
     let replacement = transcript::encode(&doc);
     let recovery = barehand_agent::RewindRecovery::new(files);
@@ -430,6 +444,38 @@ mod tests {
             1
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn edits_cannot_move_a_rewind_to_an_earlier_copy_of_the_message() {
+        let (dir, files) = session();
+        let doc = TranscriptDocument::new(vec![
+            user_message("<context>AGENTS.md: go</context>\n\nfirst", &[]),
+            user_message("go", &[]),
+            assistant_message("done"),
+        ]);
+        transcript::save(&files.transcript(), &doc).unwrap();
+        let events = ["first", "go", "go"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, text)| JournalEvent::User {
+                text: text.into(),
+                images: vec![],
+                audio: vec![],
+                queued: false,
+                ts: i as f64,
+            })
+            .collect::<Vec<_>>();
+        barehand_core::journal::Journal::open(&files.journal())
+            .unwrap()
+            .append_batch(&events)
+            .unwrap();
+        assert!(rewind_checked(&files, 1, Some(("go", 1.0)), || panic!("removed message")).is_err());
+        assert_eq!(read_journal(&files), events);
+        rewind_checked(&files, 2, Some(("go", 2.0)), || Ok(())).unwrap();
+        assert_eq!(read_journal(&files), events[..2]);
+        assert_eq!(transcript::load(&files.transcript()).unwrap().items, doc.items[..1]);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

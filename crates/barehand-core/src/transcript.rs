@@ -18,6 +18,9 @@
 //! upgrade or normalization of older transcript shapes. The file is printed with one tab per
 //! indentation level.
 
+mod alignment;
+pub use alignment::MessagePairs;
+
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};

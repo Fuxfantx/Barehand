@@ -11,7 +11,7 @@ use std::sync::{Arc, OnceLock};
 
 use super::background::Worker;
 use super::reply_images::ReplyImage;
-use barehand_platform::clipboard::{self, ClipboardImage};
+use barehand_platform::clipboard::{self, ClipboardImage, Media};
 use egui::{Color32, ColorImage, Context, TextureHandle, TextureId, TextureOptions, Vec2};
 
 pub const MAX_IMAGES: usize = 8;
@@ -205,20 +205,24 @@ impl PendingAttachment {
     }
 }
 
-/// A paste snapshots the clipboard immediately. Decode, thumbnail, PNG encoding and local
-/// file reads all run after the UI has released the clipboard and returned to the event loop.
 pub(super) enum Import {
     Path(PathBuf),
-    Image(ClipboardImage),
+    Image(Media<ClipboardImage>),
     Pixels(Arc<ColorImage>),
-    Wave { dir: PathBuf, bytes: Vec<u8> },
+    Wave { dir: PathBuf, bytes: Media<Vec<u8>> },
 }
 
 impl Import {
     fn resident_bytes(&self) -> usize {
         match self {
-            Self::Image(ClipboardImage::Png(bytes) | ClipboardImage::Dib(bytes)) | Self::Wave { bytes, .. } => {
-                bytes.len()
+            Self::Image(Media::Captured(ClipboardImage::Png(bytes) | ClipboardImage::Dib(bytes))) => bytes.len(),
+            Self::Image(Media::Deferred(_)) => 0,
+            Self::Wave { dir, bytes } => {
+                dir.as_os_str().len()
+                    + match bytes {
+                        Media::Captured(data) => data.len(),
+                        Media::Deferred(_) => 0,
+                    }
             }
             Self::Pixels(image) => image.pixels.len() * 4,
             Self::Path(path) => path.as_os_str().len(),
@@ -238,19 +242,22 @@ impl Import {
                 };
                 result.map_err(|error| format!("{}: {error}", file_name(&path)))
             }
-            Self::Image(ClipboardImage::Png(bytes)) => {
-                let decoded = decode_image(&bytes)?;
-                pasted_image(ctx, id, decoded, Some(bytes))
-            }
-            Self::Image(ClipboardImage::Dib(bytes)) => {
-                let rgba = clipboard::dib_to_rgba_with_limits(&bytes, MAX_DECODE_EDGE, MAX_DECODE_PIXELS)
-                    .ok_or("Invalid or oversized clipboard bitmap")?;
-                drop(bytes);
-                pasted_image(ctx, id, image::DynamicImage::ImageRgba8(rgba), None)
-            }
+            Self::Image(media) => match media.image()? {
+                ClipboardImage::Png(bytes) => {
+                    let decoded = decode_image(&bytes)?;
+                    pasted_image(ctx, id, decoded, Some(bytes))
+                }
+                ClipboardImage::Dib(bytes) => {
+                    let rgba = clipboard::dib_to_rgba_with_limits(&bytes, MAX_DECODE_EDGE, MAX_DECODE_PIXELS)
+                        .ok_or("Invalid or oversized clipboard bitmap")?;
+                    drop(bytes);
+                    pasted_image(ctx, id, image::DynamicImage::ImageRgba8(rgba), None)
+                }
+            },
             Self::Pixels(image) => image_attachment_from_color_image(ctx, id, &image),
             Self::Wave { dir, bytes } => {
                 use std::io::Write;
+                let bytes = bytes.wave()?;
                 std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
                 let path = dir.join(format!("pasted-audio-{}-{id}.wav", std::process::id()));
                 let mut file = std::fs::File::create_new(&path).map_err(|e| e.to_string())?;
@@ -1291,8 +1298,8 @@ mod tests {
             "first",
             6,
             [
-                Import::Image(ClipboardImage::Png(png)),
-                Import::Image(ClipboardImage::Png(vec![0; 8]))
+                Import::Image(Media::Captured(ClipboardImage::Png(png))),
+                Import::Image(Media::Captured(ClipboardImage::Png(vec![0; 8])))
             ]
         ));
         assert!(queue.push(

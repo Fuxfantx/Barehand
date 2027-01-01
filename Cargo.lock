@@ -117,7 +117,7 @@ checksum = "107d767ae7f210ff0fc54d5c3a5b82d419af40bac5d038cc0a8a85c1c9720d0c"
 
 [[package]]
 name = "barehand-agent"
-version = "0.1.8"
+version = "0.2.0"
 dependencies = [
  "barehand-core",
  "barehand-http",
@@ -131,7 +131,7 @@ dependencies = [
 
 [[package]]
 name = "barehand-app"
-version = "0.1.8"
+version = "0.2.0"
 dependencies = [
  "barehand-agent",
  "barehand-core",
@@ -146,6 +146,7 @@ dependencies = [
  "egui",
  "egui-wgpu",
  "egui-winit",
+ "fiatlux",
  "image",
  "latex-rust",
  "log",
@@ -156,12 +157,13 @@ dependencies = [
  "serde_json",
  "wgpu",
  "windows",
+ "windows-core",
  "winit",
 ]
 
 [[package]]
 name = "barehand-core"
-version = "0.1.8"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -170,7 +172,7 @@ dependencies = [
 
 [[package]]
 name = "barehand-http"
-version = "0.1.8"
+version = "0.2.0"
 dependencies = [
  "barehand-core",
  "serde",
@@ -180,7 +182,7 @@ dependencies = [
 
 [[package]]
 name = "barehand-mcp"
-version = "0.1.8"
+version = "0.2.0"
 dependencies = [
  "barehand-core",
  "barehand-http",
@@ -193,7 +195,7 @@ dependencies = [
 
 [[package]]
 name = "barehand-platform"
-version = "0.1.8"
+version = "0.2.0"
 dependencies = [
  "barehand-core",
  "image",
@@ -206,7 +208,7 @@ dependencies = [
 
 [[package]]
 name = "barehand-provider"
-version = "0.1.8"
+version = "0.2.0"
 dependencies = [
  "barehand-core",
  "barehand-http",
@@ -217,7 +219,7 @@ dependencies = [
 
 [[package]]
 name = "barehand-shell"
-version = "0.1.8"
+version = "0.2.0"
 dependencies = [
  "barehand-core",
  "serde_json",
@@ -226,7 +228,7 @@ dependencies = [
 
 [[package]]
 name = "barehand-snapshot"
-version = "0.1.8"
+version = "0.2.0"
 dependencies = [
  "barehand-core",
  "barehand-platform",
@@ -237,7 +239,7 @@ dependencies = [
 
 [[package]]
 name = "barehand-terminal"
-version = "0.1.8"
+version = "0.2.0"
 dependencies = [
  "egui",
  "log",
@@ -246,7 +248,7 @@ dependencies = [
 
 [[package]]
 name = "barehand-ui"
-version = "0.1.8"
+version = "0.2.0"
 dependencies = [
  "barehand-platform",
  "egui",
@@ -721,6 +723,10 @@ name = "fearless_simd"
 version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b97b65636e5b9ef369943878ac74335ba1c55c1cb6adbf1e2c293c624248d693"
+
+[[package]]
+name = "fiatlux"
+version = "0.2.0"
 
 [[package]]
 name = "find-msvc-tools"

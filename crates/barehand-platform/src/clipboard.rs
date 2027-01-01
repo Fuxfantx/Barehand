@@ -143,12 +143,57 @@ fn write_dib(out: &mut [u8], width: u32, height: u32, pixels: &[u8], channels: u
     }
 }
 
-/// One selected clipboard format. DIB decoding and encoding must happen *after* the global
-/// clipboard lock has been released, on the consumer's media worker.
+/// Large formats can require another program to render the data on demand.
+/// Queue a generation, never a borrowed clipboard handle. When Windows cannot
+/// report a generation, capture the original bytes before closing the clipboard.
+pub enum Media<T> {
+    Captured(T),
+    Deferred(std::num::NonZeroU32),
+}
+
+impl<T> Media<T> {
+    fn select(available: bool, read: impl FnOnce() -> Option<T>) -> Option<Self> {
+        if !available {
+            return None;
+        }
+        match std::num::NonZeroU32::new(sequence_number()) {
+            Some(generation) => Some(Self::Deferred(generation)),
+            None => read().map(Self::Captured),
+        }
+    }
+
+    fn load(self, read: impl FnOnce() -> Option<T>) -> Result<T, String> {
+        match self {
+            Self::Captured(value) => Ok(value),
+            Self::Deferred(generation) => {
+                let _session = ClipboardSession::open()?;
+                if sequence_number() != generation.get() {
+                    return Err("The clipboard changed. Copy the attachment and paste again.".into());
+                }
+                read().ok_or_else(|| "The clipboard attachment is invalid or too large.".to_owned())
+            }
+        }
+    }
+}
+
+impl Media<ClipboardImage> {
+    /// Materialize before decoding, on the attachment worker.
+    pub fn image(self) -> Result<ClipboardImage, String> {
+        self.load(read_native_image)
+    }
+}
+
+impl Media<Vec<u8>> {
+    /// Materialize before writing the local audio file, on the attachment worker.
+    pub fn wave(self) -> Result<Vec<u8>, String> {
+        self.load(read_audio_wav_inner)
+    }
+}
+
 pub enum Paste {
     Files(Vec<PathBuf>),
-    Image(ClipboardImage),
-    Wave(Vec<u8>),
+    Image(Media<ClipboardImage>),
+    Wave(Media<Vec<u8>>),
     Text(String),
 }
 
@@ -157,24 +202,37 @@ pub enum ClipboardImage {
     Dib(Vec<u8>),
 }
 
+fn png_format() -> u32 {
+    static PNG: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *PNG.get_or_init(|| unsafe {
+        windows::Win32::System::DataExchange::RegisterClipboardFormatW(windows_core::w!("PNG"))
+    })
+}
+
+fn available(format: u32) -> bool {
+    format != 0 && unsafe { IsClipboardFormatAvailable(format) }.is_ok()
+}
+
 /// Read only the highest-priority format. A text-only paste never fetches media, including
 /// expensive synthesized Windows bitmap formats for HTML with a text representation.
 pub fn read_paste(plain: bool, max_files: usize) -> Result<Paste, String> {
     let _session = ClipboardSession::open()?;
     if !plain {
-        let files = read_files_inner(max_files)?;
-        if !files.is_empty() {
-            return Ok(Paste::Files(files));
+        if available(CF_HDROP.0 as u32) {
+            let files = read_files_inner(max_files)?;
+            if !files.is_empty() {
+                return Ok(Paste::Files(files));
+            }
         }
-        if let Some(image) = read_native_image() {
+        let image = available(png_format()) || available(CF_DIBV5.0 as u32) || available(CF_DIB.0 as u32);
+        if let Some(image) = Media::select(image, read_native_image) {
             return Ok(Paste::Image(image));
         }
-        if let Some(wav) = read_audio_wav_inner() {
+        if let Some(wav) = Media::select(available(CF_WAVE.0 as u32), read_audio_wav_inner) {
             return Ok(Paste::Wave(wav));
         }
     }
-    // Missing text is normal. An advertised but unreadable format is a paste failure.
-    if unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT.0 as u32) }.is_err() {
+    if !available(CF_UNICODETEXT.0 as u32) {
         return Ok(Paste::Text(String::new()));
     }
     let text = read_text_inner()?;
@@ -308,8 +366,7 @@ fn read_files_inner(limit: usize) -> Result<Vec<PathBuf>, String> {
 }
 
 fn read_native_image() -> Option<ClipboardImage> {
-    // SAFETY: session keeps clipboard open while querying registered format and data.
-    let png_format = unsafe { windows::Win32::System::DataExchange::RegisterClipboardFormatW(windows_core::w!("PNG")) };
+    let png_format = png_format();
     if png_format != 0
         && let Some(bytes) = read_hglobal_bytes(png_format, 16 * 1024 * 1024)
         && bytes.starts_with(b"\x89PNG\r\n\x1a\n")

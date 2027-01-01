@@ -74,6 +74,10 @@ impl App {
     /// preparation, history truncation or composer swap belongs to a retry.
     pub(super) fn retry_turn(&mut self, failed_at: f64) {
         self.dismiss_model_picker();
+        #[cfg(feature = "fiatlux")]
+        if self.block_local_send() {
+            return;
+        }
         let Some(mut meta) = self.current_meta().cloned() else {
             return;
         };
@@ -394,6 +398,10 @@ impl App {
         // Sending is a dismissal too: a model picked in the still-open picker is the one this
         // message goes with.
         self.dismiss_model_picker();
+        #[cfg(feature = "fiatlux")]
+        if self.block_local_send() {
+            return;
+        }
         if let Some(id) = self.view_session.clone()
             && (self.workers.contains_key(&id) || self.queued_prep_for(&id) || self.waiting.contains_key(&id))
         {
@@ -947,6 +955,20 @@ impl App {
     }
 
     pub(super) fn side_model_for_send(&mut self) -> Option<ModelChoice> {
+        #[cfg(feature = "fiatlux")]
+        {
+            self.dismiss_model_picker();
+            if self.local.prefs.side_chat {
+                self.notice_l(
+                    "Local Side Chat is not supported yet. Nothing was sent.",
+                    "过问暂不支持本地推理。消息未发送。",
+                );
+                return None;
+            }
+            if self.cfg.side_chat_model == SideChatModel::Session && self.block_local_send() {
+                return None;
+            }
+        }
         if self.cfg.side_chat_model == SideChatModel::Session {
             return self.model_for_send();
         }
@@ -1611,6 +1633,14 @@ impl App {
             return;
         };
         if !titles::eligible(meta.title_source, self.cfg.auto_titles) {
+            return;
+        }
+        #[cfg(feature = "fiatlux")]
+        if self.local.prefs.auto_titles {
+            self.notice_l(
+                "Local conversation naming is not supported yet.",
+                "暂不支持使用本地模型命名对话。",
+            );
             return;
         }
         let Some(target) = auto_title_target(&self.connections, &self.cfg) else {

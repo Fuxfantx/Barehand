@@ -15,3 +15,6 @@ dist/
 .vscode/
 Thumbs.db
 Desktop.ini
+
+# Local-only long-term memory.
+AGENTS.md

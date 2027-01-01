@@ -57,8 +57,14 @@ mod branch_chip;
 mod confirmation;
 #[path = "dispatch.rs"]
 mod dispatch;
+#[cfg(feature = "fiatlux")]
+#[path = "fiatlux_usage.rs"]
+mod fiatlux_usage;
 #[path = "image_viewer.rs"]
 mod image_viewer;
+#[cfg(feature = "fiatlux")]
+#[path = "local_models.rs"]
+mod local_models;
 #[path = "mentions.rs"]
 mod mentions;
 #[path = "model_picker.rs"]
@@ -1645,6 +1651,8 @@ pub struct App {
     menubar_filter_search: HistorySearch,
     menubar_history: MenubarHistory,
     palette_search: HistorySearch,
+    #[cfg(feature = "fiatlux")]
+    local: local_models::LocalModels,
     model_picker_open: bool,
     picker_catalogue: Option<(Vec<model_picker::PickerModel>, model_picker::Filter)>,
     model_chip: Option<(u64, ChipInfo)>,
@@ -1881,6 +1889,8 @@ impl App {
             menubar_filter_search: HistorySearch::with_corpus(Arc::clone(&search_corpus)),
             menubar_history: MenubarHistory::default(),
             palette_search: HistorySearch::with_corpus(search_corpus),
+            #[cfg(feature = "fiatlux")]
+            local: local_models::LocalModels::default(),
             model_picker_open: false,
             picker_catalogue: None,
             model_chip: None,
@@ -1971,6 +1981,8 @@ impl App {
 
         app.load_drafts();
         app.load_ui_state();
+        #[cfg(feature = "fiatlux")]
+        app.restore_local_models(ctx);
         app.restore_last_view();
         app.poll_draft_files(ctx);
         if let Some(recovery) = app.config_recovery.as_ref() {
@@ -2489,6 +2501,8 @@ impl App {
 
     /// Stop any work when the window is going away.
     pub fn shutdown(&mut self) {
+        #[cfg(feature = "fiatlux")]
+        self.finish_local_edits();
         self.cancel_titles();
         self.storage.invalidate();
         self.project_availability.invalidate();
@@ -2953,6 +2967,8 @@ impl App {
     }
 
     fn draw(&mut self, ui: &mut Ui, rect: Rect) {
+        #[cfg(feature = "fiatlux")]
+        self.poll_local_models(ui.ctx());
         self.poll_initial_index();
         self.poll_storage(ui.ctx());
         self.poll_session_transfer();
@@ -3285,6 +3301,14 @@ impl App {
     }
 
     fn has_usable_model(&self) -> bool {
+        #[cfg(feature = "fiatlux")]
+        if !self.local.models.is_empty() || self.local_pick().is_some() {
+            return true;
+        }
+        self.has_provider_model()
+    }
+
+    fn has_provider_model(&self) -> bool {
         self.connections
             .iter()
             .any(|connection| connection.connected && !connection.models.is_empty())
@@ -3517,17 +3541,39 @@ impl App {
         fitted_effort(saved, &self.connections[choice.connection_index], choice, &self.cfg)
     }
 
-    /// The chip is painted on every streaming frame. Keep only the displayed model;
-    /// the full picker catalogue is still released as soon as the popup closes.
-    fn take_model_chip(&mut self) -> Option<(u64, ChipInfo)> {
-        let key = egui::util::hash((
+    fn model_chip_key(&self) -> u64 {
+        egui::util::hash((
             self.draft_id(),
             self.session_revision,
             &self.next_model,
             &self.next_effort,
-        ));
+            #[cfg(feature = "fiatlux")]
+            self.local.revision,
+        ))
+    }
+
+    /// The chip is painted on every streaming frame. Keep only the displayed model;
+    /// the full picker catalogue is still released as soon as the popup closes.
+    fn take_model_chip(&mut self) -> Option<(u64, ChipInfo)> {
+        let key = self.model_chip_key();
         if let Some(cached) = self.model_chip.take().filter(|(saved, _)| *saved == key) {
             return Some(cached);
+        }
+        #[cfg(feature = "fiatlux")]
+        if self.uses_local_model() {
+            // A disappeared local pick must not silently become the remote default.
+            let chip = self.local_chip().unwrap_or_else(|| ChipInfo {
+                provider: local_models::LOCAL.into(),
+                model: String::new(),
+                label: t(self.cfg.language, "Fiatlux unavailable", "Fiatlux 不可用").into(),
+                mark: None,
+                initial: "F".into(),
+                context_window: None,
+                efforts: Vec::new(),
+                effort: None,
+                available: false,
+            });
+            return Some((key, chip));
         }
         let (reference, label, service, efforts, effort, context_window, available) =
             if let Some(choice) = self.current_model() {
@@ -3602,20 +3648,26 @@ impl App {
                 });
             }
         }
+        #[cfg(feature = "fiatlux")]
+        models.extend(self.local.picker_models());
         models
     }
 
     fn toggle_picker_favorite(&mut self, provider: &str, model_id: &str) {
         let favorites = self.ui_state.favorite_models.entry(provider.to_owned()).or_default();
-        if let Some(position) = favorites.iter().position(|id| id == model_id) {
-            favorites.remove(position);
-        } else {
+        let before = favorites.len();
+        favorites.retain(|id| id != model_id);
+        if favorites.len() == before {
             favorites.push(model_id.to_owned());
+        } else if favorites.is_empty() {
+            self.ui_state.favorite_models.remove(provider);
         }
         self.save_ui_state();
     }
 
     fn remember_picker_model(&mut self, provider: &str, model_id: &str) {
+        #[cfg(feature = "fiatlux")]
+        self.clear_local_pick();
         let recent = self.ui_state.recent_models.entry(provider.to_owned()).or_default();
         if recent.first().is_some_and(|first| first == model_id) {
             return;
@@ -3632,6 +3684,12 @@ impl App {
                 let Some(picked) = models.get(index) else {
                     return;
                 };
+                #[cfg(feature = "fiatlux")]
+                if picked.provider == local_models::LOCAL {
+                    self.stage_local_model(&picked.model_id, None);
+                    self.model_search_focus = true;
+                    return;
+                }
                 let effort = self
                     .pending_picker_model
                     .as_ref()
@@ -3648,6 +3706,14 @@ impl App {
                 if let Some(pending) = &mut self.pending_picker_model {
                     pending.effort = Some(effort);
                 } else {
+                    #[cfg(feature = "fiatlux")]
+                    if self.uses_local_model() {
+                        if let Some(chip) = self.local_chip() {
+                            self.stage_local_model(&chip.model, Some(effort));
+                        }
+                        self.model_search_focus = true;
+                        return;
+                    }
                     let Some(reference) = self
                         .current_model()
                         .map(|choice| choice.reference)
@@ -3678,6 +3744,11 @@ impl App {
         let Some(pending) = self.pending_picker_model.take() else {
             return;
         };
+        #[cfg(feature = "fiatlux")]
+        if pending.provider == local_models::LOCAL {
+            self.commit_local_pick(pending);
+            return;
+        }
         // A pending first message has no indexed session whose selection can be updated.
         // Do not deliver it via a model different from the one now shown on the composer.
         if self.view_new && self.current_preparing() {
@@ -6157,6 +6228,12 @@ impl App {
 
     fn open_model_chooser(&mut self, ctx: &Context, focus_search: bool) {
         self.refresh_auth_models(None);
+        #[cfg(feature = "fiatlux")]
+        if self.uses_local_model() || (focus_search && !self.local.models.is_empty() && self.current_model().is_none())
+        {
+            self.show_model_picker(ctx, focus_search);
+            return;
+        }
         let Some(choice) = self.current_model() else {
             if focus_search {
                 settings::open_models(self, ctx, None, false);
@@ -6183,6 +6260,10 @@ impl App {
             self.notice(&text);
             return;
         }
+        self.show_model_picker(ctx, focus_search);
+    }
+
+    fn show_model_picker(&mut self, ctx: &Context, focus_search: bool) {
         self.model_picker_open = true;
         self.model_search.clear();
         self.model_search_focus = focus_search;
@@ -6253,7 +6334,9 @@ impl App {
         let avoid = obstacle.is_positive() && !self.any_modal() && self.splash.is_none();
         let center_x = if avoid { obstacle.center().x } else { rect.center().x };
         let mut bottom = rect.bottom() - 24.0;
-        let layer = egui::LayerId::new(egui::Order::Foreground, Id::unique("toast-layer"));
+        // Non-area paint lists drain after modal Areas of the same order. Keep the
+        // existing input gate: an error above a dialog must not activate a session.
+        let layer = egui::LayerId::new(egui::Order::Tooltip, Id::unique("toast-layer"));
         let animate = motion::enabled(ctx);
         let mut clicked_session = None;
         for toast in self.toasts.iter().rev() {
@@ -10770,16 +10853,16 @@ fn sent_history_entries<'a>(items: &'a [ConvItem], global: &'a [String]) -> impl
 fn branch_session(store: &SessionStore, meta: &SessionMeta, request: &BranchRequest) -> Result<SessionMeta, String> {
     let source_files = store.files(&meta.id).map_err(|error| error.to_string())?;
     let mut doc = transcript::load(&source_files.transcript()).map_err(|error| error.to_string())?;
-    let cut = conversation::branch_cut(&doc.items, request.assistant, &request.text)?;
-    doc.items.truncate(cut);
     store
         .create_with(&meta.cwd, |new_files, branch| {
-            barehand_core::journal::copy_reply_prefix(
+            let cut = barehand_core::journal::copy_reply_prefix(
                 &source_files.journal(),
                 &new_files.journal(),
                 request.assistant,
                 &request.text,
+                &doc.items,
             )?;
+            doc.items.truncate(cut);
             transcript::save(&new_files.transcript(), &doc)?;
             super::reply_images::copy_prefix(&source_files.dir, &new_files.dir, request.assistant);
             for (from, to) in [

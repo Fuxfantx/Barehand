@@ -12,7 +12,10 @@ members = [
     "crates/barehand-ui",
     "crates/barehand-platform",
     "crates/barehand-app",
+    "crates/fiatlux",
 ]
+# Plain workspace builds should not compile the experimental engine.
+default-members = ["crates/barehand-*"]
 exclude = [
     "vendor/egui",
     "vendor/winit",
@@ -20,23 +23,24 @@ exclude = [
 ]
 
 [workspace.package]
-version = "0.1.8"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT"
 authors = ["Barehand Contributors"]
 
 [workspace.dependencies]
-barehand-core = { version = "0.1", path = "crates/barehand-core" }
-barehand-http = { version = "0.1", path = "crates/barehand-http" }
-barehand-provider = { version = "0.1", path = "crates/barehand-provider" }
-barehand-shell = { version = "0.1", path = "crates/barehand-shell" }
-barehand-terminal = { version = "0.1", path = "crates/barehand-terminal" }
-barehand-mcp = { version = "0.1", path = "crates/barehand-mcp" }
-barehand-agent = { version = "0.1", path = "crates/barehand-agent" }
-barehand-snapshot = { version = "0.1", path = "crates/barehand-snapshot" }
-barehand-ui = { version = "0.1", path = "crates/barehand-ui" }
-barehand-platform = { version = "0.1", path = "crates/barehand-platform" }
+barehand-core = { version = "0.2", path = "crates/barehand-core" }
+barehand-http = { version = "0.2", path = "crates/barehand-http" }
+barehand-provider = { version = "0.2", path = "crates/barehand-provider" }
+barehand-shell = { version = "0.2", path = "crates/barehand-shell" }
+barehand-terminal = { version = "0.2", path = "crates/barehand-terminal" }
+barehand-mcp = { version = "0.2", path = "crates/barehand-mcp" }
+barehand-agent = { version = "0.2", path = "crates/barehand-agent" }
+barehand-snapshot = { version = "0.2", path = "crates/barehand-snapshot" }
+barehand-ui = { version = "0.2", path = "crates/barehand-ui" }
+barehand-platform = { version = "0.2", path = "crates/barehand-platform" }
+fiatlux = { version = "0.2", path = "crates/fiatlux" }
 
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }

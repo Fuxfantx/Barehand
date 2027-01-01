@@ -178,59 +178,83 @@ pub fn try_visit(files: &SessionFiles, mut visit: impl FnMut(JournalEvent)) -> R
     .map_err(|e| Error::io(path, e))
 }
 
-/// Copy a branch into a new, unpublished journal. Keep memory proportional
-/// to one record, stop before the next user even inside a batched line, and
-/// propagate I/O errors rather than publishing a silently truncated branch.
-pub fn copy_reply_prefix(source: &Path, destination: &Path, assistant: usize, expected: &str) -> Result<()> {
-    let mut input = BufReader::new(std::fs::File::open(source).map_err(|e| Error::io(source, e))?);
+/// Copy a branch into a new, unpublished journal and return the corresponding
+/// transcript cut. Scan past the cut for duplicate replies, without copying them.
+pub fn copy_reply_prefix(
+    source: &Path,
+    destination: &Path,
+    assistant: usize,
+    expected: &str,
+    items: &[serde_json::Value],
+) -> Result<usize> {
+    let target = assistant
+        .checked_sub(1)
+        .ok_or_else(|| Error::invalid("No reply selected."))?;
+    let input = std::fs::File::open(source).map_err(|e| Error::io(source, e))?;
     let file = std::fs::File::create_new(destination).map_err(|e| Error::io(destination, e))?;
     let mut output = BufWriter::with_capacity(64 * 1024, file);
-    let mut line = Vec::new();
-    let mut seen = 0;
+    let mut pairs = crate::transcript::MessagePairs::replies(items);
     let mut matched = false;
+    let mut copying = true;
+    let mut following = 0usize;
     let mut result = Ok(());
-    loop {
-        line.clear();
-        if input.read_until(b'\n', &mut line).map_err(|e| Error::io(source, e))? == 0 {
-            break;
+    scan(&input, &mut Vec::new(), |event| {
+        if matched && matches!(event, JournalEvent::User { .. } | JournalEvent::Steer { .. }) {
+            copying = false;
         }
-        let keep_going = visit_line(&line, &mut |event| {
-            // The transcript's branch cut ends at the next user message, and a message steered into
-            // a running turn is one. The journal has to stop at the same place, or a branch would
-            // show a reply its own transcript does not carry.
-            if matched && matches!(event, JournalEvent::User { .. } | JournalEvent::Steer { .. }) {
-                return false;
-            }
-            if let JournalEvent::Assistant { text, .. } = &event
-                && !text.trim().is_empty()
-            {
-                seen += 1;
-                if seen == assistant {
-                    if text != expected {
-                        return false;
-                    }
-                    matched = true;
+        if let JournalEvent::Assistant { text, .. } = &event
+            && !text.trim().is_empty()
+        {
+            if pairs.push(text) == target {
+                if text != expected {
+                    return false;
                 }
+                matched = true;
+            } else if matched && copying {
+                following += 1;
             }
+        }
+        if copying {
             result = serde_json::to_writer(&mut output, &event)
                 .map_err(|e| Error::json(destination, e))
                 .and_then(|()| output.write_all(b"\n").map_err(|e| Error::io(destination, e)));
-            result.is_ok()
-        });
-        if !keep_going {
-            break;
         }
-    }
+        result.is_ok()
+    })
+    .map_err(|e| Error::io(source, e))?;
     result?;
     if !matched {
         return Err(Error::invalid("That reply is no longer in this conversation."));
     }
-    output.flush().map_err(|e| Error::io(destination, e))
+    let index = pairs
+        .locate(target)
+        .ok_or_else(|| Error::invalid("That reply is no longer in the transcript."))?;
+    let after = index + 1;
+    let cut = items[after..]
+        .iter()
+        .position(|item| crate::transcript::is_message(item, "user"))
+        .map_or(items.len(), |i| after + i);
+    // A deleted user boundary must not pull later replies into the branch.
+    if items[after..cut]
+        .iter()
+        .filter(|item| {
+            crate::transcript::is_message(item, "assistant") && !crate::transcript::message_text(item).trim().is_empty()
+        })
+        .count()
+        > following
+    {
+        return Err(Error::invalid(
+            "The transcript no longer has a matching branch boundary.",
+        ));
+    }
+    output.flush().map_err(|e| Error::io(destination, e))?;
+    Ok(cut)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::transcript::{assistant_message, developer_note, user_message};
 
     fn events() -> Vec<JournalEvent> {
         vec![
@@ -273,11 +297,29 @@ mod tests {
         let first = events();
         let batch = [first.as_slice(), first.as_slice()].concat();
         std::fs::write(&path, encode_batch(&batch).unwrap()).unwrap();
-        copy_reply_prefix(&path, &copy, 1, "b\nline two").unwrap();
+        let items = [
+            assistant_message("b\nline two"),
+            developer_note("meter"),
+            user_message("a", &[]),
+            assistant_message("b\nline two"),
+        ];
+        let branch = |file: &Path, n, text: &str| copy_reply_prefix(&path, file, n, text, &items);
+        assert_eq!(branch(&copy, 1, "b\nline two").unwrap(), 2);
         assert_eq!(read_all(&copy), first);
-        assert!(copy_reply_prefix(&path, &copy, 1, "b\nline two").is_err());
-        assert!(copy_reply_prefix(&path, &dir.join("stale"), 1, "stale").is_err());
-        assert!(copy_reply_prefix(&path, &dir.join("missing"), 3, "b\nline two").is_err());
+        assert!(branch(&copy, 1, "b\nline two").is_err());
+        assert!(branch(&dir.join("stale"), 1, "stale").is_err());
+        assert!(branch(&dir.join("missing"), 3, "b\nline two").is_err());
+        assert!(branch(&dir.join("zero"), 0, "b\nline two").is_err());
+        // A transcript edit left one of two identical replies. Never branch the
+        // earlier journal event at the remaining, later copy.
+        let no_boundary = [items[0].clone(), items[3].clone()];
+        assert!(copy_reply_prefix(&path, &dir.join("no-boundary"), 1, "b\nline two", &no_boundary).is_err());
+        let edited = &items[2..];
+        assert!(copy_reply_prefix(&path, &dir.join("removed"), 1, "b\nline two", edited).is_err());
+        assert_eq!(
+            copy_reply_prefix(&path, &dir.join("kept"), 2, "b\nline two", edited).unwrap(),
+            2
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -352,7 +394,12 @@ mod tests {
         }
         std::fs::write(&path, &lines).unwrap();
         let copy = dir.join("copy");
-        copy_reply_prefix(&path, &copy, 1, "b").unwrap();
+        let items = [
+            assistant_message("b"),
+            user_message("look at this", &[]),
+            assistant_message("c"),
+        ];
+        assert_eq!(copy_reply_prefix(&path, &copy, 1, "b", &items).unwrap(), 1);
         assert_eq!(
             read_all(&copy),
             events[..2],
@@ -361,12 +408,12 @@ mod tests {
 
         std::fs::write(&path, encode_batch(&events).unwrap()).unwrap();
         let batched = dir.join("batched");
-        copy_reply_prefix(&path, &batched, 1, "b").unwrap();
+        copy_reply_prefix(&path, &batched, 1, "b", &items).unwrap();
         assert_eq!(read_all(&batched), events[..2], "and it stops inside a batched line");
 
         // The reply that answers the steered message is still a branch point of its own.
         let later = dir.join("later");
-        copy_reply_prefix(&path, &later, 2, "c").unwrap();
+        copy_reply_prefix(&path, &later, 2, "c", &items).unwrap();
         assert_eq!(read_all(&later), events);
         let _ = std::fs::remove_dir_all(&dir);
     }

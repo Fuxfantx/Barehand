@@ -5893,6 +5893,42 @@ fn toasts_use_the_bottom_gap_until_the_measured_label_hits_the_composer() {
         mark: None,
         session: None,
     };
+    // Even a modal drawn later must not cover a notification. Prime the Area's
+    // size before checking its actual paint order on the second frame.
+    app.toasts = vec![toast("Error")];
+    for frame in 0..2 {
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                app.draw_toasts(ui.ctx(), screen);
+                egui::Area::new(Id::unique("cover-toast"))
+                    .order(egui::Order::Tooltip)
+                    .fade_in(false)
+                    .fixed_pos(Pos2::ZERO)
+                    .show(ui.ctx(), |ui| {
+                        ui.set_min_size(screen.size());
+                        ui.painter().rect_filled(screen, 0.0, Color32::RED);
+                    });
+            },
+        );
+        output.textures_delta.clear();
+        if frame == 1 {
+            let panel = output
+                .shapes
+                .iter()
+                .position(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.fill == Color32::RED))
+                .unwrap();
+            let message = output
+                .shapes
+                .iter()
+                .position(|s| matches!(s.shape, egui::Shape::Text(_)))
+                .unwrap();
+            assert!(message > panel);
+        }
+    }
     let mut positions = |base: f32, labels: &[&str]| {
         app.toasts = labels.iter().map(|text| toast(text)).collect();
         app.toast_obstacle = Rect::from_min_size(Pos2::new(160.0, base - 140.0), Vec2::new(580.0, 140.0));
@@ -6443,6 +6479,126 @@ fn outbox_gap_grows_in_proportion_to_the_eased_presence() {
     assert!((presence(1.0, 5.0) - 1.0).abs() < 0.001, "the gap settles at 8 px");
 }
 
+#[cfg(feature = "fiatlux")]
+pub(super) fn fiatlux_samples() -> Vec<fiatlux::catalog::Model> {
+    vec![
+        fiatlux::catalog::Model {
+            index_bytes: 256,
+            path: "C:/models/qwen.gguf".into(),
+            name: "Qwen4-35B-A3B".into(),
+            quantization: "Q4_K_M",
+            context: Some(1048576),
+            efforts: &["none", "low", "high", "xhigh"],
+            default_effort: "high",
+        },
+        fiatlux::catalog::Model {
+            index_bytes: 256,
+            path: "C:/models/bonsai.gguf".into(),
+            name: "Ternary-Bonsai-2.5-27B".into(),
+            quantization: "Q2_0",
+            context: Some(262144),
+            efforts: &["none", "low", "medium", "xhigh"],
+            default_effort: "xhigh",
+        },
+    ]
+}
+
+#[cfg(feature = "fiatlux")]
+#[test]
+fn fiatlux_draft_never_becomes_a_provider_or_falls_through_to_the_queue() {
+    use barehand_core::config::SideChatModel;
+    use model_picker::PickerChoice;
+    let (mut app, root) = test_app("fiatlux-picker");
+    app.connections = switch_connections(true);
+    app.cfg.default_model = Some("first/old-model".into());
+    app.view_new = true;
+    app.view_session = None;
+    app.local.models = fiatlux_samples();
+    let menu = app.picker_models();
+    assert_eq!(menu.len(), 4);
+    assert_eq!(menu[3].display_name(), "Ternary-Bonsai-2.5-27B");
+    assert_eq!(menu[3].service_name, "Q2_0");
+    assert!(!app.uses_local_model());
+    assert_eq!(app.local_current().unwrap().quantization, "Q4_K_M");
+    app.apply_picker_choice(PickerChoice::Model(3), &menu);
+    app.apply_picker_choice(PickerChoice::Effort("medium".to_owned()), &menu);
+    assert!(app.local_pick().is_none());
+    app.composer = "stay local".into();
+    app.send_current(&Context::default());
+    assert_eq!(app.composer, "stay local");
+    assert!(app.workers.is_empty() && app.waiting.is_empty() && app.sessions.is_empty());
+    let chip = app.take_model_chip().unwrap().1;
+    assert_eq!(chip.label, menu[3].label);
+    assert_eq!(chip.mark, Some("qwen"));
+    assert_eq!(chip.effort.as_deref(), Some("medium"));
+    assert_eq!(app.local_current().unwrap().quantization, "Q2_0");
+    assert!(app.side_model_for_send().is_none());
+    app.cfg.side_chat_model = SideChatModel::Default;
+    assert_eq!(app.side_model_for_send().unwrap().reference.provider, "first");
+    app.local.prefs.side_chat = true;
+    assert!(app.side_model_for_send().is_none());
+    assert!(app.next_model.is_none() && app.ui_state.recent_models.is_empty());
+    assert_eq!(app.connections.len(), 2);
+    assert!(app.cfg.connections.is_empty());
+    let ctx = Context::default();
+    app.scan_local_models(&ctx);
+    assert!(app.block_local_send());
+    assert!(!app.take_model_chip().unwrap().1.available);
+    app.apply_picker_choice(PickerChoice::Model(1), &menu);
+    app.dismiss_model_picker();
+    assert!(!app.uses_local_model());
+    assert_eq!(app.take_model_chip().unwrap().1.provider, "second");
+    app.shutdown();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[cfg(feature = "fiatlux")]
+#[test]
+fn fiatlux_favorites_survive_reload_without_registering_or_selecting_a_provider() {
+    use model_picker::PickerChoice;
+    let (mut app, root) = test_app("fiatlux-favorites");
+    app.local.models = fiatlux_samples();
+    // Identical names and recipes still have distinct physical first-shard identities.
+    let mut another = app.local.models[0].clone();
+    another.path = "C:/different/qwen.gguf".into();
+    app.local.models.push(another);
+    let models = app.picker_models();
+    let first = &models[0];
+    let last = &models[2];
+    assert_eq!(first.label, last.label);
+    for index in [2, 0, 2] {
+        app.apply_picker_choice(PickerChoice::ToggleFavorite(index), &models);
+    }
+    assert!(app.pending_picker_model.is_none() && app.local_pick().is_none());
+    assert!(app.cfg.connections.is_empty() && app.ui_state.recent_models.is_empty());
+    let path = app.ui_state_path();
+    app.shutdown();
+    drop(app);
+    let (ui, _) = crate::ui_state::load(&path);
+    assert_eq!(ui.favorite_models[local_models::LOCAL], [first.model_id.as_str()]);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[cfg(feature = "fiatlux")]
+#[test]
+fn fiatlux_auto_titles_intercepts_before_resolving_any_remote_target() {
+    let (mut app, root) = test_app("fiatlux-local-title");
+    app.cfg.auto_titles = AutoTitles::PerMessage;
+    app.local.prefs.auto_titles = true;
+    let meta = test_meta("remote", "old-model", None);
+    let id = meta.id.clone();
+    app.sessions = vec![meta];
+    let count = app.toasts.len();
+    app.title_for_input(&id, "manual name must be kept");
+    assert_eq!(app.toasts.len(), count);
+    app.sessions[0].title_source = TitleSource::Fallback;
+    app.title_for_input(&id, "private content");
+    assert!(app.title_workers.is_empty());
+    assert_eq!(app.toasts.len(), count + 1);
+    app.shutdown();
+    let _ = std::fs::remove_dir_all(root);
+}
+
 #[test]
 fn every_picker_selection_is_staged_until_the_menu_closes() {
     use model_picker::PickerChoice;
@@ -6518,7 +6674,7 @@ fn model_chip_optical_axes() {
                 provider: "openai".into(),
                 model: "gpt-5".into(),
             });
-            let key = egui::util::hash((app.draft_id(), app.session_revision, &app.next_model, &app.next_effort));
+            let key = app.model_chip_key();
             let chip = ChipInfo {
                 provider: "openai".into(),
                 model: "gpt-5".into(),

@@ -14,6 +14,8 @@ Desktop / ACP / delegate                 MCP helper
           └── barehand-shell      PowerShell or shared terminal
 ```
 
+The optional `barehand-app/fiatlux` feature adds [fiatlux](../crates/fiatlux) for GGUF discovery and cancellable on-demand file indexing. Its catalogue and preferences are independent of provider connections. Selecting a local model never routes the main draft to a remote provider; the inference runtime is not yet available.
+
 ## Where to make a change
 
 | Crate | Owns |

@@ -722,10 +722,7 @@ fn preview_url(input: &str, language: Language) -> Result<String, String> {
     }
     let local = host.eq_ignore_ascii_case("localhost")
         || host.to_ascii_lowercase().ends_with(".localhost")
-        || host.parse::<IpAddr>().is_ok_and(|ip| match ip {
-            IpAddr::V4(ip) => ip.is_loopback() || ip.is_private() || ip.is_link_local(),
-            IpAddr::V6(ip) => ip.is_loopback() || ip.is_unique_local() || ip.is_unicast_link_local(),
-        });
+        || host.parse::<IpAddr>().is_ok_and(barehand_http::winhttp::local_ip);
     let scheme = explicit.unwrap_or(if local { "http" } else { "https" });
     let host = host.to_ascii_lowercase();
     let host = if ipv6 { format!("[{host}]") } else { host };

@@ -51,7 +51,7 @@ Barehand 优先使用 PowerShell 7，未安装时使用 Windows PowerShell 5.1�
 | 想做什么 | 怎么操作 |
 | --- | --- |
 | 看模型现在还记得什么 | **上下文**展示实际发送给模型的记录，**会话日志**保留之前的对话。 |
-| 另问一个问题，不打断主线 | 输入问题后按 `Ctrl+Enter` 发起**过问（Side Chat）**。输入框为空时，这个快捷键可执行预设的笔记任务，可能写入 `AGENTS.md`。 |
+| 另问一个问题，不打断主线 | 输入问题后按 `Ctrl+Enter` 发起**过问（Side Chat）**。[上游的 `/btw` 不在 Barehand 的实现范围内](docs/limitations-and-differences.md#moving-to-barehand)。输入框为空时，这个快捷键可执行预设的笔记任务，可能写入 `AGENTS.md`。 |
 | 查看命令或手动接管 | 按 `Ctrl+J` 打开终端。默认情况下，你和模型共用一个 PowerShell 会话。 |
 | 从某个回答尝试另一种思路 | 在该回答处分支。对话历史分开，但两个会话仍使用**同一工作文件夹**。 |
 | 撤回修改或重问 | 工作台的**改动**只处理文件；对话中的**撤回**会把历史退到一条用户消息，还可以选择同时恢复文件。 |
@@ -82,6 +82,8 @@ cargo build --locked --release -p barehand-app
 ```
 
 仓库已固定 Rust 工具链版本，Cargo 默认按本机工具链架构构建。交叉编译和本地测试请参阅[开发与测试](docs/development.md)。想了解代码结构，可以先看[架构导览](docs/architecture.md)。
+
+在构建命令后加 `--features fiatlux` 可预览本地 GGUF 扫描与模型设置（设置 → Fiatlux）。目前尚不能进行本地推理。
 
 ## 问题反馈
 

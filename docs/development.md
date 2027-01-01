@@ -28,6 +28,18 @@ cargo build --locked -p barehand-app --target aarch64-pc-windows-msvc --target x
 
 With an explicit target, the output is `target/<target>/debug/barehand.exe`. On both MSVC targets, `barehand.exe` links VCRuntime statically and imports the Windows 11 UCRT. The repository leaves build concurrency to Cargo. See [local packaging](packaging-and-brand.md) for an optimized build.
 
+## Fiatlux (opt-in)
+
+Plain `cargo build` selects the `barehand-*` workspace members. The app depends on the private `fiatlux` crate only when the feature is enabled. `--workspace` includes the crate for checks but does not enable the app feature. `--all-features` **does** enable it. Leave it off for ordinary releases.
+
+```powershell
+cargo test --locked -p fiatlux
+cargo test --locked -p barehand-app --features fiatlux
+cargo run --locked -p barehand-app --features fiatlux
+```
+
+In Settings → Barehand → Fiatlux, select a local folder to discover supported GGUF files. Preferences live in `fiatlux.json` under the Barehand data root, not in provider configuration. General → Side Chat adds Local, and automatic naming can use the local default. The default model and Skel folders are `models` and `skels` under the same root. Load opens and indexes the shards for on-demand reads, Cancel stops the job, and Eject releases the files. Local favourites use the picker’s existing star. CPU, GPU and NPU busy times are system-wide; RAM is the app working set. Power is the Windows Energy Meter SoC/package reading in watts, or a dash when unavailable. The Snapdragon NPU switch saves a preference only. Local inference is not available: the app shows a toast instead of forwarding a local request. Neither build requires models or an SDK.
+
 ## Test the layer you changed
 
 ```powershell

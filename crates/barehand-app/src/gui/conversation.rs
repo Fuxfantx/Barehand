@@ -243,28 +243,6 @@ pub struct BranchRequest {
     pub text: String,
 }
 
-/// Keep the selected reply and any following meter notes, but not the
-/// next user message. The journal is validated separately while copying.
-pub fn branch_cut(items: &[Value], assistant: usize, expected_text: &str) -> Result<usize, String> {
-    let mut remaining = items.iter();
-    let selected = assistant
-        .checked_sub(1)
-        .and_then(|ordinal| {
-            remaining
-                .by_ref()
-                .filter(|item| transcript::is_message(item, "assistant"))
-                .nth(ordinal)
-        })
-        .ok_or("That reply is no longer in the transcript.")?;
-    if transcript::message_text(selected) != expected_text {
-        return Err("The transcript no longer matches the conversation.".into());
-    }
-    let after = items.len() - remaining.len();
-    Ok(remaining
-        .position(|item| transcript::is_message(item, "user"))
-        .map_or(items.len(), |i| after + i))
-}
-
 /// A tool call that is still streaming.
 #[derive(Clone, Debug)]
 pub struct LiveTool {
@@ -7316,37 +7294,6 @@ mod tests {
             tool_description("shell", &serde_json::json!({"command": "ls"})),
             "shell"
         );
-    }
-
-    #[test]
-    fn branching_keeps_the_selected_turn_and_drops_the_next_user_message() {
-        let items = vec![
-            transcript::system_message("system"),
-            transcript::user_message("first", &[]),
-            transcript::assistant_message("one"),
-            transcript::developer_note("meter"),
-            transcript::user_message("second", &[]),
-            transcript::assistant_message("two"),
-            transcript::developer_note("meter"),
-            transcript::user_message("third", &[]),
-            transcript::assistant_message("three"),
-        ];
-        let cut = branch_cut(&items, 2, "two").unwrap();
-        assert_eq!(cut, 7);
-        assert_eq!(transcript::text_of(&items[cut - 2]), "two");
-        assert!(transcript::is_message(&items[cut], "user"));
-    }
-
-    #[test]
-    fn branching_rejects_a_reply_that_no_longer_matches() {
-        let items = vec![
-            transcript::system_message("system"),
-            transcript::user_message("first", &[]),
-            transcript::assistant_message("one"),
-        ];
-        assert!(branch_cut(&items, 0, "one").is_err());
-        assert!(branch_cut(&items, 1, "other").is_err());
-        assert!(branch_cut(&items, 2, "one").is_err());
     }
 
     fn user(text: &str, index: u32, queued: bool) -> ConvItem {

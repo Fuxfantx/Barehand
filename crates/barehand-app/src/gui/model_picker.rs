@@ -30,6 +30,17 @@ pub struct PickerModel {
 }
 
 impl PickerModel {
+    fn local(&self) -> bool {
+        #[cfg(feature = "fiatlux")]
+        {
+            self.provider == super::local_models::LOCAL
+        }
+        #[cfg(not(feature = "fiatlux"))]
+        {
+            false
+        }
+    }
+
     /// The human-facing name, or the raw id when the catalogue has no label.
     pub fn display_name(&self) -> &str {
         if self.label.trim().is_empty() {
@@ -103,10 +114,12 @@ fn mark_word_matches(word: &str, needle: &str) -> bool {
 /// Side inset of the picker's text: the search field, the list rows, the group headings, the
 /// "Reasoning effort" label and its control all share this one.
 const PICKER_INSET: f32 = 10.0;
-const HEADINGS: [(&str, &str); 3] = [
+const HEADINGS: [(&str, &str); 3 + cfg!(feature = "fiatlux") as usize] = [
     ("Favorites", "收藏"),
     ("Recent", "最近使用"),
     ("All models", "所有模型"),
+    #[cfg(feature = "fiatlux")]
+    (fiatlux::NAME, fiatlux::NAME),
 ];
 const ROW_HEIGHT: f32 = 30.0;
 const HEADING_HEIGHT: f32 = 26.0;
@@ -138,8 +151,15 @@ fn group_and_order(
     recent: &BTreeMap<String, Vec<String>>,
 ) -> (u8, usize) {
     if let Some(position) = model_position(favorites, model) {
-        (0, position)
-    } else if let Some(position) = model_position(recent, model) {
+        return (0, position);
+    }
+    #[cfg(feature = "fiatlux")]
+    if model.local() {
+        // A missing file leaves only the saved favourite ID, never a ghost row.
+        // Removing the star restores the local section rather than Recent.
+        return (3, index);
+    }
+    if let Some(position) = model_position(recent, model) {
         (1, position)
     } else {
         (2, index)
@@ -269,7 +289,15 @@ impl Filter {
         let query = typed.to_lowercase();
         let matches = |value: &str| crate::gui::search::contains_lower(value, &query);
         for (index, model) in models.iter().enumerate() {
-            if !query.is_empty() && !matches(&model.label) && !matches(&model.model_id) && !matches(&model.service_name)
+            #[cfg(feature = "fiatlux")]
+            let local_match = model.local() && matches(fiatlux::NAME);
+            #[cfg(not(feature = "fiatlux"))]
+            let local_match = false;
+            if !query.is_empty()
+                && !local_match
+                && !matches(&model.label)
+                && !matches(&model.model_id)
+                && !matches(&model.service_name)
             {
                 continue;
             }
@@ -670,7 +698,8 @@ fn paint_model(
     let painter = &ui.painter().with_clip_rect(row);
     let axis = row.center().y;
     let tile = Rect::from_center_size(Pos2::new(row.left() + 18.0, axis), Vec2::splat(16.0));
-    let mark = model_mark(&model.model_id, &model.label).or_else(|| super::service_mark(model.service_id));
+    let id = if model.local() { "" } else { model.model_id.as_str() };
+    let mark = model_mark(id, &model.label).or_else(|| super::service_mark(model.service_id));
     if let Some(mark) = mark {
         icons.paint_mark(ui.ctx(), painter, mark, tile, palette.ink);
     } else {
@@ -1519,6 +1548,31 @@ mod tests {
         filter.refresh("two", &models, &favorites, &recent);
         assert!(filter.reorder.is_none());
         assert!(filter.rows.iter().map(|row| row.index).eq([3, 1]));
+    }
+
+    #[cfg(feature = "fiatlux")]
+    #[test]
+    fn fiatlux_catalogue_has_a_dedicated_searchable_group() {
+        let provider = crate::gui::app::local_models::LOCAL;
+        let mut local = model_from(provider, "C:/local/q.gguf", "Qwen4");
+        local.service_name = "Q4_K_M".into();
+        let models = [model_from("remote", "other", "Other"), local];
+        let empty = BTreeMap::new();
+        let mut filter = Filter::default();
+        filter.refresh("", &models, &empty, &empty);
+        assert_eq!((filter.rows[0].group, filter.rows[1].group), (2, 3));
+        for query in ["Fiatlux", "q4_k_m", "Qwen4"] {
+            filter.refresh(query, &models, &empty, &empty);
+            assert_eq!(filter.rows.len(), 1);
+            assert_eq!(filter.rows[0].group, 3);
+            assert_eq!(HEADINGS[3], ("Fiatlux", "Fiatlux"));
+            let ctx = egui::Context::default();
+            let favorite = BTreeMap::from([(provider.into(), vec![models[1].model_id.clone()])]);
+            filter.favorite_changed(&ctx, 1, &models, &favorite, &empty);
+            assert_eq!(filter.rows[0].group, 0);
+            filter.favorite_changed(&ctx, 1, &models, &empty, &empty);
+            assert_eq!(filter.rows[0].group, 3);
+        }
     }
 
     #[test]

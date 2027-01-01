@@ -1,51 +1,6 @@
-//! `restore(turn, policy)` — take a turn's edits back out of the working tree.
-//!
-//! Two write paths, and the choice between them is the whole design:
-//!
-//! 1. **`git checkout <commit> -- <path>`** for a file nobody touched after the turn. Git writes the bytes
-//!    it stored, including the mode, and it is the only thing that brings a deleted file back. Batched 200
-//!    at a time, which is upstream's chunk size (`snapshots.py:505-506`, `:588-589`).
-//! 2. **`git merge-file --diff3 -p`** for a file someone *did* touch: the three sides are the current bytes,
-//!    the bytes at the turn's end, and the bytes at its start, so the turn's own edit is taken back *around*
-//!    whatever happened afterwards (`snapshots.py:377-391` — `_merge(ours, base, theirs)` is documented
-//!    there as "*ours* with the change from *base* to *theirs* applied").
-//!
-//! # A conflict is an answer, not an error
-//!
-//! `git merge-file` exits with the **number of conflicts**. Measured on this device (git 2.56.0.windows.4):
-//! one overlapping hunk gives exit 1 and prints `<<<<<<< / ||||||| / ======= / >>>>>>>`; without `-p` it
-//! edits the ours-file in place with the same markers. So the runner is told to accept non-zero
-//! ([`crate::git::Cmd::allow`]) and a conflict never becomes an [`Error`]: the result is
-//! [`Restore::Merged`] with the file left on disk **carrying markers** *and* a machine-readable
-//! [`Conflict`] list (asserted by this module's tests), because the markers are the user's means of
-//! resolving the conflict on disk and the list is the shell's means of pointing at them.
-//!
-//! # What this crate will not do
-//!
-//! - **Never destroy an untracked file.** The delete set is not "whatever is under a path the snapshot does
-//!   not mention": it is only a path that (a) exists in the turn's *end* tree and not in its *before* tree —
-//!   the turn demonstrably created it — and (b) was not edited after the turn unless the caller asked for
-//!   [`Policy::Force`]. A path that existed on disk at `before` but was ignored then, and only entered a
-//!   checkpoint because the turn changed ignore rules (or switched branches), is also not treated as
-//!   created by the turn: under every policy it is kept untouched and reported in [`Restore::kept`].
-//!   A file the user dropped into the folder, a build output, or anything over
-//!   [`crate::store::MAX_FILE_BYTES`] is invisible to this function and stays on disk.
-//! - **Never remove a directory.** Upstream's `_remove`/`_clear_dir` (`snapshots.py:556-575`) call
-//!   `shutil.rmtree` to make room for a file. Here a directory in the way is reported as
-//!   [`Blocked::DirectoryInWay`] instead: a rewind that quietly deletes a folder the user made is data loss,
-//!   and no merge is worth that. Upstream's own refusal to restore through a nested repository
-//!   (`_check_restore`, `snapshots.py:522-533`) is kept and generalised to every ancestor of a target.
-//! - **Never overwrite a file the backup does not hold.** A path the restore would write is checked on
-//!   disk before the plan is accepted. A link (symbolic link or Windows junction) at that path, or a
-//!   file that exists on disk but is absent from the `now` tree — excluded by ignore rules, over
-//!   [`crate::store::MAX_FILE_BYTES`], or otherwise never committed — is not in the recovery commit
-//!   either, so overwriting it would lose its bytes. It is reported as [`Blocked::UnbackedFileInWay`]
-//!   under every policy; [`restore_paths`] refuses the same way, before any file changes.
-//! - **Nothing is written until the whole plan is checked**, including Windows sharing and access
-//!   checks. A late I/O failure may still interrupt a restore; its error names the recovery commit.
-//! - **The affected paths are committed before anything moves** (upstream's `before safe restore`)
-//!   and that id is returned as [`Restore::backup()`] — under [`Policy::Force`] it is where the replaced
-//!   bytes still live.
+//! Plan an entire restore before writing. Never clear a directory, cross a link or nested
+//! repository, or interpret an excluded path as a deletion. Merge conflicts are reported
+//! with their markers; I/O failures trigger a guarded rollback from the recovery commit.
 
 use std::collections::BTreeSet;
 use std::io::Write as _;
@@ -335,24 +290,33 @@ impl Restore {
     }
 }
 
-/// One path in the plan, decided before anything is written.
-#[derive(Clone, Debug)]
+enum Write {
+    Checkout,
+    Merge(Vec<u8>),
+    Remove,
+}
+
 struct Step {
     path: String,
-    how: How,
-    /// What the recovery commit holds. Absence means a checkout must create a new file.
     current_size: Option<u64>,
-    /// The commit to `checkout` from, for [`How::Restored`].
-    from: Option<SnapshotId>,
-    /// Bytes to write, for [`How::Merged`].
-    merged: Option<Vec<u8>>,
+    write: Write,
+}
+
+impl From<Step> for Change {
+    fn from(step: Step) -> Self {
+        let how = match step.write {
+            Write::Checkout => How::Restored,
+            Write::Merge(_) => How::Merged,
+            Write::Remove => How::Removed,
+        };
+        Self { path: step.path, how }
+    }
 }
 
 #[derive(Default)]
 struct Plan {
     steps: Vec<Step>,
     blocked: Option<Blocked>,
-    merged_any: bool,
     conflicts: Vec<Conflict>,
     kept: Vec<String>,
 }
@@ -364,29 +328,22 @@ impl Plan {
         self
     }
 
-    /// Record a path we decided not to write, with the reason if there was one.
-    fn keep(&mut self, path: &str, conflict: Option<Conflict>) {
+    fn keep(&mut self, path: String, conflict: Option<Conflict>) {
         if let Some(c) = conflict {
             self.conflicts.push(c);
         }
-        self.kept.push(path.to_string());
-        self.steps.push(Step {
-            path: path.to_string(),
-            how: How::Kept,
-            current_size: None,
-            from: None,
-            merged: None,
-        });
+        self.kept.push(path);
     }
 
-    /// A checkout and a removal differ only in whether the source has a file at this path.
-    fn replace(&mut self, path: String, current: Option<&Blob>, source: Option<&SnapshotId>) {
+    fn replace(&mut self, path: String, current: Option<&Blob>, target: Option<&Blob>) {
         self.steps.push(Step {
             path,
-            how: if source.is_some() { How::Restored } else { How::Removed },
             current_size: current.map(|blob| blob.size),
-            from: source.cloned(),
-            merged: None,
+            write: if target.is_some() {
+                Write::Checkout
+            } else {
+                Write::Remove
+            },
         });
     }
 }
@@ -475,16 +432,16 @@ fn restore_with(store: &mut Store, turn: u32, policy: Policy, review: Option<&Re
         });
     }
     store.verify()?;
+    let before = entry.commit.clone();
     let (now, owned, scoped) = if let Some(end) = &entry.end {
         let owned = owned_paths(store, &entry.commit, end)?;
         if owned.is_empty() {
-            return Ok(outcome(Plan::default(), Vec::new(), Some(end.clone())));
+            return Ok(outcome(Plan::default(), Some(end.clone())));
         }
         let tree = capture_rewind(store, store, &owned)?;
         (tree, owned, true)
     } else {
         // Legacy Force has no end: the current folder itself defines the affected set.
-        let before = entry.commit.clone();
         let backup = store.commit_now("before safe restore")?;
         let owned = owned_paths(store, &before, &backup)?;
         (backup, owned, false)
@@ -497,8 +454,8 @@ fn restore_with(store: &mut Store, turn: u32, policy: Policy, review: Option<&Re
         return Err(stale_preview());
     }
     let backup = if scoped { store.save_recovery(&now)? } else { now };
-    let changes = apply(store, &plan, &backup)?;
-    Ok(outcome(plan, changes, Some(backup)))
+    apply(store, &plan, &before, &backup)?;
+    Ok(outcome(plan, Some(backup)))
 }
 
 /// Restore only the selected paths from `from`, ignoring edits made after the checkpoint.
@@ -564,16 +521,16 @@ pub fn restore_paths(
         if after.is_none() && ignored.was_left_out(&path) {
             // A selected file need not have come from the filtered Changes listing. Absence from a
             // checkpoint that explicitly ignored it is never evidence that we should delete it.
-            plan.keep(&path, None);
+            plan.keep(path, None);
             continue;
         }
         if same_blob(before, after) {
             continue;
         }
-        plan.replace(path, before, after.map(|_| from));
+        plan.replace(path, before, after);
     }
-    let changes = apply(store, &plan, &backup)?;
-    Ok((backup, changes))
+    apply(store, &plan, from, &backup)?;
+    Ok((backup, plan.steps.into_iter().map(Change::from).collect()))
 }
 
 /// What a restore would do, without mutating the work tree or shared checkpoint state.
@@ -603,7 +560,7 @@ fn preview_with(store: &Store, turn: u32, policy: Policy, capture: Option<&mut T
         .map(|end| owned_paths(store, &entry.commit, end))
         .transpose()?;
     if owned.as_ref().is_some_and(Vec::is_empty) {
-        return Ok(outcome(Plan::default(), Vec::new(), None));
+        return Ok(outcome(Plan::default(), None));
     }
     let plan = store.with_preview_store(entry, |view| {
         let (tree, owned) = if let Some(paths) = owned {
@@ -617,27 +574,14 @@ fn preview_with(store: &Store, turn: u32, policy: Policy, capture: Option<&mut T
     })?;
     Ok(match plan.blocked {
         Some(reason) => Restore::Blocked { reason },
-        None => {
-            let changes = plan
-                .steps
-                .iter()
-                .filter(|s| s.how != How::Kept)
-                .map(|s| Change {
-                    path: s.path.clone(),
-                    how: s.how,
-                })
-                .collect();
-            outcome(plan, changes, None)
-        }
+        None => outcome(plan, None),
     })
 }
 
-fn outcome(plan: Plan, changes: Vec<Change>, backup: Option<SnapshotId>) -> Restore {
+fn outcome(plan: Plan, backup: Option<SnapshotId>) -> Restore {
     let kept = plan.kept;
-    // A conflict has to reach the caller whatever else happened: `Clean` carries no list, so choosing the
-    // variant by mechanism alone would drop an `AddedThenEdited` (or any kept path) on the floor — which is
-    // how a rewind could claim to be clean while a file it refused to touch went unmentioned.
-    if plan.merged_any || !plan.conflicts.is_empty() {
+    let changes: Vec<_> = plan.steps.into_iter().map(Change::from).collect();
+    if !plan.conflicts.is_empty() || changes.iter().any(|c| c.how == How::Merged) {
         Restore::Merged {
             changes,
             conflicts: plan.conflicts,
@@ -694,7 +638,7 @@ fn plan(
             // `.gitignore`, a branch switch). It is not the turn's creation, so leave it alone under
             // every policy and name it in `Restore::kept`. Before any guard or write, because we
             // touch nothing here.
-            plan.keep(&path, None);
+            plan.keep(path, None);
             continue;
         }
         let b = before_tree.get(&path);
@@ -710,7 +654,7 @@ fn plan(
             continue;
         }
         if same_blob(n, e) || policy == Policy::Force || overwrite.is_some_and(|paths| paths.contains(&path)) {
-            plan.replace(path, n, b.map(|_| before));
+            plan.replace(path, n, b);
             continue;
         }
         match policy {
@@ -722,9 +666,9 @@ fn plan(
                 if b.is_none() {
                     // The turn added it and it has been edited: no `before` to merge towards.
                     plan.keep(
-                        &path,
+                        path.clone(),
                         Some(Conflict {
-                            path: path.clone(),
+                            path,
                             kind: ConflictKind::AddedThenEdited,
                             hunks: 0,
                         }),
@@ -733,9 +677,9 @@ fn plan(
                 }
                 if e.is_none() {
                     plan.keep(
-                        &path,
+                        path.clone(),
                         Some(Conflict {
-                            path: path.clone(),
+                            path,
                             kind: ConflictKind::DeletedThenEdited,
                             hunks: 0,
                         }),
@@ -744,47 +688,36 @@ fn plan(
                 }
                 if left_out.contains(&path) {
                     // We refused to snapshot this path, so our silence is not evidence about it.
-                    plan.keep(&path, None);
+                    plan.keep(path, None);
                     continue;
                 }
-                match three_way(store, n, e, b)? {
-                    Merge::Ok(bytes) => {
-                        plan.merged_any = true;
-                        plan.steps.push(Step {
-                            path,
-                            how: How::Merged,
-                            current_size: n.map(|blob| blob.size),
-                            from: None,
-                            merged: Some(bytes),
-                        });
-                    }
+                let bytes = match three_way(store, n, e, b)? {
+                    Merge::Ok(bytes) => bytes,
                     Merge::Conflicted(bytes, hunks) => {
-                        plan.merged_any = true;
                         plan.conflicts.push(Conflict {
                             path: path.clone(),
                             kind: ConflictKind::Markers,
                             hunks,
                         });
-                        plan.steps.push(Step {
-                            path,
-                            how: How::Merged,
-                            current_size: n.map(|blob| blob.size),
-                            from: None,
-                            merged: Some(bytes),
-                        });
+                        bytes
                     }
                     Merge::NotText => {
-                        plan.merged_any = true;
                         plan.keep(
-                            &path,
+                            path.clone(),
                             Some(Conflict {
-                                path: path.clone(),
+                                path,
                                 kind: ConflictKind::NotText,
                                 hunks: 0,
                             }),
                         );
+                        continue;
                     }
-                }
+                };
+                plan.steps.push(Step {
+                    path,
+                    current_size: n.map(|blob| blob.size),
+                    write: Write::Merge(bytes),
+                });
             }
         }
     }
@@ -981,102 +914,117 @@ fn check_parent(path: &Path, checked: &mut std::collections::HashSet<PathBuf>) -
     Err(std::io::Error::other("missing work folder"))
 }
 
-fn apply(store: &mut Store, plan: &Plan, backup: &SnapshotId) -> Result<Vec<Change>> {
+fn preflight(store: &Store, plan: &Plan) -> std::result::Result<(), String> {
     #[cfg(windows)]
     let mut checked = std::collections::HashSet::new();
-    for step in plan.steps.iter().filter(|step| step.how != How::Kept) {
+    for step in &plan.steps {
         let path = store.work_dir().join(&step.path);
-        let refused =
-            |error| Error::FileRestore(format!("Cannot restore {}: {error}. No files were changed.", step.path));
+        let refused = |error| format!("Cannot restore {}: {error}", step.path);
         check_target(&path, step.current_size).map_err(refused)?;
         #[cfg(windows)]
-        if step.how != How::Removed {
+        if !matches!(step.write, Write::Remove) {
             check_parent(&path, &mut checked).map_err(refused)?;
         }
     }
-    // A lock can arrive after preflight, and even one checkout may have partially succeeded.
-    // Do not blindly restore the backup over concurrent hand edits. Return the exact recovery id.
-    write_plan(store, plan).map_err(|error| {
+    Ok(())
+}
+
+fn apply(store: &Store, plan: &Plan, source: &SnapshotId, backup: &SnapshotId) -> Result<()> {
+    preflight(store, plan).map_err(|error| Error::FileRestore(format!("{error}. No files were changed.")))?;
+    let mut attempted = Vec::with_capacity(plan.steps.len());
+    write_plan(store, plan, source, &mut attempted).map_err(|error| {
+        let status = match rollback(store, &attempted, source, backup) {
+            Ok(()) => "Rolled back file changes.".to_owned(),
+            Err(e) => format!("Rollback incomplete; some files may have changed: {e}"),
+        };
         Error::FileRestore(format!(
-            "Restore interrupted. Recovery snapshot: {backup}. Some files may have changed. {error}"
+            "Restore interrupted: {error}. {status} Recovery snapshot: {backup}."
         ))
     })
 }
 
-/// Write the plan. Returns the changes that actually happened.
-fn write_plan(store: &mut Store, plan: &Plan) -> Result<Vec<Change>> {
-    let mut changes: Vec<Change> = Vec::new();
-    let work = store.work_dir().to_path_buf();
-    // One `checkout` per source commit, chunked at 200 (upstream's chunk size).
-    let mut restore_paths: Vec<String> = Vec::new();
-    let mut source: Option<SnapshotId> = None;
+fn write_plan<'a>(store: &Store, plan: &'a Plan, source: &SnapshotId, attempted: &mut Vec<&'a Step>) -> Result<()> {
     for step in &plan.steps {
-        match step.how {
-            How::Restored => {
-                // A different source commit means the previous batch has to go out first. In practice a
-                // plan restores from exactly one commit.
-                if !restore_paths.is_empty() && source != step.from {
-                    flush_checkout(store, &mut restore_paths, source.as_ref(), &mut changes)?;
-                }
-                source = step.from.clone();
-                restore_paths.push(step.path.clone());
-            }
-            How::Removed => {
-                remove_file(&work, &step.path)?;
-                changes.push(Change {
-                    path: step.path.clone(),
-                    how: How::Removed,
-                });
-            }
-            How::Merged => {
-                if let Some(bytes) = &step.merged {
-                    write_file(&work, &step.path, bytes)?;
-                    changes.push(Change {
-                        path: step.path.clone(),
-                        how: How::Merged,
-                    });
-                }
-            }
-            How::Kept => {}
+        match &step.write {
+            Write::Remove => remove_file(store.work_dir(), &step.path)?,
+            Write::Merge(bytes) => write_file(store.work_dir(), &step.path, bytes)?,
+            Write::Checkout => continue,
+        }
+        attempted.push(step);
+    }
+    let mut done = attempted.len();
+    attempted.extend(plan.steps.iter().filter(|s| matches!(s.write, Write::Checkout)));
+    while done < attempted.len() {
+        // A failed checkout can have written any subset of this batch, but no later batch.
+        let len = crate::store::path_batch_len(attempted[done..].iter().map(|s| s.path.as_str()));
+        let result = store
+            .cmd(["checkout", source.as_str(), "--"])
+            .args(
+                attempted[done..done + len]
+                    .iter()
+                    .map(|s| format!(":(literal){}", s.path)),
+            )
+            .run();
+        done += len;
+        if let Err(error) = result {
+            attempted.truncate(done);
+            return Err(error);
         }
     }
-    flush_checkout(store, &mut restore_paths, source.as_ref(), &mut changes)?;
-    Ok(changes)
+    Ok(())
 }
 
-/// `git checkout <commit> -- <paths…>`, 200 at a time.
-fn flush_checkout(
-    store: &mut Store,
-    paths: &mut Vec<String>,
-    from: Option<&SnapshotId>,
-    changes: &mut Vec<Change>,
-) -> Result<()> {
-    if paths.is_empty() {
+/// Only reverse our own writes. In particular, don't overwrite a concurrent edit, or
+/// interpret a newly ignored file, junction or oversized replacement as an absence.
+fn rollback(store: &Store, attempted: &[&Step], source: &SnapshotId, backup: &SnapshotId) -> Result<()> {
+    if attempted.is_empty() {
         return Ok(());
     }
-    let Some(from) = from else {
-        paths.clear();
-        return Ok(());
+    let paths: Vec<_> = attempted.iter().map(|s| s.path.clone()).collect();
+    let old = store.tree_at(backup, &paths)?;
+    let now = store.tree_at(&capture_rewind(store, store, &paths)?, &paths)?;
+    let expected = if attempted.iter().any(|s| matches!(s.write, Write::Checkout)) {
+        // A missing checkout source must not stop us from reversing earlier removals.
+        store.tree_at(source, &paths).ok()
+    } else {
+        None
     };
-    let mut pending = paths.as_slice();
-    while !pending.is_empty() {
-        let count = crate::store::path_batch_len(pending.iter().map(String::as_str));
-        let (chunk, rest) = pending.split_at(count);
-        pending = rest;
-        // Every user-derived path is prefixed `:(literal)`, the same form upstream uses for its exclusions
-        // (`snapshots.py:194`, `:405`). Without it a folder containing both `[ab].txt` and `a.txt` would
-        // have `a.txt` checked out by a restore that was only ever asked to touch `[ab].txt`.
-        store
-            .cmd(["checkout", from.as_str(), "--"])
-            .args(chunk.iter().map(|p| format!(":(literal){p}")))
-            .run()?;
-        // Recorded here rather than by the caller, because this function empties the list.
-        changes.extend(chunk.iter().map(|p| Change {
-            path: p.clone(),
-            how: How::Restored,
-        }));
+    let mut undo = Plan::default();
+    let mut unknown = None;
+    for (step, path) in attempted.iter().zip(paths) {
+        let before = old.get(&path);
+        let current = now.get(&path);
+        if obstruction(store.work_dir(), &path, current)?.is_some() {
+            unknown.get_or_insert(path);
+            continue;
+        }
+        if same_blob(before, current) {
+            continue;
+        }
+        let ours = match &step.write {
+            Write::Remove => current.is_none(),
+            Write::Checkout => {
+                current.is_none()
+                    || expected
+                        .as_ref()
+                        .is_some_and(|tree| same_blob(tree.get(&path), current))
+            }
+            Write::Merge(bytes) => {
+                current.is_some_and(|file| file.size == bytes.len() as u64)
+                    && std::fs::read(store.work_dir().join(&path)).is_ok_and(|data| data == *bytes)
+            }
+        };
+        if ours {
+            undo.replace(path, current, before);
+        } else {
+            unknown.get_or_insert(path);
+        }
     }
-    paths.clear();
+    preflight(store, &undo).map_err(Error::FileRestore)?;
+    write_plan(store, &undo, backup, &mut Vec::new())?;
+    if let Some(path) = unknown {
+        return Err(Error::FileRestore(format!("Unexpected file state: {path}")));
+    }
     Ok(())
 }
 
@@ -1945,18 +1893,57 @@ mod tests {
     }
 
     #[test]
-    fn interrupted_checkout_reports_a_usable_pre_write_commit() {
+    fn interrupted_checkout_rolls_back_an_earlier_removal() {
         let mut fx = IgnoredFixture::new("late-checkout", "", &[]);
         let backup = fx.store.commit_workdir(1, "before").unwrap().id;
         let tree = fx.store.tree(&backup).unwrap();
         let mut plan = Plan::default();
         plan.replace("tracked.txt".into(), tree.get("tracked.txt"), None);
         // Simulate an execution error after the removal: there is no such checkout source.
-        plan.replace("missing".into(), None, Some(&backup));
-        let err = apply(&mut fx.store, &plan, &backup).unwrap_err();
+        plan.replace("missing".into(), None, tree.get("tracked.txt"));
+        let err = apply(&fx.store, &plan, &backup, &backup).unwrap_err();
         assert!(err.to_string().contains(backup.as_str()), "{err}");
-        paths_to_restore(&mut fx.store, &backup, &["tracked.txt"]).unwrap();
+        assert!(err.to_string().contains("Rolled back"), "{err}");
         assert_eq!(std::fs::read(fx.work.join("tracked.txt")).unwrap(), b"base\n");
+    }
+
+    #[test]
+    fn rollback_reverses_only_the_written_subset_and_keeps_concurrent_edits() {
+        let mut fx = IgnoredFixture::new("rollback-subset", "", &[]);
+        let path = |name: &str| fx.work.join(name);
+        for name in ["changed", "new", "untouched"] {
+            std::fs::write(path(name), b"turn").unwrap();
+        }
+        let source = fx.store.commit_workdir(1, "source").unwrap().id;
+        std::fs::remove_file(path("new")).unwrap();
+        for name in ["changed", "untouched", "merged"] {
+            std::fs::write(path(name), b"mine").unwrap();
+        }
+        let backup = fx.store.commit_workdir(2, "backup").unwrap().id;
+        let before = fx.store.tree(&backup).unwrap();
+        let after = fx.store.tree(&source).unwrap();
+        let mut plan = Plan::default();
+        for name in ["changed", "new", "untouched", "tracked.txt"] {
+            plan.replace(name.into(), before.get(name), after.get(name));
+        }
+        plan.steps.push(Step {
+            path: "merged".into(),
+            current_size: Some(4),
+            write: Write::Merge(b"merge".to_vec()),
+        });
+        // The checkout created one path, replaced one and left one alone. Another editor
+        // replaced a fourth with the same length. Only our writes may be reversed.
+        std::fs::write(path("new"), b"turn").unwrap();
+        std::fs::write(path("changed"), b"turn").unwrap();
+        std::fs::write(path("merged"), b"merge").unwrap();
+        std::fs::write(path("tracked.txt"), b"edit\n").unwrap();
+        let err = rollback(&fx.store, &plan.steps.iter().collect::<Vec<_>>(), &source, &backup).unwrap_err();
+        assert!(err.to_string().contains("tracked.txt"), "{err}");
+        for name in ["changed", "untouched", "merged"] {
+            assert_eq!(std::fs::read(path(name)).unwrap(), b"mine");
+        }
+        assert!(!path("new").exists());
+        assert_eq!(std::fs::read(path("tracked.txt")).unwrap(), b"edit\n");
     }
 
     #[test]

@@ -46,6 +46,9 @@ use crate::model_discovery::{self, DiscoveryTarget};
 use crate::plan_limits::{self, PlanLimit};
 use crate::vertex;
 
+#[cfg(feature = "fiatlux")]
+#[path = "settings_fiatlux.rs"]
+mod local;
 #[path = "settings_pages.rs"]
 mod pages;
 
@@ -92,10 +95,12 @@ pub(super) enum SettingsTab {
     Usage,
     Workspaces,
     Trash,
+    #[cfg(feature = "fiatlux")]
+    Fiatlux,
     About,
 }
 
-const ALL_TABS: [SettingsTab; 9] = [
+const ALL_TABS: [SettingsTab; 9 + cfg!(feature = "fiatlux") as usize] = [
     SettingsTab::General,
     SettingsTab::Appearance,
     SettingsTab::Shortcuts,
@@ -104,6 +109,8 @@ const ALL_TABS: [SettingsTab; 9] = [
     SettingsTab::Usage,
     SettingsTab::Workspaces,
     SettingsTab::Trash,
+    #[cfg(feature = "fiatlux")]
+    SettingsTab::Fiatlux,
     SettingsTab::About,
 ];
 
@@ -118,6 +125,8 @@ impl SettingsTab {
             Self::Usage => t(language, "Usage", "用量"),
             Self::Workspaces => t(language, "Workspaces", "工作区"),
             Self::Trash => t(language, "Trash", "回收站"),
+            #[cfg(feature = "fiatlux")]
+            Self::Fiatlux => fiatlux::NAME,
             Self::About => t(language, "About", "关于"),
         }
     }
@@ -164,6 +173,12 @@ impl SettingsTab {
                 "Deleted conversations, with their history, until you delete them for good.",
                 "已删除的对话及其历史，直到你彻底删除。",
             ),
+            #[cfg(feature = "fiatlux")]
+            Self::Fiatlux => t(
+                language,
+                "The built-in local reasoning module of Barehand.",
+                "Barehand 内置的本地推理模块。",
+            ),
             Self::About => "",
         }
     }
@@ -171,7 +186,10 @@ impl SettingsTab {
     fn group_before(self, language: Language) -> Option<&'static str> {
         match self {
             Self::Usage => Some(t(language, "Data", "数据")),
-            Self::About => Some(t(language, "Barehand", "Barehand")),
+            #[cfg(feature = "fiatlux")]
+            Self::Fiatlux => Some("Barehand"),
+            #[cfg(not(feature = "fiatlux"))]
+            Self::About => Some("Barehand"),
             _ => None,
         }
     }
@@ -266,6 +284,8 @@ fn settings_tab_key(tab: SettingsTab) -> &'static str {
         SettingsTab::Usage => "settings-tab-usage",
         SettingsTab::Workspaces => "settings-tab-workspaces",
         SettingsTab::Trash => "settings-tab-trash",
+        #[cfg(feature = "fiatlux")]
+        SettingsTab::Fiatlux => "settings-tab-fiatlux",
         SettingsTab::About => "settings-tab-about",
     }
 }
@@ -373,6 +393,8 @@ pub(super) struct SettingsState {
     /// The service the Usage page is showing, or empty for all services.
     usage_service: String,
     usage_limits: UsageLimitsUi,
+    #[cfg(feature = "fiatlux")]
+    local_usage: super::fiatlux_usage::Usage,
     model_discovery: ModelDiscoveryUi,
     saved_models: Vec<ModelEntry>,
     model_editor: Option<ModelEditor>,
@@ -1115,7 +1137,7 @@ impl SettingsState {
             tab,
             connection_form: None,
             signed_in_unsaved: None,
-            pick_service: tab == SettingsTab::Models && !app.has_usable_model(),
+            pick_service: tab == SettingsTab::Models && !app.has_provider_model(),
             key_draft: String::new(),
             base_draft: String::new(),
             label_draft: String::new(),
@@ -1150,6 +1172,8 @@ impl SettingsState {
             usage_period: UsagePeriod::Week,
             usage_service: pages::default_usage_service(app),
             usage_limits: UsageLimitsUi::default(),
+            #[cfg(feature = "fiatlux")]
+            local_usage: Default::default(),
             model_discovery: ModelDiscoveryUi::default(),
             saved_models: Vec::new(),
             model_editor: None,
@@ -1711,6 +1735,10 @@ pub(super) fn draw(app: &mut App, ctx: &Context, screen: Rect) {
         state.tab = tab;
         state.status = None;
     }
+    #[cfg(feature = "fiatlux")]
+    if state.tab != SettingsTab::Fiatlux {
+        state.local_usage = Default::default();
+    }
     if state.tab != SettingsTab::Workspaces {
         state.workspace_trim = false;
         app.storage.workspaces.clear();
@@ -2110,6 +2138,8 @@ fn draw_tab(app: &mut App, ui: &mut Ui, state: &mut SettingsState, width: f32, p
         SettingsTab::Usage => pages::draw_usage_page(app, ui, state, width, palette),
         SettingsTab::Workspaces => pages::draw_workspaces_page(app, ui, state, width, palette),
         SettingsTab::Trash => pages::draw_trash_page(app, ui, state, width, palette),
+        #[cfg(feature = "fiatlux")]
+        SettingsTab::Fiatlux => local::draw(app, ui, &mut state.local_usage, width, palette),
         SettingsTab::About => pages::draw_about_page(app, ui, width, palette),
     }
 }
@@ -2741,6 +2771,9 @@ fn draw_general_page(app: &mut App, ui: &mut Ui, state: &mut SettingsState, widt
         },
         RowSpec {
             title: t(language, "Name conversations automatically", "自动命名对话"),
+            #[cfg(feature = "fiatlux")]
+            desc: Some(t(language, "Manual names are kept.", "手动命名后不再更改。")),
+            #[cfg(not(feature = "fiatlux"))]
             desc: Some(t(
                 language,
                 "Uses the default provider's default model at its lowest reasoning effort. Manual names are kept.",
@@ -2749,8 +2782,43 @@ fn draw_general_page(app: &mut App, ui: &mut Ui, state: &mut SettingsState, widt
             control: titles.size(ui),
             extra_height: 0.0,
         },
+        #[cfg(feature = "fiatlux")]
+        RowSpec {
+            title: t(
+                language,
+                "Use local model to name conversations",
+                "使用本地模型命名对话",
+            ),
+            desc: Some(t(
+                language,
+                "Name conversations with the Fiatlux default model instead of the default provider.",
+                "用 Fiatlux 默认模型命名对话，不向默认服务商发送命名请求。",
+            )),
+            control: control_size(40.0),
+            extra_height: 0.0,
+        },
     ];
+    #[cfg(not(feature = "fiatlux"))]
     let [editor_slot, estimation_slot, updates_slot, titles_slot] = draw_rows(ui, width, &specs, palette);
+    #[cfg(feature = "fiatlux")]
+    let [editor_slot, estimation_slot, updates_slot, titles_slot] = {
+        let count = if app.cfg.auto_titles == AutoTitles::Off { 4 } else { 5 };
+        let slots = dynamic_rows(ui, width, &specs[..count], palette);
+        if let Some(&slot) = slots.get(4)
+            && toggle_at(
+                ui,
+                slot,
+                app.local.prefs.auto_titles,
+                Id::unique("fiatlux-auto-titles"),
+                palette,
+            )
+        {
+            app.cancel_titles();
+            app.local.prefs.auto_titles = !app.local.prefs.auto_titles;
+            app.save_local_models();
+        }
+        [slots[0], slots[1], slots[2], slots[3]]
+    };
     // Keep an editor from a hand-written config selectable without allocating two lists.
     let editors = ["code", "cursor", "windsurf", "zed"];
     let labels = ["VS Code", "Cursor", "Windsurf", "Zed", app.cfg.editor.as_str()];
@@ -3076,7 +3144,20 @@ fn draw_side_chat(app: &mut App, ui: &mut Ui, state: &mut SettingsState, width: 
         palette,
     );
     let metrics = SegMetrics::settings();
-    let model = [t(language, "Session", "当前会话"), t(language, "Default", "默认模型")].map(text_segment);
+    let model = [
+        #[cfg(feature = "fiatlux")]
+        t(language, "Local", "本地模型"),
+        t(language, "Session", "当前会话"),
+        t(language, "Default", "默认模型"),
+    ]
+    .map(text_segment);
+    let selected_model = app.cfg.side_chat_model as usize;
+    #[cfg(feature = "fiatlux")]
+    let selected_model = if app.local.prefs.side_chat {
+        0
+    } else {
+        selected_model + 1
+    };
     let context = [
         t(language, "New", "新开上下文"),
         t(language, "Inherit current", "继承当前上下文"),
@@ -3087,6 +3168,13 @@ fn draw_side_chat(app: &mut App, ui: &mut Ui, state: &mut SettingsState, width: 
     let specs = [
         RowSpec {
             title: t(language, "Model", "选用模型"),
+            #[cfg(feature = "fiatlux")]
+            desc: Some(t(
+                language,
+                "Local uses the Fiatlux default model.",
+                "选择本地模型时使用 Fiatlux 的默认模型。",
+            )),
+            #[cfg(not(feature = "fiatlux"))]
             desc: Some(t(
                 language,
                 "Use the session model or the default provider’s default model.",
@@ -3128,7 +3216,7 @@ fn draw_side_chat(app: &mut App, ui: &mut Ui, state: &mut SettingsState, width: 
     ];
     let controls = draw_rows(ui, width, &specs, palette);
     let choices = [
-        ("settings-side-model", &model, app.cfg.side_chat_model as usize),
+        ("settings-side-model", model.as_slice(), selected_model),
         ("settings-side-context", &context, app.cfg.side_chat_context as usize),
         ("settings-side-effort", &effort, app.cfg.side_chat_effort as usize),
     ];
@@ -3141,7 +3229,18 @@ fn draw_side_chat(app: &mut App, ui: &mut Ui, state: &mut SettingsState, width: 
         };
         if let Some(index) = seg_at(app, ui, controls[row], control, palette).filter(|&i| i != selected) {
             match row {
-                0 => app.cfg.side_chat_model = [SideChatModel::Session, SideChatModel::Default][index],
+                0 => {
+                    #[cfg(feature = "fiatlux")]
+                    let index = {
+                        app.local.prefs.side_chat = index == 0;
+                        app.save_local_models();
+                        if index == 0 {
+                            continue;
+                        }
+                        index - 1
+                    };
+                    app.cfg.side_chat_model = [SideChatModel::Session, SideChatModel::Default][index];
+                }
                 1 => app.cfg.side_chat_context = [SideChatContext::Fresh, SideChatContext::Inherit][index],
                 _ => app.cfg.side_chat_effort = [SideChatEffort::Medium, SideChatEffort::Current][index],
             }
@@ -4527,6 +4626,18 @@ fn draw_connection_form(
         _ => service.default_base.to_owned(),
     };
     let base_desc = match service.id {
+        _ if state
+            .base_draft
+            .trim_start()
+            .get(..7)
+            .is_some_and(|s| s.eq_ignore_ascii_case("http://")) =>
+        {
+            t(
+                language,
+                "HTTP sends keys and messages unencrypted. Use only on a trusted local network.",
+                "HTTP 会明文传输密钥和消息。仅限可信的本地网络。",
+            )
+        }
         "azure-openai" => t(
             language,
             "Your Azure OpenAI resource's base address, ending in /openai/v1.",
@@ -5553,6 +5664,25 @@ fn signed_in_models(app: &mut App, ctx: &Context, state: &mut SettingsState, con
     }
 }
 
+fn check_model_base(base: &str, language: Language) -> Result<(), String> {
+    use barehand_http::winhttp::{ModelBaseError, validate_model_base};
+    validate_model_base(base).map_err(|error| {
+        match error {
+            ModelBaseError::Invalid => t(
+                language,
+                "Use an HTTP(S) address without credentials, query parameters or fragments.",
+                "请输入不含凭据、查询参数或片段的 HTTP(S) 地址。",
+            ),
+            ModelBaseError::RequiresHttps => t(
+                language,
+                "Use HTTPS for a server outside your local network.",
+                "访问本地网络以外的服务器时请使用 HTTPS。",
+            ),
+        }
+        .to_owned()
+    })
+}
+
 fn discovery_target(
     app: &App,
     service: &ServiceDef,
@@ -5572,16 +5702,17 @@ fn discovery_target(
             stored,
         });
     }
-    let base = {
-        let base = state.base_draft.trim();
-        if base.is_empty() {
-            service.default_base.trim().to_owned()
-        } else {
-            base.to_owned()
-        }
+    let draft = state.base_draft.trim();
+    let base = if draft.is_empty() {
+        service.default_base.trim()
+    } else {
+        draft
     };
     if base.is_empty() {
         return Err("Enter the service's API address before fetching models.".to_owned());
+    }
+    if !auth_owns_base(service) {
+        check_model_base(base, app.cfg.language)?;
     }
     let style = if service.id == "custom" {
         state.style_draft
@@ -5618,7 +5749,7 @@ fn discovery_target(
     }
     let target = DiscoveryTarget {
         style,
-        base_url: base,
+        base_url: base.to_owned(),
         api_key,
         extra_headers: Vec::new(),
     };
@@ -6082,6 +6213,13 @@ fn save_connection(app: &mut App, state: &mut SettingsState, form: &ConnectionFo
     let base = state.base_draft.trim();
     if base.is_empty() && service.default_base.trim().is_empty() {
         state.status = Some("Enter the service's API address.".to_owned());
+        return;
+    }
+    if !auth_owns_base(service)
+        && !base.is_empty()
+        && let Err(error) = check_model_base(base, app.cfg.language)
+    {
+        state.status = Some(error);
         return;
     }
     let model = state.model_draft.trim();
@@ -7162,7 +7300,13 @@ mod tests {
                 std::thread::yield_now();
             }
             self.frame(app, vec![]);
-            let rect = self.ctx.read_response(id).unwrap().rect;
+            let response = self.ctx.read_response(id).unwrap();
+            // Popups may be translated to fit above or below the trigger.
+            let to_screen = self
+                .ctx
+                .layer_transform_to_global(response.layer_id)
+                .unwrap_or_default();
+            let rect = to_screen * response.rect;
             assert!(self.screen.contains_rect(rect));
             self.frame(app, crate::test_support::click_at(rect.center()));
         }
@@ -7302,18 +7446,164 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "fiatlux")]
+    #[test]
+    fn fiatlux_naming_switch_tracks_auto_titles_and_remembers_its_choice() {
+        let (mut app, root) = crate::gui::app::tests::test_app("fiatlux-title-switch");
+        let mut sheet = Sheet::new(&mut app, SettingsTab::General);
+        sheet.screen.max = egui::pos2(1280.0, 920.0);
+        let id = Id::unique("fiatlux-auto-titles");
+        let mode = Id::unique("settings-auto-titles");
+        sheet.click(&mut app, id);
+        assert!(app.local.prefs.auto_titles);
+        let rect = sheet.ctx.read_response(id).unwrap().rect;
+        assert!(
+            rect.top()
+                > sheet
+                    .ctx
+                    .read_response(mode.with(("seg", 1usize)))
+                    .unwrap()
+                    .rect
+                    .bottom()
+        );
+        sheet.click(&mut app, mode.with(("seg", 0usize)));
+        sheet.frame(&mut app, vec![]);
+        sheet.frame(&mut app, vec![]);
+        assert!(sheet.ctx.read_response(id).is_none());
+        sheet.click(&mut app, mode.with(("seg", 2usize)));
+        sheet.frame(&mut app, vec![]);
+        assert!(sheet.ctx.read_response(id).is_some());
+        assert!(app.local.prefs.auto_titles);
+        app.shutdown();
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(feature = "fiatlux")]
+    #[test]
+    fn fiatlux_page_scopes_controls_to_available_models_and_saves_choices() {
+        use super::super::local_models::Attention;
+        let (mut app, root) = crate::gui::app::tests::test_app("fiatlux-page");
+        let mut sheet = Sheet::new(&mut app, SettingsTab::Fiatlux);
+        sheet.screen.max = egui::pos2(1280.0, 920.0);
+        let default = Id::unique("fiatlux-default");
+        let load = Id::unique("fiatlux-load");
+        let eject = Id::unique("fiatlux-eject");
+        let kv = Id::unique("fiatlux-attention");
+        let effort = Id::unique("fiatlux-effort");
+        sheet.frame(&mut app, vec![]);
+        sheet.frame(&mut app, vec![]);
+        assert!(!sheet.ctx.read_response(load).unwrap().enabled());
+        assert!(sheet.ctx.read_response(eject).is_none());
+        assert_eq!(app.local.path_edit, app.paths.root().join("models").to_string_lossy());
+        assert_eq!(app.local.skel_edit, app.paths.root().join("skels").to_string_lossy());
+        for id in [
+            default.with("trigger"),
+            kv.with(("seg", 0usize)),
+            effort.with(("seg", 1usize)),
+        ] {
+            assert!(sheet.ctx.read_response(id).is_none());
+        }
+        app.local.models = crate::gui::app::tests::fiatlux_samples();
+        // A delayed completion is polled by App, not by this isolated sheet. Even
+        // if opening the sample has already failed, cancellation must discard it.
+        sheet.click(&mut app, load);
+        let cancel = Id::unique("fiatlux-cancel");
+        let width = sheet.ctx.read_response(load).unwrap().rect.width();
+        sheet.frame(&mut app, vec![]);
+        assert!(app.local.loading.percent().is_some());
+        assert_eq!(sheet.ctx.read_response(cancel).unwrap().rect.width(), width);
+        assert!(sheet.ctx.read_response(load).is_none());
+        sheet.click(&mut app, cancel);
+        app.poll_local_models(&sheet.ctx);
+        assert!(matches!(app.local.loading, super::super::local_models::LoadState::Idle));
+        sheet.click(&mut app, default.with("trigger"));
+        sheet.frame(&mut app, vec![]);
+        sheet.click(&mut app, default.with(("option", 1usize)));
+        assert_eq!(app.local_current().unwrap().quantization, "Q2_0");
+        sheet.frame(&mut app, vec![]);
+        let attention = sheet.ctx.read_response(kv.with(("seg", 0usize))).unwrap().rect;
+        let npu = sheet.ctx.read_response(Id::unique("fiatlux-enable-npu")).unwrap().rect;
+        assert!(
+            npu.top() > attention.bottom(),
+            "NPU must follow the entire configuration card"
+        );
+        sheet.click(&mut app, effort.with(("seg", 2usize)));
+        sheet.click(&mut app, kv.with(("seg", 1usize)));
+        assert_eq!(app.local.prefs.effort.as_deref(), Some("medium"));
+        assert_eq!(app.local.prefs.attention, Attention::Q8_0);
+        let expected = app.local.prefs.default_model.clone();
+        app.local.prefs = Default::default();
+        app.restore_local_models(&sheet.ctx);
+        assert_eq!(app.local.prefs.default_model, expected);
+        assert_eq!(app.local.prefs.attention, Attention::Q8_0);
+        assert_eq!(app.local.prefs.effort.as_deref(), Some("medium"));
+        app.shutdown();
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(feature = "fiatlux")]
+    #[test]
+    fn fiatlux_npu_is_gated_by_hardware_and_the_switch_not_the_model_path() {
+        for language in [Language::English, Language::Chinese] {
+            let (mut app, root) = crate::gui::app::tests::test_app("fiatlux-npu");
+            app.cfg.language = language;
+            let mut sheet = Sheet::new(&mut app, SettingsTab::Fiatlux);
+            sheet.screen.max = egui::pos2(1280., 920.);
+            let toggle = Id::unique("fiatlux-enable-npu");
+            let skel = Id::unique("fiatlux-skel-path");
+            app.local.snapdragon = false;
+            app.local.prefs.npu = true;
+            sheet.frame(&mut app, vec![]);
+            sheet.frame(&mut app, vec![]);
+            assert!(!sheet.ctx.read_response(toggle).unwrap().enabled());
+            assert!(sheet.ctx.read_response(skel).is_none());
+            app.local.snapdragon = true;
+            app.local.prefs.npu = false;
+            sheet.click(&mut app, toggle);
+            sheet.frame(&mut app, vec![]);
+            assert!(app.local.prefs.npu);
+            assert!(sheet.ctx.read_response(skel).is_some());
+            app.local.skel_edit = root.join("my-skels").to_string_lossy().into_owned();
+            app.save_skel_path();
+            app.restore_local_models(&sheet.ctx);
+            assert!(app.local.prefs.npu);
+            assert!(app.local.skel_edit.ends_with("my-skels"));
+            sheet.click(&mut app, toggle);
+            sheet.frame(&mut app, vec![]);
+            sheet.frame(&mut app, vec![]);
+            assert!(sheet.ctx.read_response(skel).is_none());
+            app.shutdown();
+            let _ = std::fs::remove_dir_all(root);
+        }
+    }
+
     #[test]
     fn side_chat_pills_work_in_both_languages() {
         for language in [Language::Chinese, Language::English] {
             let (mut app, root) = crate::gui::app::tests::test_app("side-pills");
             app.cfg.language = language;
+            // Keep the side-chat controls inside the viewport. The extra naming row
+            // when automatic titles are on is exercised independently below.
+            #[cfg(feature = "fiatlux")]
+            {
+                app.cfg.auto_titles = AutoTitles::Off;
+            }
             let mut sheet = Sheet::new(&mut app, SettingsTab::General);
             sheet.screen.max = egui::pos2(1160.0, 1260.0);
             sheet.frame(&mut app, Vec::new());
             sheet.frame(&mut app, Vec::new());
+            #[cfg(feature = "fiatlux")]
+            {
+                let id = Id::unique("settings-side-model");
+                sheet.click(&mut app, id.with(("seg", 0usize)));
+                assert!(app.local.prefs.side_chat);
+                sheet.click(&mut app, id.with(("seg", 1usize)));
+                assert!(!app.local.prefs.side_chat);
+                assert_eq!(app.cfg.side_chat_model, SideChatModel::Session);
+            }
             let mut bottom = 0.0;
             for (id, index) in [
-                ("settings-side-model", 1usize),
+                ("settings-side-model", 1usize + cfg!(feature = "fiatlux") as usize),
                 ("settings-side-context", 0),
                 ("settings-side-effort", 0),
             ] {
@@ -8526,11 +8816,41 @@ mod tests {
     }
 
     #[test]
+    fn barehand_group_ends_with_about_and_only_shows_fiatlux_when_enabled() {
+        #[cfg(not(feature = "fiatlux"))]
+        let expected = [SettingsTab::About];
+        #[cfg(feature = "fiatlux")]
+        let expected = [SettingsTab::Fiatlux, SettingsTab::About];
+        for language in [Language::English, Language::Chinese] {
+            let start = ALL_TABS
+                .iter()
+                .position(|tab| tab.group_before(language) == Some("Barehand"))
+                .unwrap();
+            assert_eq!(ALL_TABS[start..], expected);
+            assert!(
+                ALL_TABS[start + 1..]
+                    .iter()
+                    .all(|tab| tab.group_before(language).is_none())
+            );
+        }
+    }
+
+    #[test]
     fn every_settings_tab_has_a_chinese_name_and_lede() {
         for tab in ALL_TABS {
             let english = tab.title(Language::English);
             let chinese = tab.title(Language::Chinese);
             assert!(!english.is_empty() && !chinese.is_empty(), "{tab:?} needs a name");
+            #[cfg(feature = "fiatlux")]
+            if tab == SettingsTab::Fiatlux {
+                assert_eq!((english, chinese), ("Fiatlux", "Fiatlux"));
+                assert_eq!(
+                    tab.lede(Language::English),
+                    "The built-in local reasoning module of Barehand."
+                );
+                assert_eq!(tab.lede(Language::Chinese), "Barehand 内置的本地推理模块。");
+                continue;
+            }
             assert_ne!(english, chinese, "{tab:?} should be translated");
             if tab == SettingsTab::About {
                 continue;

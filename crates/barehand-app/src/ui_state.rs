@@ -23,7 +23,8 @@ pub struct UiState {
     /// Relative order in compact menubar groups, never a change to session metadata.
     #[serde(rename = "sidebar_order")]
     pub menubar_order: BTreeMap<String, Vec<String>>,
-    /// Favourite model ids per connection, in the order they were starred.
+    /// Favourite model ids in star order. The reserved `/fiatlux` group contains
+    /// local file identities, never a provider or a source of model availability.
     pub favorite_models: BTreeMap<String, Vec<String>>,
     /// Recently picked model ids per connection, most recent first.
     pub recent_models: BTreeMap<String, Vec<String>>,

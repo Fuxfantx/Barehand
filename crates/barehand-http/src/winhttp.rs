@@ -684,19 +684,94 @@ impl AsyncRequest {
     }
 }
 
-/// Parse an absolute HTTP(S) URL without a URL crate.
-///
-/// Userinfo is refused: credentials belong in headers, never in a URL that might be echoed by an
-/// error message. Fragments are dropped. A missing path becomes `/`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ParsedUrl {
-    pub secure: bool,
-    pub host: String,
-    pub port: u16,
-    pub target: String,
+/// Validation for user-entered model bases, not OAuth or MCP URLs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelBaseError {
+    /// Not a base URL: for example, userinfo or a query was supplied.
+    Invalid,
+    /// A public endpoint must protect credentials and messages in transit.
+    RequiresHttps,
 }
 
-pub(crate) fn parse_url(url: &str) -> Result<ParsedUrl, HttpError> {
+/// Validate a model address without DNS or network I/O. LAN names are a trust
+/// decision by the user, not a guarantee about the IP a resolver will return.
+pub fn validate_model_base(url: &str) -> Result<(), ModelBaseError> {
+    if url.contains(['?', '#']) {
+        return Err(ModelBaseError::Invalid);
+    }
+    let parts = split_url(url).map_err(|_| ModelBaseError::Invalid)?;
+    if !parts.secure && !local_model_host(parts.host) {
+        return Err(ModelBaseError::RequiresHttps);
+    }
+    Ok(())
+}
+
+/// Literal loopback, private or link-local address, including IPv4 mapped into IPv6.
+pub fn local_ip(ip: std::net::IpAddr) -> bool {
+    match ip.to_canonical() {
+        std::net::IpAddr::V4(ip) => ip.is_loopback() || ip.is_private() || ip.is_link_local(),
+        std::net::IpAddr::V6(ip) => ip.is_loopback() || ip.is_unique_local() || ip.is_unicast_link_local(),
+    }
+}
+
+fn local_model_host(host: &str) -> bool {
+    let name = host.strip_suffix('.').unwrap_or(host);
+    if let Ok(ip) = name.parse() {
+        return local_ip(ip);
+    }
+    if !name.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+    }) {
+        return false;
+    }
+    if let Some((_, suffix)) = name.rsplit_once('.') {
+        return ["localhost", "local", "internal"]
+            .iter()
+            .any(|s| suffix.eq_ignore_ascii_case(s));
+    }
+    // WinHTTP accepts several legacy integer spellings of public IPv4 addresses.
+    !name.bytes().all(|c| c.is_ascii_digit())
+        && !name
+            .strip_prefix("0x")
+            .or_else(|| name.strip_prefix("0X"))
+            .is_some_and(|rest| rest.bytes().all(|c| c.is_ascii_hexdigit()))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct UrlParts<S> {
+    secure: bool,
+    host: S,
+    port: u16,
+    target: S,
+}
+
+type ParsedUrl = UrlParts<String>;
+
+fn parse_url(url: &str) -> Result<ParsedUrl, HttpError> {
+    let UrlParts {
+        secure,
+        host,
+        port,
+        target,
+    } = split_url(url)?;
+    let target = if target.starts_with('/') {
+        target.to_owned()
+    } else {
+        format!("/{target}")
+    };
+    Ok(ParsedUrl {
+        secure,
+        host: host.to_owned(),
+        port,
+        target,
+    })
+}
+
+fn split_url(url: &str) -> Result<UrlParts<&str>, HttpError> {
     let url = url.trim();
     let invalid = |message: &str| HttpError::new(HttpErrorKind::InvalidRequest, message);
     if url.is_empty() {
@@ -733,6 +808,9 @@ pub(crate) fn parse_url(url: &str) -> Result<ParsedUrl, HttpError> {
             .find(']')
             .ok_or_else(|| invalid("the IPv6 host is missing its closing bracket"))?;
         let host = &stripped[..end];
+        if host.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err(invalid("the URL has an invalid IPv6 host"));
+        }
         let after = &stripped[end + 1..];
         let port = if after.is_empty() {
             if secure { 443 } else { 80 }
@@ -742,28 +820,21 @@ pub(crate) fn parse_url(url: &str) -> Result<ParsedUrl, HttpError> {
                 .ok_or_else(|| invalid("junk after the IPv6 host"))?;
             parse_port(digits)?
         };
-        (host.to_owned(), port)
+        (host, port)
     } else if authority.matches(':').count() > 1 {
         return Err(invalid("an IPv6 host must be written in brackets"));
     } else if let Some((host, digits)) = authority.rsplit_once(':') {
         if host.is_empty() {
             return Err(invalid("the URL has no host"));
         }
-        (host.to_owned(), parse_port(digits)?)
+        (host, parse_port(digits)?)
     } else {
-        (authority.to_owned(), if secure { 443 } else { 80 })
+        (authority, if secure { 443 } else { 80 })
     };
-    if host.is_empty() || host.contains('\\') {
+    if host.is_empty() || host.contains(['\\', '[', ']']) {
         return Err(invalid("the URL has an invalid host"));
     }
-    let target = if target.is_empty() {
-        "/".to_owned()
-    } else if target.starts_with('?') {
-        format!("/{target}")
-    } else {
-        target.to_owned()
-    };
-    Ok(ParsedUrl {
+    Ok(UrlParts {
         secure,
         host,
         port,
@@ -908,6 +979,58 @@ fn body_length(method: &str, status: u16, headers: &[(String, String)]) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plain_http_model_bases_are_local_and_unambiguous() {
+        for host in [
+            "127.0.0.1",
+            "[::1]",
+            "[::ffff:192.168.0.2]",
+            "[fc00::1]",
+            "[fe80::1]",
+            "169.254.3.2",
+            "10.0.0.1",
+            "172.16.0.1",
+            "192.168.0.1",
+            "gpu-box",
+            "A.Local.",
+            "llm.INTERNAL",
+            "foo.localhost",
+        ] {
+            assert_eq!(
+                validate_model_base(&format!("http://{host}:11434/v1")),
+                Ok(()),
+                "{host}"
+            );
+        }
+        for host in [
+            "8.8.8.8",
+            "134744072",
+            "0X08080808",
+            "8.8",
+            "[::ffff:8.8.8.8]",
+            "example.com",
+            "local.example.net",
+            "..local",
+            "[localhost]",
+            "[::1]junk",
+            "localhost@elsewhere",
+            "foo%2ecom",
+            "example.com\\localhost",
+        ] {
+            assert!(validate_model_base(&format!("http://{host}/v1")).is_err(), "{host}");
+        }
+        assert!(validate_model_base("https://api.example.org/v1").is_ok());
+        for url in [
+            "https://host#frag",
+            "https://host?x",
+            "https://user@host",
+            "https://host:0",
+            "ftp://gpu",
+        ] {
+            assert_eq!(validate_model_base(url), Err(ModelBaseError::Invalid));
+        }
+    }
 
     #[test]
     fn request_headers_are_counted_utf16_with_no_terminating_nul() {
